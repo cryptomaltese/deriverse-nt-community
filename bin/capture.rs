@@ -16,12 +16,12 @@ use std::str::FromStr;
 
 use solana_pubkey::Pubkey;
 
-use nautilus_deriverse::common::consts::{INSTR_SNAPSHOT_LEN, PROGRAM_ID, PROGRAM_VERSION};
-use nautilus_deriverse::config::{CliArgs, DeriverseDataClientConfig, Takes};
-use nautilus_deriverse::decode::instr::decode_instr_account;
-use nautilus_deriverse::decode::spot::spot_client_info;
-use nautilus_deriverse::rpc::SolanaRpc;
-use nautilus_deriverse::tx::accounts::{resolve_directory, spot_client_infos_address};
+use deriverse_nt::common::consts::{INSTR_SNAPSHOT_LEN, PROGRAM_ID, PROGRAM_VERSION};
+use deriverse_nt::config::{CliArgs, DeriverseDataClientConfig, Takes};
+use deriverse_nt::decode::instr::decode_instr_account;
+use deriverse_nt::decode::spot::spot_client_info;
+use deriverse_nt::rpc::SolanaRpc;
+use deriverse_nt::tx::accounts::{resolve_directory, spot_client_infos_address};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {

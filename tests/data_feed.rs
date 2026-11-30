@@ -37,11 +37,11 @@ use nautilus_core::{UnixNanos, UUID4};
 use nautilus_model::data::Data;
 use nautilus_model::identifiers::{ClientId, InstrumentId};
 
-use nautilus_deriverse::common::enums::Commitment;
-use nautilus_deriverse::config::DeriverseDataClientConfig;
-use nautilus_deriverse::data::{DeriverseDataClient, FeedFreshness};
-use nautilus_deriverse::rpc::ws::DeriverseRpcSubscriptionClient;
-use nautilus_deriverse::rpc::SolanaRpc;
+use deriverse_nt::common::enums::Commitment;
+use deriverse_nt::config::DeriverseDataClientConfig;
+use deriverse_nt::data::{DeriverseDataClient, FeedFreshness};
+use deriverse_nt::rpc::ws::DeriverseRpcSubscriptionClient;
+use deriverse_nt::rpc::SolanaRpc;
 
 use common::{eventually, instr0_pubkey, instr_snapshot_with_tob, Method, ScriptedRpc};
 

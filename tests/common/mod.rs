@@ -47,20 +47,20 @@ use nautilus_model::identifiers::{AccountId, TraderId};
 use solana_pubkey::Pubkey;
 use tokio::sync::mpsc::UnboundedReceiver;
 
-use nautilus_deriverse::common::consts::{
+use deriverse_nt::common::consts::{
     INSTR_HEADER_LEN, MARKET_DEPTH, PROGRAM_ID, PROGRAM_VERSION, USDC_MINT, WSOL_MINT,
 };
-use nautilus_deriverse::config::DeriverseExecClientConfig;
-use nautilus_deriverse::decode::logs::PROGRAM_DATA_PREFIX;
-use nautilus_deriverse::decode::spot::SPOT_TRADE_HEADER_LEN;
-use nautilus_deriverse::decode::token::TOKEN_STATE_LEN;
-use nautilus_deriverse::execution::DeriverseExecutionClient;
-use nautilus_deriverse::factories::DeriverseExecutionClientFactory;
-use nautilus_deriverse::rpc::{SendError, SignatureStatus, SolanaRpc};
-use nautilus_deriverse::tx::accounts::{
+use deriverse_nt::config::DeriverseExecClientConfig;
+use deriverse_nt::decode::logs::PROGRAM_DATA_PREFIX;
+use deriverse_nt::decode::spot::SPOT_TRADE_HEADER_LEN;
+use deriverse_nt::decode::token::TOKEN_STATE_LEN;
+use deriverse_nt::execution::DeriverseExecutionClient;
+use deriverse_nt::factories::DeriverseExecutionClientFactory;
+use deriverse_nt::rpc::{SendError, SignatureStatus, SolanaRpc};
+use deriverse_nt::tx::accounts::{
     derive_drvs_authority, discriminator_memcmp_base58, program_token_account,
 };
-use nautilus_deriverse::tx::send::ROOTING_MARGIN_SLOTS;
+use deriverse_nt::tx::send::ROOTING_MARGIN_SLOTS;
 
 /// Token-registry ids of mainnet instrument 0 (crncy, asset).
 pub const USDC_TOKEN_ID: u32 = 1;

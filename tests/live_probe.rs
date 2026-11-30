@@ -8,11 +8,11 @@
 use futures_util::{SinkExt, StreamExt};
 use tokio_tungstenite::tungstenite::Message;
 
-use nautilus_deriverse::common::consts::{
+use deriverse_nt::common::consts::{
     DEFAULT_RPC_HTTP_URL, DEFAULT_RPC_WS_URL, FALLBACK_RPC_HTTP_URL, PROGRAM_ID,
 };
-use nautilus_deriverse::common::enums::Commitment;
-use nautilus_deriverse::rpc::{DeriverseRpcClient, SolanaRpc};
+use deriverse_nt::common::enums::Commitment;
+use deriverse_nt::rpc::{DeriverseRpcClient, SolanaRpc};
 
 #[ignore = "network probe (public reads only) — run manually"]
 #[tokio::test]

@@ -11,16 +11,16 @@
 # source. The Nautilus crates are the published 0.68.0 line (`2.0.0rc9`), which
 # sets the toolchain floor (Rust 1.99.1).
 [package]
-name = "nautilus-deriverse"
+name = "deriverse-nt"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.99.1"
 description = "Deriverse on-chain CLOB integration adapter for the Nautilus trading engine (bespoke)"
 license = "MIT"
-repository = "https://github.com/cryptomaltese/nautilus-deriverse"
+repository = "https://github.com/cryptomaltese/deriverse-nt-community"
 
 [lib]
-name = "nautilus_deriverse"
+name = "deriverse_nt"
 crate-type = ["rlib"]
 
 [dependencies]

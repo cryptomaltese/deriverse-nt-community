@@ -62,24 +62,20 @@ use nautilus_model::identifiers::{AccountId, ClientId, ClientOrderId, StrategyId
 use nautilus_model::instruments::{Instrument, InstrumentAny};
 use nautilus_model::orders::{Order, OrderAny};
 
-use nautilus_deriverse::common::consts::{DF, INSTR_SNAPSHOT_LEN, PRICE_PRECISION};
-use nautilus_deriverse::config::{CliArgs, DeriverseExecClientConfig, Takes};
-use nautilus_deriverse::data::instrument_from_meta;
-use nautilus_deriverse::decode::client::client_spot_token_balance;
-use nautilus_deriverse::decode::instr::decode_instr_account;
-use nautilus_deriverse::decode::logs::{
-    decode_program_data_line, logs_truncated, DeriverseLogEvent,
-};
-use nautilus_deriverse::decode::spot::order_count;
-use nautilus_deriverse::execution::{
+use deriverse_nt::common::consts::{DF, INSTR_SNAPSHOT_LEN, PRICE_PRECISION};
+use deriverse_nt::config::{CliArgs, DeriverseExecClientConfig, Takes};
+use deriverse_nt::data::instrument_from_meta;
+use deriverse_nt::decode::client::client_spot_token_balance;
+use deriverse_nt::decode::instr::decode_instr_account;
+use deriverse_nt::decode::logs::{decode_program_data_line, logs_truncated, DeriverseLogEvent};
+use deriverse_nt::decode::spot::order_count;
+use deriverse_nt::execution::{
     read_spot_state, DeriverseExecutionClient, SpotState, ACCOUNT_STATE_INTERVAL_SECS,
 };
-use nautilus_deriverse::factories::DeriverseExecutionClientFactory;
-use nautilus_deriverse::rpc::{DeriverseRpcClient, SolanaRpc};
-use nautilus_deriverse::tx::accounts::{
-    resolve_directory, InstrMeta, VenueContext, VenueDirectory,
-};
-use nautilus_deriverse::tx::keys::{load_signing_key, signer_pubkey};
+use deriverse_nt::factories::DeriverseExecutionClientFactory;
+use deriverse_nt::rpc::{DeriverseRpcClient, SolanaRpc};
+use deriverse_nt::tx::accounts::{resolve_directory, InstrMeta, VenueContext, VenueDirectory};
+use deriverse_nt::tx::keys::{load_signing_key, signer_pubkey};
 
 const INSTR: u32 = 0;
 /// Instrument 0's minimum quantity (spec §1.4).

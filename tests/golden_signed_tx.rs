@@ -7,9 +7,9 @@ use base64::Engine as _;
 use ed25519_dalek::SigningKey;
 use solana_pubkey::Pubkey;
 
-use nautilus_deriverse::common::symbol::ticker_for_mint;
-use nautilus_deriverse::tx::accounts::{InstrMeta, VenueContext, VenueDirectory, VenueToken};
-use nautilus_deriverse::tx::build::{
+use deriverse_nt::common::symbol::ticker_for_mint;
+use deriverse_nt::tx::accounts::{InstrMeta, VenueContext, VenueDirectory, VenueToken};
+use deriverse_nt::tx::build::{
     DepositArgs, NewSpotOrderArgs, ResolvedLut, SpotOrderCancelArgs, TxBuilder,
 };
 
@@ -97,7 +97,7 @@ fn fixture_lut(g: &serde_json::Value) -> ResolvedLut {
 }
 
 fn assert_signed_matches(
-    tx: &nautilus_deriverse::tx::build::VersionedTransaction,
+    tx: &deriverse_nt::tx::build::VersionedTransaction,
     golden: &serde_json::Value,
 ) {
     let want_msg = base64::engine::general_purpose::STANDARD

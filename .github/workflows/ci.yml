@@ -1,4 +1,4 @@
-# Standalone CI for the nautilus-deriverse mirror.
+# Standalone CI for the deriverse-nt mirror.
 #
 # In the upstream monorepo this file lives under the crate directory and is
 # inert (GitHub only reads workflows at the repository root); in the generated

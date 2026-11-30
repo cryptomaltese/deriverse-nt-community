@@ -31,20 +31,20 @@ use std::sync::Arc;
 
 use solana_pubkey::Pubkey;
 
-use nautilus_deriverse::common::consts::{DF, USDC_MINT};
-use nautilus_deriverse::config::{CliArgs, DeriverseExecClientConfig, Takes};
-use nautilus_deriverse::decode::client::{
+use deriverse_nt::common::consts::{DF, USDC_MINT};
+use deriverse_nt::config::{CliArgs, DeriverseExecClientConfig, Takes};
+use deriverse_nt::decode::client::{
     client_spot_token_balance, decode_client_primary, qty_target_from_balance,
 };
-use nautilus_deriverse::decode::instr::decode_instr_account;
-use nautilus_deriverse::decode::logs::{decode_program_data_line, DeriverseLogEvent};
-use nautilus_deriverse::rpc::SolanaRpc;
-use nautilus_deriverse::tx::accounts::{resolve_directory, resolve_instrument_lut, VenueContext};
-use nautilus_deriverse::tx::build::{
+use deriverse_nt::decode::instr::decode_instr_account;
+use deriverse_nt::decode::logs::{decode_program_data_line, DeriverseLogEvent};
+use deriverse_nt::rpc::SolanaRpc;
+use deriverse_nt::tx::accounts::{resolve_directory, resolve_instrument_lut, VenueContext};
+use deriverse_nt::tx::build::{
     snap_qty_to_step_raw, NewSpotOrderArgs, SpotOrderCancelArgs, TxBuilder,
 };
-use nautilus_deriverse::tx::keys::{load_signing_key, signer_pubkey};
-use nautilus_deriverse::tx::send::{SubmitOutcome, TxLedger, TxRecord, TxSender};
+use deriverse_nt::tx::keys::{load_signing_key, signer_pubkey};
+use deriverse_nt::tx::send::{SubmitOutcome, TxLedger, TxRecord, TxSender};
 
 const VALUE_FLAGS: &[(&str, Takes)] = &[
     ("--keypair", Takes::Text),

@@ -5,9 +5,9 @@ use std::str::FromStr;
 
 use solana_pubkey::Pubkey;
 
-use nautilus_deriverse::common::symbol::ticker_for_mint;
-use nautilus_deriverse::tx::accounts::{InstrMeta, VenueContext, VenueDirectory, VenueToken};
-use nautilus_deriverse::tx::build::{
+use deriverse_nt::common::symbol::ticker_for_mint;
+use deriverse_nt::tx::accounts::{InstrMeta, VenueContext, VenueDirectory, VenueToken};
+use deriverse_nt::tx::build::{
     price_to_raw, qty_to_raw, DepositArgs, NewSpotOrderArgs, SpotOrderCancelArgs, TxBuilder,
 };
 
@@ -75,7 +75,7 @@ fn builder(ctx: &VenueContext) -> TxBuilder<'_> {
     }
 }
 
-fn assert_ix_matches(ix: &nautilus_deriverse::tx::build::Instruction, golden: &serde_json::Value) {
+fn assert_ix_matches(ix: &deriverse_nt::tx::build::Instruction, golden: &serde_json::Value) {
     assert_eq!(
         hex::encode(&ix.data),
         golden["data_hex"].as_str().unwrap(),

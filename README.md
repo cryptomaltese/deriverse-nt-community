@@ -159,7 +159,7 @@ Reading market data needs no wallet, no key and no venue account. Three steps.
 
 ```toml
 [dependencies]
-nautilus-deriverse = { git = "https://github.com/cryptomaltese/nautilus-deriverse" }
+deriverse-nt = { git = "https://github.com/cryptomaltese/deriverse-nt-community" }
 ```
 
 The Nautilus crates are the published `0.68.0` line (`2.0.0rc9`) from
@@ -175,8 +175,8 @@ Nautilus builds a live node from a builder, and each venue contributes a
 *factory* plus a *config*. Deriverse contributes a data client:
 
 ```rust
-use nautilus_deriverse::config::DeriverseDataClientConfig;
-use nautilus_deriverse::factories::DeriverseDataClientFactory;
+use deriverse_nt::config::DeriverseDataClientConfig;
+use deriverse_nt::factories::DeriverseDataClientFactory;
 use nautilus_common::enums::Environment;
 use nautilus_live::node::LiveNode;
 use nautilus_model::identifiers::TraderId;
@@ -379,7 +379,7 @@ same thing `solana-keygen` produces, so an existing wallet works. Point the exec
 config at it:
 
 ```rust
-use nautilus_deriverse::config::DeriverseExecClientConfig;
+use deriverse_nt::config::DeriverseExecClientConfig;
 
 let exec_config = DeriverseExecClientConfig {
     // Absolute: the loader does no `~` expansion.

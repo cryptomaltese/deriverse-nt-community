@@ -22,13 +22,13 @@ use std::sync::Arc;
 use ed25519_dalek::SigningKey;
 use solana_pubkey::Pubkey;
 
-use nautilus_deriverse::common::consts::{TOKEN_PROGRAM, USDC_MINT};
-use nautilus_deriverse::config::{CliArgs, DeriverseExecClientConfig, Takes};
-use nautilus_deriverse::rpc::{DeriverseRpcClient, SolanaRpc};
-use nautilus_deriverse::tx::accounts::{associated_token_address, resolve_directory, VenueContext};
-use nautilus_deriverse::tx::build::{DepositArgs, TxBuilder};
-use nautilus_deriverse::tx::keys::{load_signing_key, signer_pubkey};
-use nautilus_deriverse::tx::send::{SubmitOutcome, TxSender};
+use deriverse_nt::common::consts::{TOKEN_PROGRAM, USDC_MINT};
+use deriverse_nt::config::{CliArgs, DeriverseExecClientConfig, Takes};
+use deriverse_nt::rpc::{DeriverseRpcClient, SolanaRpc};
+use deriverse_nt::tx::accounts::{associated_token_address, resolve_directory, VenueContext};
+use deriverse_nt::tx::build::{DepositArgs, TxBuilder};
+use deriverse_nt::tx::keys::{load_signing_key, signer_pubkey};
+use deriverse_nt::tx::send::{SubmitOutcome, TxSender};
 
 async fn context(
     cfg: &DeriverseExecClientConfig,

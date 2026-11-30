@@ -47,28 +47,28 @@ use nautilus_model::types::{AccountBalance, Currency, Money, Price, Quantity};
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::task::AbortHandle;
 
-use nautilus_deriverse::common::consts::{
+use deriverse_nt::common::consts::{
     DERIVERSE_VENUE, INSTR_SNAPSHOT_LEN, PROGRAM_ID, PROGRAM_VERSION, USDC_MINT, WSOL_MINT,
 };
-use nautilus_deriverse::config::{DeriverseDataClientConfig, DeriverseExecClientConfig};
-use nautilus_deriverse::data::instrument_from_meta;
-use nautilus_deriverse::decode::client::{decode_client_primary, spot_orders_records};
-use nautilus_deriverse::decode::instr::decode_instr_account;
-use nautilus_deriverse::decode::logs::{LOG_TRUNCATED, PROGRAM_DATA_PREFIX};
-use nautilus_deriverse::decode::spot::spot_client_info;
-use nautilus_deriverse::execution::{
+use deriverse_nt::config::{DeriverseDataClientConfig, DeriverseExecClientConfig};
+use deriverse_nt::data::instrument_from_meta;
+use deriverse_nt::decode::client::{decode_client_primary, spot_orders_records};
+use deriverse_nt::decode::instr::decode_instr_account;
+use deriverse_nt::decode::logs::{LOG_TRUNCATED, PROGRAM_DATA_PREFIX};
+use deriverse_nt::decode::spot::spot_client_info;
+use deriverse_nt::execution::{
     DeriverseExecutionClient, ACCOUNT_STATE_INTERVAL_SECS, DERIVERSE_NOTHING_RESTS,
     DERIVERSE_NO_QUOTE, DERIVERSE_PROGRAM_ERROR, DERIVERSE_RESTING_ORDERS, DERIVERSE_SUBMIT_ERROR,
 };
-use nautilus_deriverse::factories::DeriverseExecutionClientFactory;
-use nautilus_deriverse::rpc::http::definitive_reject;
-use nautilus_deriverse::rpc::{SendError, SolanaRpc};
-use nautilus_deriverse::tx::accounts::{
+use deriverse_nt::factories::DeriverseExecutionClientFactory;
+use deriverse_nt::rpc::http::definitive_reject;
+use deriverse_nt::rpc::{SendError, SolanaRpc};
+use deriverse_nt::tx::accounts::{
     resolve_directory, resolve_instrument_lut, spot_client_infos_address, VenueContext,
 };
-use nautilus_deriverse::tx::build::{NewSpotOrderArgs, TxBuilder, VersionedTransaction};
-use nautilus_deriverse::tx::keys::signer_pubkey;
-use nautilus_deriverse::tx::send::{SubmitOutcome, TxSender, ROOTING_MARGIN_SLOTS};
+use deriverse_nt::tx::build::{NewSpotOrderArgs, TxBuilder, VersionedTransaction};
+use deriverse_nt::tx::keys::signer_pubkey;
+use deriverse_nt::tx::send::{SubmitOutcome, TxSender, ROOTING_MARGIN_SLOTS};
 
 use bytemuck::Zeroable;
 use drv_models::log::{

@@ -4,12 +4,10 @@
 //! M1c: the instr-0 `SpotClientInfos` account decodes row for row as the kit
 //! decodes it; the M1a crossing IOCs' logs decode to the spec §1.5 shape.
 
-use nautilus_deriverse::common::consts::PROGRAM_VERSION;
-use nautilus_deriverse::decode::instr::decode_instr_account;
-use nautilus_deriverse::decode::logs::{
-    decode_program_data_line, logs_truncated, DeriverseLogEvent,
-};
-use nautilus_deriverse::decode::spot::{order_count, spot_client_info, SPOT_TRADE_HEADER_LEN};
+use deriverse_nt::common::consts::PROGRAM_VERSION;
+use deriverse_nt::decode::instr::decode_instr_account;
+use deriverse_nt::decode::logs::{decode_program_data_line, logs_truncated, DeriverseLogEvent};
+use deriverse_nt::decode::spot::{order_count, spot_client_info, SPOT_TRADE_HEADER_LEN};
 
 #[test]
 fn live_fixture_matches_kit_decode() {

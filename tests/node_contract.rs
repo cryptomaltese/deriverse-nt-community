@@ -37,14 +37,14 @@ use nautilus_model::types::{Price, Quantity};
 use nautilus_trading::nautilus_strategy;
 use nautilus_trading::strategy::{Strategy, StrategyConfig, StrategyCore};
 
+use deriverse_nt::common::consts::{PROGRAM_ID, PROGRAM_VERSION};
+use deriverse_nt::config::DeriverseExecClientConfig;
+use deriverse_nt::data::instrument_from_meta;
+use deriverse_nt::execution::DeriverseExecutionClient;
+use deriverse_nt::factories::DeriverseExecutionClientFactory;
+use deriverse_nt::tx::accounts::{resolve_directory, VenueContext};
+use deriverse_nt::tx::keys::signer_pubkey;
 use drv_models::state::types::{AssetRecord, AssetType};
-use nautilus_deriverse::common::consts::{PROGRAM_ID, PROGRAM_VERSION};
-use nautilus_deriverse::config::DeriverseExecClientConfig;
-use nautilus_deriverse::data::instrument_from_meta;
-use nautilus_deriverse::execution::DeriverseExecutionClient;
-use nautilus_deriverse::factories::DeriverseExecutionClientFactory;
-use nautilus_deriverse::tx::accounts::{resolve_directory, VenueContext};
-use nautilus_deriverse::tx::keys::signer_pubkey;
 
 use common::{
     account_id, client_primary_bytes, confirmed_status, fixture_logs, signing_key, trader_id,

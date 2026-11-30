@@ -38,10 +38,8 @@ use nautilus_model::types::{Price, Quantity};
 use nautilus_trading::nautilus_strategy;
 use nautilus_trading::strategy::{Strategy, StrategyConfig, StrategyCore};
 
-use nautilus_deriverse::config::{
-    CliArgs, DeriverseDataClientConfig, DeriverseExecClientConfig, Takes,
-};
-use nautilus_deriverse::factories::{DeriverseDataClientFactory, DeriverseExecutionClientFactory};
+use deriverse_nt::config::{CliArgs, DeriverseDataClientConfig, DeriverseExecClientConfig, Takes};
+use deriverse_nt::factories::{DeriverseDataClientFactory, DeriverseExecutionClientFactory};
 
 const USAGE: &str = "drv-node <ioc-nomatch|ioc-fill|post-only> --keypair <path>";
 const SUBCOMMANDS: &[&str] = &["ioc-nomatch", "ioc-fill", "post-only"];

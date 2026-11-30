@@ -21,12 +21,12 @@ use nautilus_common::messages::DataEvent;
 use nautilus_model::data::Data;
 use nautilus_model::identifiers::ClientId;
 
-use nautilus_deriverse::common::consts::{PROGRAM_ID, PROGRAM_VERSION};
-use nautilus_deriverse::config::{CliArgs, DeriverseDataClientConfig, Takes};
-use nautilus_deriverse::data::{instrument_from_meta, DeriverseDataClient, FeedFreshness};
-use nautilus_deriverse::decode::instr::decode_instr_account;
-use nautilus_deriverse::rpc::SolanaRpc;
-use nautilus_deriverse::tx::accounts::resolve_directory;
+use deriverse_nt::common::consts::{PROGRAM_ID, PROGRAM_VERSION};
+use deriverse_nt::config::{CliArgs, DeriverseDataClientConfig, Takes};
+use deriverse_nt::data::{instrument_from_meta, DeriverseDataClient, FeedFreshness};
+use deriverse_nt::decode::instr::decode_instr_account;
+use deriverse_nt::rpc::SolanaRpc;
+use deriverse_nt::tx::accounts::resolve_directory;
 
 // current_thread flavor is LOAD-BEARING: the NT data-event sender is a
 // THREAD-LOCAL (runner.rs) — under a multithreaded runtime an await point

@@ -119,6 +119,15 @@ project. There is no hosted API reference. Also worth a look: the
   force is those two fields of the instrument account. What an order paid
   is the commission on its last `OrderFilled`, read from the transaction's
   own `SpotFeesReport`.
+- **A fill's last few units can be priced far from the book.** When an order
+  fills in parts, the venue can report a remainder of a few raw units at a
+  price of its own. Seen on mainnet on 2026-11-30: a 0.02 WSOL buy limited at
+  73.18 filled 0.019999991 at 72.46 and 0.000000009 at 111.111111111, which
+  is one raw unit of USDC over nine raw units of WSOL (the IOC buy in
+  [CHANGELOG.md](CHANGELOG.md)). The adapter reports each fill with the price
+  of the venue's own fill report (`drv-models` `SpotFillOrderReport.price`),
+  so a strategy can see a dust fill beyond its limit. That order's average
+  price moved by less than 0.0001%.
 - **Private mode.** The venue's root account has its private-mode flag set
   (`drv-models` `RootState.mask`, `root_mask::PRIVATE_MODE`; read on mainnet
   2026-11-30), and has had it since the root was created: the
@@ -176,10 +185,11 @@ complete, directly usable Rust API in its own right, independent of
 Nautilus: build an order, sign it, send it, confirm it, decode the result.
 It is what `drv-spot-order` and the `ExecutionClient` both call.
 
-Verified current as of 2026-10-21 against `drv-models` `v0.2.74` and
-`@deriverse/kit` `1.0.76` — including the on-chain program itself, confirmed
-by real (not simulated) transactions in the mainnet run described under
-[Execution](#execution) below.
+Verified current as of 2026-11-30: the golden instruction fixtures regenerate
+byte-identical under `@deriverse/kit` `1.0.77`, the account and log layouts are
+`drv-models` `v0.2.74`, and the on-chain program itself, which the venue
+redeployed on 2026-11-26, was exercised by real (not simulated) transactions in
+the mainnet run described under [Execution](#execution) below.
 
 ## Adding Deriverse to your Nautilus node
 
@@ -387,9 +397,14 @@ confirming resolves the same way, `OrderCanceled`, once the expiry is
 proven. The [`execution` module's doc comment](src/execution.rs) has the
 exact event sequence for every outcome.
 
-This path was accepted live on Solana mainnet: a small IOC buy that filled,
-a MARKET sell that closed the position back out, and an IOC sent where
-nothing could match, which canceled cleanly with no funds moved.
+This path was accepted live on Solana mainnet, most recently on 2026-11-30 at
+commit `cbd2e5e`, twice over. Driving the client directly: an order form it
+does not support, denied locally with nothing sent; an IOC sent where nothing
+could match, which canceled with no funds moved; a small IOC buy that filled;
+and a MARKET sell that closed the position back out. Then through a Nautilus
+`LiveNode` at its default configuration: a post-only order denied in
+`on_order_denied`, an IOC that could not match canceled, and a crossing IOC
+filled. The transactions are listed in [CHANGELOG.md](CHANGELOG.md).
 
 #### 4. Set up your wallet
 

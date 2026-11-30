@@ -5,7 +5,7 @@
 Venue sources cited below live in the research clone set (`deriverse/kit`,
 `deriverse/kit-example`, `deriverse/drv-smart-contract-common`). Line
 citations hold at kit 1.0.76 = `5f17de8`, drv-models v0.2.74 = `450f3d0`,
-NT `frameworks/nautilus_trader` `fc124d7798`.
+NT `nautilus-*` 0.68.0 (`v2.0.0rc9`).
 
 ---
 
@@ -163,8 +163,9 @@ order `amount`/`qty` fields scale by `10^asset_token_decs_count` (kit
 token's registry decimals keyed by `token_id` (`10^decs` via `tokenDec`,
 kit `instructions.ts:92,133`).
 
-NT order mapping (spot; perp: M1b). An order is DENIED by the first DENIED
-row it meets, in row order (Invariant 6); the reason is the rendered
+NT order mapping (spot; perp: M1b). An order of a `submit_order_list` is
+DENIED by that row, before any other; any other order is DENIED by the first
+DENIED row it meets, in row order (Invariant 6); the reason is the rendered
 `OrderDeniedReason` (NT `model/src/events/order/denied_reason.rs`).
 
 | NT order | Venue encoding |
@@ -241,8 +242,9 @@ binds `venue_order_id`; the execution client leaves it `None`.
 7. Confirm by signature polling: `getSignatureStatuses([sig])`
    (`searchTransactionHistory: false`, recent-status cache) on an interval
    until `confirmed`, then `getTransaction` for its logs (status `err` →
-   `Confirmed.err`); a `confirmed` status whose `getTransaction` returns
-   nothing is retried, loudly, never failure or `Expired`. Absent
+   `Confirmed.err`); a poll that sees `confirmed` and whose `getTransaction`
+   returns nothing ends in neither failure nor `Expired`, loudly, and the
+   next poll starts at the status read again. Absent
    confirmation, expiry is proven when `getEpochInfo` (one atomic
    response) shows `blockHeight > last_valid_block_height` — its
    `absoluteSlot` recorded as `slot_A` — and then a ledger-backed
@@ -250,6 +252,11 @@ binds `venue_order_id`; the execution client leaves it `None`.
    at `context.slot ≥ slot_A + ROOTING_MARGIN_SLOTS` returns no status. A
    cache-backed absence, or one from a node below that slot, is not proof;
    `context.slot` is never compared against `last_valid_block_height`.
+   `Expired` has this one proof, whatever an earlier poll saw.
+   `getTransaction` and the proof's searched read are answered only by an
+   endpoint that serves transaction history: on any other, neither a
+   `confirmed` transaction nor an expired one resolves. The §4 expiry-proof
+   bound is that of a transaction no poll sees `confirmed`.
 
 Send errors (`SubmitOutcome`): a JSON-RPC `error` reply (preflight or program
 error) is `Rejected{reason}`, reason = its message, then each
@@ -314,11 +321,14 @@ perp book is live (Invariant 9; emitted unit: §6). `PerpFundingReport`
   total_t = R_t + A_t + O_t      locked_t = O_t      free_t = R_t + A_t
   ```
 
+  One `AccountBalance` per token, in ascending token id: two tokens whose
+  tickers resolve to one currency code are two balances of that currency in
+  the one `AccountState`, and the read logs a `warn` naming both.
   An active transaction with instrument `i` moves `A_{t,i}` into `R_t`; an
   order on `i` spends `R_t + A_{t,i}` (kit `types/responses.ts:73–76`). A read = one `get_account_info` of ClientPrimary, then one
   `SpotClientInfo` read per `SpotOrders` row inside the directory (a row
   outside it is skipped, one `warn`); its slot = the least
-  `context.slot` over the calls that returned a slot (no sentinel). A read
+  `context.slot` over its calls, an answer that carries none counting as 0. A read
   with no ClientPrimary emits no `AccountState` and logs once at `warn`,
   naming the account. Read and emitted (`reported = true`) at connect, after each
   own `Confirmed` transaction's §1.9 events, on `query_account`, and every
@@ -356,7 +366,8 @@ NT built-in `Currency` uses it (USDC: precision 8), any other registers at
 
 Each spot-client transaction carries exactly one `NewSpotOrder` (`ioc = 1`);
 in its own confirmed logs `P` = the tag-10 line, `F` = the tag-11 lines after
-`P`, `N` = a tag-12 line after `P`, `fees` = Σ tag-15 `fees`; logs holding
+`P`, `N` = a tag-12 line after `P` (with no `P`: every tag-11 line, any
+tag-12 line), `fees` = Σ tag-15 `fees`; logs holding
 a `Log truncated` line are truncated. A `SubmitOrder` whose order is absent
 from the cache or closed is logged and emits nothing; every other submit
 emits a §1.4 DENIED row's `OrderDenied` and nothing else, or
@@ -367,7 +378,7 @@ response resolving it arrives; for a pre-send failure, the failure's time.
 
 | Outcome | NT events | Ledger (Inv 11) |
 |---|---|---|
-| pre-send failure: MARKET with no two-sided book; blockhash or build error; a signature equal to another key's ledger entry (Inv 11) | `OrderRejected(DERIVERSE_NO_QUOTE)` / `OrderRejected(DERIVERSE_SUBMIT_ERROR: <e>)`; nothing sent | none |
+| pre-send failure: MARKET with no two-sided book; a MARKET book read that fails (an error reply, no account, a failed decode), a blockhash or build error, a signature equal to another key's ledger entry (Inv 11) | `OrderRejected(DERIVERSE_NO_QUOTE)` for the first; `OrderRejected(DERIVERSE_SUBMIT_ERROR: <e>)` for the others; nothing sent | none |
 | `Rejected{reason}` or `Confirmed{err: Some(e)}`, where the spot instruction failed `NoTradeIOC` (210, §1.4) | `OrderCanceled` (no venue order id) | terminal |
 | any other `Rejected{reason}` (§1.6) | `OrderRejected(reason)` | terminal |
 | `Expired` (§1.6 step 7) | `OrderCanceled` (no venue order id) | pruned |
@@ -424,15 +435,17 @@ else as its first `BODY_EXCERPT_CHARS` characters followed by
 Reconnect loop: one `tokio-tungstenite` socket at a time,
 resubscribe-on-connect. A connect (TCP, TLS and the upgrade) not answered in
 `CONNECT_TIMEOUT` is a failed connect. After a socket ends (a failed connect,
-a close, an error, 30 s without a frame) the next connect waits
+a close, an error, or more than 30 s without a text frame on a socket that
+carries a subscription, checked at the retry tick) the next connect waits
 `RECONNECT_DELAY_MIN`, doubling per socket up to `RECONNECT_DELAY_MAX`, and
 `RECONNECT_DELAY_MIN` again after a socket that came up and ended
 `RECONNECT_DELAY_MAX` or more after its connect began. A subscription client
-runs one loop; `disconnect` ends it, a connect in progress included, and no
-subscribe request follows it. An
+runs one loop; `disconnect` ends it at its next wait, a connect in progress
+included: a resubscribe pass already begun completes, on a socket that then
+closes. An
 error reply to a pending subscribe request (a
 subscription bounce) is logged at `error` and the subscription is resent by
-the retry tick or the next reconnect; an error reply with no pending id is
+the retry tick, every 5 s, or the next reconnect; an error reply with no pending id is
 dropped.
 
 ### 2.2 `decode/`
@@ -513,10 +526,10 @@ is a second, `Margin`-typed core. Spot methods (M1c; account state §1.8):
 | Method | Behaviour |
 |---|---|
 | `submit_order` | §1.4 mapping, §1.9 events |
-| `submit_order_list` | §1.4 DENIED row per order |
+| `submit_order_list` | the §1.4 `UNSUPPORTED_ORDER_LIST` row per order, and no other row |
 | `modify_order` | `OrderModifyDenied(DERIVERSE_NOTHING_RESTS)`, `venue_order_id` = the command's, else the cached order's, `causation_id` = the command's id |
 | `cancel_order`, `batch_cancel_orders`, `cancel_all_orders` | one `OrderCancelDenied(DERIVERSE_NOTHING_RESTS)` per targeted order (`cancel_all_orders`: the open cached orders of its instrument and side, or of both sides when the command names none), `causation_id` = the command's id (`batch_cancel_orders`: the member cancel's) |
-| `query_order` | no event; a `Pending` transaction's step-7 poll resolves its order within the §4 expiry-proof bound |
+| `query_order` | no event; a `Pending` transaction's poll resolves its order (§1.6 step 7, which states the bound and what it needs of the endpoint) |
 | `query_account` | a §1.8 read |
 | `generate_order_status_reports` | §1.8 `SpotClientInfo` read of the command's instrument, else of every `SpotOrders` row inside the directory: a bid or ask count > 0 ⇒ `Err(DERIVERSE_RESTING_ORDERS)`, else `Ok(vec![])`; `generate_order_status_report` ⇒ `Ok(None)` |
 | `generate_fill_reports` | the session's emitted `OrderFilled`s as `FillReport`s, filtered per the command |
@@ -637,7 +650,8 @@ text, one of a word list, `u32`, `u64`, `i64`, a finite number).
 Errors: a first argument that is not a declared subcommand, or none where the
 bin declares any; `--flag=value`; a flag the bin does not take; a value flag
 without a value, with a value it does not take, or given twice; any other
-argument. No error echoes an argument that is not read. Each bin writes
+argument. No error echoes a flag's value or a positional argument; a flag
+is named, one the bin does not take included. Each bin writes
 `endpoints: <endpoints()>` to stderr before any request, and `drv-exec-live`
 writes `endpoints()` in its `run` line.
 
@@ -655,12 +669,15 @@ can serve as a delegated trading key with withdrawal-restricted custody.
 
 1. Per-instrument `last_slot` (data-client tracker, §2.4) is strictly
    monotone: a notification with `slot ≤ last_slot` is dropped, no emit.
+   A notification at a newer slot sets `last_slot` whether or not it emits
+   a quote (a failed decode, a one-sided book).
    `ts_event` = wall-clock receive time (`UnixNanos`) at notification
    arrival; slot never enters the tick.
 2. Degraded flag. An instrument's feed is marked degraded, and surfaced
    loudly, while either holds:
    - silent: the heartbeat (the newest slot `slotSubscribe` notified) has
-     not changed for `staleness_threshold_slots × SLOT_TIME_MAX`;
+     not changed for `staleness_threshold_slots × SLOT_TIME_MAX`, a time
+     each session's watchdog counts from its own start at `connect`;
    - unserved: `contradictions ≥ UNSERVED_AFTER`. `contradictions` counts the
      subscription's interval reads that diverged at a slot newer than
      `last_slot` (Invariant 3) since the socket last delivered it a
@@ -671,8 +688,8 @@ can serve as a delegated trading key with withdrawal-restricted custody.
    (`get_account_info`, `data_slice = (0, INSTR_SNAPSHOT_LEN)`) are a
    subscription's first and the interval's:
    - First read: when the subscription's drain starts, in a task of its
-     own. Emitted as the quote iff its slot is newer than `last_slot`, which
-     it then becomes.
+     own. Emitted as the quote iff its slot is newer than `last_slot` and
+     its book is two-sided; a newer slot becomes `last_slot` either way.
    - Interval read: every subscription each `reconcile_interval_secs`, from
      one interval after `connect`. A two-sided REST top of book whose
      level-0 bid/ask `px` pair equals the last emitted quote's agrees (sizes
@@ -706,7 +723,9 @@ can serve as a delegated trading key with withdrawal-restricted custody.
    `OrderSubmitted`; its reason's leading token is an `OrderDeniedCode`;
    every §1.9 `OrderRejected` carries `due_post_only = false`; no flag or TIF
    is dropped to admit an order, MARKET's TIF excepted (§1.4); every
-   `DERIVERSE_*` reason constant meets the chaser reject-reason contract (§6).
+   `OrderRejected` reason constant (`DERIVERSE_NO_QUOTE`,
+   `DERIVERSE_SUBMIT_ERROR`, `DERIVERSE_PROGRAM_ERROR`) meets the consuming
+   strategy's reject-reason contract (§6).
 7. Decode is offset-exact against the pinned `drv-models` tag; account
    discriminator (tag + version) is verified before any field read;
    mismatch fails loud, never a partial parse.
@@ -784,7 +803,7 @@ can serve as a delegated trading key with withdrawal-restricted custody.
 | `UNSERVED_AFTER` | 2 | `contradictions` at which a subscription is unserved (Invariant 2) |
 | `market_slippage_bps` default | 50 bps | adapter default |
 | `ACCOUNT_STATE_INTERVAL_SECS` | 30 s | adapter default (§1.8) |
-| expiry-proof bound: a blockhash read to its transaction's `Expired` outcome | `(151 + ROOTING_MARGIN_SLOTS)·t_block + signature_poll_interval_ms`, `t_block` ≤ `SLOT_TIME_MAX` ⇒ `≤ 398 300 ms` | 151 = blocks from `getLatestBlockhash` to `blockHeight > last_valid_block_height` (Solana `MAX_PROCESSING_AGE` = 150) |
+| expiry-proof bound: a blockhash read to its transaction's `Expired` outcome | `(151 + ROOTING_MARGIN_SLOTS)·t_block + signature_poll_interval_ms`, `t_block` ≤ `SLOT_TIME_MAX`: `≤ 398 300 ms` at the default `signature_poll_interval_ms` | 151 = blocks from `getLatestBlockhash` to `blockHeight > last_valid_block_height` (Solana `MAX_PROCESSING_AGE` = 150) |
 
 Non-bps cost surface (tracked, not modeled in fees): account rent, seat
 purchase, priority fees, crank CU.
@@ -800,7 +819,7 @@ The repository's tests: `tests/` and the unit tests under `src/`, run with
 | Rule | Owner | This adapter | Change there |
 |---|---|---|---|
 | `FundingRateUpdate.rate` unit, per producer | the consuming strategy's rate conversion (outside this repository) | `rate` = the signed per-1H decimal fraction, `interval = None` | a `"DERIVERSE"` case in its ×1e4 group |
-| reject-reason contract | the consuming strategy's reject classification (outside this repository) | every `DERIVERSE_*` reason constant (Invariant 6) | a test there: every `DERIVERSE_*` constant classifies as terminal |
+| reject-reason contract | the consuming strategy's reject classification (outside this repository) | an `OrderDenied` reason is an `OrderDeniedReason` code; an `OrderRejected` reason opens with one of Invariant 6's three constants, or is a send error's reason (§1.6) | a test there: each of the three constants classifies as terminal |
 | reduce-only closes | the consuming system's execution contract (outside this repository) | `reduce_only = true` ⇒ `OrderDenied(UNSUPPORTED_REDUCE_ONLY)` (§1.4) | none this cycle (§7) |
 
 ## 7. Scope

@@ -354,8 +354,10 @@ Rate limits: a read the provider answers with HTTP 429 waits the `Retry-After`
 it names (1 s if it names none, 5 s at most) and is sent again, three sends in
 all. An order whose send is refused with HTTP 429, 401 or 403 is rejected at
 once and not sent again: your strategy decides whether to resubmit. The reason
-of that `OrderRejected` is the provider's JSON-RPC message, or the first 200
-characters of a body that is not JSON-RPC. The reject rests on one assumption:
+of that `OrderRejected` is the provider's JSON-RPC message, then each log line
+it carries. For a body that is not JSON-RPC it is `HTTP <status>: ` and the
+body: whole up to 200 characters, else its first 200 followed by
+`… (<size> bytes)`. The reject rests on one assumption:
 a provider that answers a send with 401, 403 or 429 did not forward the
 transaction. If yours can answer so after forwarding it, a rejected order can
 still land.
@@ -483,7 +485,8 @@ that implements the `DataActor` trait, the node delivers data to it through
 callbacks, and you ask for the data you want by subscribing when the strategy
 starts.
 
-**What this adapter supports:** quote ticks, for one instrument per client.
+**What this adapter supports:** quote ticks, for every instrument you
+subscribe.
 
 ```rust
 use nautilus_common::actor::DataActor;

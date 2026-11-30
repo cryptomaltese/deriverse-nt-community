@@ -1,7 +1,11 @@
-# Deriverse Adapter for Nautilus
+# Deriverse adapter for NautilusTrader
 
 This is a venue adapter that lets [NautilusTrader](https://nautilustrader.io)
 trade on [Deriverse](https://deriverse.io).
+
+> This is an independent community project. It is not affiliated with, endorsed
+> by, or supported by Nautech Systems Pty Ltd or the official NautilusTrader
+> project.
 
 If you already run a Nautilus trading system and you want it to see Deriverse
 market data, this crate is the piece that connects the two. You add it to your
@@ -100,6 +104,34 @@ project. There is no hosted API reference. Also worth a look: the
   whose symbol another instrument also builds, with a warning naming both,
   so each instrument it holds has its own `InstrumentId`. The account-state
   read logs a warning when two tokens share a currency code.
+- **The trading fee scales with volatility.** A taker pays `spot_fee_rate` ×
+  `FEE_RATE_STEP` × `day_volatility` of the trade's value, in the quote
+  currency. The first is the instrument's raw rate, the second the venue's
+  step of 0.0005, the third the instrument's own volatility figure
+  (`drv-models` `InstrAccountHeader.spot_fee_rate` and `.day_volatility`,
+  `FEE_RATE_STEP`). The models hold the three values and not the formula:
+  it is measured. On mainnet instrument 0 (WSOL/USDC) on 2026-11-30, a rate
+  of 4 and a volatility of 0.0330 make 0.66 bps, and the fee logged by each
+  of 45 taker transactions in slots 475,938,990 to 475,939,041 was 0.657 to
+  0.666 bps of its fills' value. Instrument 0 carries neither fee flag
+  (`ZERO_FEES`, `FIXED_FEES` with `fixed_fee_rate`); an instrument that
+  does, and a client with a fee prepayment, were not measured. The rate in
+  force is those two fields of the instrument account. What an order paid
+  is the commission on its last `OrderFilled`, read from the transaction's
+  own `SpotFeesReport`.
+- **Private mode.** The venue's root account has its private-mode flag set
+  (`drv-models` `RootState.mask`, `root_mask::PRIVATE_MODE`; read on mainnet
+  2026-11-30), and has had it since the root was created: the
+  `new_root_account` instruction that created it on 2025-11-30 carries
+  `private_mode = 1` (`NewRootAccountData`), and the models hold no
+  instruction that sets the flag later, only `TerminatePrivateMode`. While
+  it is set, the venue's kit adds the private-clients account to a deposit
+  (`buildDepositInstruction` in `kit` `src/engine/instructions.ts`). A first
+  deposit needs neither that account nor a place on that list: `drv-setup
+  init-deposit` sends no such account, this adapter's own first deposit
+  landed that way on 2026-08-10, and a first deposit simulated on 2026-11-30
+  from a funded wallet outside the list succeeds with the account and
+  without it. What the flag does gate is not in the models or the kit.
 
 ## What the adapter does today
 
@@ -217,10 +249,12 @@ Every field is optional and defaults to Deriverse mainnet:
 | `reconcile_interval_secs` | — | How often to re-fetch every instrument's snapshot and check it against the live feed |
 | `staleness_threshold_slots` | — | A slot heartbeat silent for this many slots, at 600 ms each, flags every subscription's feed degraded. 0 is refused |
 
-An instrument's first quote is a snapshot read, made when it is subscribed
-and again at every `connect`. After that a quote comes from the socket, which
-notifies on a change only, or from a snapshot check that found a top price
-the last quote did not have. The checks compare top prices, not sizes.
+An instrument's first quote is a snapshot read. It is made when the
+instrument is subscribed, or at `connect` for one subscribed while the client
+was disconnected, and once more at every later `connect`. After that a quote
+comes from the socket, which notifies on a change only, or from a snapshot
+check that found a top price the last quote did not have. The checks compare
+top prices, not sizes, and never with a quote from before the last `connect`.
 
 The feed logs an instrument `DEGRADED` (at `ERROR`, and `recovered` at `WARN`)
 in two cases:
@@ -228,7 +262,9 @@ in two cases:
 - the slot heartbeat is silent;
 - the socket is not serving the instrument: two snapshot checks found the top
   price moved, and the socket delivered no notification for it since the first
-  of them. A notification clears it, and so does the next `connect`.
+  of them. A notification clears it, and so does the next `connect`; nothing
+  else does. On a socket that recovered while the book is quiet, it stays
+  raised until one of the two.
 
 A quiet book, a failed snapshot read and the commitment level do not flag it.
 What the flag does not see:
@@ -242,6 +278,16 @@ What the flag does not see:
   before.
 - An account that no longer decodes logs an `ERROR` for every notification and
   every read, and is not flagged.
+
+Two limits of the feed itself:
+
+- A check that finds a move ahead of the socket's notification of it stays
+  counted until the socket next notifies for that instrument. A second such
+  check before then logs `DEGRADED` on a socket that is serving, for one pass
+  of the watchdog (2 s).
+- A snapshot read and a notification are emitted by separate tasks, and each
+  checks the slot and emits in two steps: an older quote can follow a newer
+  one, until the next change or check.
 
 `rpc_url` and `ws_url`, here and in the exec config, carry no credential: no
 key in the path or query. A keyed provider is authenticated by header: put the
@@ -504,11 +550,12 @@ cargo run --example drv-node -- post-only --keypair <path>
 ## Build and test
 
 ```sh
-cargo build
-cargo test
+cargo build --locked
+cargo test --locked
 ```
 
-Rust 1.99.1 minimum. The test suite is hermetic and needs no network or
+Rust 1.99.1 minimum. `Cargo.lock` is committed: `--locked` builds the
+dependency versions CI tests. The test suite is hermetic and needs no network or
 credentials — the two live probes are `#[ignore]`d and run only on request:
 
 ```sh
@@ -520,13 +567,13 @@ generated from the venue's own TypeScript kit. Regenerating them against a newer
 kit and getting a byte-identical result is how we confirm the adapter still
 matches the venue.
 
+The design spec is [`spec/deriverse-adapter.md`](spec/deriverse-adapter.md):
+"spec §…" in the code's comments points into it.
+
 ## Contributing
 
-> **This repository is a generated mirror.** Every commit here is produced
-> automatically from the adapter's upstream source of truth; no commit
-> originates in this repository. Issues and pull requests are very welcome —
-> they are imported upstream rather than merged here. See
-> [CONTRIBUTING.md](CONTRIBUTING.md).
+Issues and pull requests are welcome on this repository. See
+[CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License
 

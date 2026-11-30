@@ -1,6 +1,6 @@
 # Bespoke Nautilus Trader venue adapter for Deriverse (fully on-chain Solana
 # CLOB — no gateway REST/WS). Spec:
-# sessions/trading/docs/superpowers/specs/2026-08-07-deriverse-adapter-design.md
+# spec/deriverse-adapter.md
 #
 # Transport family: market data = Solana RPC accountSubscribe on the
 # instrument account; orders = signed v0 transactions; fills = own-tx logs by
@@ -15,7 +15,7 @@ name = "deriverse-nt"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.99.1"
-description = "Deriverse on-chain CLOB integration adapter for the Nautilus trading engine (bespoke)"
+description = "Deriverse on-chain CLOB adapter for NautilusTrader (independent community project)"
 license = "MIT"
 repository = "https://github.com/cryptomaltese/deriverse-nt-community"
 

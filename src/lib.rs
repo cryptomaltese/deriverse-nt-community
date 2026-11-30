@@ -2,7 +2,8 @@
 //! on-chain CLOB on Solana. There is no gateway: market data is Solana RPC
 //! `accountSubscribe` on the instrument account, every order/cancel is a
 //! signed v0 transaction, and fills are decoded from own-transaction logs
-//! confirmed by signature polling (spec §1.1).
+//! confirmed by signature polling (spec §1.1). "spec" in this crate's
+//! comments is `spec/deriverse-adapter.md`.
 //!
 //! M1a: transport substrate (`rpc/`, `decode/`, `tx/`) + data client,
 //! live-validated on mainnet spot. M1c: `execution`, the spot execution

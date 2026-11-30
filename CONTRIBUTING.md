@@ -1,34 +1,20 @@
 # Contributing
 
-This repository is a **generated mirror**: its contents are exported by an
-automated sync from a private monorepo, which is the source of truth. Nothing
-is ever committed directly here — every commit you see was produced by the
-sync.
-
-Contributions are welcome all the same. The flow is import, not merge:
-
-1. Open a pull request here as usual.
-2. A maintainer reviews it here, then imports the commits into the upstream
-   monorepo via `git am`, so your authorship is preserved exactly as you
-   wrote it.
-3. The change lands in this repository with the next sync from upstream.
-4. Your pull request is then closed with a comment linking to the landed
-   commit.
-
-**Honest caveat:** because the change arrives via the sync rather than a
-GitHub merge, your pull request will show as *closed*, not *merged* — GitHub's
-"merged" badge is structurally unavailable in this flow. The linked commit in
-the close comment is the proof your change (and authorship) landed.
-
-Issues are welcome too, and are triaged upstream the same way.
+Contributions are pull requests on this repository, against `main`. A
+maintainer reviews a pull request here and merges it here. Issues are welcome
+too.
 
 ## Local development
 
 ```sh
-cargo build
-cargo test
+cargo build --locked
+cargo test --locked
 ```
 
-MSRV 1.99.1. The suite is hermetic — live network probes are `#[ignore]`d.
-Please keep it that way: no test may require network access, credentials, or
-funded accounts unless it is `#[ignore]`d with a reason string.
+Rust 1.99.1 or newer: the manifest's `rust-version` is the floor, and CI
+installs exactly that version. `Cargo.lock` is committed and CI builds with
+`--locked`, so a change that moves a dependency carries its lockfile change.
+
+The suite is hermetic — live network probes are `#[ignore]`d. Please keep it
+that way: no test may require network access, credentials, or funded accounts
+unless it is `#[ignore]`d with a reason string.

@@ -108,8 +108,9 @@ impl FeedFreshness {
         })
     }
 
-    /// Strictly-monotone advance; `false` ⇒ stale notification ⇒ caller
-    /// DROPS it (Invariant 1).
+    /// Strictly-monotone advance; `false` ⇒ `slot` is not newer than the
+    /// last ⇒ the caller DROPS the notification or the read it came with
+    /// (Invariant 1), and the drop is counted.
     pub fn try_advance(&self, id: InstrumentId, slot: u64) -> bool {
         let mut map = self.inner.per_instrument.write().expect("freshness lock");
         match map.get(&id) {
@@ -193,8 +194,7 @@ impl FeedFreshness {
         *count = count.saturating_add(1);
     }
 
-    /// The socket delivered a notification for `id`, or a new session's
-    /// socket takes the subscription over.
+    /// The socket delivered a notification for `id`.
     pub fn clear_contradictions(&self, id: &InstrumentId) {
         self.inner
             .contradictions
@@ -214,6 +214,20 @@ impl FeedFreshness {
             .expect("freshness lock")
             .get(id)
             .is_some_and(|count| *count >= UNSERVED_AFTER)
+    }
+
+    /// A new session's socket takes every subscription over: no read has
+    /// contradicted it, and no quote is that session's to compare a read
+    /// with. `last_slot` stays (Invariant 1). Apart from
+    /// `forget_instruments`, which also drops `last_slot` and the flag.
+    pub fn begin_session(&self) {
+        let inner = &self.inner;
+        inner
+            .contradictions
+            .write()
+            .expect("freshness lock")
+            .clear();
+        inner.last_tob.write().expect("freshness lock").clear();
     }
 
     /// Forget every per-instrument value. The heartbeat and the counters
@@ -251,6 +265,9 @@ impl FeedFreshness {
     pub fn quotes_emitted_count(&self) -> u64 {
         self.inner.quotes_emitted.load(Ordering::Relaxed)
     }
+    /// Notifications and REST reads dropped at a slot not newer than
+    /// `last_slot` (Invariant 1): a read that lost to the socket counts as
+    /// a stale notification does.
     #[must_use]
     pub fn drops_stale_count(&self) -> u64 {
         self.inner.drops_stale.load(Ordering::Relaxed)
@@ -804,6 +821,9 @@ impl DataClient for DeriverseDataClient {
         // does not start again.
         self.ws = Arc::new(self.config.subscription_client()?);
         self.ws.connect();
+        // Ahead of the watchdog, whose first pass is immediate and reads
+        // the counts: the session before left its own.
+        self.freshness.begin_session();
         self.spawn_heartbeat_and_watchdog();
         self.spawn_reconcile();
         // The engine forwards a quote subscription once
@@ -817,8 +837,6 @@ impl DataClient for DeriverseDataClient {
             .map(|(id, meta)| (*id, meta.clone()))
             .collect();
         for (id, meta) in held {
-            // A new socket: nothing has contradicted it.
-            self.freshness.clear_contradictions(&id);
             self.spawn_quote_drain(id, meta);
         }
         self.is_connected.store(true, Ordering::Release);

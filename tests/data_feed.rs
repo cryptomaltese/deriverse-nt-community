@@ -768,8 +768,14 @@ async fn a_read_with_no_quote_to_compare_against_is_no_contradiction() {
     venue_shows(&rpc, FIRST_SLOT, BOOK_ONE);
     rpc.set_account_info_failure(&instr0_pubkey(), true);
     let (mut client, mut rx, freshness) = watching(&server, &rpc, 1).await;
+    // The mock reads the scripted failure when it answers a call, not when
+    // the call is made: a wait on the call ends before the failure is read.
+    let answered = rpc.calls(Method::GetAccountInfo);
     subscribe(&mut client);
-    within_passes("the first read fails", || instrument_reads(&rpc) >= 1).await;
+    within_passes("the first read fails", || {
+        rpc.calls(Method::GetAccountInfo) > answered
+    })
+    .await;
 
     // The interval's read is the first to answer: its quote is the first.
     rpc.set_account_info_failure(&instr0_pubkey(), false);
@@ -812,6 +818,81 @@ async fn a_new_session_inherits_no_contradiction() {
         !freshness.is_degraded(&spot())
     })
     .await;
+}
+
+/// `connect` started the watchdog, whose first pass is immediate, and then
+/// cleared the count the session before had left: that pass could report a
+/// socket that had notified nothing yet as not serving. The pass and the
+/// clear raced over a few statements, so this fails on that order only when
+/// the pass wins; it always fails on a `connect` that does not clear.
+#[tokio::test]
+async fn the_first_watchdog_pass_of_a_session_reads_no_count_of_the_session_before() {
+    let server = PubsubServer::serving().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let (mut client, _rx, freshness) = watching(&server, &rpc, 30).await;
+    subscribe(&mut client);
+    client.disconnect().await.expect("disconnect");
+    // The session ended on its second contradiction, before the watchdog's
+    // next pass: the count is at the report and the flag is not raised.
+    freshness.contradict(spot());
+    freshness.contradict(spot());
+    assert!(freshness.is_unserved(&spot()) && !freshness.is_degraded(&spot()));
+
+    client.connect().await.expect("connect again");
+    // The first pass is at `connect` and the second 2 s later.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+    while tokio::time::Instant::now() < deadline {
+        assert!(
+            !freshness.is_degraded(&spot()),
+            "the new socket is reported on the count of the last"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// `connect` cleared the count and kept the last quote. The book moved
+/// while the client was disconnected and the new session's first read
+/// failed: the interval's read diverged from a quote the new socket never
+/// carried, one contradiction it did not cause.
+#[tokio::test]
+async fn a_read_is_not_compared_with_a_quote_of_the_session_before() {
+    let server = PubsubServer::serving().await;
+    let (mut client, mut rx, rpc, freshness) = watched(&server).await;
+    // The first session's quote is received before its end: `watched` saw
+    // its slot, which is set before the quote is sent.
+    next_quote(&mut rx).await;
+    client.disconnect().await.expect("disconnect");
+    while rx.try_recv().is_ok() {}
+
+    venue_shows(&rpc, FIRST_SLOT + 1, BOOK_TWO);
+    rpc.set_account_info_failure(&instr0_pubkey(), true);
+    let answered = rpc.calls(Method::GetAccountInfo);
+    client.connect().await.expect("connect again");
+    within_passes("the session's first read fails", || {
+        rpc.calls(Method::GetAccountInfo) > answered
+    })
+    .await;
+
+    // The interval's read is the session's first quote: it diverges from
+    // none.
+    rpc.set_account_info_failure(&instr0_pubkey(), false);
+    let quote = next_quote(&mut rx).await;
+    assert_eq!(
+        (quote.bid_price.as_f64(), quote.ask_price.as_f64()),
+        (BOOK_TWO.0 as f64 / 1e9, BOOK_TWO.1 as f64 / 1e9)
+    );
+    assert_eq!(freshness.reconcile_divergence_count(), 0);
+
+    // One contradiction: with the move while disconnected counted, this is
+    // the second.
+    venue_shows(&rpc, FIRST_SLOT + 2, BOOK_ONE);
+    within_passes("a read diverges", || {
+        freshness.reconcile_divergence_count() == 1
+    })
+    .await;
+    // One pass of the watchdog at the least.
+    tokio::time::sleep(Duration::from_millis(2_500)).await;
+    assert!(!freshness.is_degraded(&spot()));
 }
 
 /// The drain awaited the first read before it polled its queue: on an RPC

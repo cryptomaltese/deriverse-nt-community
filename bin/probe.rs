@@ -143,7 +143,10 @@ async fn main() -> anyhow::Result<()> {
                 "quotes emitted:        {}",
                 freshness.quotes_emitted_count()
             );
-            println!("stale drops:           {}", freshness.drops_stale_count());
+            println!(
+                "stale drops:           {} (notifications and reads at a slot not newer than the last)",
+                freshness.drops_stale_count()
+            );
             println!(
                 "reconcile agreements:  {}",
                 freshness.reconcile_agreement_count()

@@ -350,7 +350,9 @@ What the flag does not see:
 - A top of book Nautilus cannot represent (a size below zero, a price or a
   size past its range) logs an `ERROR` where the quote would be emitted, and
   no quote. A check that meets one at prices the last quote did not have
-  counts it as a move the socket did not show.
+  counts it as a move the socket did not show, and as one read that
+  contradicts the socket. Two of them with no notification between log the
+  instrument `DEGRADED`, with the text of a socket that is not serving it.
 
 Two limits of the feed itself:
 

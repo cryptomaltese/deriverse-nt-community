@@ -287,7 +287,16 @@ impl FeedFreshness {
 
 /// Raw prices divide by `DF = 10^9` (spec §1.3); the sign-flipped exponent of
 /// [`PRICE_PRECISION`], derived from it rather than duplicated.
-pub(crate) const DF_EXPONENT: i8 = -(PRICE_PRECISION as i8);
+const DF_EXPONENT: i8 = -(PRICE_PRECISION as i8);
+
+/// A raw price as a `Price` of `precision`. `Err` past Nautilus's range, and
+/// for the raw value its checked constructor takes without a range check:
+/// the one it reads as its error mark (`PRICE_ERROR`).
+pub(crate) fn price_from_raw(raw: i64, precision: u8) -> anyhow::Result<Price> {
+    let price = Price::from_mantissa_exponent_checked(raw, DF_EXPONENT, precision)?;
+    anyhow::ensure!(!price.is_error(), "price {raw} is Nautilus's error mark");
+    Ok(price)
+}
 
 /// The exponent of a raw amount of `decs` decimals.
 pub(crate) fn neg_exponent(decs: u32) -> anyhow::Result<i8> {
@@ -310,7 +319,7 @@ pub fn snapshot_to_quote(
 ) -> Option<QuoteTick> {
     let bid = snap.spot_bids.top()?;
     let ask = snap.spot_asks.top()?;
-    let px = |raw: i64| Price::from_mantissa_exponent_checked(raw, DF_EXPONENT, price_precision);
+    let px = |raw: i64| price_from_raw(raw, price_precision);
     let qty = |raw: i64| -> anyhow::Result<Quantity> {
         let mantissa = u64::try_from(raw).with_context(|| format!("size {raw}"))?;
         let exponent = neg_exponent(size_decs)?;

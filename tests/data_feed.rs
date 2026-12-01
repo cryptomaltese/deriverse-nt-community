@@ -38,6 +38,7 @@ use nautilus_common::messages::DataEvent;
 use nautilus_core::{UnixNanos, UUID4};
 use nautilus_model::data::Data;
 use nautilus_model::identifiers::{ClientId, InstrumentId};
+use nautilus_model::types::Price;
 
 use deriverse_nt::common::consts::{INSTR_HEADER_LEN, PROGRAM_VERSION};
 use deriverse_nt::common::enums::Commitment;
@@ -967,8 +968,8 @@ fn snapshot_with_bid_size(book: (i64, i64), bid_size: i64) -> Vec<u8> {
 }
 
 /// A top of book Nautilus cannot represent is no quote and one ERROR line.
-/// `Quantity::new` and `Price::new` panicked on each of these, in the task
-/// that read it.
+/// `Quantity::new` and `Price::new` panicked on the first three of these, in
+/// the task that read it; the last was emitted as a quote.
 #[test]
 fn a_top_of_book_nautilus_cannot_represent_is_no_quote_and_one_error_line() {
     let quote_and_errors = |bytes: &[u8], size_decs: u32| {
@@ -992,6 +993,12 @@ fn a_top_of_book_nautilus_cannot_represent_is_no_quote_and_one_error_line() {
     // A price past the largest price.
     let overpriced = instr_snapshot_with_tob(BOOK_ONE.0, i64::MAX);
     assert_eq!(quote_and_errors(&overpriced, 9), (false, 1));
+    // The raw price Nautilus reads as its error mark. Its checked constructor
+    // takes that one value without a range check: the quote was emitted.
+    let marked = Price::from_mantissa_exponent_checked(i64::MIN, -9, 9).expect("taken");
+    assert!(marked.is_error());
+    let error_mark = instr_snapshot_with_tob(i64::MIN, BOOK_ONE.1);
+    assert_eq!(quote_and_errors(&error_mark, 9), (false, 1));
 }
 
 /// The drain of a subscription went down with the panic: the notifications

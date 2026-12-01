@@ -136,7 +136,7 @@ use tokio::task::{AbortHandle, JoinHandle};
 use crate::common::consts::{DERIVERSE_VENUE, DF, INSTR_SNAPSHOT_LEN, PRICE_PRECISION};
 use crate::common::symbol::token_currency;
 use crate::config::DeriverseExecClientConfig;
-use crate::data::{instrument_from_meta, neg_exponent, DF_EXPONENT};
+use crate::data::{instrument_from_meta, neg_exponent, price_from_raw};
 use crate::decode::client::{
     client_spot_token_balance, decode_client_primary, spot_orders_records,
 };
@@ -301,7 +301,7 @@ fn taker_fills(
                     qty_exponent,
                     ctx.size_precision,
                 )?,
-                px: Price::from_mantissa_exponent_checked(f.price, DF_EXPONENT, PRICE_PRECISION)?,
+                px: price_from_raw(f.price, PRICE_PRECISION)?,
                 commission: money(if i == last { fees } else { 0 }, meta.crncy_decs, ctx.quote)?,
             })
         })
@@ -1998,6 +1998,27 @@ mod tests {
             f.commission,
             Money::from_str("0.000047 USDC").expect("money")
         );
+    }
+
+    /// `i64::MIN` is the raw value Nautilus reads as its price error mark,
+    /// and its checked constructor takes it: the fill was mapped, at a price
+    /// that is none.
+    #[test]
+    fn a_fill_at_the_raw_price_nautilus_reads_as_its_error_mark_is_an_anomaly() {
+        let out = map_ioc_logs(
+            &logs(&[
+                place(700, 8_768_376, 10),
+                fill(13, 690, 8_768_376, i64::MIN, 11),
+                fees(47, 12),
+            ]),
+            &meta(),
+            &ctx(),
+        );
+        let IocOutcome::Anomaly { fills, reason, .. } = out else {
+            panic!("expected Anomaly, got {out:?}");
+        };
+        assert!(fills.is_empty());
+        assert!(reason.starts_with("unmappable SpotFillOrder"), "{reason}");
     }
 
     // ── spot_balances ──────────────────────────────────────────────────

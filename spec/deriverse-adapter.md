@@ -41,10 +41,10 @@ deriverse-nt-community/
 
 Rust decode source of truth: `drv-models` — git dependency on
 `https://github.com/deriverse/drv-smart-contract-common` (crate
-`crates/models`, package name `drv-models`), pinned to a release tag by the
-https URL (never their ssh remotes). All account/log/instruction structs below
-are `#[repr(C)]` `bytemuck::Pod` types consumed from that crate, not
-re-declared.
+`crates/models`, package name `drv-models`), pinned by `rev` to the commit of
+release tag v0.2.74, by the https URL (never their ssh remotes). All
+account/log/instruction structs below are `#[repr(C)]` `bytemuck::Pod` types
+consumed from that crate, not re-declared.
 
 ### 1.3 Instrument account (the market-data account)
 
@@ -95,7 +95,9 @@ quantities divide by `10^asset_token_decs_count`; crncy amounts by
 QuoteTick mapping: `bid = ladder[k_bid][0].px`, `bid_size =
 ladder[k_bid][0].qty` (spot ladders for spot instruments, perp ladders for
 perp), `ts_event` per Invariant 1, `ts_init` local. The header
-`best_bid`/`best_ask` fields are not read.
+`best_bid`/`best_ask` fields are not read. A level-0 price or size that a
+Nautilus `Price` or `Quantity` of the instrument's precisions does not hold (a
+size below zero, a value past its range) is no quote and one `error` record.
 
 ### 1.4 Instructions (the order path)
 
@@ -421,6 +423,11 @@ pub struct DeriverseRpcSubscriptionClient   // JSON-RPC over WS
 `confirmed`. `DeriverseExecClientConfig::rpc_client()` is `Err` at
 `processed`; the data config builds at all three.
 
+Account data (`decode_account_data`): `["<b64>", "base64"]` or
+`["<b64>", "base64+zstd"]`, the encoding read from the reply. Data longer than
+`ACCOUNT_DATA_MAX` is `Err` in both; decompression stops at
+`ACCOUNT_DATA_MAX + 1` bytes of output.
+
 Rate limit: a read (every `SolanaRpc` method but `send_transaction`) answered
 HTTP 429 waits and is sent again, `RATE_LIMIT_ATTEMPTS` sends in all; the last
 429 is an error like any HTTP status ≥ 400. The wait is the reply's
@@ -670,7 +677,8 @@ can serve as a delegated trading key with withdrawal-restricted custody.
 1. Per-instrument `last_slot` (data-client tracker, §2.4) is strictly
    monotone: a notification with `slot ≤ last_slot` is dropped, no emit.
    A notification at a newer slot sets `last_slot` whether or not it emits
-   a quote (a failed decode, a one-sided book).
+   a quote (a failed decode, a one-sided book, a top of book that is no
+   quote, §1.3).
    `ts_event` = wall-clock receive time (`UnixNanos`) at notification
    arrival; slot never enters the tick.
 2. Degraded flag. An instrument's feed is marked degraded, and surfaced
@@ -726,7 +734,7 @@ can serve as a delegated trading key with withdrawal-restricted custody.
    `OrderRejected` reason constant (`DERIVERSE_NO_QUOTE`,
    `DERIVERSE_SUBMIT_ERROR`, `DERIVERSE_PROGRAM_ERROR`) meets the consuming
    strategy's reject-reason contract (§6).
-7. Decode is offset-exact against the pinned `drv-models` tag; account
+7. Decode is offset-exact against the pinned `drv-models` commit; account
    discriminator (tag + version) is verified before any field read;
    mismatch fails loud, never a partial parse.
 8. All venue ids (`order_id`, `client_id`, `seq_no`) are integer types end
@@ -735,7 +743,10 @@ can serve as a delegated trading key with withdrawal-restricted custody.
    units are verified against a live perp book.
 10. The keypair path and the API key path are config; the key bytes and the
     API key's value never serialize into any URL, error or debug output, nor
-    into a log record this crate writes. Outside the crate:
+    into a log record this crate writes, unless the endpoint sends the API
+    key back: an error and a reject reason hold the endpoint's own text (the
+    body excerpt of §2.1; a JSON-RPC error's `message` and `data.logs`
+    whole). Outside the crate:
     `tungstenite::handshake::client` logs the handshake request, the key
     header included, at `trace` (`drv-probe` caps that module at `debug`),
     and the HTTP client follows a redirect with the header.
@@ -797,6 +808,7 @@ can serve as a delegated trading key with withdrawal-restricted custody.
 | `RATE_LIMIT_ATTEMPTS` | 3 | sends of a read answered HTTP 429 (§2.1) |
 | `RETRY_AFTER_DEFAULT`, `RETRY_AFTER_MAX` | 1 s, 5 s | wait before a read's retry (§2.1) |
 | `BODY_EXCERPT_CHARS` | 200 | HTTP error body carried into an error or a reject reason (§2.1) |
+| `ACCOUNT_DATA_MAX` | 10 485 760 bytes (10 MiB) | the data a Solana account holds at the most, `MAX_PERMITTED_DATA_LENGTH` of `solana-system-interface` (§2.1) |
 | `reconcile_interval_secs` default | 30 s | adapter default |
 | `staleness_threshold_slots` default | 50 slots (silent after 30 s) | adapter default |
 | `SLOT_TIME_MAX` | 600 ms | ceiling of mainnet's mean time per block (Invariant 2's silence, the expiry-proof bound) |

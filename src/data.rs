@@ -22,6 +22,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
+use anyhow::Context as _;
 use async_trait::async_trait;
 use solana_pubkey::Pubkey;
 use tokio_util::sync::CancellationToken;
@@ -284,9 +285,20 @@ impl FeedFreshness {
 
 // ── QuoteTick mapping ──────────────────────────────────────────────────────
 
+/// Raw prices divide by `DF = 10^9` (spec §1.3); the sign-flipped exponent of
+/// [`PRICE_PRECISION`], derived from it rather than duplicated.
+pub(crate) const DF_EXPONENT: i8 = -(PRICE_PRECISION as i8);
+
+/// The exponent of a raw amount of `decs` decimals.
+pub(crate) fn neg_exponent(decs: u32) -> anyhow::Result<i8> {
+    Ok(-i8::try_from(decs).with_context(|| format!("{decs} decimals"))?)
+}
+
 /// Spot ladders' level 0 → QuoteTick (spec §1.3). `None` when either side
-/// is empty (a one-sided book emits nothing — QuoteTick needs both sides).
-/// `ts` is BOTH ts_event and ts_init (wall-clock receive time; Invariant 1).
+/// is empty (a one-sided book emits nothing — QuoteTick needs both sides),
+/// and when Nautilus cannot represent a level-0 price or size, which is
+/// logged. `ts` is BOTH ts_event and ts_init (wall-clock receive time;
+/// Invariant 1).
 #[must_use]
 pub fn snapshot_to_quote(
     snap: &InstrSnapshot,
@@ -298,17 +310,32 @@ pub fn snapshot_to_quote(
 ) -> Option<QuoteTick> {
     let bid = snap.spot_bids.top()?;
     let ask = snap.spot_asks.top()?;
-    let px = |raw: i64| Price::new(raw as f64 / 1e9, price_precision);
-    let qty = |raw: i64| Quantity::new(raw as f64 / 10f64.powi(size_decs as i32), size_precision);
-    Some(QuoteTick::new(
-        instrument_id,
-        px(bid.px),
-        px(ask.px),
-        qty(bid.qty),
-        qty(ask.qty),
-        ts,
-        ts,
-    ))
+    let px = |raw: i64| Price::from_mantissa_exponent_checked(raw, DF_EXPONENT, price_precision);
+    let qty = |raw: i64| -> anyhow::Result<Quantity> {
+        let mantissa = u64::try_from(raw).with_context(|| format!("size {raw}"))?;
+        let exponent = neg_exponent(size_decs)?;
+        Ok(Quantity::from_mantissa_exponent_checked(
+            mantissa,
+            exponent,
+            size_precision,
+        )?)
+    };
+    let quote = || -> anyhow::Result<QuoteTick> {
+        // Both prices carry one precision, and both sizes: `new` checks no
+        // more than that.
+        Ok(QuoteTick::new(
+            instrument_id,
+            px(bid.px)?,
+            px(ask.px)?,
+            qty(bid.qty)?,
+            qty(ask.qty)?,
+            ts,
+            ts,
+        ))
+    };
+    quote()
+        .map_err(|e| log::error!("deriverse top of book of {instrument_id} is no quote: {e:#}"))
+        .ok()
 }
 
 // ── Instrument construction ────────────────────────────────────────────────

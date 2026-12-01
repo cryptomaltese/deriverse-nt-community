@@ -136,7 +136,7 @@ use tokio::task::{AbortHandle, JoinHandle};
 use crate::common::consts::{DERIVERSE_VENUE, DF, INSTR_SNAPSHOT_LEN, PRICE_PRECISION};
 use crate::common::symbol::token_currency;
 use crate::config::DeriverseExecClientConfig;
-use crate::data::instrument_from_meta;
+use crate::data::{instrument_from_meta, neg_exponent, DF_EXPONENT};
 use crate::decode::client::{
     client_spot_token_balance, decode_client_primary, spot_orders_records,
 };
@@ -153,10 +153,6 @@ use crate::tx::build::{
 };
 use crate::tx::keys::{load_signing_key, signer_pubkey};
 use crate::tx::send::{SubmitOutcome, TxLedger, TxRecord, TxSender};
-
-/// Raw prices divide by `DF = 10^9` (spec §1.3); the sign-flipped exponent of
-/// [`PRICE_PRECISION`], derived from it rather than duplicated.
-const DF_EXPONENT: i8 = -(PRICE_PRECISION as i8);
 
 /// The order's instrument facts [`map_ioc_logs`] scales by, beyond what its
 /// [`InstrMeta`] already carries (`instr_id`, `asset_decs`, `crncy_decs`).
@@ -318,10 +314,6 @@ fn taker_fills(
 fn money(mantissa: i128, decs: u32, currency: Currency) -> anyhow::Result<Money> {
     let raw = mantissa_exponent_to_fixed_i128(mantissa, neg_exponent(decs)?, currency.precision)?;
     Ok(Money::from_raw_checked(MoneyRaw::try_from(raw)?, currency)?)
-}
-
-fn neg_exponent(decs: u32) -> anyhow::Result<i8> {
-    Ok(-i8::try_from(decs).with_context(|| format!("{decs} decimals"))?)
 }
 
 /// Spot `AccountState` balances (spec §1.8), one per token `t` of the

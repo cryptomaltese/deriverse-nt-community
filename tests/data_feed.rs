@@ -13,6 +13,8 @@
 //!   reads contradict it, whatever agreed between them, until it notifies
 //!   or a new session begins. A read with no quote to compare against, and
 //!   one that fails, are no contradiction.
+//! - A top of book Nautilus cannot represent is no quote and one ERROR
+//!   line; the task that read it reads on.
 
 mod common;
 
@@ -37,13 +39,18 @@ use nautilus_core::{UnixNanos, UUID4};
 use nautilus_model::data::Data;
 use nautilus_model::identifiers::{ClientId, InstrumentId};
 
+use deriverse_nt::common::consts::{INSTR_HEADER_LEN, PROGRAM_VERSION};
 use deriverse_nt::common::enums::Commitment;
 use deriverse_nt::config::DeriverseDataClientConfig;
-use deriverse_nt::data::{DeriverseDataClient, FeedFreshness};
+use deriverse_nt::data::{snapshot_to_quote, DeriverseDataClient, FeedFreshness};
+use deriverse_nt::decode::instr::decode_instr_account;
 use deriverse_nt::rpc::ws::DeriverseRpcSubscriptionClient;
 use deriverse_nt::rpc::SolanaRpc;
 
-use common::{eventually, instr0_pubkey, instr_snapshot_with_tob, Method, ScriptedRpc};
+use common::{
+    capture_logs, captured_logs, eventually, instr0_pubkey, instr_snapshot_with_tob, Method,
+    ScriptedRpc,
+};
 
 /// `cond` holds within 10 s: five passes of the watchdog.
 async fn within_passes(what: &str, mut cond: impl FnMut() -> bool) {
@@ -949,4 +956,79 @@ async fn reads_that_fail_on_a_quiet_book_leave_the_feed_healthy() {
     tokio::time::sleep(Duration::from_millis(2_500)).await;
     assert!(!freshness.is_degraded(&spot()));
     assert_eq!(freshness.reconcile_divergence_count(), 0);
+}
+
+/// Mainnet instrument 0 with `book` on top, its level-0 bid of `bid_size`
+/// raw.
+fn snapshot_with_bid_size(book: (i64, i64), bid_size: i64) -> Vec<u8> {
+    let mut bytes = instr_snapshot_with_tob(book.0, book.1);
+    bytes[INSTR_HEADER_LEN + 8..INSTR_HEADER_LEN + 16].copy_from_slice(&bid_size.to_le_bytes());
+    bytes
+}
+
+/// A top of book Nautilus cannot represent is no quote and one ERROR line.
+/// `Quantity::new` and `Price::new` panicked on each of these, in the task
+/// that read it.
+#[test]
+fn a_top_of_book_nautilus_cannot_represent_is_no_quote_and_one_error_line() {
+    let quote_and_errors = |bytes: &[u8], size_decs: u32| {
+        capture_logs();
+        let snap = decode_instr_account(bytes, 1, PROGRAM_VERSION).expect("decodes");
+        let quote = snapshot_to_quote(&snap, spot(), 9, 9, size_decs, UnixNanos::default());
+        let errors = captured_logs()
+            .iter()
+            .filter(|(level, _)| *level == log::Level::Error)
+            .count();
+        (quote.is_some(), errors)
+    };
+    let book = instr_snapshot_with_tob(BOOK_ONE.0, BOOK_ONE.1);
+    assert_eq!(quote_and_errors(&book, 9), (true, 0));
+    // A size below zero.
+    let negative = snapshot_with_bid_size(BOOK_ONE, -1);
+    assert_eq!(quote_and_errors(&negative, 9), (false, 1));
+    // A size past the largest quantity: 9.2e18 units of a token of 0 decimals.
+    let oversized = snapshot_with_bid_size(BOOK_ONE, i64::MAX);
+    assert_eq!(quote_and_errors(&oversized, 0), (false, 1));
+    // A price past the largest price.
+    let overpriced = instr_snapshot_with_tob(BOOK_ONE.0, i64::MAX);
+    assert_eq!(quote_and_errors(&overpriced, 9), (false, 1));
+}
+
+/// The drain of a subscription went down with the panic: the notifications
+/// after it were not read.
+#[tokio::test]
+async fn the_drain_reads_on_after_a_top_of_book_nautilus_cannot_represent() {
+    let server = PubsubServer::serving().await;
+    let (_client, mut rx, _rpc, freshness) = watched(&server).await;
+    eventually(|| server.account_subscriptions() == 1).await;
+
+    server.notify_account(FIRST_SLOT + 1, &snapshot_with_bid_size(BOOK_TWO, -1));
+    within_passes("the notification is read", || {
+        freshness.last_slot(&spot()) == Some(FIRST_SLOT + 1)
+    })
+    .await;
+
+    assert_quote_arrives(&server, &mut rx, FIRST_SLOT + 2, BOOK_TWO).await;
+}
+
+/// The reconcile is one task for every subscription. It went down with the
+/// panic: no subscription was read again, and none was reported degraded.
+#[tokio::test]
+async fn the_reconcile_reads_on_after_a_top_of_book_nautilus_cannot_represent() {
+    let server = PubsubServer::serving().await;
+    let (_client, mut rx, rpc, freshness) = watched(&server).await;
+
+    rpc.set_account(
+        &instr0_pubkey(),
+        &[FIRST_SLOT + 1],
+        snapshot_with_bid_size(BOOK_TWO, -1),
+    );
+    within_passes("the read is made", || {
+        freshness.last_slot(&spot()) == Some(FIRST_SLOT + 1)
+    })
+    .await;
+
+    // The next pass reads the same prices over a size that is one.
+    venue_shows(&rpc, FIRST_SLOT + 2, BOOK_TWO);
+    while next_quote(&mut rx).await.bid_price.as_f64() != BOOK_TWO.0 as f64 / 1e9 {}
 }

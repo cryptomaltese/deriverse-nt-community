@@ -9,6 +9,7 @@
 //! HTTP 429 is waited out and sent again, a bounded number of times.
 
 use std::collections::HashMap;
+use std::io::Read as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -19,12 +20,18 @@ use serde_json::{json, Value};
 use crate::common::enums::Commitment;
 use crate::rpc::{ApiKey, SendError, SignatureStatus, SolanaRpc, API_KEY_HEADER};
 
+/// The most data a Solana account holds, in bytes:
+/// `solana_system_interface::MAX_PERMITTED_DATA_LENGTH` (10 MiB).
+const ACCOUNT_DATA_MAX: usize = 10 * 1024 * 1024;
+
 /// Decode an RPC account `data` field: `["<b64>", "base64"]` or
-/// `["<b64>", "base64+zstd"]`.
+/// `["<b64>", "base64+zstd"]`. `Err` for data longer than
+/// [`ACCOUNT_DATA_MAX`]: decompression stops one byte past it, whatever
+/// the reply would expand to.
 pub fn decode_account_data(data: &Value) -> anyhow::Result<Vec<u8>> {
     let arr = data
         .as_array()
-        .ok_or_else(|| anyhow::anyhow!("account data is not an array: {data}"))?;
+        .ok_or_else(|| anyhow::anyhow!("account data is not an array"))?;
     let (b64, enc) = (
         arr.first().and_then(Value::as_str).unwrap_or_default(),
         arr.get(1).and_then(Value::as_str).unwrap_or("base64"),
@@ -32,13 +39,26 @@ pub fn decode_account_data(data: &Value) -> anyhow::Result<Vec<u8>> {
     let raw = base64::engine::general_purpose::STANDARD
         .decode(b64)
         .map_err(|e| anyhow::anyhow!("account data base64: {e}"))?;
-    match enc {
-        "base64" => Ok(raw),
+    let bytes = match enc {
+        "base64" => raw,
         "base64+zstd" => {
-            zstd::stream::decode_all(&raw[..]).map_err(|e| anyhow::anyhow!("zstd: {e}"))
+            let mut bytes = Vec::new();
+            zstd::stream::read::Decoder::with_buffer(&raw[..])
+                .and_then(|decoder| {
+                    decoder
+                        .take(ACCOUNT_DATA_MAX as u64 + 1)
+                        .read_to_end(&mut bytes)
+                })
+                .map_err(|e| anyhow::anyhow!("zstd: {e}"))?;
+            bytes
         }
         other => anyhow::bail!("unsupported account encoding: {other}"),
-    }
+    };
+    anyhow::ensure!(
+        bytes.len() <= ACCOUNT_DATA_MAX,
+        "account data is longer than the {ACCOUNT_DATA_MAX} bytes an account holds"
+    );
+    Ok(bytes)
 }
 
 /// Times a read is sent while each answer is HTTP 429.
@@ -500,6 +520,50 @@ mod tests {
         assert!(decode_account_data(&json!(["aGk=", "base58"])).is_err());
         assert!(decode_account_data(&json!(["%%%", "base64"])).is_err());
         assert!(decode_account_data(&json!("not-an-array")).is_err());
+    }
+
+    /// The error repeated the value, and a reply's `data` is as large as
+    /// the transport lets a reply be.
+    #[test]
+    fn a_data_value_that_is_no_array_is_not_repeated_in_the_error() {
+        let error = decode_account_data(&json!("not-an-array")).expect_err("no array");
+        assert_eq!(error.to_string(), "account data is not an array");
+    }
+
+    /// `len` zero bytes as an account's `data` in `encoding`, and the
+    /// length of the text that carries them.
+    fn zeros(len: u64, encoding: &str) -> (Value, usize) {
+        let bytes = match encoding {
+            "base64+zstd" => zstd::stream::encode_all(std::io::repeat(0).take(len), 0).unwrap(),
+            _ => vec![0; usize::try_from(len).unwrap()],
+        };
+        let text = base64::engine::general_purpose::STANDARD.encode(bytes);
+        let wire = text.len();
+        (json!([text, encoding]), wire)
+    }
+
+    /// A Solana account holds 10 MiB of data at the most. A `base64+zstd`
+    /// reply was decompressed whole, whatever it expanded to: here under
+    /// 16 kB of text ask for 256 MiB, and the same text repeated asks for as
+    /// much again each time.
+    #[test]
+    fn account_data_past_what_an_account_holds_is_a_decode_error() {
+        const ACCOUNT_MOST: u64 = 10 * 1024 * 1024;
+        for encoding in ["base64", "base64+zstd"] {
+            let held = decode_account_data(&zeros(ACCOUNT_MOST, encoding).0)
+                .unwrap_or_else(|e| panic!("{encoding}, an account's most: {e}"));
+            assert_eq!(held.len() as u64, ACCOUNT_MOST, "{encoding}");
+            let error = decode_account_data(&zeros(ACCOUNT_MOST + 1, encoding).0)
+                .expect_err("one byte more than an account holds");
+            assert_eq!(
+                error.to_string(),
+                "account data is longer than the 10485760 bytes an account holds",
+                "{encoding}"
+            );
+        }
+        let (expanding, wire) = zeros(256 * 1024 * 1024, "base64+zstd");
+        assert!(wire < 16 * 1024, "{wire} characters on the wire");
+        assert!(decode_account_data(&expanding).is_err());
     }
 
     #[test]

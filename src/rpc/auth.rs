@@ -2,7 +2,10 @@
 //! as the [`API_KEY_HEADER`] header of every HTTP request and websocket
 //! handshake of a transport built with it. The key's value never appears in
 //! a URL, an error, `Debug` output or a log record this crate writes
-//! (Invariant 10); the file's path may. Outside the crate: at `trace`,
+//! (Invariant 10), unless the endpoint sends it back: an error and a reject
+//! reason quote the endpoint's own text (an error body's first 200
+//! characters; a JSON-RPC error's message and logs whole). The file's path
+//! may appear. Outside the crate: at `trace`,
 //! `tungstenite::handshake::client` logs the handshake request with its
 //! headers, and the HTTP client follows a redirect with the header.
 

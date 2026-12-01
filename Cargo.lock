@@ -680,7 +680,7 @@ dependencies = [
 [[package]]
 name = "drv-macros"
 version = "0.2.74"
-source = "git+https://github.com/deriverse/drv-smart-contract-common?tag=v0.2.74#450f3d0be7a8a67ac1be8ea9b9d9efdf7eee289b"
+source = "git+https://github.com/deriverse/drv-smart-contract-common?rev=450f3d0be7a8a67ac1be8ea9b9d9efdf7eee289b#450f3d0be7a8a67ac1be8ea9b9d9efdf7eee289b"
 dependencies = [
  "lazy_static",
  "proc-macro2",
@@ -691,7 +691,7 @@ dependencies = [
 [[package]]
 name = "drv-models"
 version = "0.2.74"
-source = "git+https://github.com/deriverse/drv-smart-contract-common?tag=v0.2.74#450f3d0be7a8a67ac1be8ea9b9d9efdf7eee289b"
+source = "git+https://github.com/deriverse/drv-smart-contract-common?rev=450f3d0be7a8a67ac1be8ea9b9d9efdf7eee289b#450f3d0be7a8a67ac1be8ea9b9d9efdf7eee289b"
 dependencies = [
  "bytemuck",
  "drv-macros",

@@ -4,7 +4,7 @@
 #
 # Transport family: market data = Solana RPC accountSubscribe on the
 # instrument account; orders = signed v0 transactions; fills = own-tx logs by
-# signature polling. Byte SoT: drv-models (pinned tag, https URL — never ssh).
+# signature polling. Byte SoT: drv-models (pinned commit, https URL — never ssh).
 # Conformance gate: golden fixtures generated once from the @deriverse/kit
 # clone (kit 1.0.74 / contract v0.2.74), bytes checked in under tests/fixtures.
 # This manifest is workspace-independent: every dependency carries an explicit
@@ -45,8 +45,10 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
 # Venue byte SoT — account/log/instruction structs are consumed, never
-# re-declared (spec §1.2). Pinned release tag over https.
-drv-models = { git = "https://github.com/deriverse/drv-smart-contract-common", tag = "v0.2.74", package = "drv-models" }
+# re-declared (spec §1.2). Pinned over https to the commit of the release tag
+# v0.2.74: a build that does not read this repository's lockfile resolves the
+# same commit, wherever the tag points.
+drv-models = { git = "https://github.com/deriverse/drv-smart-contract-common", rev = "450f3d0be7a8a67ac1be8ea9b9d9efdf7eee289b", package = "drv-models" }
 bytemuck = { version = "1", features = ["derive"] }
 
 # PDA derivation only (unifies with drv-models' solana-pubkey 3.0.0). The v0

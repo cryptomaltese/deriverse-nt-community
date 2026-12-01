@@ -191,6 +191,65 @@ byte-identical under `@deriverse/kit` `1.0.77`, the account and log layouts are
 redeployed on 2026-11-26, was exercised by real (not simulated) transactions in
 the mainnet run described under [Execution](#execution) below.
 
+## What the adapter trusts
+
+The adapter trusts the RPC endpoint you configure. Everything it knows about
+the venue is read from that endpoint, and orders are built from what it reads:
+none of it is checked against a second source. Point it at an endpoint you
+would trust with the wallet.
+
+A hostile or faulty endpoint can:
+
+- **scale an order's quantity.** The quantity on the wire is the order's
+  quantity times ten to the power of the token decimals the endpoint reports;
+  a deposit's amount is scaled the same way.
+- **point a symbol at another market.** The directory read at `connect`
+  decides which instrument, and which of its accounts, `WSOL-USDC.DERIVERSE`
+  names.
+- **move a MARKET order's price bound.** The bound is `market_slippage_bps`
+  away from the top of a book read from the endpoint at submit.
+- **forge outcomes and balances.** Fills, cancels, rejects and the account
+  state are decoded from the statuses, logs and accounts the endpoint returns.
+- **defeat the operator tools' spend caps.** `drv-setup`, `drv-spot-order`,
+  `drv-exec-live` and `drv-node` each cap a run's spend in USD, and work the
+  amount out with a price and token decimals read from the endpoint.
+- **blind the feed.** A notification that names a far-future slot makes every
+  later quote and snapshot of that instrument stale, and the feed does not
+  flag it.
+
+It cannot:
+
+- **add or change a signer.** Your wallet is the only signer of every
+  transaction; no account read from the endpoint is marked as one.
+- **change the program.** The program id is your config's, or the mainnet
+  default.
+- **add an instruction.** The instructions are built locally: two for the
+  compute budget and one for the venue.
+- **make one submit sign twice.** One `submit_order` is one signature and one
+  send.
+
+Three things read from the endpoint go into a transaction as read, unchecked:
+an instrument's `maps_address`, its lookup table (the address and the members)
+and, for a deposit, a token's `vault`. Whether the on-chain program rejects a
+wrong one is not established. Its source is not public; the venue's public
+error list (`drv-errors`) has kinds such a check would raise
+(`InvalidProgramsTokenAccount` 155, `InvalidLutAccount` 128, `InvalidPDA` 141,
+`InvalidAccountAddress` 256), which says checks of that kind exist, not which
+instructions make them.
+
+Transport:
+
+- `rpc_url` takes `http` as well as `https`, and `ws_url` takes `ws` as well
+  as `wss`. On a plain scheme the API key and every signed transaction travel
+  in clear, and whoever sits on the path can do what a hostile endpoint can.
+- The HTTP client honours the proxy environment variables (`HTTPS_PROXY`,
+  `HTTP_PROXY`, `ALL_PROXY`, `NO_PROXY`).
+- The HTTP client follows up to ten redirects and keeps the key header on each
+  of them, a redirect from `https` to `http` included.
+- Both transports verify the server's certificate: the HTTP client against the
+  operating system's trust store, the websocket against the Mozilla root
+  bundle built into the binary.
+
 ## Adding Deriverse to your Nautilus node
 
 ### Data-only
@@ -201,7 +260,7 @@ Reading market data needs no wallet, no key and no venue account. Three steps.
 
 ```toml
 [dependencies]
-deriverse-nt = { git = "https://github.com/cryptomaltese/deriverse-nt-community" }
+deriverse-nt = { git = "https://github.com/cryptomaltese/deriverse-nt-community", tag = "v0.1.0" }
 ```
 
 The Nautilus crates are the published `0.68.0` line (`2.0.0rc9`) from
@@ -288,6 +347,10 @@ What the flag does not see:
   before.
 - An account that no longer decodes logs an `ERROR` for every notification and
   every read, and is not flagged.
+- A top of book Nautilus cannot represent (a size below zero, a price or a
+  size past its range) logs an `ERROR` where the quote would be emitted, and
+  no quote. A check that meets one at prices the last quote did not have
+  counts it as a move the socket did not show.
 
 Two limits of the feed itself:
 
@@ -315,8 +378,11 @@ URL's path and query included. A value that is not a URL at all
 host) is refused when the client is built, and the error does not repeat it.
 
 Like the wallet key, the API key's value never appears in an error, in `Debug`
-output or in a log line this crate writes; only the path does. Two limits sit
-in the libraries underneath:
+output or in a log line this crate writes; only the path does. That holds
+unless your provider sends the key back: an error and an `OrderRejected`
+reason quote the provider's own text (the first 200 characters of an error
+body; a JSON-RPC error's message and logs whole), so a provider that echoes
+the key puts it there. Two limits sit in the libraries underneath:
 
 - At `trace` level the websocket library logs each handshake request whole,
   the key header included. Keep `tungstenite::handshake::client` at `debug` or
@@ -324,8 +390,9 @@ in the libraries underneath:
   measured at `trace` with `drv-probe version`, two keyed reads over HTTP/1.1
   and two over HTTP/2 wrote the key to the log zero times.
 - The HTTP client follows redirects and keeps the header on them: an endpoint
-  that redirects to another host passes your key to that host. The endpoint
-  that can do this already holds the key.
+  that redirects to another host passes your key to that host, and one that
+  redirects from `https` to `http` sends it in clear. The endpoint that can
+  do this already holds the key.
 
 An endpoint works when it takes no credential in its URL and serves
 `accountSubscribe`, `getProgramAccounts` with `memcmp` and `dataSlice` (the

@@ -21,28 +21,29 @@ The first tagged release. Spot only, taker only.
 
 - NautilusTrader's Rust crates `0.68.0` (`2.0.0rc9`), from crates.io.
 - Rust `1.99.1`. `Cargo.lock` is committed: build and test with `--locked`.
-- `drv-models` `v0.2.74`, a git dependency. For that reason the crate is not on crates.io.
+- `drv-models` `v0.2.74`, a git dependency pinned by commit. For that reason the crate is not
+  on crates.io.
 
 ### Verified
 
-- 241 tests (`cargo test --locked`); they need no network.
+- 248 tests (`cargo test --locked`); they need no network.
 - The golden instruction fixtures regenerate byte-identical under `@deriverse/kit` `1.0.77`.
-- Live on Solana mainnet on 2026-11-30, at commit `cbd2e5e`, against the program the venue
-  redeployed on 2026-11-26. The commits of this release after `cbd2e5e` change documentation
-  only.
+- Live on Solana mainnet on 2026-12-01, at commit `5664093`, against the on-chain program as
+  the venue last changed it at slot 475,835,000 (2026-11-30 16:49 UTC). The commits of this
+  release after `5664093` change documentation only.
   - Through the client (`drv-exec-live`): a GTC order denied locally; an IOC that cannot
-    match, canceled at no cost; a 0.02 WSOL IOC buy, filled; a 0.03 WSOL MARKET sell, filled.
+    match, canceled at no cost; a 0.02 WSOL IOC buy, filled; a 0.02 WSOL MARKET sell, filled.
   - Through a `LiveNode` at its default configuration (`drv-node`): a post-only order denied
     in `on_order_denied`; an IOC that cannot match, canceled; a 0.02 WSOL IOC buy, filled.
-  - The fee on each fill was 0.66 bps of its value, as the README's formula gives.
+  - The fee on each fill was 0.65 to 0.66 bps of its value (the README gives the formula).
 
   Transactions:
 
   | Run | Signature |
   |---|---|
-  | client, IOC buy | `2gLpYCmJn9PRssACCPykqkfZEoRrrXpgv5hMhBDB4GFTL9KjR8TUUkVn6Mkdm1zjQ9cQizzZR9UwXbHavUBShwvP` |
-  | client, MARKET sell | `YowkWXKgAdc92FGHeaC8hZXN193LchPjW8rHAFzuyvQZRwepXspwfKySEJDHVYE4pvJQk6QL5FQVWyEtwTAktZQ` |
-  | node, IOC buy | `58MgLnm1LemndNu6P2gqWXHKcBbRL4TfXTEMj3KNW8s5H7fkopoQDyn3uuVn6xBEdyeL8365u9D7CmWguciv5qqW` |
+  | client, IOC buy | `3sUDyerf2R9ffze4RdE1ytVdqJ64r3dfX6jpjqGbxRmMsb6WiTuQB9UhHgtqjyDePrC8R79sTudHCWAay67wKwnH` |
+  | client, MARKET sell | `4bvbp4cHVfjjwD9TvMH3yGx4bEdHUDjATEaoK34A4jnRooPqANRYVNRruP3SVNdYrzyANyCTDGkstcpzmbCKKWxp` |
+  | node, IOC buy | `5XT9NCVkBA5q9VjwVHwBZ5CeAF37vmJkyTmrs8NZVmGzbD3jRmNtrAA66G1etc7LzHDZEQoUr6bMBWrpgEWLAwzE` |
 
 ### Not in this release
 
@@ -52,6 +53,7 @@ The first tagged release. Spot only, taker only.
 
 ### Known limits
 
-The README states each where it applies: the feed's health flag and what it does not see
-(§ Data-only), a transaction that confirms slowly and an order left in flight (§ Execution),
-and what is not implemented (§ Using Deriverse from a Nautilus strategy).
+The README states each where it applies: what the adapter trusts and what an endpoint that
+abuses that trust can do (§ What the adapter trusts), the feed's health flag and what it
+does not see (§ Data-only), a transaction that confirms slowly and an order left in flight
+(§ Execution), and what is not implemented (§ Using Deriverse from a Nautilus strategy).

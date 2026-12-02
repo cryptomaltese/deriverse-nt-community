@@ -425,10 +425,6 @@ signature and each of its lines; the error of a subscription bounce; a
 transaction error in a reject reason (§1.9). Body excerpt: the body of an HTTP
 reply with an error status is endpoint text cut at `BODY_EXCERPT_CHARS`.
 
-Slot lead: an `accountNotification` whose slot is more than `SLOT_LEAD_MAX`
-past the newest slot a `slotNotification` of the same socket has named is
-dropped and logged at `error`. A socket that has named no slot bounds none.
-
 Reconnect loop: one `tokio-tungstenite` socket at a time,
 resubscribe-on-connect. A connect (TCP, TLS and the upgrade) not answered in
 `CONNECT_TIMEOUT` is a failed connect. After a socket ends (a failed connect,
@@ -761,7 +757,6 @@ the adapter authenticates the venue, not the Strategy.
 | `RETRY_AFTER_DEFAULT`, `RETRY_AFTER_MAX` | 1 s, 5 s | wait before a read's retry (§2.1) |
 | `BODY_EXCERPT_CHARS` | 200 | HTTP error body carried into an error or a reject reason (§2.1) |
 | `ENDPOINT_TEXT_CHARS` | 16 384 | any other endpoint text (§2.1); adapter default |
-| `SLOT_LEAD_MAX` | 150 slots | an account notification's slot past its socket's slot notifications (§2.1); adapter default |
 | `ACCOUNT_DATA_MAX` | 10 485 760 bytes (10 MiB) | the data a Solana account holds at the most, `MAX_PERMITTED_DATA_LENGTH` of `solana-system-interface` (§2.1) |
 | `reconcile_interval_secs` default | 30 s | adapter default |
 | `staleness_threshold_slots` default | 50 slots (silent after 30 s) | adapter default |

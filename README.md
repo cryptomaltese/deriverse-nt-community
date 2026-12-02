@@ -214,12 +214,9 @@ A hostile or faulty endpoint can:
 - **defeat the operator tools' spend caps.** `drv-setup`, `drv-spot-order`,
   `drv-exec-live` and `drv-node` each cap a run's spend in USD, and work the
   amount out with a price and token decimals read from the endpoint.
-- **blind the feed.** A websocket endpoint that names far-future slots, in
-  its slot notifications and then in an account notification, makes every
-  later quote and snapshot of that instrument stale, and the feed does not
-  flag it while those slot notifications keep rising. An account notification
-  alone cannot: one that names a slot more than 150 past the newest slot
-  notification of its socket is dropped, with an `ERROR` line.
+- **blind the feed.** A far-future slot, named in an account notification or
+  in a snapshot read, makes every later quote and snapshot of that instrument
+  look stale, and the health flag does not see it.
 
 It cannot:
 

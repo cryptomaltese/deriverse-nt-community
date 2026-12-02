@@ -85,20 +85,9 @@ struct Registry {
     specs: Vec<SubSpec>,
     pending: std::collections::HashMap<u64, usize>, // request id → spec idx
     live: std::collections::HashMap<u64, usize>,    // server sub id → spec idx
-    /// The newest slot a slot notification of this socket has named; 0
-    /// before the first.
-    newest_slot: u64,
 }
 
 impl Registry {
-    /// A fresh socket: every mapping of the one before is void, and so is
-    /// the newest slot it named.
-    fn new_socket(&mut self) {
-        self.pending.clear();
-        self.live.clear();
-        self.newest_slot = 0;
-    }
-
     /// Specs with neither a live subscription nor an in-flight request —
     /// newly registered or bounced — that a (re)subscribe pass must send.
     fn unsubscribed(&self) -> Vec<usize> {
@@ -234,12 +223,6 @@ const RECONNECT_DELAY_MAX: Duration = Duration::from_secs(10);
 /// The longest one connect (TCP, TLS and the upgrade) may take. A peer that
 /// accepts and never answers the upgrade ends here, a failed connect.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-/// How far past the newest slot notification of its socket an account
-/// notification's slot may be (spec §2.1). On the venue's endpoint none was
-/// past it at all (2026-12-02, 394 notifications in 100 s: at that slot at
-/// `processed`, 1 to 3 slots behind it at `confirmed`). No other endpoint
-/// was measured.
-const SLOT_LEAD_MAX: u64 = 150;
 
 #[derive(Debug, PartialEq, Eq)]
 enum SessionEnd {
@@ -298,7 +281,12 @@ async fn run_session(
         },
     };
     let mut next_id: u64 = 1;
-    registry.lock().expect("ws registry lock").new_socket();
+    {
+        // Fresh socket ⇒ every live mapping is void; resend all.
+        let mut reg = registry.lock().expect("ws registry lock");
+        reg.pending.clear();
+        reg.live.clear();
+    }
     // Every send below is given up when the session ends (Invariant 18): a
     // peer that reads nothing holds a send for as long as it likes. The
     // socket is then dropped as it is.
@@ -463,13 +451,11 @@ fn handle_text(text: &str, registry: &Arc<Mutex<Registry>>) {
     let Some(sub_id) = params.get("subscription").and_then(Value::as_u64) else {
         return;
     };
-    let (sink, newest_slot) = {
+    let sink = {
         let reg = registry.lock().expect("ws registry lock");
-        let sink = reg
-            .live
+        reg.live
             .get(&sub_id)
-            .map(|idx| reg.specs[*idx].sink.clone());
-        (sink, reg.newest_slot)
+            .map(|idx| reg.specs[*idx].sink.clone())
     };
     let Some(sink) = sink else {
         log::warn!("deriverse ws: notification for unknown subscription {sub_id}");
@@ -479,16 +465,6 @@ fn handle_text(text: &str, registry: &Arc<Mutex<Registry>>) {
         ("accountNotification", SubSink::Account(tx)) => {
             let result = &params["result"];
             let slot = result["context"]["slot"].as_u64().unwrap_or_default();
-            // A slot the chain is nowhere near would be the instrument's
-            // newest for good: every later quote and read of it stale.
-            if newest_slot > 0 && slot > newest_slot.saturating_add(SLOT_LEAD_MAX) {
-                log::error!(
-                    "deriverse ws: account notification at slot {slot}, more than \
-                     {SLOT_LEAD_MAX} past the socket's newest slot notification \
-                     ({newest_slot}): dropped"
-                );
-                return;
-            }
             match decode_account_data(&result["value"]["data"]) {
                 Ok(bytes) => {
                     let _ = tx.send(AccountNotification { slot, bytes });
@@ -512,9 +488,6 @@ fn handle_text(text: &str, registry: &Arc<Mutex<Registry>>) {
         }
         ("slotNotification", SubSink::Slot(tx)) => {
             if let Some(slot) = params["result"]["slot"].as_u64() {
-                let mut reg = registry.lock().expect("ws registry lock");
-                reg.newest_slot = reg.newest_slot.max(slot);
-                drop(reg);
                 let _ = tx.send(slot);
             }
         }
@@ -704,61 +677,6 @@ mod tests {
         );
     }
 
-    /// A client whose slot subscription (server id 9) and account
-    /// subscription (server id 5551) are confirmed.
-    fn client_with_slot_and_account_subs() -> (
-        DeriverseRpcSubscriptionClient,
-        mpsc::UnboundedReceiver<u64>,
-        mpsc::UnboundedReceiver<AccountNotification>,
-    ) {
-        let client = DeriverseRpcSubscriptionClient::new(
-            "wss://unused.invalid".to_string(),
-            Commitment::Confirmed,
-            None,
-        )
-        .expect("client");
-        let slots = client.slot_subscribe();
-        let accounts = client.account_subscribe("SomePubkey".to_string());
-        {
-            let mut reg = client.registry.lock().unwrap();
-            reg.pending.insert(1, 0);
-            reg.pending.insert(2, 1);
-        }
-        handle_text(r#"{"id":1,"result":9}"#, &client.registry);
-        handle_text(r#"{"id":2,"result":5551}"#, &client.registry);
-        (client, slots, accounts)
-    }
-
-    fn slot_frame(slot: u64) -> String {
-        format!(
-            r#"{{"method":"slotNotification","params":{{"subscription":9,"result":{{"parent":1,"root":1,"slot":{slot}}}}}}}"#
-        )
-    }
-
-    fn account_frame(slot: u64) -> String {
-        let b64 = base64::engine::general_purpose::STANDARD.encode(b"payload");
-        format!(
-            r#"{{"method":"accountNotification","params":{{"subscription":5551,"result":{{"context":{{"slot":{slot}}},"value":{{"data":["{b64}","base64"]}}}}}}}}"#
-        )
-    }
-
-    /// A notification that named a far-future slot was routed: it became
-    /// the instrument's `last_slot`, and every later quote and read of that
-    /// instrument was stale.
-    #[test]
-    fn an_account_notification_far_past_the_slot_stream_is_dropped() {
-        let (client, _slots, mut accounts) = client_with_slot_and_account_subs();
-        handle_text(&slot_frame(361_000_200), &client.registry);
-        handle_text(&account_frame(u64::MAX), &client.registry);
-        assert!(
-            accounts.try_recv().is_err(),
-            "a slot the slot stream is nowhere near was routed"
-        );
-        handle_text(&account_frame(361_000_200), &client.registry);
-        let routed = accounts.try_recv().expect("at the slot stream's newest");
-        assert_eq!(routed.slot, 361_000_200);
-    }
-
     #[test]
     fn a_logs_notification_is_carried_as_endpoint_text() {
         let client = DeriverseRpcSubscriptionClient::new(
@@ -779,45 +697,6 @@ mod tests {
             (n.signature.as_str(), n.logs.as_slice()),
             (r"sig\u{1b}[31m", [r"one\ntwo".to_string()].as_slice())
         );
-    }
-
-    /// The bound is the slot stream's newest plus [`SLOT_LEAD_MAX`].
-    #[test]
-    fn an_account_notification_is_routed_up_to_the_lead_and_not_one_slot_past_it() {
-        let (client, _slots, mut accounts) = client_with_slot_and_account_subs();
-        handle_text(&slot_frame(1_000), &client.registry);
-        handle_text(&slot_frame(900), &client.registry); // not the newest
-        handle_text(&account_frame(1_000 + SLOT_LEAD_MAX), &client.registry);
-        assert_eq!(
-            accounts.try_recv().expect("at the lead").slot,
-            1_000 + SLOT_LEAD_MAX
-        );
-        handle_text(&account_frame(1_001 + SLOT_LEAD_MAX), &client.registry);
-        assert!(accounts.try_recv().is_err(), "one slot past the lead");
-    }
-
-    /// After a gap the socket before named slots far behind the chain: held
-    /// against them, the new socket's first notification would be dropped.
-    #[test]
-    fn a_new_socket_is_not_held_against_the_slots_of_the_one_before() {
-        let (client, _slots, mut accounts) = client_with_slot_and_account_subs();
-        handle_text(&slot_frame(1_000), &client.registry);
-        client.registry.lock().unwrap().new_socket();
-        {
-            let mut reg = client.registry.lock().unwrap();
-            reg.live.insert(5551, 1);
-        }
-        handle_text(&account_frame(2_000_000), &client.registry);
-        assert_eq!(accounts.try_recv().expect("routed").slot, 2_000_000);
-    }
-
-    /// A notification can come ahead of its socket's first slot
-    /// notification: there is no slot to hold it against yet.
-    #[test]
-    fn a_socket_that_has_named_no_slot_bounds_no_notification() {
-        let (client, _slots, mut accounts) = client_with_slot_and_account_subs();
-        handle_text(&account_frame(361_000_200), &client.registry);
-        assert_eq!(accounts.try_recv().expect("routed").slot, 361_000_200);
     }
 
     /// The peer upgrades and then reads nothing, and the client holds more

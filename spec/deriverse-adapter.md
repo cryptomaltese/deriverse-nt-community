@@ -422,7 +422,8 @@ else as its first `ENDPOINT_TEXT_CHARS` characters followed by
 `data.logs` line on a line of its own, the whole cut as one text; a send's
 `result`; each `logMessages` line of `getTransaction`; a `logsNotification`'s
 signature and each of its lines; the error of a subscription bounce; a
-transaction error in a reject reason (§1.9). Body excerpt: the body of an HTTP
+transaction error in a reject reason (§1.9); the name of an account data
+encoding that `decode_account_data` does not read. Body excerpt: the body of an HTTP
 reply with an error status is endpoint text cut at `BODY_EXCERPT_CHARS`.
 
 Reconnect loop: one `tokio-tungstenite` socket at a time,

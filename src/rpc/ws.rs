@@ -715,25 +715,32 @@ mod tests {
             None,
         )
         .expect("client");
-        // 2 kB a request, 20 MB in all.
+        // 2 kB a request, 20 MB in all: more than the two socket buffers of
+        // a loopback connection hold, which this test assumes.
         let _held: Vec<_> = (0..SUBSCRIPTIONS)
             .map(|i| client.account_subscribe(format!("{i:0>2000}")))
             .collect();
         client.connect();
-        let (tcp, _) = listener.accept().await.expect("accept");
-        let _unread = tokio_tungstenite::accept_async(tcp).await.expect("upgrade");
         // A request is pending from the moment its send begins: the pass has
-        // stalled once that count stops growing.
+        // stalled once that count stops growing. Every wait up to there is
+        // under one bound: a pass that never begins fails the test.
         let pending = || client.registry.lock().unwrap().pending.len();
-        let mut sent = 0;
-        loop {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            let now = pending();
-            if now > 0 && now == sent {
-                break;
+        let stalled = async {
+            let (tcp, _) = listener.accept().await.expect("accept");
+            let unread = tokio_tungstenite::accept_async(tcp).await.expect("upgrade");
+            let mut sent = 0;
+            loop {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                let now = pending();
+                if now > 0 && now == sent {
+                    return (sent, unread);
+                }
+                sent = now;
             }
-            sent = now;
-        }
+        };
+        let (sent, _unread) = tokio::time::timeout(Duration::from_secs(20), stalled)
+            .await
+            .expect("no connect, no upgrade or no stalled pass in 20 s");
         assert!(
             sent < SUBSCRIPTIONS,
             "the connection took every request: the pass never waited"

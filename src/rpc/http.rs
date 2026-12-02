@@ -56,7 +56,10 @@ pub fn decode_account_data(data: &Value) -> anyhow::Result<Vec<u8>> {
                 .map_err(|e| anyhow::anyhow!("zstd: {e}"))?;
             bytes
         }
-        other => anyhow::bail!("unsupported account encoding: {other}"),
+        other => anyhow::bail!(
+            "unsupported account encoding: {}",
+            endpoint_text([other], ENDPOINT_TEXT_CHARS)
+        ),
     };
     anyhow::ensure!(
         bytes.len() <= ACCOUNT_DATA_MAX,
@@ -527,6 +530,22 @@ mod tests {
         assert!(decode_account_data(&json!(["aGk=", "base58"])).is_err());
         assert!(decode_account_data(&json!(["%%%", "base64"])).is_err());
         assert!(decode_account_data(&json!("not-an-array")).is_err());
+    }
+
+    /// The encoding is read from the reply, and its name went into the
+    /// error as sent: into a MARKET order's reject reason and the
+    /// websocket's decode error record.
+    #[test]
+    fn the_name_of_an_encoding_it_does_not_read_is_carried_as_endpoint_text() {
+        let name = format!("base58\u{1b}[2J\n{}", "x".repeat(1_000_000));
+        let error = decode_account_data(&json!(["aGk=", name])).expect_err("no such encoding");
+        let text = error.to_string();
+        assert!(
+            text.starts_with(r"unsupported account encoding: base58\u{1b}[2J\nxxx"),
+            "the error's start"
+        );
+        assert!(text.len() < 20_000, "{} bytes of error", text.len());
+        assert!(text.ends_with(" bytes)"), "no size at the cut");
     }
 
     /// The error repeated the value, and a reply's `data` is as large as

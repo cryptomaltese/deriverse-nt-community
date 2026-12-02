@@ -249,14 +249,14 @@ async fn main() -> anyhow::Result<()> {
                 let est = q * price;
                 anyhow::ensure!(
                     est <= 6.0 || cli.switch("--allow-large"),
-                    "M1a budget cap: --qty x price ~= ${est:.2} > $6 (pass --allow-large to override)"
+                    "budget cap: --qty x price ~= ${est:.2} > $6 (pass --allow-large to override)"
                 );
                 (q, Some(snapped_raw))
             } else {
                 let notional = notional_arg.expect("sizing mode checked above");
                 anyhow::ensure!(
                     notional > 0.0 && notional <= 6.0,
-                    "M1a budget cap: notional <= $6"
+                    "budget cap: notional <= $6"
                 );
                 (((notional / price) / step).round() * step, None)
             };

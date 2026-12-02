@@ -324,7 +324,7 @@ impl TxBuilder<'_> {
             .with_context(|| format!("token {} not in registry", a.token_id))?;
         anyhow::ensure!(
             a.token_id != 0,
-            "DRVS (token 0) deposit path is out of M1a scope"
+            "DRVS (token 0) deposit path is not supported"
         );
         let token_program = Pubkey::from_str(if token.token2022 {
             TOKEN_2022_PROGRAM

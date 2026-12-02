@@ -690,7 +690,7 @@ async fn connect_skips_a_spot_orders_row_outside_the_directory() {
         [
             "deriverse: SpotOrders row of instr 9 (temp_id 4) is outside the venue directory: \
              skipped; its available and in-orders tokens are not in the AccountState, nor its \
-             resting orders in the status reports [tm-log:outside-row-skip, window M2]"
+             resting orders in the status reports [log:outside-row-skip]"
         ]
     );
 }

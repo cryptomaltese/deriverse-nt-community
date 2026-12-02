@@ -139,7 +139,7 @@ async fn main() -> anyhow::Result<()> {
                 .ok_or_else(|| anyhow::anyhow!("missing required --usdc <value>"))?;
             anyhow::ensure!(
                 usdc_amount > 0.0 && usdc_amount <= 11.0,
-                "M1a budget cap: 0 < usdc <= 11"
+                "budget cap: 0 < usdc <= 11"
             );
             let key = load_signing_key(Path::new(keypair_path))?;
             let signer = signer_pubkey(&key);

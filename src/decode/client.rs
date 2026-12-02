@@ -266,7 +266,7 @@ mod tests {
             (1, 9, 1e-9),
             (999_999_999, 6, 1e-6),
             (5_000_000_000, 9, 1e-9),
-            (9_007_199_254_000_000, 9, 1e-9), // round-2 failing-range case
+            (9_007_199_254_000_000, 9, 1e-9), // failing-range case
             (MAX_F64_EXACT, 9, 1e-3),         // largest exactly-representable balance
         ] {
             let (_display, target_raw) = qty_target_from_balance(raw, decs, step).unwrap();

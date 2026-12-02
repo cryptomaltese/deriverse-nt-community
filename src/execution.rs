@@ -373,7 +373,7 @@ pub fn spot_balances(
                 log::warn!(
                     "deriverse: tokens {t0} (mint {mint0}) and {t} (mint {}) share currency \
                      code {}: two balances of one currency, NT keeps the last \
-                     [tm-log:shared-currency-code, window M2]",
+                     [log:shared-currency-code]",
                     token.mint,
                     currency.code
                 );
@@ -490,7 +490,7 @@ pub async fn read_spot_state(
                 "deriverse: SpotOrders row of instr {instr_id} (temp_id {temp_id}) is outside \
                  the venue directory: skipped; its available and in-orders tokens are not in \
                  the AccountState, nor its resting orders in the status reports \
-                 [tm-log:outside-row-skip, window M2]"
+                 [log:outside-row-skip]"
             );
             continue;
         };
@@ -1218,7 +1218,7 @@ impl DeriverseExecutionClient {
                     "deriverse: re-poll: {cid} is in flight with no ledger entry: this \
                      process sent nothing for it and emits no terminal; a node keeps it \
                      in flight (retain_unresolved_submissions) \
-                     [redview:48e053a349a4, window M2]"
+                     [log:in-flight-no-ledger-entry]"
                 );
             }
         }

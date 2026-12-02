@@ -17,9 +17,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Publish (disabled — M1b)
+      - name: Publish (disabled)
         run: |
-          echo "Publishing is not enabled yet (M1b). See the TODO at the top of this workflow."
+          echo "Publishing is not enabled yet. See the TODO at the top of this workflow."
           # rustup toolchain install 1.99.1 --profile minimal
           # rustup default 1.99.1
           # cargo publish --dry-run

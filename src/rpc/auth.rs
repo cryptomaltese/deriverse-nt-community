@@ -1,4 +1,4 @@
-//! RPC provider credential (spec §2.7): an API key read from a file and sent
+//! RPC provider credential (spec §2.6): an API key read from a file and sent
 //! as the [`API_KEY_HEADER`] header of every HTTP request and websocket
 //! handshake of a transport built with it. The key's value never appears in
 //! a URL, an error, `Debug` output or a log record this crate writes

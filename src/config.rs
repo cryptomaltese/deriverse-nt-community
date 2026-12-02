@@ -5,7 +5,7 @@
 //! Invariant 10, with its two limits outside the crate; the paths
 //! themselves are not secret and may be shown). `rpc_url` and `ws_url`
 //! carry no credential: a keyed provider is authenticated by `api_key_path`
-//! (spec §2.7), and the key goes to the endpoints the config names, never
+//! (spec §2.6), and the key goes to the endpoints the config names, never
 //! to a default one.
 
 use std::path::PathBuf;

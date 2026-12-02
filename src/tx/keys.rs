@@ -1,4 +1,4 @@
-//! Hot-wallet keypair loading (spec §2.7, Invariant 10): the key bytes
+//! Hot-wallet keypair loading (spec §2.6, Invariant 10): the key bytes
 //! never serialize into any log, error, or debug output — only the pubkey
 //! and the keypair PATH are ever printed. File format: Solana-CLI-style,
 //! a JSON array of 64 bytes (32-byte seed ++ 32-byte pubkey).

@@ -228,9 +228,13 @@ It cannot:
   compute budget and one for the venue.
 - **make one submit sign twice.** One `submit_order` is one signature and one
   send.
-- **break a log line or drive your terminal.** Text the endpoint sends reaches
-  an error, a reject reason and a log line with its control characters
-  escaped, and cut at 16,384 characters (an HTTP error body at 200).
+- **break a log line or drive your terminal with a control character.** Every
+  control character (Unicode category Cc, the C1 range included) in text the
+  endpoint sends is escaped before that text reaches an error, a reject
+  reason or a log line, and the text is cut at 16,384 characters (an HTTP
+  error body at 200). The line and paragraph separators (U+2028, U+2029) and
+  the bidirectional format characters are not escaped: a viewer that honours
+  them can still be misled.
 
 Five things read from the endpoint go into a transaction as read, unchecked by
 the adapter: an instrument's `maps_address`, its lookup table (the address and

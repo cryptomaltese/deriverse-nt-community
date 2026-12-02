@@ -75,9 +75,9 @@ Scaling (kit `constants.ts`): prices divide by `DF`;
 quantities divide by `10^asset_token_decs_count`; crncy amounts by
 `10^crncy_token_decs_count`.
 
-QuoteTick mapping: `bid = ladder[k_bid][0].px`, `bid_size =
-ladder[k_bid][0].qty` (spot ladders for spot instruments, perp ladders for
-perp), `ts_event` per Invariant 1, `ts_init` local. The header
+QuoteTick mapping, from the spot ladders (`k` = 0, 1): `bid =
+ladder[0][0].px`, `bid_size = ladder[0][0].qty`, `ask` and `ask_size` from
+`ladder[1][0]`, `ts_event` per Invariant 1, `ts_init` local. The header
 `best_bid`/`best_ask` fields are not read. A level-0 price or size that a
 Nautilus `Price` or `Quantity` of the instrument's precisions does not hold (a
 size below zero, a value past its range) is no quote and one `error` record.
@@ -187,15 +187,15 @@ Log lines with prefix `Program data: ` carry base64-encoded tag-prefixed
 | 12 `SPOT_NEW_ORDER` | `SpotNewOrderReport { tag, side, qty, crncy, seq_no }`: a remainder rests; no `order_id` | `N`, §1.9 |
 | 13 `SPOT_ORDER_CANCEL` | `SpotOrderCancelReport` | `drv-spot-order cancel`: the cancel's proof |
 | 15 `SPOT_FEES` | `SpotFeesReport { tag, ref_client_id, fees, ref_payment, seq_no }`, `fees` in crncy raw | commission, §1.9 |
-| 18 `PERP_PLACE_ORDER` | `PerpPlaceOrderReport { tag, ioc, side, order_type, client_id, order_id, perps, price, instr_id, leverage, time, seq_no }` | `OrderAccepted` + venue-order-id binding |
-| 19 `PERP_FILL_ORDER` | `PerpFillOrderReport { tag, side, client_id, order_id, perps, crncy, price, rebates, seq_no }` | `OrderFilled` |
-| 20 `PERP_NEW_ORDER` | `PerpNewOrderReport { tag, side, perps, crncy, seq_no }` | resting-remainder bookkeeping |
-| 21 `PERP_ORDER_CANCEL` | `PerpOrderCancelReport { tag, side, client_id, instr_id, time, order_id, perps, crncy, seq_no }` | `OrderCanceled` |
-| 22 `PERP_ORDER_REVOKE` | `PerpOrderRevokeReport` | `OrderCanceled` (engine-side revoke) |
-| 23 `PERP_FEES` | `PerpFeesReport { ref_client_id, fees, ref_payment, seq_no }` | fill commission |
-| 24 `PERP_FUNDING` | `PerpFundingReport { client_id, instr_id, time, funding, seq_no }` | funding payment attribution |
-| 26 `PERP_MASS_CANCEL` | `PerpMassCancelReport` | mass-cancel confirmation |
-| 28 `PERP_CHANGE_LEVERAGE` | `PerpChangeLeverageReport` | leverage-applier confirmation |
+| 18 `PERP_PLACE_ORDER` | `PerpPlaceOrderReport { tag, ioc, side, order_type, client_id, order_id, perps, price, instr_id, leverage, time, seq_no }` | decoded, no use |
+| 19 `PERP_FILL_ORDER` | `PerpFillOrderReport { tag, side, client_id, order_id, perps, crncy, price, rebates, seq_no }` | decoded, no use |
+| 20 `PERP_NEW_ORDER` | `PerpNewOrderReport { tag, side, perps, crncy, seq_no }` | decoded, no use |
+| 21 `PERP_ORDER_CANCEL` | `PerpOrderCancelReport { tag, side, client_id, instr_id, time, order_id, perps, crncy, seq_no }` | decoded, no use |
+| 22 `PERP_ORDER_REVOKE` | `PerpOrderRevokeReport` | decoded, no use |
+| 23 `PERP_FEES` | `PerpFeesReport { ref_client_id, fees, ref_payment, seq_no }` | decoded, no use |
+| 24 `PERP_FUNDING` | `PerpFundingReport { client_id, instr_id, time, funding, seq_no }` | decoded, no use |
+| 26 `PERP_MASS_CANCEL` | `PerpMassCancelReport` | decoded, no use |
+| 28 `PERP_CHANGE_LEVERAGE` | `PerpChangeLeverageReport` | decoded, no use |
 
 Instrument-scoped reports carry `seq_no: i64`, one sequence per instrument
 shared by all clients (head: the header's `log_seq_no`).
@@ -226,10 +226,13 @@ A transaction goes through, in order (reference:
 6. `sendTransaction` (skip_preflight = false, preflightCommitment = `commitment`).
 7. Confirm by signature polling: `getSignatureStatuses([sig])`
    (`searchTransactionHistory: false`, recent-status cache) on an interval
-   until `confirmed`, then `getTransaction` for its logs (status `err` →
-   `Confirmed.err`); a poll that sees `confirmed` and whose `getTransaction`
-   returns nothing ends in neither failure nor `Expired`, loudly, and the
-   next poll starts at the status read again. Absent
+   until the status' `confirmationStatus` is `confirmed` or `finalized`, at
+   either `commitment` (`processed` is still in flight), then
+   `getTransaction` at `commitment` for its slot and logs (status `err` →
+   `Confirmed.err`); a poll that sees such a status and whose
+   `getTransaction` returns nothing (at `commitment = finalized`, every poll
+   until the transaction is finalized) ends in neither failure nor
+   `Expired`, loudly, and the next poll starts at the status read again. Absent
    confirmation, expiry is proven when `getEpochInfo` (one atomic
    response) shows `blockHeight > last_valid_block_height` — its
    `absoluteSlot` recorded as `slot_A` — and then a ledger-backed
@@ -243,15 +246,16 @@ A transaction goes through, in order (reference:
    `confirmed` transaction nor an expired one resolves. The §4 expiry-proof
    bound is that of a transaction no poll sees `confirmed`.
 
-Send errors (`SubmitOutcome`): a JSON-RPC `error` reply (preflight or program
-error) is `Rejected{reason}`, reason = its message, then each
-`error.data.logs` line on a line of its own, as one endpoint text (§2.1); a
-reply with HTTP status 401, 403 or 429 is read as a refusal made before any
-node saw the transaction: `Rejected{reason}`, reason as above when its body
-carries a JSON-RPC `error`, else `HTTP <status>: <body excerpt>` (§2.1), and
-the send is not repeated; every other failure (no reply, HTTP ≥ 500, an
-undecodable body, no signature) leaves the transaction `Pending`
-(Invariant 5).
+Send errors (`SubmitOutcome`), the HTTP status read first. A reply with
+status 401, 403 or 429 is read as a refusal made before any node saw the
+transaction: `Rejected{reason}`, reason as below when its body carries a
+JSON-RPC `error`, else `HTTP <status>: <body excerpt>` (§2.1), and the send
+is not repeated. A reply with status ≥ 500 leaves the transaction `Pending`
+(Invariant 5), whatever its body holds. Of any other reply the body is read:
+a JSON-RPC `error` member (preflight or program error) is `Rejected{reason}`,
+reason = its message, then each `error.data.logs` line on a line of its own,
+as one endpoint text (§2.1); an undecodable body, and one with neither an
+`error` nor a signature, leave the transaction `Pending`, as no reply does.
 NT events: §1.9.
 
 Each `TxRecord` pins the `last_valid_block_height` its transaction was signed
@@ -319,23 +323,19 @@ perp book is live (Invariant 9; emitted unit: §6). `PerpFundingReport`
   own `Confirmed` transaction's §1.9 events, on `query_account`, and every
   `ACCOUNT_STATE_INTERVAL_SECS`; a read is emitted only at a slot ≥ the last
   emitted read's slot and ≥ the highest `Confirmed.slot` whose §1.9 events
-  are emitted.
-- `PerpClientInfo { funds, perps, in_orders_funds, in_orders_perps }` and
-  `PerpClientInfo2 { cost, result, bid_slot, ask_slot, px_node, mask }`
-  (`state/perps/perp_infos.rs`), stored per client at `temp_client_id` index
-  inside `PERP_CLIENT_INFOS*` accounts (`AccountType` 41–45); `mask` MSB =
-  position side (0 long, 1 short), low byte = leverage. → NT
-  `AccountState` (funds, in USDC) + `PositionStatusReport` (perps signed by
-  side).
+  are emitted. A read that fails (an RPC error, a failed decode) at `connect`
+  is `connect`'s `Err`: the client is not connected and has started no
+  task. Any other read that fails is logged at `error`.
 
 Instrument provider: `getProgramAccounts` filtered to
 `AccountType::Instr = 7` discriminator → decode headers → one
-`CurrencyPair` per instrument; the token registry (`state/token.rs` / kit
+`CurrencyPair` per `Instr` account, whatever its `mask`; the token registry (`state/token.rs` / kit
 `TokenStateModel`) resolves `asset_token_id` / `crncy_token_id` to mint +
-decimals — it carries no ticker names. Price precision from `DF`; size
-precision from `asset_token_decs_count`. Symbol grammar: `Symbol` =
-`{ASSET}-{CRNCY}` for spot (mainnet instr_id 0 ⇒ `WSOL-USDC`),
-`{ASSET}-{CRNCY}-PERP` for perps; `InstrumentId` = `{symbol}.DERIVERSE`;
+decimals — it carries no ticker names. Price precision 9, from `DF`, and
+`price_increment` = `1/DF`; size precision `min(asset_token_decs_count, 9)`
+and `size_increment` = one unit of it. Symbol grammar: `Symbol` =
+`{ASSET}-{CRNCY}` (mainnet instr_id 0 ⇒ `WSOL-USDC`); `InstrumentId` =
+`{symbol}.DERIVERSE`;
 tickers resolve via a curated mint→ticker table (WSOL, USDC), else `MINT` +
 the mint's first four base58 characters; the directory drops every
 instrument whose `InstrumentId` another instrument also builds, one warning
@@ -353,7 +353,11 @@ a `Log truncated` line are truncated. A `SubmitOrder` whose order is absent
 from the cache or closed is logged and emits nothing; every other submit
 emits a §1.4 DENIED row's `OrderDenied` and nothing else, or
 `OrderSubmitted` and then one row below;
-`OrderRejected` per Invariant 6. `ts_event` of every event below and of
+`OrderRejected` per Invariant 6. A submit whose task the session's end
+(Invariant 17) aborts before its ledger entry is inserted, which follows the
+MARKET book read and the blockhash read, has emitted `OrderSubmitted`, has
+sent nothing and emits nothing after it, at the next `connect` neither: its
+order stays in flight. `ts_event` of every event below and of
 every §1.8 `AccountState` = wall-clock time (`UnixNanos`) at which the
 response resolving it arrives; for a pre-send failure, the failure's time.
 
@@ -386,7 +390,7 @@ come from the logs, never the NT order.
 
 ```rust
 pub struct DeriverseRpcClient    // JSON-RPC over HTTP; implements SolanaRpc
-// new(rpc_url, program_id, commitment, timeout_secs, api_key)     [§2.7]
+// new(rpc_url, program_id, commitment, timeout_secs, api_key)     [§2.6]
 // methods: the SolanaRpc trait
 
 pub struct DeriverseRpcSubscriptionClient   // JSON-RPC over WS
@@ -560,26 +564,26 @@ implement `DataClientFactory` / `ExecutionClientFactory`
 pub struct DeriverseDataClientConfig {
     pub rpc_url: Option<String>,        // default DEFAULT_RPC_HTTP_URL
     pub ws_url: Option<String>,         // default DEFAULT_RPC_WS_URL
-    pub api_key_path: Option<PathBuf>,  // §2.7; None = keyless endpoint
+    pub api_key_path: Option<PathBuf>,  // §2.6; None = keyless endpoint
     pub program_id: Option<String>,     // default PROGRAM_ID (mainnet)
     pub program_version: Option<u32>,   // default PROGRAM_VERSION (mainnet)
     pub commitment: Commitment,         // §2.1
     pub http_timeout_secs: u64,         // default 15
-    pub reconcile_interval_secs: u64,   // §3 REST reconcile timer
+    pub reconcile_interval_secs: u64,   // §3 REST reconcile timer; 0 is read as 1
     pub staleness_threshold_slots: u64, // §3 heartbeat silence; 0 is Err
 }
 pub struct DeriverseExecClientConfig {
     pub keypair_path: Option<PathBuf>,  // secrets dir
     pub rpc_url: Option<String>,
     pub ws_url: Option<String>,
-    pub api_key_path: Option<PathBuf>,  // §2.7; None = keyless endpoint
+    pub api_key_path: Option<PathBuf>,  // §2.6; None = keyless endpoint
     pub program_id: Option<String>,     // default PROGRAM_ID (mainnet)
     pub program_version: Option<u32>,   // default PROGRAM_VERSION (mainnet)
     pub commitment: Commitment,
     pub http_timeout_secs: u64,             // default 15
     pub priority_fee_microlamports: u64,    // default 1_000 (compute_unit_price)
     pub compute_unit_limit: u32,        // budget includes crank CU
-    pub signature_poll_interval_ms: u64,
+    pub signature_poll_interval_ms: u64,    // 0: one poll follows another without a wait
     pub market_slippage_bps: u32,       // MARKET bound P_mkt, §1.4
     pub leverage: Option<u8>,           // §1.4; None = venue max
 }
@@ -587,7 +591,7 @@ pub struct DeriverseExecClientConfig {
 
 Overriding `program_id` and `program_version` together selects devnet.
 
-### 2.7 Credential model
+### 2.6 Credential model
 
 RPC endpoint: `rpc_url` and `ws_url` carry no credential. `rpc_url` is an
 absolute `http` or `https` URL and `ws_url` an absolute `ws` or `wss` URL
@@ -620,8 +624,9 @@ text, one of a word list, `u32`, `u64`, `i64`, a finite number).
 Errors: a first argument that is not a declared subcommand, or none where the
 bin declares any; `--flag=value`; a flag the bin does not take; a value flag
 without a value, with a value it does not take, or given twice; any other
-argument. No error echoes a flag's value or a positional argument; a flag
-is named, one the bin does not take included. Each bin writes
+argument. No error of `CliArgs::parse` echoes a flag's value or a positional
+argument; a flag is named, one the bin does not take included. A check a bin
+makes after it may name a value it has parsed. Each bin writes
 `endpoints: <endpoints()>` to stderr before any request, and `drv-exec-live`
 writes `endpoints()` in its `run` line.
 
@@ -664,7 +669,9 @@ the adapter authenticates the venue, not the Strategy.
      `last_slot`, which it then becomes. With no quote emitted yet in this
      session (`connect` forgets the last quote's prices; `last_slot` stays)
      it does neither, and is emitted under the same slot rule. A one-sided
-     REST book is skipped.
+     REST book is skipped. An agreeing read and a one-sided one leave
+     `last_slot` as it is; any other sets it when its slot is newer, whether
+     or not it emits a quote (§1.3).
 
    A read that fails is logged and not repeated.
 4. Own-transaction truth = signature polling. `logsSubscribe` never
@@ -793,8 +800,9 @@ In:
 - The spot execution client, IOC-only (§1.4), with its account-state reads.
 - The operator binaries: `drv-probe`, `drv-capture`, `drv-setup`,
   `drv-spot-order`, `drv-exec-live`.
-- For perps, the instruction data encoders (§1.4) and the log decoders
-  (§1.5), and nothing that sends or reads for one.
+- For perps, the instruction data of `NewPerpOrder`, `PerpOrderCancel` and
+  `PerpMassCancel` (§1.4) and the decode of the perp reports (§1.5), and
+  nothing that sends or reads for one.
 
 Out:
 

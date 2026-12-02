@@ -57,7 +57,7 @@ bytemuck = { version = "1", features = ["derive"] }
 solana-pubkey = { version = "3.0.0", features = ["curve25519", "std"] }
 
 # ed25519 tx signing (same crate+version family as the pacifica adapter).
-ed25519-dalek = "2.2.0"
+ed25519-dalek = "3.0.0"
 bs58 = "0.5"
 base64 = "0.22"
 # accountSubscribe / getAccountInfo use base64+zstd (spec §2.1). An

@@ -51,6 +51,54 @@ pub(crate) fn endpoint_host(field: &str, url: &str, schemes: [&str; 2]) -> anyho
     })
 }
 
+/// One `warn` record for a transport built on a plain scheme. `host` is
+/// [`endpoint_host`]'s of `url`.
+pub(crate) fn warn_plain_scheme(field: &str, url: &str, host: &str) {
+    let uri = url.parse::<Uri>().ok();
+    if let Some(scheme @ ("http" | "ws")) = uri.as_ref().and_then(Uri::scheme_str) {
+        log::warn!(
+            "deriverse: {field} is plain {scheme} ({host}): nothing sent or received on it is \
+             encrypted or authenticated"
+        );
+    }
+}
+
+/// The most characters of the endpoint's text that an error, a reject
+/// reason or a log record carries, an HTTP error body apart (spec §2.1). A
+/// node at agave's default keeps under 10 000 bytes of a transaction's logs
+/// (`svm-log-collector`, `LOG_MESSAGES_BYTES_LIMIT`).
+pub(crate) const ENDPOINT_TEXT_CHARS: usize = 16_384;
+
+/// The endpoint's text as an error, a reject reason or a log record carries
+/// it (spec §2.1): `pieces`, each after the first on a line of its own, and
+/// every control character of theirs as its escape (`\n`, `\u{1b}`). No
+/// more than their first `max` characters: a cut is followed by
+/// `… (<size> bytes)`, the size of the whole.
+pub(crate) fn endpoint_text<'a>(pieces: impl IntoIterator<Item = &'a str>, max: usize) -> String {
+    let (mut out, mut kept, mut size, mut cut) = (String::new(), 0, 0, false);
+    for (n, piece) in pieces.into_iter().enumerate() {
+        let line = if n == 0 { "" } else { "\n  " };
+        size += line.len() + piece.len();
+        let ours = line.chars().map(|c| (c, true));
+        for (c, ours) in ours.chain(piece.chars().map(|c| (c, false))) {
+            if kept == max {
+                cut = true;
+                break;
+            }
+            kept += 1;
+            if ours || !c.is_control() {
+                out.push(c);
+            } else {
+                out.extend(c.escape_default());
+            }
+        }
+    }
+    if cut {
+        out.push_str(&format!("… ({size} bytes)"));
+    }
+    out
+}
+
 /// One entry of `getSignatureStatuses`.
 #[derive(Clone, Debug)]
 pub struct SignatureStatus {
@@ -60,8 +108,8 @@ pub struct SignatureStatus {
 }
 
 /// Send-error split (spec §1.6): a definitive RPC error response (preflight
-/// or program error; skip_preflight = false) is terminal — reason verbatim,
-/// `err` the simulation's transaction error (`error.data.err`, as
+/// or program error; skip_preflight = false) is terminal — reason the node's
+/// text ([`endpoint_text`]), `err` the simulation's transaction error (`error.data.err`, as
 /// `SignatureStatus.err`) when the node returns one; a transport-level
 /// failure is UNKNOWN (the tx may have reached the leader) and resolves only
 /// via the Pending/expiry path (Invariant 5).

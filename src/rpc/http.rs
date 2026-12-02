@@ -2,12 +2,13 @@
 //! (pacifica precedent). Every call POSTs a `{"jsonrpc":"2.0",...}` envelope
 //! to the configured `rpc_url`. A JSON-RPC `error` member on
 //! `sendTransaction` maps to `SendError::Definitive` with the RPC error
-//! string verbatim (spec §1.6) and the simulation's transaction error, and
+//! text (spec §1.6) and the simulation's transaction error, and
 //! so does a send answered HTTP 401, 403 or 429 (refused before any node
 //! saw it); every other transport/HTTP failure maps to
 //! `SendError::Transport` (send) or `anyhow` errors (reads). A read answered
 //! HTTP 429 is waited out and sent again, a bounded number of times.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::Read as _;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -18,7 +19,10 @@ use nautilus_network::http::{HttpClient, Method};
 use serde_json::{json, Value};
 
 use crate::common::enums::Commitment;
-use crate::rpc::{ApiKey, SendError, SignatureStatus, SolanaRpc, API_KEY_HEADER};
+use crate::rpc::{
+    endpoint_text, ApiKey, SendError, SignatureStatus, SolanaRpc, API_KEY_HEADER,
+    ENDPOINT_TEXT_CHARS,
+};
 
 /// The most data a Solana account holds, in bytes:
 /// `solana_system_interface::MAX_PERMITTED_DATA_LENGTH` (10 MiB).
@@ -75,14 +79,10 @@ const RETRY_AFTER_HEADER: &str = "retry-after";
 /// reason: a fronted provider's refusal is a page of HTML.
 const BODY_EXCERPT_CHARS: usize = 200;
 
-/// `body` as text: whole, or its first [`BODY_EXCERPT_CHARS`] characters and
-/// its size.
+/// `body` as [`endpoint_text`]: whole, or its first [`BODY_EXCERPT_CHARS`]
+/// characters and its size.
 fn body_excerpt(body: &[u8]) -> String {
-    let text = String::from_utf8_lossy(body);
-    match text.char_indices().nth(BODY_EXCERPT_CHARS) {
-        None => text.into_owned(),
-        Some((cut, _)) => format!("{}… ({} bytes)", &text[..cut], body.len()),
-    }
+    endpoint_text([&*String::from_utf8_lossy(body)], BODY_EXCERPT_CHARS)
 }
 
 /// The wait a 429 asks for: `Retry-After` in whole seconds, capped at
@@ -121,7 +121,8 @@ impl DeriverseRpcClient {
         timeout_secs: u64,
         api_key: Option<ApiKey>,
     ) -> anyhow::Result<Self> {
-        super::endpoint_host("rpc_url", &rpc_url, super::HTTP_SCHEMES)?;
+        let host = super::endpoint_host("rpc_url", &rpc_url, super::HTTP_SCHEMES)?;
+        super::warn_plain_scheme("rpc_url", &rpc_url, &host);
         let mut headers = HashMap::new();
         headers.insert("Content-Type".to_string(), "application/json".to_string());
         let kept = vec![RETRY_AFTER_HEADER.to_string()];
@@ -149,7 +150,7 @@ impl DeriverseRpcClient {
     }
 
     /// POST one JSON-RPC read; returns the `result` member. A JSON-RPC
-    /// `error` member becomes `Err` carrying the error text VERBATIM. An
+    /// `error` member becomes `Err` carrying [`rpc_error_text`]. An
     /// HTTP 429 is waited out ([`retry_after`]) and the read sent again, up
     /// to [`RATE_LIMIT_ATTEMPTS`] sends; the last 429 is an `Err` like any
     /// other HTTP status ≥ 400.
@@ -202,32 +203,36 @@ impl DeriverseRpcClient {
     }
 }
 
-/// The RPC error string, verbatim where possible (spec §1.6: reject reasons
-/// surface the RPC error string verbatim).
-fn rpc_error_text(err: &Value) -> String {
+/// A JSON-RPC `error` member's `message`, or the member itself as JSON when
+/// it holds none.
+fn rpc_error_message(err: &Value) -> Cow<'_, str> {
     err.get("message")
         .and_then(Value::as_str)
-        .map_or_else(|| err.to_string(), ToString::to_string)
+        .map_or_else(|| Cow::Owned(err.to_string()), Cow::Borrowed)
+}
+
+/// A JSON-RPC `error` member as [`endpoint_text`]: its message (spec §1.6).
+fn rpc_error_text(err: &Value) -> String {
+    endpoint_text([&*rpc_error_message(err)], ENDPOINT_TEXT_CHARS)
 }
 
 /// A `sendTransaction` JSON-RPC `error` member: the node's definitive
 /// answer (preflight/program error under skip_preflight = false). The
 /// simulation logs (`error.data.logs`) carry the program's own formatted
-/// message (e.g. the InvalidPrice acceptable range) — appended so the reject
-/// reason stays actionable verbatim; `error.data.err` is the simulation's
-/// transaction error.
+/// message (e.g. the InvalidPrice acceptable range) — each follows the
+/// message on a line of its own, the whole one [`endpoint_text`];
+/// `error.data.err` is the simulation's transaction error.
 #[must_use]
 pub fn definitive_reject(err: &Value) -> SendError {
-    let mut reason = rpc_error_text(err);
-    if let Some(logs) = err["data"]["logs"].as_array() {
-        for line in logs.iter().filter_map(Value::as_str) {
-            reason.push_str("\n  ");
-            reason.push_str(line);
-        }
-    }
+    let message = rpc_error_message(err);
+    let logs = err["data"]["logs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str);
     let tx_err = &err["data"]["err"];
     SendError::Definitive {
-        reason,
+        reason: endpoint_text(std::iter::once(&*message).chain(logs), ENDPOINT_TEXT_CHARS),
         err: (!tx_err.is_null()).then(|| tx_err.clone()),
     }
 }
@@ -454,9 +459,11 @@ impl SolanaRpc for DeriverseRpcClient {
         if let Some(err) = v.get("error") {
             return Err(definitive_reject(err));
         }
+        // The signature, which the sender repeats in an error when it is
+        // not the transaction's.
         v.get("result")
             .and_then(Value::as_str)
-            .map(ToString::to_string)
+            .map(|signature| endpoint_text([signature], ENDPOINT_TEXT_CHARS))
             .ok_or_else(|| SendError::Transport("sendTransaction: no result signature".into()))
     }
 
@@ -480,7 +487,7 @@ impl SolanaRpc for DeriverseRpcClient {
                     .map(|a| {
                         a.iter()
                             .filter_map(Value::as_str)
-                            .map(ToString::to_string)
+                            .map(|line| endpoint_text([line], ENDPOINT_TEXT_CHARS))
                             .collect()
                     })
                     .unwrap_or_default();
@@ -530,30 +537,27 @@ mod tests {
         assert_eq!(error.to_string(), "account data is not an array");
     }
 
-    /// `len` zero bytes as an account's `data` in `encoding`, and the
-    /// length of the text that carries them.
-    fn zeros(len: u64, encoding: &str) -> (Value, usize) {
+    /// `len` zero bytes as an account's `data` in `encoding`.
+    fn zeros(len: u64, encoding: &str) -> Value {
         let bytes = match encoding {
             "base64+zstd" => zstd::stream::encode_all(std::io::repeat(0).take(len), 0).unwrap(),
             _ => vec![0; usize::try_from(len).unwrap()],
         };
-        let text = base64::engine::general_purpose::STANDARD.encode(bytes);
-        let wire = text.len();
-        (json!([text, encoding]), wire)
+        json!([
+            base64::engine::general_purpose::STANDARD.encode(bytes),
+            encoding
+        ])
     }
 
-    /// A Solana account holds 10 MiB of data at the most. A `base64+zstd`
-    /// reply was decompressed whole, whatever it expanded to: here under
-    /// 16 kB of text ask for 256 MiB, and the same text repeated asks for as
-    /// much again each time.
+    /// A Solana account holds 10 MiB of data at the most.
     #[test]
     fn account_data_past_what_an_account_holds_is_a_decode_error() {
         const ACCOUNT_MOST: u64 = 10 * 1024 * 1024;
         for encoding in ["base64", "base64+zstd"] {
-            let held = decode_account_data(&zeros(ACCOUNT_MOST, encoding).0)
+            let held = decode_account_data(&zeros(ACCOUNT_MOST, encoding))
                 .unwrap_or_else(|e| panic!("{encoding}, an account's most: {e}"));
             assert_eq!(held.len() as u64, ACCOUNT_MOST, "{encoding}");
-            let error = decode_account_data(&zeros(ACCOUNT_MOST + 1, encoding).0)
+            let error = decode_account_data(&zeros(ACCOUNT_MOST + 1, encoding))
                 .expect_err("one byte more than an account holds");
             assert_eq!(
                 error.to_string(),
@@ -561,9 +565,33 @@ mod tests {
                 "{encoding}"
             );
         }
-        let (expanding, wire) = zeros(256 * 1024 * 1024, "base64+zstd");
-        assert!(wire < 16 * 1024, "{wire} characters on the wire");
-        assert!(decode_account_data(&expanding).is_err());
+    }
+
+    /// A `base64+zstd` reply was decompressed whole, whatever it expanded
+    /// to. The read stops one byte past the bound: here the stream is
+    /// corrupt after twice the bound, and a read that went on to its end
+    /// would report the corruption and not the length.
+    #[test]
+    fn decompression_stops_one_byte_past_the_bound() {
+        const ACCOUNT_MOST: u64 = 10 * 1024 * 1024;
+        let mut stream =
+            zstd::stream::encode_all(std::io::repeat(0).take(2 * ACCOUNT_MOST), 0).unwrap();
+        stream.extend_from_slice(b"no zstd frame");
+        assert!(
+            zstd::stream::decode_all(&stream[..]).is_err(),
+            "the stream decompresses to its end"
+        );
+        let text = base64::engine::general_purpose::STANDARD.encode(&stream);
+        assert!(
+            text.len() < 16 * 1024,
+            "{} characters on the wire",
+            text.len()
+        );
+        let error = decode_account_data(&json!([text, "base64+zstd"])).expect_err("past the bound");
+        assert_eq!(
+            error.to_string(),
+            "account data is longer than the 10485760 bytes an account holds"
+        );
     }
 
     #[test]
@@ -572,6 +600,57 @@ mod tests {
         assert_eq!(
             rpc_error_text(&err),
             "Transaction simulation failed: Blockhash not found"
+        );
+    }
+
+    /// Endpoint text went into errors, reject reasons and log records as
+    /// sent: a line break in it started a log line, an escape sequence
+    /// drove the terminal.
+    #[test]
+    fn a_control_character_in_an_error_message_is_escaped() {
+        let err = json!({"code": -32002, "message": "one\ntwo \u{1b}[31mred \u{9b}2J\u{7f}"});
+        assert_eq!(
+            rpc_error_text(&err),
+            r"one\ntwo \u{1b}[31mred \u{9b}2J\u{7f}"
+        );
+    }
+
+    #[test]
+    fn an_error_message_past_the_bound_is_cut_and_names_its_size() {
+        let text = rpc_error_text(&json!({"message": "x".repeat(1_000_000)}));
+        assert!(text.len() < 20_000, "{} bytes of text", text.len());
+        assert!(text.ends_with("x… (1000000 bytes)"), "no size at the cut");
+    }
+
+    #[test]
+    fn a_reject_reason_escapes_each_log_line_and_keeps_its_own_line_breaks() {
+        let err = json!({"message": "m", "data": {"logs": ["a\nb", "c\u{1b}"]}});
+        let SendError::Definitive { reason, .. } = definitive_reject(&err) else {
+            panic!("expected Definitive");
+        };
+        assert_eq!(reason, "m\n  a\\nb\n  c\\u{1b}");
+    }
+
+    /// The logs of a reply are as many lines as the transport lets a reply
+    /// hold.
+    #[test]
+    fn a_reject_reason_past_the_bound_is_cut_and_names_its_size() {
+        let logs: Vec<String> = (0..200_000)
+            .map(|i| format!("Program log: line {i}"))
+            .collect();
+        let size = 1 + logs.iter().map(|l| 3 + l.len()).sum::<usize>();
+        let err = json!({"message": "m", "data": {"logs": logs}});
+        let SendError::Definitive { reason, .. } = definitive_reject(&err) else {
+            panic!("expected Definitive");
+        };
+        assert!(reason.len() < 20_000, "{} bytes of reason", reason.len());
+        assert!(
+            reason.starts_with("m\n  Program log: line 0\n  Program log: line 1\n"),
+            "the reason's start"
+        );
+        assert!(
+            reason.ends_with(&format!("… ({size} bytes)")),
+            "no size at the cut"
         );
     }
 
@@ -846,6 +925,60 @@ mod tests {
             panic!("expected Definitive, got {err}");
         };
         assert_bounded(&reason, 403);
+    }
+
+    #[tokio::test]
+    async fn the_control_characters_of_an_error_body_are_escaped() {
+        let (url, _bodies, _heads) = spawn_reply_server(vec![Reply {
+            status: "403 Forbidden",
+            headers: &[],
+            body: "denied\u{1b}[2J\r\nlater".to_string(),
+        }])
+        .await;
+        let err = plain_client(url)
+            .send_transaction("AQID")
+            .await
+            .expect_err("refused");
+        let SendError::Definitive { reason, .. } = err else {
+            panic!("expected Definitive, got {err}");
+        };
+        assert_eq!(reason, r"HTTP 403: denied\u{1b}[2J\r\nlater");
+    }
+
+    /// The tools print a transaction's log lines as they come.
+    #[tokio::test]
+    async fn the_log_lines_of_a_transaction_are_carried_as_endpoint_text() {
+        let body = json!({"jsonrpc": "2.0", "id": 1, "result": {
+            "slot": 7,
+            "meta": {"logMessages": ["Program log: ok", "Program log: \u{1b}[2J\nforged"]},
+        }})
+        .to_string();
+        let (url, _bodies, _heads) = spawn_reply_server(vec![Reply::ok(body)]).await;
+        let (slot, logs) = plain_client(url)
+            .get_transaction("sig")
+            .await
+            .expect("a reply")
+            .expect("a transaction");
+        assert_eq!(slot, 7);
+        assert_eq!(logs, ["Program log: ok", r"Program log: \u{1b}[2J\nforged"]);
+    }
+
+    /// A send's `result` is the transaction's signature, and the sender
+    /// repeats one that is not in its error.
+    #[tokio::test]
+    async fn the_result_of_a_send_is_carried_as_endpoint_text() {
+        let result = format!("\u{1b}[31m{}", "x".repeat(100_000));
+        let body = json!({"jsonrpc": "2.0", "id": 1, "result": result}).to_string();
+        let (url, _bodies, _heads) = spawn_reply_server(vec![Reply::ok(body)]).await;
+        let signature = plain_client(url)
+            .send_transaction("AQID")
+            .await
+            .expect("a result");
+        assert!(
+            signature.starts_with(r"\u{1b}[31mxxx"),
+            "the result's start"
+        );
+        assert!(signature.len() < 20_000, "{} bytes", signature.len());
     }
 
     #[tokio::test]

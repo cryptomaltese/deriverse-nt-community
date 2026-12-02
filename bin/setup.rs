@@ -54,6 +54,15 @@ async fn ata_balance(rpc: &DeriverseRpcClient, ata: &Pubkey) -> anyhow::Result<O
     }
 }
 
+/// The slot a first deposit derives its lookup table from: the one before
+/// `slot`. `Err` for slot 0, and for a slot the instruction's `u32` does not
+/// hold.
+fn lut_slot(slot: u64) -> anyhow::Result<u32> {
+    slot.checked_sub(1)
+        .and_then(|before| u32::try_from(before).ok())
+        .ok_or_else(|| anyhow::anyhow!("the endpoint's slot {slot} gives no lookup-table slot"))
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
@@ -160,7 +169,7 @@ async fn main() -> anyhow::Result<()> {
             let lut_slot = if exists {
                 0
             } else {
-                (rpc.get_slot().await? - 1) as u32
+                lut_slot(rpc.get_slot().await?)?
             };
             let builder = TxBuilder {
                 ctx: &ctx,
@@ -210,4 +219,19 @@ async fn main() -> anyhow::Result<()> {
         other => unreachable!("{other}: not a subcommand CliArgs::parse admits"),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::lut_slot;
+
+    /// Slot 0 has none before it, and the instruction holds a `u32`: the
+    /// subtraction overflowed on the first and the cast wrapped past the
+    /// second.
+    #[test]
+    fn the_lookup_table_slot_is_the_one_before_or_an_error() {
+        assert_eq!(lut_slot(476_390_274).expect("a slot"), 476_390_273);
+        assert!(lut_slot(0).is_err());
+        assert!(lut_slot(u64::from(u32::MAX) + 2).is_err());
+    }
 }

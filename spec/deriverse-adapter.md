@@ -20,24 +20,7 @@ REST API, and no venue WebSocket:
 - Every order/cancel = a signed Solana v0 transaction to the venue program.
 - Fills/events = Solana transaction logs (`Program data: <base64>` lines).
 
-### 1.2 Crate layout
-
-```
-deriverse-nt-community/
-├── src/
-│   ├── lib.rs
-│   ├── config.rs            DeriverseDataClientConfig / DeriverseExecClientConfig
-│   ├── factories.rs         DeriverseDataClientFactory / DeriverseExecutionClientFactory
-│   ├── common/              consts.rs, enums.rs, symbol.rs
-│   ├── rpc/                 JSON-RPC HTTP client + WS subscription client
-│   ├── decode/              account + log decoding (drv-models structs)
-│   ├── tx/                  instruction build → v0 tx → sign → send → confirm
-│   ├── data.rs              DeriverseDataClient (DataClient impl)
-│   ├── execution.rs         DeriverseExecutionClient (ExecutionClient impl)  [spot: M1c; perp: M1b]
-│   └── python/              PyO3 bindings: config, factories, mod          [M1b]
-├── tests/                   fixtures + golden-encoding + client tests
-└── bin/                     probe / capture / setup / drv-spot-order operator binaries
-```
+### 1.2 Byte source of truth
 
 Rust decode source of truth: `drv-models` — git dependency on
 `https://github.com/deriverse/drv-smart-contract-common` (crate
@@ -165,7 +148,7 @@ order `amount`/`qty` fields scale by `10^asset_token_decs_count` (kit
 token's registry decimals keyed by `token_id` (`10^decs` via `tokenDec`,
 kit `instructions.ts:92,133`).
 
-NT order mapping (spot; perp: M1b). An order of a `submit_order_list` is
+NT order mapping (spot). An order of a `submit_order_list` is
 DENIED by that row, before any other; any other order is DENIED by the first
 DENIED row it meets, in row order (Invariant 6); the reason is the rendered
 `OrderDeniedReason` (NT `model/src/events/order/denied_reason.rs`).
@@ -173,7 +156,7 @@ DENIED row it meets, in row order (Invariant 6); the reason is the rendered
 | NT order | Venue encoding |
 |---|---|
 | client not connected | DENIED `SUBMIT_FAILED: not connected` |
-| perp-typed instrument (until M1b) | DENIED `VALIDATION_FAILED: perpetual instruments are not tradable` |
+| perp-typed instrument | DENIED `VALIDATION_FAILED: perpetual instruments are not tradable` |
 | instrument outside the directory | DENIED `INSTRUMENT_NOT_FOUND: <instrument id>` |
 | `post_only = true` | DENIED `UNSUPPORTED_POST_ONLY` |
 | `reduce_only = true` | DENIED `UNSUPPORTED_REDUCE_ONLY` |
@@ -202,7 +185,7 @@ Log lines with prefix `Program data: ` carry base64-encoded tag-prefixed
 | 10 `SPOT_PLACE_ORDER` | `SpotPlaceOrderReport { tag, ioc, side, order_type, client_id, order_id, qty, price, instr_id, time, seq_no }` | `P`, §1.9 |
 | 11 `SPOT_FILL_ORDER` | `SpotFillOrderReport { tag, side, client_id, order_id, qty, crncy, price, rebates, seq_no }`; `side`, `client_id`, `order_id` are the matched resting order's; a spot-pool line has `client_id = 0`, `order_id = 0`, `rebates = 0` and a price off the step | `F`, §1.9 |
 | 12 `SPOT_NEW_ORDER` | `SpotNewOrderReport { tag, side, qty, crncy, seq_no }`: a remainder rests; no `order_id` | `N`, §1.9 |
-| 13 `SPOT_ORDER_CANCEL` | `SpotOrderCancelReport` | M1a acceptance: cancel proof |
+| 13 `SPOT_ORDER_CANCEL` | `SpotOrderCancelReport` | `drv-spot-order cancel`: the cancel's proof |
 | 15 `SPOT_FEES` | `SpotFeesReport { tag, ref_client_id, fees, ref_payment, seq_no }`, `fees` in crncy raw | commission, §1.9 |
 | 18 `PERP_PLACE_ORDER` | `PerpPlaceOrderReport { tag, ioc, side, order_type, client_id, order_id, perps, price, instr_id, leverage, time, seq_no }` | `OrderAccepted` + venue-order-id binding |
 | 19 `PERP_FILL_ORDER` | `PerpFillOrderReport { tag, side, client_id, order_id, perps, crncy, price, rebates, seq_no }` | `OrderFilled` |
@@ -228,7 +211,7 @@ binds `venue_order_id`; the execution client leaves it `None`.
 
 ### 1.6 Transaction pipeline
 
-`tx/` implements, in order (reference:
+A transaction goes through, in order (reference:
 `kit-example/src/lib/transactions.ts` + `solana.ts`):
 
 1. Build instruction(s): data bytes (§1.4) + account metas.
@@ -262,13 +245,13 @@ binds `venue_order_id`; the execution client leaves it `None`.
 
 Send errors (`SubmitOutcome`): a JSON-RPC `error` reply (preflight or program
 error) is `Rejected{reason}`, reason = its message, then each
-`error.data.logs` line (taxonomy: M2); a reply with HTTP status 401, 403 or
-429 is `Rejected{reason}`, reason as above when its body carries a JSON-RPC
-`error`, else `HTTP <status>: <body excerpt>` (§2.1), and the send is not
-repeated; every other failure (no reply, HTTP ≥ 500, an undecodable body, no
-signature) leaves the transaction `Pending` (Invariant 5). Assumption: an
-endpoint that answers a send with 401, 403 or 429 did not forward the
-transaction.
+`error.data.logs` line on a line of its own, as one endpoint text (§2.1); a
+reply with HTTP status 401, 403 or 429 is read as a refusal made before any
+node saw the transaction: `Rejected{reason}`, reason as above when its body
+carries a JSON-RPC `error`, else `HTTP <status>: <body excerpt>` (§2.1), and
+the send is not repeated; every other failure (no reply, HTTP ≥ 500, an
+undecodable body, no signature) leaves the transaction `Pending`
+(Invariant 5).
 NT events: §1.9.
 
 Each `TxRecord` pins the `last_valid_block_height` its transaction was signed
@@ -301,7 +284,7 @@ perp book is live (Invariant 9; emitted unit: §6). `PerpFundingReport`
   `raw_balance` = the token's `Token` row value (`client_spot_token_balance`); `size_step`
   in `Quantity`'s display unit; an integer-space floor of the balance to the
   step (Invariant 14) → `(display_qty, raw_qty)`, only `raw_qty` reaching
-  the wire; balances above `2^53` raw units hard-error. M1c's `execution.rs`
+  the wire; balances above `2^53` raw units hard-error. The execution client
   never calls it.
 - `SpotClientInfo` (`state/spots/spot_infos.rs:29–41`, 64 B): row
   `temp_id` (offset `24 + 64·temp_id`) of instrument `i`'s
@@ -344,14 +327,10 @@ perp book is live (Invariant 9; emitted unit: §6). `PerpFundingReport`
   position side (0 long, 1 short), low byte = leverage. → NT
   `AccountState` (funds, in USDC) + `PositionStatusReport` (perps signed by
   side).
-- Perp open orders (M1b): `GetClientPerpOrdersArgs`-equivalent reads
-  (client order linked list) → `generate_order_status_reports` /
-  `generate_mass_status`.
 
 Instrument provider: `getProgramAccounts` filtered to
 `AccountType::Instr = 7` discriminator → decode headers → one
-`CurrencyPair` per instrument (spot) + (M1b) one `CryptoPerpetual` when
-`mask & PERP != 0`; the token registry (`state/token.rs` / kit
+`CurrencyPair` per instrument; the token registry (`state/token.rs` / kit
 `TokenStateModel`) resolves `asset_token_id` / `crncy_token_id` to mint +
 decimals — it carries no ticker names. Price precision from `DF`; size
 precision from `asset_token_decs_count`. Symbol grammar: `Symbol` =
@@ -364,7 +343,7 @@ per drop naming both instruments and their mints; a ticker with an
 NT built-in `Currency` uses it (USDC: precision 8), any other registers at
 `min(decimals, 9)` (WSOL: 9).
 
-### 1.9 Spot order events (M1c)
+### 1.9 Spot order events
 
 Each spot-client transaction carries exactly one `NewSpotOrder` (`ioc = 1`);
 in its own confirmed logs `P` = the tag-10 line, `F` = the tag-11 lines after
@@ -384,7 +363,7 @@ response resolving it arrives; for a pre-send failure, the failure's time.
 | `Rejected{reason}` or `Confirmed{err: Some(e)}`, where the spot instruction failed `NoTradeIOC` (210, §1.4) | `OrderCanceled` (no venue order id) | terminal |
 | any other `Rejected{reason}` (§1.6) | `OrderRejected(reason)` | terminal |
 | `Expired` (§1.6 step 7) | `OrderCanceled` (no venue order id) | pruned |
-| any other `Confirmed{err: Some(e)}` | `OrderRejected(DERIVERSE_PROGRAM_ERROR: <e>)` | terminal |
+| any other `Confirmed{err: Some(e)}` | `OrderRejected(DERIVERSE_PROGRAM_ERROR: <e>)`, `<e>` as endpoint text (§2.1) | terminal |
 | `Confirmed{err: None}`, untruncated: `P`, `F` × k ≥ 0 each convertible by the mapping below, no `N` | `OrderAccepted(P.order_id)`, `OrderFilled` × k, then `OrderCanceled` iff `Σ F.qty < P.qty` | terminal |
 | `Confirmed{err: None}`, untruncated, with log lines: no `P`, no `F` | `OrderCanceled` (no venue order id) | terminal |
 | `Confirmed{err: None}`: no log lines (`meta.logMessages` null), truncated, `N` present, `F` without `P`, or an `F` the mapping below cannot convert | `OrderAccepted` + `OrderFilled` × k iff `P` exists; no terminal event; error logged | retained |
@@ -434,10 +413,21 @@ HTTP 429 waits and is sent again, `RATE_LIMIT_ATTEMPTS` sends in all; the last
 `Retry-After` in whole seconds, at most `RETRY_AFTER_MAX`, and
 `RETRY_AFTER_DEFAULT` when the header is absent or not a number of seconds.
 
-Body excerpt: the body of an HTTP reply with an error status enters an error
-or a reject reason whole when it is at most `BODY_EXCERPT_CHARS` characters,
-else as its first `BODY_EXCERPT_CHARS` characters followed by
-`… (<size> bytes)`.
+Endpoint text: text the endpoint sent enters an error, a reject reason, a log
+record or a returned log line with each control character as its escape
+(`\n`, `\u{1b}`), whole when it is at most `ENDPOINT_TEXT_CHARS` characters,
+else as its first `ENDPOINT_TEXT_CHARS` characters followed by
+`… (<size> bytes)`, the size of the whole. It is: a JSON-RPC error's `message`
+(the `error` member as JSON when it holds none), followed for a send by each
+`data.logs` line on a line of its own, the whole cut as one text; a send's
+`result`; each `logMessages` line of `getTransaction`; a `logsNotification`'s
+signature and each of its lines; the error of a subscription bounce; a
+transaction error in a reject reason (§1.9). Body excerpt: the body of an HTTP
+reply with an error status is endpoint text cut at `BODY_EXCERPT_CHARS`.
+
+Slot lead: an `accountNotification` whose slot is more than `SLOT_LEAD_MAX`
+past the newest slot a `slotNotification` of the same socket has named is
+dropped and logged at `error`. A socket that has named no slot bounds none.
 
 Reconnect loop: one `tokio-tungstenite` socket at a time,
 resubscribe-on-connect. A connect (TCP, TLS and the upgrade) not answered in
@@ -447,9 +437,9 @@ carries a subscription, checked at the retry tick) the next connect waits
 `RECONNECT_DELAY_MIN`, doubling per socket up to `RECONNECT_DELAY_MAX`, and
 `RECONNECT_DELAY_MIN` again after a socket that came up and ended
 `RECONNECT_DELAY_MAX` or more after its connect began. A subscription client
-runs one loop; `disconnect` ends it at its next wait, a connect in progress
-included: a resubscribe pass already begun completes, on a socket that then
-closes. An
+runs one loop; `disconnect` ends it at its next wait, a connect or a send in
+progress included, and the socket is dropped, after a close frame only when
+the socket takes one at once. An
 error reply to a pending subscribe request (a
 subscription bounce) is logged at `error` and the subscription is resent by
 the retry tick, every 5 s, or the next reconnect; an error reply with no pending id is
@@ -477,8 +467,6 @@ pub fn qty_target_from_balance(raw_balance: i64, token_decs: u32, size_step: f64
 pub fn spot_orders_records(records: &[AssetRecord]) -> Vec<(u32, u32)>;   // (instr_id, temp_id) of SpotOrders rows, §1.8
 pub fn spot_client_info(bytes: &[u8], expected_version: u32, instr_id: u32, temp_id: u32)
     -> Result<SpotClientInfo>;                                             // AccountType::SpotClientInfos, §1.8
-pub fn decode_perp_client_info(bytes: &[u8], expected_version: u32, temp_id: u32) -> Result<PerpClientInfo>;   // AccountType 41 [M1b]
-pub fn decode_perp_client_info2(bytes: &[u8], expected_version: u32, temp_id: u32) -> Result<PerpClientInfo2>; // AccountType 42 [M1b]
 ```
 
 `DeriverseLogEvent` = the tag union over the §1.5 report structs.
@@ -493,7 +481,7 @@ pub struct TxBuilder { … }        // §1.6 steps 1–5, pure up to signing
 pub struct TxSender { … }         // steps 6–7
 pub fn qty_to_raw(qty: f64, decs: u32) -> i64;   // display qty -> raw wire units, rounds; Invariant 13
 pub enum TxOutcome {
-    Confirmed { slot: u64, logs: Vec<String>, err: Option<String> },  // err = on-chain tx error, verbatim
+    Confirmed { slot: u64, logs: Vec<String>, err: Option<String> },  // §1.6
     Expired,
 }
 ```
@@ -513,11 +501,11 @@ subscription, and `request_instrument(s)` answer from that set
 methods + `subscribe_quotes` (per instrument of the command: accountSubscribe
 on the instrument account → `QuoteTick`; an instrument outside the directory
 fails alone, and the `Err` is a `SubscriptionError` listing the instruments
-subscribed) and, post-launch, `subscribe_funding_rates`.
+subscribed).
 `unsubscribe_quotes` is not implemented: a quote subscription is held until
 `reset` (Invariant 18), and a `subscribe_quotes` of an instrument already
 held adds no drain and no `accountSubscribe`. A subscription's drain starts
-at `subscribe_quotes` while connected, and at `connect` for each one held.
+at `subscribe_quotes` while connected; at `connect`: Invariant 18.
 The data client's `FeedFreshness` handle holds, per instrument, `last_slot`
 (Invariant 1), the last emitted quote's top prices (Invariant 3),
 `contradictions` and the degraded flag (Invariant 2);
@@ -527,8 +515,7 @@ The data client's `FeedFreshness` handle holds, per instrument, `last_slot`
 `ExecutionClientCore` with `OmsType::Netting`, `AccountType::Cash`,
 `base_currency = None`; `AccountId` = the
 `DeriverseExecutionClientFactory::new(account_id)` argument; `TraderId` = the
-`create` argument (the node's). Perp (M1b)
-is a second, `Margin`-typed core. Spot methods (M1c; account state §1.8):
+`create` argument (the node's). Methods (account state: §1.8):
 
 | Method | Behaviour |
 |---|---|
@@ -543,28 +530,27 @@ is a second, `Margin`-typed core. Spot methods (M1c; account state §1.8):
 | `generate_position_status_reports` | `Ok(vec![])` |
 | `generate_mass_status` | the trait's default (`clients/execution.rs:458–468`): the three report sets above; an `Err` propagates under the default's context |
 | `retain_unresolved_submissions` | `true` (Invariant 5) |
-| `provides_bulk_position_coverage` | `false`: a spot holding is a §1.8 balance, and no position report exists |
+| `provides_bulk_position_coverage` | `false` |
 
 Methods left at their `nautilus-common` 0.68.0 default
 (`clients/execution.rs:135–186, 305–310, 366–433`; `clients/data.rs:171, 393,
 574–705`):
 
-| Method | Default | Holds here by |
-|---|---|---|
-| `venue_order_ids` | `None` | an order has one venue order id, `P.order_id` (§1.9) |
-| `position_reconciliation_tolerance` | 1e-8 | unread: no position is reconciled (row above) |
-| `allows_reconciliation_overfill` | `false` | `Σ F.qty ≤ P.qty` (§1.9); a `FillReport` restates an emitted `OrderFilled` |
-| `requires_authoritative_fills` | `false` | no `OrderStatusReport` is returned, so none infers a fill |
-| `settles_contract_expirations` | `false` | spot: no contract expires |
-| `batch_modify_orders` | one `modify_order` per member | each is `OrderModifyDenied` |
-| `generate_order_status_report_task`, `generate_order_status_reports_task`, `generate_fill_reports_task`, `generate_position_status_reports_task` | `None` | the four report methods are awaited inline |
-| `DataClient::subscribe_book_depth`, `unsubscribe_book_depth` | logged, `Ok(())` | top of book only |
-| `DataClient::request_*` but `request_instrument(s)`, `request_option_chain_reference_price` included | `Err` | no history, snapshot or option request is served |
+| Method | Default |
+|---|---|
+| `venue_order_ids` | `None` |
+| `position_reconciliation_tolerance` | 1e-8 |
+| `allows_reconciliation_overfill` | `false` |
+| `requires_authoritative_fills` | `false` |
+| `settles_contract_expirations` | `false` |
+| `batch_modify_orders` | one `modify_order` per member |
+| `generate_order_status_report_task`, `generate_order_status_reports_task`, `generate_fill_reports_task`, `generate_position_status_reports_task` | `None` |
+| `DataClient::subscribe_book_depth`, `unsubscribe_book_depth` | logged, `Ok(())` |
+| `DataClient::request_*` but `request_instrument(s)`, `request_option_chain_reference_price` included | `Err` |
 
 Cancel, modify, `query_order` and `generate_fill_reports` make no RPC call
 and build no transaction; fills come from own-transaction confirmation
-only (§1.9), no `logsSubscribe`. Perp (M1b): `modify_order` cancel-only, `cancel_all_orders` =
-`PerpMassCancel`, `logsSubscribe` hints deduped by `(signature, seq_no)`.
+only (§1.9), no `logsSubscribe`.
 
 Factories: `DeriverseDataClientFactory` / `DeriverseExecutionClientFactory`
 implement `DataClientFactory` / `ExecutionClientFactory`
@@ -604,27 +590,6 @@ pub struct DeriverseExecClientConfig {
 
 Overriding `program_id` and `program_version` together selects devnet.
 
-### 2.6 Python interface layer (M1b)
-
-Parity target = the stock adapters' dual layer:
-
-- Rust `src/python/` (Lighter-narrow surface — configs, factories, registry):
-  `#[pymodule] deriverse`, exposing `DeriverseDataClientConfig`,
-  `DeriverseExecClientConfig`, `DeriverseDataClientFactory`,
-  `DeriverseExecutionClientFactory`, URL helpers; registers factory/config
-  extractors in the global PyO3 registry under `DERIVERSE`
-  (`register_factory_extractor` / `register_exec_factory_extractor` /
-  `register_config_extractor`).
-- Python package (`config.py`, `factories.py`, `providers.py`,
-  `constants.py`, `__init__.py`): `DeriverseDataClientConfig
-  (LiveDataClientConfig)`, `DeriverseExecClientConfig(LiveExecClientConfig)`,
-  `DeriverseLiveDataClientFactory(LiveDataClientFactory)`,
-  `DeriverseLiveExecClientFactory(LiveExecClientFactory)`,
-  `DeriverseInstrumentProvider(InstrumentProvider)`.
-- Packaged as an out-of-distro installable ("Deriverse adapter for Nautilus"):
-  a NT user configures it in a `TradingNode` exactly as they would
-  Hyperliquid/Lighter, switching only class names and credentials.
-
 ### 2.7 Credential model
 
 RPC endpoint: `rpc_url` and `ws_url` carry no credential. `rpc_url` is an
@@ -634,7 +599,8 @@ or a `u16` port;
 for any other value `endpoints()`, the config's builder of that transport and
 the transport's constructor (`DeriverseRpcClient::new`,
 `DeriverseRpcSubscriptionClient::new`) are `Err`, and the error names the
-field and no part of the value.
+field and no part of the value. A transport's constructor given an `http` or a
+`ws` URL logs one `warn` record naming the field and `<host>[:<port>]`.
 `api_key_path` names
 a file holding one API key: visible ASCII, surrounding whitespace ignored, and
 not a JSON byte array (the keypair file's format); `ApiKey::load` reads it. A
@@ -650,7 +616,7 @@ handshake of a transport built with it, and held nowhere but the `ApiKey`
 `(no api key)`, followed for the data config by `, ws …` in the same form: no
 other part of a URL. A bin's command line is
 `[<subcommand>] [--flag <value>]… [--switch]…`, read whole by
-`CliArgs::parse` (`config.rs`) before any request or file write. Every bin
+`CliArgs::parse` before any request or file write. Every bin
 takes `--rpc-url <url>`, `--ws-url <url>` and `--api-key-file <path>`, and
 declares its subcommands and what each value flag takes (`Takes`: non-empty
 text, one of a word list, `u32`, `u64`, `i64`, a finite number).
@@ -665,12 +631,7 @@ writes `endpoints()` in its `run` line.
 Dedicated hot wallet: the trading signer is the account owner. The ed25519
 keypair loads from `keypair_path` (secrets dir). Wallet isolation is Invariant 12. Trust boundary: every Strategy the
 operator loads has unconditional submit/cancel authority over this wallet;
-the adapter authenticates the venue, not the Strategy. Open question,
-carried not resolved:
-whether Vault Mode's `vmAuthority` (instruction tags 63–71
-`VmInitActivate`…`VmInitWithdrawFinalize`, withdrawal whitelist
-`VmWhitelistRecord`/`VmWhitelistTag`, `kit/src/engine/vm-instructions.ts`)
-can serve as a delegated trading key with withdrawal-restricted custody.
+the adapter authenticates the venue, not the Strategy.
 
 ## 3. Invariants
 
@@ -716,17 +677,8 @@ can serve as a delegated trading key with withdrawal-restricted custody.
 5. A sent transaction is `Pending` until `Confirmed` or expiry is proven
    per §1.6 step 7; no code path treats "not yet visible" as "not landed",
    and a node closes no unacknowledged order of this client
-   (`retain_unresolved_submissions`, §2.4).
-   The execution client reads at `confirmed` or `finalized` (§2.1), one
-   level with the root (agave v4.4.2 `core/src/commitment_service.rs:184-205`,
-   `votor/src/event_handler.rs:927-990`): the height proof is read on a
-   finalized bank, and every block ≤ `last_valid_block_height` is final when
-   `slot_A` is recorded. Residual assumption: the answering node, at
-   processed slot ≥ `slot_A + ROOTING_MARGIN_SLOTS`, has itself rooted
-   through `slot_A` (its searched read, `rpc/src/rpc.rs:1687-1750`, then
-   finds a landed transaction). The slot gate is the client's:
-   `getSignatureStatuses`' `minContextSlot` is refused below the minimum by
-   one mainnet endpoint and ignored by another at the same agave version.
+   (`retain_unresolved_submissions`, §2.4). The proof's soundness and its
+   residual assumption: [`expiry-proof.md`](expiry-proof.md).
 6. Every §1.4 DENIED row is synchronous, builds no transaction and emits no
    `OrderSubmitted`; its reason's leading token is an `OrderDeniedCode`;
    every §1.9 `OrderRejected` carries `due_post_only = false`; no flag or TIF
@@ -744,9 +696,8 @@ can serve as a delegated trading key with withdrawal-restricted custody.
 10. The keypair path and the API key path are config; the key bytes and the
     API key's value never serialize into any URL, error or debug output, nor
     into a log record this crate writes, unless the endpoint sends the API
-    key back: an error and a reject reason hold the endpoint's own text (the
-    body excerpt of §2.1; a JSON-RPC error's `message` and `data.logs`
-    whole). Outside the crate:
+    key back: an error and a reject reason hold the endpoint's own text
+    (endpoint text, §2.1). Outside the crate:
     `tungstenite::handshake::client` logs the handshake request, the key
     header included, at `trace` (`drv-probe` caps that module at `debug`),
     and the HTTP client follows a redirect with the header.
@@ -778,7 +729,8 @@ can serve as a delegated trading key with withdrawal-restricted custody.
     session: every task it spawned stops at its next wait, and its socket, or
     its connect in progress, closes. Every wait of a session task polls the
     session's end before any other event: a notification queued at the end
-    is not read, and a reconcile pass stops at the read it awaits. `connect`
+    is not read, a reconcile pass stops at the read it awaits, and a send the
+    socket has not taken is given up. `connect`
     opens a new subscription client and feeds every quote subscription held;
     `reset` clears them, and every per-instrument value of the
     `FeedFreshness` handle.
@@ -802,12 +754,14 @@ can serve as a delegated trading key with withdrawal-restricted custody.
 | Fees | per-instrument, governable: `spot_fee_rate` × `FEE_RATE_STEP`, `ZERO_FEES`/`FIXED_FEES` mask flags | `state/instrument.rs`, `constants.rs` |
 | `compute_unit_limit` default | 400_000 | adapter default |
 | `signature_poll_interval_ms` default | 500 ms | adapter default |
-| `ROOTING_MARGIN_SLOTS` | 512 slots (about 110 s at the 214 ms slot measured 2026-11-30; a node's root trails its tip by 1 to 2 slots) | expiry proof slot gate (§1.6 step 7, Invariant 5) |
+| `ROOTING_MARGIN_SLOTS` | 512 slots | expiry proof slot gate (§1.6 step 7, Invariant 5) |
 | `RECONNECT_DELAY_MIN`, `RECONNECT_DELAY_MAX` | 250 ms, 10 s | websocket reconnect delay (§2.1) |
 | `CONNECT_TIMEOUT` | 10 s | one websocket connect: TCP, TLS and the upgrade (§2.1) |
 | `RATE_LIMIT_ATTEMPTS` | 3 | sends of a read answered HTTP 429 (§2.1) |
 | `RETRY_AFTER_DEFAULT`, `RETRY_AFTER_MAX` | 1 s, 5 s | wait before a read's retry (§2.1) |
 | `BODY_EXCERPT_CHARS` | 200 | HTTP error body carried into an error or a reject reason (§2.1) |
+| `ENDPOINT_TEXT_CHARS` | 16 384 | any other endpoint text (§2.1); adapter default |
+| `SLOT_LEAD_MAX` | 150 slots | an account notification's slot past its socket's slot notifications (§2.1); adapter default |
 | `ACCOUNT_DATA_MAX` | 10 485 760 bytes (10 MiB) | the data a Solana account holds at the most, `MAX_PERMITTED_DATA_LENGTH` of `solana-system-interface` (§2.1) |
 | `reconcile_interval_secs` default | 30 s | adapter default |
 | `staleness_threshold_slots` default | 50 slots (silent after 30 s) | adapter default |
@@ -832,20 +786,24 @@ The repository's tests: `tests/` and the unit tests under `src/`, run with
 |---|---|---|---|
 | `FundingRateUpdate.rate` unit, per producer | the consuming strategy's rate conversion (outside this repository) | `rate` = the signed per-1H decimal fraction, `interval = None` | a `"DERIVERSE"` case in its ×1e4 group |
 | reject-reason contract | the consuming strategy's reject classification (outside this repository) | an `OrderDenied` reason is an `OrderDeniedReason` code; an `OrderRejected` reason opens with one of Invariant 6's three constants, or is a send error's reason (§1.6) | a test there: each of the three constants classifies as terminal |
-| reduce-only closes | the consuming system's execution contract (outside this repository) | `reduce_only = true` ⇒ `OrderDenied(UNSUPPORTED_REDUCE_ONLY)` (§1.4) | none this cycle (§7) |
+| reduce-only closes | the consuming system's execution contract (outside this repository) | `reduce_only = true` ⇒ `OrderDenied(UNSUPPORTED_REDUCE_ONLY)` (§1.4) | none (§7) |
 
 ## 7. Scope
 
-In (this cycle):
+In:
 
-- M1a: `rpc/`, `decode/`, `tx/`, data client, `setup` bin.
-- M1c: spot execution client, IOC-only (§1.4), spot account-state reads.
-- M1b: perp execution client, account-state reads, Python bindings,
-  packaging.
-- M2: reject taxonomy, `flatten` bin.
+- The transports, the decoders and the transaction pipeline (§2.1 to §2.3).
+- The data client: quotes of spot instruments.
+- The spot execution client, IOC-only (§1.4), with its account-state reads.
+- The operator binaries: `drv-probe`, `drv-capture`, `drv-setup`,
+  `drv-spot-order`, `drv-exec-live`.
+- For perps, the instruction data encoders (§1.4) and the log decoders
+  (§1.5), and nothing that sends or reads for one.
 
-Out (this cycle):
+Out:
 
+- A perp execution client and perp account state; funding (Invariant 9);
+  Python bindings; a taxonomy of reject reasons; a `flatten` binary.
 - Venue questions carried open: `MakerOnly` via `NewPerpOrder`; the band
   reference (mid vs EMA) and its perp applicability.
 - L2 depth beyond TOB in NT (the ladders are decoded; only `QuoteTick`

@@ -1869,6 +1869,34 @@ async fn confirmed_program_error_is_rejected_never_accepted() {
     assert_eq!(client.in_flight(), 0, "terminal");
 }
 
+/// A transaction error is the endpoint's text: it went into the reject
+/// reason whole and as sent.
+#[tokio::test]
+async fn the_text_of_a_program_error_is_escaped_and_bounded_in_the_reject_reason() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let text = format!("\u{9b}31m{}", "x".repeat(1_000_000));
+    let err = serde_json::json!({"InstructionError": [2, {"BorshIoError": text}]});
+    rpc.set_send_scripts(vec![SendScript::confirmed_err(TX_SLOT, vec![], Some(err))]);
+    let (client, mut rx, cache) = connected(rpc.clone()).await;
+    let order = limit(
+        "O-PROG-TEXT",
+        spot,
+        OrderSide::Buy,
+        qty(),
+        TimeInForce::Ioc,
+        NO_FLAGS,
+    );
+    submit(&client, &cache, &order);
+    let reason = rejected_reason(&order_events(&mut rx, 2).await, order.client_order_id());
+    let start = format!(
+        r#"{DERIVERSE_PROGRAM_ERROR}: {{"InstructionError":[2,{{"BorshIoError":"\u{{9b}}31mxxx"#
+    );
+    assert!(reason.starts_with(&start), "the reason's start");
+    assert!(reason.len() < 20_000, "{} bytes of reason", reason.len());
+    assert!(reason.ends_with(" bytes)"), "no size at the cut");
+}
+
 /// The live rung-A preflight reject (`fixtures/send_reject_o3yEiKuD.json`):
 /// NoTradeIOC (210) raised by instruction 2, the spot order.
 fn no_trade_ioc_fixture() -> serde_json::Value {

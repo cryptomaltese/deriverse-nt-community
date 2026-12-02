@@ -214,9 +214,12 @@ A hostile or faulty endpoint can:
 - **defeat the operator tools' spend caps.** `drv-setup`, `drv-spot-order`,
   `drv-exec-live` and `drv-node` each cap a run's spend in USD, and work the
   amount out with a price and token decimals read from the endpoint.
-- **blind the feed.** A notification that names a far-future slot makes every
+- **blind the feed.** A websocket endpoint that names far-future slots, in
+  its slot notifications and then in an account notification, makes every
   later quote and snapshot of that instrument stale, and the feed does not
-  flag it.
+  flag it while those slot notifications keep rising. An account notification
+  alone cannot: one that names a slot more than 150 past the newest slot
+  notification of its socket is dropped, with an `ERROR` line.
 
 It cannot:
 
@@ -228,21 +231,57 @@ It cannot:
   compute budget and one for the venue.
 - **make one submit sign twice.** One `submit_order` is one signature and one
   send.
+- **break a log line or drive your terminal.** Text the endpoint sends reaches
+  an error, a reject reason and a log line with its control characters
+  escaped, and cut at 16,384 characters (an HTTP error body at 200).
 
-Three things read from the endpoint go into a transaction as read, unchecked:
-an instrument's `maps_address`, its lookup table (the address and the members)
-and, for a deposit, a token's `vault`. Whether the on-chain program rejects a
-wrong one is not established. Its source is not public; the venue's public
-error list (`drv-errors`) has kinds such a check would raise
-(`InvalidProgramsTokenAccount` 155, `InvalidLutAccount` 128, `InvalidPDA` 141,
-`InvalidAccountAddress` 256), which says checks of that kind exist, not which
-instructions make them.
+Five things read from the endpoint go into a transaction as read, unchecked by
+the adapter: an instrument's `maps_address`, its lookup table (the address and
+the members) and, for a deposit, a token's `vault`, its `mint` and its
+token-2022 flag, which picks the token program. The venue's program checks
+them. Its source is not public, so this is measured: on 2026-12-02, against
+the program as the venue last changed it at slot 475,835,000, transactions
+built by this crate with one account changed were simulated (none was signed
+or sent). The same order and the same deposit, unchanged, simulate without
+error.
+
+| What is wrong | The program |
+|---|---|
+| `maps_address` is another instrument's maps account | refuses it: `UnexpectedInstrumentId` (166) |
+| `maps_address` is an account the program does not own | refuses it: `InvalidProgramAccount` (143) |
+| the lookup table's member list is edited, so that another member is read where the order's lines account belongs | refuses it: `InvalidAccountTag` (247) |
+| the instrument account is another instrument's | refuses it: `UnexpectedInstrumentId` (166) |
+| a deposit's `vault` is a token account of the same mint that is not the venue's | refuses it: `InvalidTokenOwner` (284) |
+| a deposit's `vault` is the venue's vault of another token | refuses it: `InvalidMintAccount` (124) |
+| a deposit's mint account is another token's | refuses it: `InvalidMintAccount` (124) |
+| a deposit names one token and every account is another token's | refuses it: `DifferentTokenIds` (280) |
+| a deposit's token program is the other one | refuses it: `InvalidTokenProgramId` (122) |
+
+So a wrong account of these fails the transaction, at preflight, and moves
+nothing. Not measured:
+
+- the other accounts of an order, one by one (the two trees, the two order
+  accounts, the client-infos account), and a lookup table at another address;
+- a deposit whose mint or token-2022 flag is wrong in the token registry
+  itself. The adapter then derives your token account from the wrong value,
+  and the simulation stops at that account, which the test wallet does not
+  have (`UnsupportedTokenProgramId`, 123), before the program's own check of
+  the mint;
+- a first deposit, which also creates the client accounts, and
+  `SpotOrderCancel`;
+- any program the venue deploys after that slot. It redeploys without
+  publishing; the slot of its last change is in the program-data account.
+
+What the program cannot check, the endpoint still decides: the first four
+items of what a hostile endpoint can do, above (decimals, which market a
+symbol names, the book a MARKET bound is taken from, outcomes and balances).
 
 Transport:
 
 - `rpc_url` takes `http` as well as `https`, and `ws_url` takes `ws` as well
   as `wss`. On a plain scheme the API key and every signed transaction travel
   in clear, and whoever sits on the path can do what a hostile endpoint can.
+  A client built on one logs a `WARN` line that names the field and the host.
 - The HTTP client honours the proxy environment variables (`HTTPS_PROXY`,
   `HTTP_PROXY`, `ALL_PROXY`, `NO_PROXY`).
 - The HTTP client follows up to ten redirects and keeps the key header on each
@@ -384,8 +423,8 @@ Like the wallet key, the API key's value never appears in an error, in `Debug`
 output or in a log line this crate writes; only the path does. That holds
 unless your provider sends the key back: an error and an `OrderRejected`
 reason quote the provider's own text (the first 200 characters of an error
-body; a JSON-RPC error's message and logs whole), so a provider that echoes
-the key puts it there. Two limits sit in the libraries underneath:
+body; the first 16,384 of a JSON-RPC error's message and logs), so a provider
+that echoes the key puts it there. Two limits sit in the libraries underneath:
 
 - At `trace` level the websocket library logs each handshake request whole,
   the key header included. Keep `tungstenite::handshake::client` at `debug` or
@@ -437,7 +476,8 @@ once and not sent again: your strategy decides whether to resubmit. The reason
 of that `OrderRejected` is the provider's JSON-RPC message, then each log line
 it carries. For a body that is not JSON-RPC it is `HTTP <status>: ` and the
 body: whole up to 200 characters, else its first 200 followed by
-`… (<size> bytes)`. The reject rests on one assumption:
+`… (<size> bytes)`. Control characters in either are escaped. The reject rests
+on one assumption:
 a provider that answers a send with 401, 403 or 429 did not forward the
 transaction. If yours can answer so after forwarding it, a rejected order can
 still land.
@@ -656,12 +696,14 @@ kit and getting a byte-identical result is how we confirm the adapter still
 matches the venue.
 
 The design spec is [`spec/deriverse-adapter.md`](spec/deriverse-adapter.md):
-"spec §…" in the code's comments points into it.
+"spec §…" in the code's comments points into it. Why the expiry proof holds
+is in [`spec/expiry-proof.md`](spec/expiry-proof.md).
 
 ## Contributing
 
-Issues and pull requests are welcome on this repository. See
-[CONTRIBUTING.md](CONTRIBUTING.md).
+Issues and pull requests are welcome on this repository: see
+[CONTRIBUTING.md](CONTRIBUTING.md). To report a vulnerability, see
+[SECURITY.md](SECURITY.md).
 
 ## License
 

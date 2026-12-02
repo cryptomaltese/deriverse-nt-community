@@ -149,11 +149,24 @@ impl DataActor for OneOrder {
             run.done = true;
             return Ok(());
         }
+        // The price is worked out from the quote: the checked constructors
+        // refuse what `new` would panic on.
+        let (Ok(quantity), Ok(price)) = (
+            Quantity::new_checked(QTY, quote.bid_size.precision),
+            Price::new_checked(px, quote.bid_price.precision),
+        ) else {
+            let mut run = self.run.borrow_mut();
+            run.refused = Some(format!(
+                "{QTY} at {px} is no quantity and price Nautilus holds: not sent"
+            ));
+            run.done = true;
+            return Ok(());
+        };
         let order = self.order().limit(
             self.instrument_id,
             OrderSide::Buy,
-            Quantity::new(QTY, quote.bid_size.precision),
-            Price::new(px, quote.bid_price.precision),
+            quantity,
+            price,
             Some(tif),
             None,
             Some(post_only),

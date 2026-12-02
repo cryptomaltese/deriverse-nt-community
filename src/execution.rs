@@ -17,7 +17,7 @@
 //! |---|---|---|---|
 //! | pre-send failure: MARKET with no two-sided book; blockhash or build error (a transaction identical to a ledger entry's included) | `OrderRejected(DERIVERSE_NO_QUOTE)` / `OrderRejected(DERIVERSE_SUBMIT_ERROR: <e>)`; nothing sent | none | §1.9, §1.4 `P_mkt` |
 //! | `Rejected{err}` or `Confirmed{err}`, `err` = [`NO_TRADE_IOC`] at index [`FIRST_VENUE_IX`] (`{"InstructionError":[2,{"Custom":210}]}`); ahead of the rows below | `OrderCanceled`, no venue order id | terminal | §1.9 |
-//! | `Rejected{reason}` | `OrderRejected(reason)`, the RPC string verbatim | terminal | §1.9, §1.6 |
+//! | `Rejected{reason}` | `OrderRejected(reason)`, the endpoint's text (spec §2.1) | terminal | §1.9, §1.6 |
 //! | `Expired` | `OrderCanceled`, no venue order id | pruned | §1.9, §1.6 step 7 |
 //! | `Confirmed{err: Some(e)}` | `OrderRejected(DERIVERSE_PROGRAM_ERROR: <e>)` | terminal | §1.9 |
 //! | `Confirmed{err: None}` ⇒ [`IocOutcome::Done`] with a venue order id | `OrderAccepted`, `OrderFilled` × k, then `OrderCanceled` iff `canceled` | terminal | §1.9 |
@@ -53,9 +53,9 @@
 //! A read is one `get_account_info` of the ClientPrimary account, then one per
 //! `SpotOrders` row `(i, temp_id)` with `i` in the directory, of `i`'s `SpotClientInfos`
 //! account at `data_slice = (0, 24 + 64·(temp_id + 1))`. Its slot is the least
-//! slot of the calls that returned one. An absent ClientPrimary emits no
-//! `AccountState` and logs once at `warn`, naming the account. The balances
-//! are [`spot_balances`].
+//! `context.slot` of its calls, an answer that carries none counting as 0. An
+//! absent ClientPrimary emits no `AccountState` and logs once at `warn`,
+//! naming the account. The balances are [`spot_balances`].
 //!
 //! A read is emitted (`reported = true`) iff its slot is ≥ the last emitted
 //! read's slot and ≥ the highest `Confirmed.slot` whose spec §1.9 events are
@@ -143,7 +143,7 @@ use crate::decode::client::{
 use crate::decode::instr::decode_instr_account;
 use crate::decode::logs::{decode_program_data_line, logs_truncated, DeriverseLogEvent};
 use crate::decode::spot::{order_count, spot_client_info, spot_client_info_end};
-use crate::rpc::SolanaRpc;
+use crate::rpc::{endpoint_text, SolanaRpc, ENDPOINT_TEXT_CHARS};
 use crate::tx::accounts::{
     resolve_directory, resolve_instrument_lut, spot_client_infos_address, InstrMeta, VenueContext,
     VenueDirectory,
@@ -309,8 +309,8 @@ fn taker_fills(
 }
 
 /// `mantissa · 10^-decs` in `currency`, checked: the composition NT's
-/// `Price`/`Quantity::from_mantissa_exponent_checked` make
-/// (`crates/model/src/types/price.rs:555-570`), which `Money` lacks.
+/// `Price`/`Quantity::from_mantissa_exponent_checked` make (`nautilus-model`
+/// 0.68.0, `src/types/price.rs:589-604`), which `Money` lacks.
 fn money(mantissa: i128, decs: u32, currency: Currency) -> anyhow::Result<Money> {
     let raw = mantissa_exponent_to_fixed_i128(mantissa, neg_exponent(decs)?, currency.precision)?;
     Ok(Money::from_raw_checked(MoneyRaw::try_from(raw)?, currency)?)
@@ -419,7 +419,8 @@ pub fn market_price_raw(
 pub const ACCOUNT_STATE_INTERVAL_SECS: u64 = 30;
 
 // Reasons of every event but `OrderDenied` (spec §1.9, §2.4). Each value is
-// its name and meets the chaser reject-reason contract (spec Invariant 6, §6).
+// its name and meets the consuming strategy's reject-reason contract (spec
+// Invariant 6, §6).
 
 /// MARKET without a two-sided book (spec §1.4 `P_mkt`, §1.9 pre-send row).
 pub const DERIVERSE_NO_QUOTE: &str = "DERIVERSE_NO_QUOTE";
@@ -784,7 +785,10 @@ impl Submitter {
             }
             SubmitOutcome::Confirmed { err: Some(e), .. } => {
                 self.ledger.mark_terminal(&cid);
-                let reason = format!("{DERIVERSE_PROGRAM_ERROR}: {e}");
+                let reason = format!(
+                    "{DERIVERSE_PROGRAM_ERROR}: {}",
+                    endpoint_text([e.as_str()], ENDPOINT_TEXT_CHARS)
+                );
                 self.emitter.emit_order_rejected(order, &reason, ts, false);
             }
             SubmitOutcome::Confirmed {

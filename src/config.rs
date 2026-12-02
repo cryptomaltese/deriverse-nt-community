@@ -88,7 +88,9 @@ impl CliArgs {
     ///   more than once;
     /// - any other argument.
     ///
-    /// An argument that is not read is named by its position, not echoed.
+    /// No error echoes a flag's value or a positional argument: a
+    /// positional argument is named by its position. A flag is named, one
+    /// the bin does not take included.
     pub fn parse(
         argv: &[String],
         subcommands: &[&'static str],

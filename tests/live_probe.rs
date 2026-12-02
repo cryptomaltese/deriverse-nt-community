@@ -34,10 +34,10 @@ async fn http_get_version_and_slot_on_both_endpoints() {
 
 #[ignore = "network probe (public reads only) — run manually"]
 #[tokio::test]
-async fn ws_handshake_and_slot_subscribe_via_workspace_tls() {
+async fn ws_handshake_and_slot_subscribe_via_this_crate_tls() {
     let (mut socket, _resp) = tokio_tungstenite::connect_async(DEFAULT_RPC_WS_URL)
         .await
-        .expect("WS handshake via the workspace rustls stack");
+        .expect("WS handshake via this crate's rustls stack");
     socket
         .send(Message::Text(
             r#"{"jsonrpc":"2.0","id":1,"method":"slotSubscribe","params":[]}"#

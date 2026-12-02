@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{FutureExt, SinkExt, StreamExt};
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -22,7 +22,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::common::enums::Commitment;
 use crate::rpc::http::decode_account_data;
-use crate::rpc::{ApiKey, API_KEY_HEADER};
+use crate::rpc::{endpoint_text, ApiKey, API_KEY_HEADER, ENDPOINT_TEXT_CHARS};
 
 /// One `accountNotification` (full current-state snapshot — no delta
 /// variant exists on this API).
@@ -85,9 +85,20 @@ struct Registry {
     specs: Vec<SubSpec>,
     pending: std::collections::HashMap<u64, usize>, // request id → spec idx
     live: std::collections::HashMap<u64, usize>,    // server sub id → spec idx
+    /// The newest slot a slot notification of this socket has named; 0
+    /// before the first.
+    newest_slot: u64,
 }
 
 impl Registry {
+    /// A fresh socket: every mapping of the one before is void, and so is
+    /// the newest slot it named.
+    fn new_socket(&mut self) {
+        self.pending.clear();
+        self.live.clear();
+        self.newest_slot = 0;
+    }
+
     /// Specs with neither a live subscription nor an in-flight request —
     /// newly registered or bounced — that a (re)subscribe pass must send.
     fn unsubscribed(&self) -> Vec<usize> {
@@ -118,7 +129,8 @@ impl DeriverseRpcSubscriptionClient {
         commitment: Commitment,
         api_key: Option<ApiKey>,
     ) -> anyhow::Result<Self> {
-        super::endpoint_host("ws_url", &ws_url, super::WS_SCHEMES)?;
+        let host = super::endpoint_host("ws_url", &ws_url, super::WS_SCHEMES)?;
+        super::warn_plain_scheme("ws_url", &ws_url, &host);
         Ok(Self {
             ws_url,
             commitment,
@@ -222,6 +234,12 @@ const RECONNECT_DELAY_MAX: Duration = Duration::from_secs(10);
 /// The longest one connect (TCP, TLS and the upgrade) may take. A peer that
 /// accepts and never answers the upgrade ends here, a failed connect.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// How far past the newest slot notification of its socket an account
+/// notification's slot may be (spec §2.1). On the venue's endpoint none was
+/// past it at all (2026-12-02, 394 notifications in 100 s: at that slot at
+/// `processed`, 1 to 3 slots behind it at `confirmed`). No other endpoint
+/// was measured.
+const SLOT_LEAD_MAX: u64 = 150;
 
 #[derive(Debug, PartialEq, Eq)]
 enum SessionEnd {
@@ -280,17 +298,17 @@ async fn run_session(
         },
     };
     let mut next_id: u64 = 1;
-    {
-        // Fresh socket ⇒ every live mapping is void; resend all.
-        let mut reg = registry.lock().expect("ws registry lock");
-        reg.pending.clear();
-        reg.live.clear();
-    }
-    if resend_all(&mut socket, registry, commitment, &mut next_id)
+    registry.lock().expect("ws registry lock").new_socket();
+    // Every send below is given up when the session ends (Invariant 18): a
+    // peer that reads nothing holds a send for as long as it likes. The
+    // socket is then dropped as it is.
+    match cancel
+        .run_until_cancelled(resend_all(&mut socket, registry, commitment, &mut next_id))
         .await
-        .is_err()
     {
-        return SessionEnd::Dropped;
+        None => return SessionEnd::Cancelled,
+        Some(Err(_)) => return SessionEnd::Dropped,
+        Some(Ok(())) => {}
     }
     let mut last_text_at = tokio::time::Instant::now();
     let mut staleness = tokio::time::interval(Duration::from_secs(5));
@@ -298,12 +316,18 @@ async fn run_session(
         tokio::select! {
             biased;
             () = cancel.cancelled() => {
-                let _ = socket.close(None).await;
+                // The close frame goes out if the socket takes it at once.
+                let _ = socket.close(None).now_or_never();
                 return SessionEnd::Cancelled;
             }
             () = resubscribe.notified() => {
-                if resend_unsubscribed(&mut socket, registry, commitment, &mut next_id).await.is_err() {
-                    return SessionEnd::Dropped;
+                match cancel
+                    .run_until_cancelled(resend_unsubscribed(&mut socket, registry, commitment, &mut next_id))
+                    .await
+                {
+                    None => return SessionEnd::Cancelled,
+                    Some(Err(_)) => return SessionEnd::Dropped,
+                    Some(Ok(())) => {}
                 }
             }
             _ = staleness.tick() => {
@@ -313,8 +337,10 @@ async fn run_session(
                 let has_subs = !registry.lock().expect("ws registry lock").specs.is_empty();
                 if has_subs && last_text_at.elapsed() > Duration::from_secs(30) {
                     log::error!("deriverse ws stale (>30s no frames) — reconnecting");
-                    let _ = socket.close(None).await;
-                    return SessionEnd::Dropped;
+                    return match cancel.run_until_cancelled(socket.close(None)).await {
+                        None => SessionEnd::Cancelled,
+                        Some(_) => SessionEnd::Dropped,
+                    };
                 }
                 // Periodic retry of bounced subscriptions: an
                 // in-band error reply leaves the spec neither
@@ -323,8 +349,13 @@ async fn run_session(
                 // only fires on register()). Tick cadence bounds
                 // the retry rate — no hot loop against a
                 // persistently bouncing server.
-                if resend_unsubscribed(&mut socket, registry, commitment, &mut next_id).await.is_err() {
-                    return SessionEnd::Dropped;
+                match cancel
+                    .run_until_cancelled(resend_unsubscribed(&mut socket, registry, commitment, &mut next_id))
+                    .await
+                {
+                    None => return SessionEnd::Cancelled,
+                    Some(Err(_)) => return SessionEnd::Dropped,
+                    Some(Ok(())) => {}
                 }
             }
             frame = socket.next() => {
@@ -333,7 +364,11 @@ async fn run_session(
                         last_text_at = tokio::time::Instant::now();
                         handle_text(&text, registry);
                     }
-                    Some(Ok(Message::Ping(p))) => { let _ = socket.send(Message::Pong(p)).await; }
+                    Some(Ok(Message::Ping(p))) => {
+                        if cancel.run_until_cancelled(socket.send(Message::Pong(p))).await.is_none() {
+                            return SessionEnd::Cancelled;
+                        }
+                    }
                     Some(Ok(_)) => {}
                     Some(Err(e)) => { log::error!("deriverse ws error: {e}"); return SessionEnd::Dropped; }
                     None => { log::warn!("deriverse ws closed by peer"); return SessionEnd::Dropped; }
@@ -411,8 +446,9 @@ fn handle_text(text: &str, registry: &Arc<Mutex<Registry>>) {
             // actor's periodic retry tick — or the next reconnect — resends
             // it (Registry::unsubscribed selects it).
             log::error!(
-                "deriverse ws subscription bounced (spec {:?}): {err}",
-                reg.specs[idx].kind
+                "deriverse ws subscription bounced (spec {:?}): {}",
+                reg.specs[idx].kind,
+                endpoint_text([&*err.to_string()], ENDPOINT_TEXT_CHARS)
             );
             return;
         }
@@ -427,11 +463,13 @@ fn handle_text(text: &str, registry: &Arc<Mutex<Registry>>) {
     let Some(sub_id) = params.get("subscription").and_then(Value::as_u64) else {
         return;
     };
-    let sink = {
+    let (sink, newest_slot) = {
         let reg = registry.lock().expect("ws registry lock");
-        reg.live
+        let sink = reg
+            .live
             .get(&sub_id)
-            .map(|idx| reg.specs[*idx].sink.clone())
+            .map(|idx| reg.specs[*idx].sink.clone());
+        (sink, reg.newest_slot)
     };
     let Some(sink) = sink else {
         log::warn!("deriverse ws: notification for unknown subscription {sub_id}");
@@ -441,6 +479,16 @@ fn handle_text(text: &str, registry: &Arc<Mutex<Registry>>) {
         ("accountNotification", SubSink::Account(tx)) => {
             let result = &params["result"];
             let slot = result["context"]["slot"].as_u64().unwrap_or_default();
+            // A slot the chain is nowhere near would be the instrument's
+            // newest for good: every later quote and read of it stale.
+            if newest_slot > 0 && slot > newest_slot.saturating_add(SLOT_LEAD_MAX) {
+                log::error!(
+                    "deriverse ws: account notification at slot {slot}, more than \
+                     {SLOT_LEAD_MAX} past the socket's newest slot notification \
+                     ({newest_slot}): dropped"
+                );
+                return;
+            }
             match decode_account_data(&result["value"]["data"]) {
                 Ok(bytes) => {
                     let _ = tx.send(AccountNotification { slot, bytes });
@@ -452,26 +500,28 @@ fn handle_text(text: &str, registry: &Arc<Mutex<Registry>>) {
             let result = &params["result"];
             let slot = result["context"]["slot"].as_u64().unwrap_or_default();
             let value = &result["value"];
+            let text = |text: &str| endpoint_text([text], ENDPOINT_TEXT_CHARS);
             let _ = tx.send(LogsNotification {
                 slot,
-                signature: value["signature"].as_str().unwrap_or_default().to_string(),
+                signature: text(value["signature"].as_str().unwrap_or_default()),
                 logs: value["logs"]
                     .as_array()
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(Value::as_str)
-                            .map(ToString::to_string)
-                            .collect()
-                    })
+                    .map(|a| a.iter().filter_map(Value::as_str).map(text).collect())
                     .unwrap_or_default(),
             });
         }
         ("slotNotification", SubSink::Slot(tx)) => {
             if let Some(slot) = params["result"]["slot"].as_u64() {
+                let mut reg = registry.lock().expect("ws registry lock");
+                reg.newest_slot = reg.newest_slot.max(slot);
+                drop(reg);
                 let _ = tx.send(slot);
             }
         }
-        (m, _) => log::warn!("deriverse ws: sink/method mismatch for {m}"),
+        (m, _) => log::warn!(
+            "deriverse ws: sink/method mismatch for {}",
+            endpoint_text([m], ENDPOINT_TEXT_CHARS)
+        ),
     }
 }
 
@@ -651,6 +701,176 @@ mod tests {
                 CONNECT_TIMEOUT + RECONNECT_DELAY_MIN,
                 CONNECT_TIMEOUT + 2 * RECONNECT_DELAY_MIN
             ]
+        );
+    }
+
+    /// A client whose slot subscription (server id 9) and account
+    /// subscription (server id 5551) are confirmed.
+    fn client_with_slot_and_account_subs() -> (
+        DeriverseRpcSubscriptionClient,
+        mpsc::UnboundedReceiver<u64>,
+        mpsc::UnboundedReceiver<AccountNotification>,
+    ) {
+        let client = DeriverseRpcSubscriptionClient::new(
+            "wss://unused.invalid".to_string(),
+            Commitment::Confirmed,
+            None,
+        )
+        .expect("client");
+        let slots = client.slot_subscribe();
+        let accounts = client.account_subscribe("SomePubkey".to_string());
+        {
+            let mut reg = client.registry.lock().unwrap();
+            reg.pending.insert(1, 0);
+            reg.pending.insert(2, 1);
+        }
+        handle_text(r#"{"id":1,"result":9}"#, &client.registry);
+        handle_text(r#"{"id":2,"result":5551}"#, &client.registry);
+        (client, slots, accounts)
+    }
+
+    fn slot_frame(slot: u64) -> String {
+        format!(
+            r#"{{"method":"slotNotification","params":{{"subscription":9,"result":{{"parent":1,"root":1,"slot":{slot}}}}}}}"#
+        )
+    }
+
+    fn account_frame(slot: u64) -> String {
+        let b64 = base64::engine::general_purpose::STANDARD.encode(b"payload");
+        format!(
+            r#"{{"method":"accountNotification","params":{{"subscription":5551,"result":{{"context":{{"slot":{slot}}},"value":{{"data":["{b64}","base64"]}}}}}}}}"#
+        )
+    }
+
+    /// A notification that named a far-future slot was routed: it became
+    /// the instrument's `last_slot`, and every later quote and read of that
+    /// instrument was stale.
+    #[test]
+    fn an_account_notification_far_past_the_slot_stream_is_dropped() {
+        let (client, _slots, mut accounts) = client_with_slot_and_account_subs();
+        handle_text(&slot_frame(361_000_200), &client.registry);
+        handle_text(&account_frame(u64::MAX), &client.registry);
+        assert!(
+            accounts.try_recv().is_err(),
+            "a slot the slot stream is nowhere near was routed"
+        );
+        handle_text(&account_frame(361_000_200), &client.registry);
+        let routed = accounts.try_recv().expect("at the slot stream's newest");
+        assert_eq!(routed.slot, 361_000_200);
+    }
+
+    #[test]
+    fn a_logs_notification_is_carried_as_endpoint_text() {
+        let client = DeriverseRpcSubscriptionClient::new(
+            "wss://unused.invalid".to_string(),
+            Commitment::Confirmed,
+            None,
+        )
+        .expect("client");
+        let mut rx = client.logs_subscribe("Program".to_string());
+        client.registry.lock().unwrap().pending.insert(1, 0);
+        handle_text(r#"{"id":1,"result":3}"#, &client.registry);
+        handle_text(
+            r#"{"method":"logsNotification","params":{"subscription":3,"result":{"context":{"slot":5},"value":{"signature":"sig\u001b[31m","logs":["one\ntwo"]}}}}"#,
+            &client.registry,
+        );
+        let n = rx.try_recv().expect("routed");
+        assert_eq!(
+            (n.signature.as_str(), n.logs.as_slice()),
+            (r"sig\u{1b}[31m", [r"one\ntwo".to_string()].as_slice())
+        );
+    }
+
+    /// The bound is the slot stream's newest plus [`SLOT_LEAD_MAX`].
+    #[test]
+    fn an_account_notification_is_routed_up_to_the_lead_and_not_one_slot_past_it() {
+        let (client, _slots, mut accounts) = client_with_slot_and_account_subs();
+        handle_text(&slot_frame(1_000), &client.registry);
+        handle_text(&slot_frame(900), &client.registry); // not the newest
+        handle_text(&account_frame(1_000 + SLOT_LEAD_MAX), &client.registry);
+        assert_eq!(
+            accounts.try_recv().expect("at the lead").slot,
+            1_000 + SLOT_LEAD_MAX
+        );
+        handle_text(&account_frame(1_001 + SLOT_LEAD_MAX), &client.registry);
+        assert!(accounts.try_recv().is_err(), "one slot past the lead");
+    }
+
+    /// After a gap the socket before named slots far behind the chain: held
+    /// against them, the new socket's first notification would be dropped.
+    #[test]
+    fn a_new_socket_is_not_held_against_the_slots_of_the_one_before() {
+        let (client, _slots, mut accounts) = client_with_slot_and_account_subs();
+        handle_text(&slot_frame(1_000), &client.registry);
+        client.registry.lock().unwrap().new_socket();
+        {
+            let mut reg = client.registry.lock().unwrap();
+            reg.live.insert(5551, 1);
+        }
+        handle_text(&account_frame(2_000_000), &client.registry);
+        assert_eq!(accounts.try_recv().expect("routed").slot, 2_000_000);
+    }
+
+    /// A notification can come ahead of its socket's first slot
+    /// notification: there is no slot to hold it against yet.
+    #[test]
+    fn a_socket_that_has_named_no_slot_bounds_no_notification() {
+        let (client, _slots, mut accounts) = client_with_slot_and_account_subs();
+        handle_text(&account_frame(361_000_200), &client.registry);
+        assert_eq!(accounts.try_recv().expect("routed").slot, 361_000_200);
+    }
+
+    /// The peer upgrades and then reads nothing, and the client holds more
+    /// subscribe requests than the connection takes: the resubscribe pass
+    /// waits on a send. `disconnect` ended the loop at its next wait, and
+    /// that send was not one: the actor and its socket outlived the session.
+    #[tokio::test]
+    async fn disconnect_ends_a_session_whose_resubscribe_pass_the_peer_does_not_read() {
+        const SUBSCRIPTIONS: usize = 10_000;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let client = DeriverseRpcSubscriptionClient::new(
+            format!("ws://{}", listener.local_addr().expect("addr")),
+            Commitment::Confirmed,
+            None,
+        )
+        .expect("client");
+        // 2 kB a request, 20 MB in all.
+        let _held: Vec<_> = (0..SUBSCRIPTIONS)
+            .map(|i| client.account_subscribe(format!("{i:0>2000}")))
+            .collect();
+        client.connect();
+        let (tcp, _) = listener.accept().await.expect("accept");
+        let _unread = tokio_tungstenite::accept_async(tcp).await.expect("upgrade");
+        // A request is pending from the moment its send begins: the pass has
+        // stalled once that count stops growing.
+        let pending = || client.registry.lock().unwrap().pending.len();
+        let mut sent = 0;
+        loop {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let now = pending();
+            if now > 0 && now == sent {
+                break;
+            }
+            sent = now;
+        }
+        assert!(
+            sent < SUBSCRIPTIONS,
+            "the connection took every request: the pass never waited"
+        );
+        client.disconnect();
+        // The actor holds the registry until it ends.
+        let ended = async {
+            while Arc::strong_count(&client.registry) > 1 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), ended)
+                .await
+                .is_ok(),
+            "the actor outlived disconnect, waiting on a send of the pass"
         );
     }
 

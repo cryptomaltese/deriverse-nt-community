@@ -40,13 +40,13 @@ use nautilus_model::data::Data;
 use nautilus_model::identifiers::{ClientId, InstrumentId};
 use nautilus_model::types::Price;
 
-use deriverse_nt::common::consts::{INSTR_HEADER_LEN, PROGRAM_VERSION};
+use deriverse_nt::common::consts::{INSTR_HEADER_LEN, PROGRAM_ID, PROGRAM_VERSION};
 use deriverse_nt::common::enums::Commitment;
 use deriverse_nt::config::DeriverseDataClientConfig;
 use deriverse_nt::data::{snapshot_to_quote, DeriverseDataClient, FeedFreshness};
 use deriverse_nt::decode::instr::decode_instr_account;
 use deriverse_nt::rpc::ws::DeriverseRpcSubscriptionClient;
-use deriverse_nt::rpc::SolanaRpc;
+use deriverse_nt::rpc::{DeriverseRpcClient, SolanaRpc};
 
 use common::{
     capture_logs, captured_logs, eventually, instr0_pubkey, instr_snapshot_with_tob, Method,
@@ -1038,4 +1038,46 @@ async fn the_reconcile_reads_on_after_a_top_of_book_nautilus_cannot_represent() 
     // The next pass reads the same prices over a size that is one.
     venue_shows(&rpc, FIRST_SLOT + 2, BOOK_TWO);
     while next_quote(&mut rx).await.bid_price.as_f64() != BOOK_TWO.0 as f64 / 1e9 {}
+}
+
+/// On `http` and `ws` the API key and every signed transaction travel in
+/// clear, and nothing said so.
+#[test]
+fn a_transport_built_on_a_plain_scheme_logs_one_notice() {
+    capture_logs();
+    let warns = || -> Vec<String> {
+        captured_logs()
+            .into_iter()
+            .filter(|(level, _)| *level == log::Level::Warn)
+            .map(|(_, text)| text)
+            .collect()
+    };
+    let rpc = |url: &str| {
+        DeriverseRpcClient::new(
+            url.to_string(),
+            PROGRAM_ID.to_string(),
+            Commitment::Confirmed,
+            15,
+            None,
+        )
+        .expect("an HTTP client");
+    };
+    let ws = |url: &str| {
+        DeriverseRpcSubscriptionClient::new(url.to_string(), Commitment::Confirmed, None)
+            .expect("a websocket client");
+    };
+    rpc("https://rpc.example/v1");
+    ws("wss://rpc.example");
+    assert_eq!(warns(), Vec::<String>::new(), "on https and wss");
+    rpc("http://rpc.example:8899/v1/path-SECRET?token=q-SECRET");
+    ws("ws://rpc.example");
+    assert_eq!(
+        warns(),
+        [
+            "deriverse: rpc_url is plain http (rpc.example:8899): nothing sent or received \
+             on it is encrypted or authenticated",
+            "deriverse: ws_url is plain ws (rpc.example): nothing sent or received on it is \
+             encrypted or authenticated",
+        ]
+    );
 }

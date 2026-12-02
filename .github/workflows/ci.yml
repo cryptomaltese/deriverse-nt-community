@@ -34,3 +34,23 @@ jobs:
         run: cargo build --all-targets --locked
       - name: Test
         run: cargo test --locked
+
+  # The locked dependencies against the RustSec advisory database. The
+  # database changes without this repository changing: a failure here on a
+  # change that moves no dependency is not that change's.
+  advisories:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Read the manifest's Rust version
+        id: rust
+        run: |
+          version=$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml)
+          test -n "$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      # v2.1.5 (cargo-deny 0.22.2), by commit.
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa
+        with:
+          rust-version: ${{ steps.rust.outputs.version }}
+          arguments: --all-features --locked
+          command: check advisories

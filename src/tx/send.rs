@@ -283,7 +283,8 @@ impl<R: SolanaRpc + ?Sized> TxSender<R> {
                      tx still in flight — retrying"
                 ),
             }
-            tokio::time::sleep(Duration::from_millis(self.poll_interval_ms)).await;
+            // 0 is read as 1 (spec §2.5), matching reconcile_interval_secs.
+            tokio::time::sleep(Duration::from_millis(self.poll_interval_ms.max(1))).await;
         }
     }
 
@@ -512,6 +513,28 @@ mod tests {
         // Heights seen: 100..=106 — seven height reads. The one at
         // height == lvbh (105) proved nothing; 106 (> lvbh) recorded
         // slot_A, and no height was read after it.
+        assert_eq!(rpc.epoch_calls(), 7);
+    }
+
+    /// `poll_interval_ms = 0` is read as 1 (spec §2.5): without the clamp,
+    /// `sleep(0)` advances no paused time and the loop busy-polls.
+    #[tokio::test(start_paused = true)]
+    async fn a_poll_interval_of_zero_waits_one_millisecond_between_polls() {
+        let rpc = Arc::new(NodeRpc::new(100, 2));
+        let sender = TxSender {
+            rpc: Arc::clone(&rpc),
+            poll_interval_ms: 0,
+        };
+        let start = tokio::time::Instant::now();
+        let outcome = sender.poll_to_outcome("sig111", 105).await;
+        assert_eq!(outcome, TxOutcome::Expired);
+        // Same seven height reads as the sibling: six sleeps of 1 ms each
+        // between them, then more for the rooting-margin status polls.
+        assert!(
+            start.elapsed() >= Duration::from_millis(6),
+            "elapsed {:?} — a zero interval would leave paused time at zero",
+            start.elapsed()
+        );
         assert_eq!(rpc.epoch_calls(), 7);
     }
 

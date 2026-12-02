@@ -583,7 +583,7 @@ pub struct DeriverseExecClientConfig {
     pub http_timeout_secs: u64,             // default 15
     pub priority_fee_microlamports: u64,    // default 1_000 (compute_unit_price)
     pub compute_unit_limit: u32,        // budget includes crank CU
-    pub signature_poll_interval_ms: u64,    // 0: one poll follows another without a wait
+    pub signature_poll_interval_ms: u64,    // §1.6 status poll wait; 0 is read as 1
     pub market_slippage_bps: u32,       // MARKET bound P_mkt, §1.4
     pub leverage: Option<u8>,           // §1.4; None = venue max
 }

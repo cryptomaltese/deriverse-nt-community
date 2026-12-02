@@ -1,5 +1,68 @@
 # Changelog
 
+## 0.1.1 (2026-12-02)
+
+Hardening and housekeeping. Which orders are sent and how they are built does not change:
+the signed bytes of the golden transactions are identical to 0.1.0's.
+
+### Changed
+
+- **The signer builds on `ed25519-dalek` 3.0.0.** 0.1.0's `ed25519-dalek` 2.2.0 brought in
+  `curve25519-dalek` 4.1.3, which RUSTSEC-2026-0620 names (a scalar-multiplication bug in its
+  AVX-512 backend). That backend is compiled only on a nightly toolchain, and the adapter
+  signs but verifies no signature, so 0.1.0 as built is not affected. The old crate is gone all
+  the same.
+- **Text the endpoint sends is escaped and bounded** before it enters an error, a reject
+  reason or a log line: each control character becomes its escape, and the text is cut at
+  16,384 characters (an HTTP error body at 200). A reject reason from an honest node reads as
+  it did.
+- **`disconnect` ends a websocket session whose peer reads nothing.** A send the socket has
+  not taken is given up at the session's end. In 0.1.0 a resubscribe pass that the peer did
+  not read held the session open.
+- **A plain `http` or `ws` endpoint logs one warning** when a client is built on it.
+- `drv-setup init-deposit` refuses an endpoint slot that gives no lookup-table slot (0, or
+  one past `u32`) where it wrapped. The `drv-node` example ends with a refusal, not a panic,
+  on a price or quantity Nautilus cannot hold.
+- Log tags and error messages carry no internal labels: `[log:outside-row-skip]`,
+  `[log:shared-currency-code]`, `[log:in-flight-no-ledger-entry]`, `budget cap: …`.
+
+### Documentation
+
+- **What the venue's program refuses, measured** (README, "What the adapter trusts"): 14
+  simulated transactions on 2026-12-02, none signed or sent. An account the adapter takes
+  from the endpoint as read was replaced by a wrong one, case by case, and the program
+  refused every substitution it was shown with an error of its own. The section lists what
+  was not measured.
+- The spec states what the code does in twelve more places and carries no milestones. The
+  argument behind the expiry proof moved to [`spec/expiry-proof.md`](spec/expiry-proof.md).
+- [`SECURITY.md`](SECURITY.md), issue and pull-request templates, and how a pull request
+  lands ([`CONTRIBUTING.md`](CONTRIBUTING.md)).
+- CI checks the lockfile against the RustSec advisory database.
+
+### Verified
+
+- 262 tests (`cargo test --locked`), among them the three golden signed transactions, whose
+  bytes the new signer reproduces.
+- Live on Solana mainnet on 2026-12-02, at commit `9da3325`, against the on-chain program as
+  the venue last changed it at slot 475,835,000 (unchanged since 0.1.0), without a fill:
+  - Through the client (`drv-exec-live`): a GTC order denied locally; an IOC that cannot
+    match, signed, sent and refused by the program (`NoTradeIOC`), canceled 138 ms after its
+    submit at no cost.
+  - Through a `LiveNode` at its default configuration (`drv-node`): a post-only order denied
+    in `on_order_denied`; an IOC that cannot match, canceled 130 ms after its submit.
+  - The wallet's balances were the same before and after.
+
+  No order was filled in this run. 0.1.0's fills stand for the fill path, which this release
+  does not change.
+- The commits of this release after `9da3325` change documentation and the crate's version
+  number. No source file reads the version.
+
+### Known limits
+
+As 0.1.0's, in the README. One is stated more exactly there: a far-future slot, named in an
+account notification or in a snapshot read, makes every later quote and snapshot of that
+instrument look stale, and the health flag does not see it.
+
 ## 0.1.0 (2026-12-01)
 
 The first tagged release. Spot only, taker only.

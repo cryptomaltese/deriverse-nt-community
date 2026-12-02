@@ -1,6 +1,6 @@
 # crates.io publish — stub. Manual trigger only; does nothing yet.
 #
-# TODO(M1b): enable the publish steps below when the crate is ready to ship
+# TODO: enable the publish steps below when the crate is ready to ship
 # to crates.io. Blockers to clear first:
 #   - `drv-models` is a git dependency; cargo publish rejects git deps
 #   - CARGO_REGISTRY_TOKEN must be added as a repository secret

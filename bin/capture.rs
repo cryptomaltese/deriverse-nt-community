@@ -1,8 +1,8 @@
 //! Fixture capture, read-only; writes the bytes + a sidecar under
 //! tests/fixtures/.
-//! - `--account instr` (default; M1a acceptance 3): the WSOL/USDC (instr 0)
+//! - `--account instr` (default): the WSOL/USDC (instr 0)
 //!   account's 2344-byte snapshot region → `instr{i}_mainnet.{bin,json}`.
-//! - `--account spot-client-infos` (M1c, spec §1.8): instr `i`'s whole
+//! - `--account spot-client-infos` (spec §1.8): instr `i`'s whole
 //!   `SpotClientInfos` account → `spot_client_infos_instr{i}.{bin,json}`.
 //!
 //! Endpoint flags (every subcommand): `--rpc-url <url>`, `--ws-url <url>`,

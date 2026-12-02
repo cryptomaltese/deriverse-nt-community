@@ -1,4 +1,4 @@
-//! Spot execution, IOC-only (spec §2.4, M1c): the pure mapping from
+//! Spot execution, IOC-only (spec §2.4): the pure mapping from
 //! own-transaction logs, venue account state and the instrument book to NT
 //! values. [`map_ioc_logs`] maps a confirmed transaction's logs (spec §1.9),
 //! [`spot_balances`] the spot account state (spec §1.8), [`market_price_raw`]

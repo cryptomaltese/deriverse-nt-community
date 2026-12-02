@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// One-shot golden generator for the Deriverse adapter (M1a acceptance 2).
+// One-shot golden generator for the Deriverse adapter.
 // Run from anywhere:
 //   node gen_goldens.cjs <kit-clone-root> > goldens.json
 // Preconditions: (cd <kit-clone-root> && npm ci && npm run build)
@@ -107,7 +107,7 @@ async function main() {
   const newSpotIx = await spot.buildNewSpotOrderInstruction(ctx, newSpotArgs, instr);
   const newSpotIocArgs = { side: 1, instrId: 0, price: 151.5, qty: 0.033, ioc: 1, orderType: 0, edgePrice: 0 };
   const newSpotIocIx = await spot.buildNewSpotOrderInstruction(ctx, newSpotIocArgs, instr);
-  // Mixed control (review F6): side=0 WITH ioc=1 — decorrelates the side and
+  // Mixed control: side=0 WITH ioc=1 — decorrelates the side and
   // ioc bytes, which the base (0,0) and ioc (1,1) goldens leave coupled.
   const newSpotMixedArgs = { side: 0, instrId: 0, price: 152.25, qty: 0.033, ioc: 1, orderType: 0, edgePrice: 0 };
   const newSpotMixedIx = await spot.buildNewSpotOrderInstruction(ctx, newSpotMixedArgs, instr);
@@ -117,14 +117,14 @@ async function main() {
   const depExistsArgs = { tokenId: 2, amount: 10, customId: 0 };
   const depExistsIx = await instrs.buildDepositInstruction(ctx, depExistsArgs, true, rpcGetSlot);
   const depFirstIx = await instrs.buildDepositInstruction(ctx, depExistsArgs, false, rpcGetSlot);
-  // Perp DATA-BYTES goldens (M1a table: data-bytes only; client use M1b).
+  // Perp DATA-BYTES goldens (data bytes only; no client uses them).
   const newPerpIx = await perp.buildNewPerpOrderInstruction(
     ctx, { side: 0, instrId: 0, price: 152.25, qty: 0.033, leverage: 5, ioc: 0, orderType: 0, edgePrice: 0 }, instr);
   const perpCancelIx = await perp.buildPerpOrderCancelInstruction(
     ctx, { side: 0, instrId: 0, orderId: 987654321012345 }, instr);
   const perpMassIx = await perp.buildPerpMassCancelInstruction(ctx, { instrId: 0 }, instr);
 
-  // ── Signed-tx goldens (spec §2.3) for the three M1a-used instructions ──
+  // ── Signed-tx goldens (spec §2.3) for the three instructions the crate sends ──
   const CB_PROGRAM = kit.address('ComputeBudget111111111111111111111111111111');
   const CU_LIMIT = 400000;
   const CU_PRICE = 1000;

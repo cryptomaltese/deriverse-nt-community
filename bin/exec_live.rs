@@ -1,5 +1,5 @@
-//! Attended live harness for the spot execution client (spec §5 M1c live
-//! rungs): mainnet instrument 0 (WSOL-USDC), at most one live order per run.
+//! Attended live harness for the spot execution client: mainnet instrument 0
+//! (WSOL-USDC), at most one live order per run.
 //!
 //!   drv-exec-live <gate0|ioc-nomatch|ioc-fill|sell-back> --keypair <path>
 //!                 --out <file.jsonl> [--qty <q>]

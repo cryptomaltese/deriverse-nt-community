@@ -29,7 +29,7 @@ pub fn spot_symbol(asset_ticker: &str, crncy_ticker: &str) -> String {
     format!("{asset_ticker}-{crncy_ticker}")
 }
 
-/// `{ASSET}-{CRNCY}-PERP` perp symbol (staged for M1b/M2; grammar owned here).
+/// `{ASSET}-{CRNCY}-PERP` perp symbol (no caller yet; grammar owned here).
 #[must_use]
 pub fn perp_symbol(asset_ticker: &str, crncy_ticker: &str) -> String {
     format!("{asset_ticker}-{crncy_ticker}-PERP")

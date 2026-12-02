@@ -1,4 +1,4 @@
-//! One-time venue setup (spec §5 M1a scope): client primary/community
+//! One-time venue setup: client primary/community
 //! account init + spot USDC Deposit — both ride the SAME first-deposit
 //! instruction (kit buildDepositInstruction exists=false creates the client
 //! accounts + client LUT; exists=true just deposits).

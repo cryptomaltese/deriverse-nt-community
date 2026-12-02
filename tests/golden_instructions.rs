@@ -1,4 +1,4 @@
-//! Golden instruction encodings vs @deriverse/kit (M1a acceptance 2).
+//! Golden instruction encodings vs @deriverse/kit.
 //! Fixture: tests/fixtures/goldens.json (kit 1.0.74, offline generation).
 
 use std::str::FromStr;
@@ -133,7 +133,7 @@ fn new_spot_order_matches_kit() {
 
 #[test]
 fn new_spot_order_mixed_bid_ioc_matches_kit() {
-    // Mixed control (review F6): side=0 WITH ioc=1 decorrelates the side and
+    // Mixed control: side=0 WITH ioc=1 decorrelates the side and
     // ioc bytes, which the base (0,0) and ioc (1,1) goldens leave coupled.
     let g = goldens();
     let ctx = fixture_ctx(&g);
@@ -275,13 +275,12 @@ fn scaling_layer_is_kit_identical() {
     assert_eq!(qty_to_raw(10.0, 6), 10_000_000);
     // Round (not floor): kit Math.round.
     assert_eq!(price_to_raw(0.000_000_001_5), 2);
-    // NT Quantity threads through the same layer (acceptance 2's
-    // conversion-layer clause).
+    // NT Quantity threads through the same layer.
     let q = nautilus_model::types::Quantity::new(0.033, 9);
     assert_eq!(qty_to_raw(q.as_f64(), 9), 33_000_000);
 }
 
-/// Round-2 review: the wire amount from the raw entry point is the integer
+/// The wire amount from the raw entry point is the integer
 /// VERBATIM; the display-float path rounds up 1 raw unit at this magnitude
 /// (an oversell for a balance-derived close — the venue rejects, never
 /// clamps).

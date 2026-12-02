@@ -1,5 +1,5 @@
 //! Solana WS subscription client (spec §2.1): lean tokio-tungstenite per
-//! socket (in-repo Extended/Pacifica pattern), resubscribe-on-connect,
+//! socket, resubscribe-on-connect,
 //! `last_text_at` staleness guard. In-band JSON-RPC error replies are an
 //! owned frame class: a subscription bounce logs LOUD and triggers a
 //! resubscribe — never dropped on the floor (spec §2.1).
@@ -551,7 +551,7 @@ mod tests {
         assert!(rx.try_recv().is_err(), "no notification fabricated");
     }
 
-    /// M1b gate (#67 item 3): a bounced subscription must be picked up by the
+    /// A bounced subscription must be picked up by the
     /// periodic retry — nothing else nudges it on a healthy socket.
     #[test]
     fn bounced_subscription_is_selected_for_periodic_retry() {

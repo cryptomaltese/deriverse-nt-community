@@ -17,7 +17,7 @@ use drv_models::instruction_data::{
     SpotOrderCancelData,
 };
 use drv_models::new_types::instrument::InstrId;
-// Plan-drift note (recorded): at pinned tag v0.2.74 AccountType lives under
+// At the pinned tag v0.2.74 AccountType lives under
 // the `account_type` submodule (types.rs:77/:118); CappedI64 is top-level.
 use drv_models::state::types::account_type::AccountType;
 use drv_models::state::types::CappedI64;
@@ -315,7 +315,7 @@ impl TxBuilder<'_> {
     }
 
     /// kit instructions.ts::buildDepositInstruction (privateMode off,
-    /// referral off, token_id != 0 — the M1a USDC path).
+    /// referral off, token_id != 0 — the USDC path).
     pub fn deposit_ix(&self, a: &DepositArgs) -> anyhow::Result<Instruction> {
         let d = &self.ctx.dir;
         let token = d
@@ -385,9 +385,9 @@ impl TxBuilder<'_> {
         })
     }
 
-    /// Perp DATA-BYTES encoders (M1a acceptance 2; metas + client use = M1b).
+    /// Perp DATA-BYTES encoders: the data only, no account metas and no client.
     /// Arg list mirrors the wire struct field-for-field (spec §2.2) — an
-    /// args struct lands with the M1b perp client, not before.
+    /// args struct lands with a perp client, not before.
     #[allow(clippy::too_many_arguments)]
     pub fn new_perp_order_data(
         &self,
@@ -759,13 +759,13 @@ mod tests {
         assert_eq!(qty_to_raw(10.0, 6), 10_000_000);
     }
 
-    /// Round-3 review: a clean `k·step` input must snap to EXACTLY k steps.
+    /// A clean `k·step` input must snap to EXACTLY k steps.
     /// A float-space `snapped > qty` clamp misfires here (`3 × 0.1 =
     /// 0.30000000000000004 > 0.3` ⇒ a full-step silent undershoot); the
     /// raw-integer snap collapses the ulp via `qty_to_raw`'s rounding.
     #[test]
     fn snap_preserves_clean_step_multiples() {
-        // The reviewer's reproduced misfires (step 0.1, decs 1).
+        // Misfires reproduced at step 0.1, decs 1.
         assert_eq!(snap_qty_to_step_raw(0.3, 0.1, 1).unwrap(), 3);
         assert_eq!(snap_qty_to_step_raw(0.6, 0.1, 1).unwrap(), 6);
         assert_eq!(snap_qty_to_step_raw(0.7, 0.1, 1).unwrap(), 7);
@@ -790,7 +790,7 @@ mod tests {
     /// Typo tolerance floors DOWN, never up past intent — including where
     /// `step_raw == 1` makes the grid floor vacuous and only the
     /// epsilon-floored intent stands between a fractional raw ≥ 0.5 and a
-    /// round-to-nearest overshoot (final review round: `0.25` at step 0.1
+    /// round-to-nearest overshoot (`0.25` at step 0.1
     /// snapped to raw 3 = placing 0.3, +20% over typed intent).
     #[test]
     fn snap_floors_off_grid_input_down() {
@@ -817,7 +817,7 @@ mod tests {
         assert!(snap_qty_to_step_raw(-0.5, 1e-3, 9).unwrap() <= 0);
     }
 
-    /// Final review round: the epsilon is capped in ABSOLUTE raw units — an
+    /// The epsilon is capped in ABSOLUTE raw units — an
     /// uncapped relative epsilon adds ≥ 1 raw unit once v ≥ ~1e12, breaking
     /// exactness on large clean multiples (snap(1000.0) read
     /// 1_000_000_000_001). Exactness holds across the admitted domain

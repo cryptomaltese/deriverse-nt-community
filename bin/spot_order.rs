@@ -1,4 +1,4 @@
-//! Attended spot-order rungs (M1a acceptance 5–6) + qty-targeted flatten.
+//! Attended spot-order rungs + qty-targeted flatten.
 //!
 //!   place  --keypair <path> --instr 0 --side bid|ask
 //!          sizing (exactly one):
@@ -10,7 +10,7 @@
 //!                                 (--side ask; implies --marketable --ioc;
 //!                                 cap-exempt — an exit is never blocked)
 //!          [--offset-pct -30]   off-market limit (default)
-//!          [--marketable --ioc] crossing IOC (acceptance 6)
+//!          [--marketable --ioc] crossing IOC
 //!   cancel --keypair <path> --instr 0 --side bid|ask --order-id <i64>
 //!
 //! Endpoint flags (every subcommand): `--rpc-url <url>`, `--ws-url <url>`,
@@ -135,7 +135,7 @@ async fn main() -> anyhow::Result<()> {
         .get(&instr_id)
         .ok_or_else(|| anyhow::anyhow!("instr {instr_id} not found"))?
         .clone();
-    // Sanity: M1a orders are USDC-quoted spot only.
+    // Sanity: the orders of this tool are USDC-quoted spot only.
     let crncy = ctx
         .dir
         .tokens

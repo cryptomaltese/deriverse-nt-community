@@ -1,4 +1,4 @@
-//! Execution-client integration tests (M1c: spec §1.4, §1.8, §1.9, §2.4),
+//! Execution-client integration tests (spec §1.4, §1.8, §1.9, §2.4),
 //! offline over `common::ScriptedRpc`. The first tests pin the mock itself:
 //! offline directory discovery, the per-send confirm scripts that drive
 //! `TxSender`, and the sent-transaction decoder. The client tests follow:

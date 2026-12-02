@@ -1,7 +1,7 @@
 //! Operator probe (read-only). Subcommands:
 //!   version           — getSlot/getBlockHeight sanity on the RPC endpoint
 //!   account [--instr 0] — fetch + decode the instrument snapshot, print TOB
-//!   soak --minutes N [--instr 0] — M1a acceptance 4: drive the REAL
+//!   soak --minutes N [--instr 0] — drive the REAL
 //!       DeriverseDataClient (connect → subscribe_quotes), drain QuoteTicks
 //!       from the NT data-event channel for N minutes, then verify:
 //!       quotes > 0, zero monotonicity violations (drops are counted, never
@@ -90,7 +90,7 @@ async fn main() -> anyhow::Result<()> {
             let (id, _) = instrument_from_meta(meta, &dir, nautilus_core::UnixNanos::default())
                 .ok_or_else(|| anyhow::anyhow!("instr {instr_id}: a token is not listed"))?;
             // Wire OUR OWN receiver as the NT data-event channel so the REAL
-            // DataClient path is exercised end to end (acceptance 4).
+            // DataClient path is exercised end to end.
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
             set_data_event_sender(tx);
             let freshness = FeedFreshness::new(cfg.staleness_threshold_slots)?;
@@ -156,7 +156,6 @@ async fn main() -> anyhow::Result<()> {
                 freshness.reconcile_divergence_count()
             );
             println!("degraded at end:       {}", freshness.is_degraded(&id));
-            // Acceptance 4 gates.
             anyhow::ensure!(
                 freshness.quotes_emitted_count() > 0,
                 "no QuoteTicks emitted"

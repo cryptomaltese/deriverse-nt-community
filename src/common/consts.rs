@@ -1,6 +1,5 @@
 //! Deriverse venue constants (spec §4). Wire facts SoT: the kit clone's
-//! `constants.ts` + feasibility doc §7 (RPC endpoints, verified live
-//! 2026-08-04).
+//! `constants.ts`. The RPC endpoints were verified live 2026-08-04.
 
 use std::sync::LazyLock;
 
@@ -13,12 +12,12 @@ pub static DERIVERSE_VENUE: LazyLock<Venue> = LazyLock::new(|| Venue::from("DERI
 pub const PROGRAM_ID: &str = "DRVSpZ2YUYYKgZP8XtLhAGtT1zYSCKzeHfb4DgRnrgqD";
 /// Mainnet program VERSION (kit `constants.ts::VERSION`).
 pub const PROGRAM_VERSION: u32 = 1;
-/// Devnet program id + version (feasibility §1). Selecting devnet = override
+/// Devnet program id + version. Selecting devnet = override
 /// BOTH `program_id` and `program_version` in config (spec §2.5).
 pub const DEVNET_PROGRAM_ID: &str = "CDESjex4EDBKLwx9ZPzVbjiHEHatasb5fhSJZMzNfvw2";
 pub const DEVNET_PROGRAM_VERSION: u32 = 7;
 
-/// Venue-hosted keyless RPC (feasibility §7 — undocumented but live-probed;
+/// Venue-hosted keyless RPC (undocumented but live-probed;
 /// serves their browser UI). Fallback = the public Solana endpoint.
 pub const DEFAULT_RPC_HTTP_URL: &str = "https://rpc-mainnet.deriverse.io";
 pub const DEFAULT_RPC_WS_URL: &str = "wss://rpc-mainnet.deriverse.io";

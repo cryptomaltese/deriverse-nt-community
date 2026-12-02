@@ -1,5 +1,5 @@
-//! JSON-RPC over HTTP via the vendor `nautilus_network::http::HttpClient`
-//! (pacifica precedent). Every call POSTs a `{"jsonrpc":"2.0",...}` envelope
+//! JSON-RPC over HTTP via `nautilus_network::http::HttpClient`. Every call
+//! POSTs a `{"jsonrpc":"2.0",...}` envelope
 //! to the configured `rpc_url`. A JSON-RPC `error` member on
 //! `sendTransaction` maps to `SendError::Definitive` with the RPC error
 //! text (spec §1.6) and the simulation's transaction error, and
@@ -704,7 +704,7 @@ mod tests {
         assert_eq!(err, None);
     }
 
-    /// M1b review (critical): the expiry proving re-check MUST be the
+    /// The expiry proving re-check MUST be the
     /// ledger-backed read — searchTransactionHistory: true — while the hot
     /// poll stays on the cheap cache read.
     #[test]
@@ -1144,7 +1144,7 @@ mod tests {
         }
     }
 
-    /// M1b review round 2 (nit): pin the WIRING, not just the params
+    /// Pin the WIRING, not just the params
     /// helper — the searched trait method must put
     /// `searchTransactionHistory: true` on the wire and the hot-poll method
     /// `false`; swapping the call-site booleans must fail this test.
@@ -1179,7 +1179,7 @@ mod tests {
         );
     }
 
-    /// M1b review round 3 (nit): pin getEpochInfo's tuple ORDER off the
+    /// Pin getEpochInfo's tuple ORDER off the
     /// wire — a silent absoluteSlot↔blockHeight swap would make both expiry
     /// gates vacuous at once (heights carrying slot-magnitude values and
     /// vice versa) with the whole suite green.

@@ -10,7 +10,7 @@
 
 use anyhow::{bail, ensure};
 use drv_models::state::client_primary_account_header::ClientPrimaryAccountHeader;
-// Plan-drift note (recorded): at pinned tag v0.2.74 the enum lives under the
+// At the pinned tag v0.2.74 the enum lives under the
 // `account_type` submodule, not directly in `types` (types.rs:77/:118).
 use drv_models::state::types::account_type::AccountType;
 use drv_models::state::types::{AssetRecord, AssetType};
@@ -250,7 +250,7 @@ mod tests {
             qty_target_from_balance(33_999_999, 9, 1e-3).unwrap(),
             (0.033, 33_000_000)
         );
-        // Review counterexample: 0.999999999 with step 1.0 — a float floor
+        // Counterexample: 0.999999999 with step 1.0 — a float floor
         // with +1e-9 epsilon says 1.0 (raw 1e9 > balance ⇒ InsufficientFunds
         // 132, flatten deterministically fails). Integer floor says 0.
         assert_eq!(
@@ -277,7 +277,7 @@ mod tests {
         }
     }
 
-    /// Round-2 review: above ~2^51 the display-float round-trip
+    /// Above ~2^51 the display-float round-trip
     /// (÷10^decs then qty_to_raw) rounds UP 1–2 raw units — the wire MUST
     /// encode from the integer, never through the display value.
     #[test]

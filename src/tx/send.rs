@@ -32,8 +32,9 @@ pub enum TxOutcome {
 }
 
 /// submit_and_confirm's result: transport outcome or a definitive RPC
-/// reject (reason VERBATIM — spec §1.6). `Confirmed.err` as on `TxOutcome`;
-/// `Rejected.err` is the simulation's transaction error in the same form.
+/// reject (reason the endpoint's text — spec §1.6, §2.1). `Confirmed.err`
+/// as on `TxOutcome`; `Rejected.err` is the simulation's transaction error
+/// in the same form.
 #[derive(Clone, Debug, PartialEq)]
 pub enum SubmitOutcome {
     Confirmed {
@@ -208,7 +209,7 @@ pub struct TxSender<R: SolanaRpc + ?Sized> {
 
 impl<R: SolanaRpc + ?Sized> TxSender<R> {
     /// Send, then poll to a terminal outcome. Error taxonomy (spec §1.6):
-    /// - definitive RPC error response → `Rejected` (reason verbatim);
+    /// - definitive RPC error response → `Rejected` (reason the endpoint's text);
     /// - transport-level send failure → the tx may have reached the leader:
     ///   enter the Pending/expiry path, never a terminal event at send time.
     pub async fn submit_and_confirm(
@@ -251,10 +252,9 @@ impl<R: SolanaRpc + ?Sized> TxSender<R> {
     /// Only a status read taken after the height proof is proof of absence.
     /// The slot gate must never compare `context.slot` against lvbh:
     /// cumulative skipped slots put every node's slot far above any block
-    /// height, so that comparison always passes and rejects nothing
-    /// (round-2 review).
+    /// height, so that comparison always passes and rejects nothing.
     ///
-    /// Lifecycle edges (#67 item 4): the ONLY exits are `Confirmed` and
+    /// Lifecycle edges: the ONLY exits are `Confirmed` and
     /// proven `Expired` (Invariant 5 — no code path fabricates a terminal
     /// state for a transaction still in flight). Transient RPC failures and
     /// a confirmed-but-not-yet-fetchable transaction log loudly and keep
@@ -481,7 +481,7 @@ mod tests {
         }
     }
 
-    /// M1c substrate seam: the generic transport accepts `dyn SolanaRpc`
+    /// The generic transport accepts `dyn SolanaRpc`
     /// (the execution client's `Transport` holds `Arc<dyn SolanaRpc>`,
     /// spec C2) — this must COMPILE, not just run.
     #[tokio::test(start_paused = true)]
@@ -495,7 +495,7 @@ mod tests {
         assert_eq!(outcome, TxOutcome::Expired);
     }
 
-    /// M1a acceptance 7: Pending → Expired only after block height passes
+    /// Pending → Expired only after block height passes
     /// last_valid_block_height. Heights returned: 100, 101, ..., lvbh
     /// (=105, still pending), 106 → slot_A, then Expired at the rooting
     /// margin.
@@ -687,7 +687,7 @@ mod tests {
         }
     }
 
-    /// M1b gate (#67 item 2): a transaction landing between the status read
+    /// A transaction landing between the status read
     /// and the height read must resolve Confirmed, never Expired — expiry is
     /// proven only by a status read taken AFTER height > lvbh.
     #[tokio::test]
@@ -705,7 +705,7 @@ mod tests {
         );
     }
 
-    /// M1b review (critical): the proving re-check must be the LEDGER-backed
+    /// The proving re-check must be the LEDGER-backed
     /// read. RaceRpc's cache read returns None on every call (as it does
     /// after recent-status-cache eviction, ~150 blocks past lvbh); only the
     /// searched read finds the landed transaction. A cache-backed re-check
@@ -800,7 +800,7 @@ mod tests {
         }
     }
 
-    /// M1b review round 2 (important): the acceptance gate must compare
+    /// The acceptance gate must compare
     /// slot to slot, never slot to block height. A lagging backend's None —
     /// answered at a slot far above lvbh (as every mainnet slot is) but
     /// below slot_A + ROOTING_MARGIN_SLOTS — is not proof; the loop keeps
@@ -826,7 +826,7 @@ mod tests {
         );
     }
 
-    /// Mock RPC for the lifecycle edges (#67 item 4): the first
+    /// Mock RPC for the lifecycle edges: the first
     /// `status_errors` status reads fail at transport level, then confirmed;
     /// the first `tx_lags` getTransaction reads return None, then serve.
     struct FlakyRpc {
@@ -895,7 +895,7 @@ mod tests {
         }
     }
 
-    /// M1b gate (#67 item 4): a transient RPC failure mid-poll must not
+    /// A transient RPC failure mid-poll must not
     /// abandon an in-flight transaction — the loop rides through to proof.
     #[tokio::test]
     async fn transient_rpc_failure_rides_through_to_confirmed() {
@@ -915,7 +915,7 @@ mod tests {
         );
     }
 
-    /// M1b gate (#67 item 4): a PROVEN-landed transaction whose
+    /// A PROVEN-landed transaction whose
     /// getTransaction lags must resolve Confirmed, never a fabricated error
     /// (the old code bailed after 10 fetch attempts).
     #[tokio::test]
@@ -996,7 +996,7 @@ mod tests {
         }
     }
 
-    /// M1b gate (#67): a transaction that LANDS but whose program errors must
+    /// A transaction that LANDS but whose program errors must
     /// surface the on-chain error on Confirmed — never read as success.
     #[tokio::test]
     async fn confirmed_with_program_error_carries_err_verbatim() {

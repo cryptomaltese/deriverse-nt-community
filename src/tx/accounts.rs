@@ -21,7 +21,7 @@ use crate::decode::instr::decode_instr_account;
 use crate::decode::token::{decode_token_state, token_decimals, token_is_2022};
 use crate::rpc::SolanaRpc;
 use crate::tx::build::ResolvedLut;
-// Plan-drift note (recorded): at pinned tag v0.2.74 the enum lives under the
+// At the pinned tag v0.2.74 the enum lives under the
 // `account_type` submodule, not directly in `types` (types.rs:77/:118).
 use drv_models::state::types::account_type::AccountType;
 

@@ -6,7 +6,7 @@
 
 use anyhow::{bail, ensure};
 use drv_models::state::token::TokenState;
-// Plan-drift note (recorded): at pinned tag v0.2.74 the enum lives under the
+// At the pinned tag v0.2.74 the enum lives under the
 // `account_type` submodule, not directly in `types` (types.rs:77/:118).
 use drv_models::state::types::account_type::AccountType;
 

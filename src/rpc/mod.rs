@@ -1,6 +1,6 @@
 //! Solana JSON-RPC transport (spec §2.1): HTTP client + WS subscription
 //! client. `SolanaRpc` is the mockable seam — `tx/send.rs`'s expiry test
-//! (M1a acceptance 7) runs against a mock impl, and the execution-client
+//! runs against a mock impl, and the execution-client
 //! tests (`tests/exec_client.rs`) against `tests/common/mod.rs`'s
 //! `ScriptedRpc`.
 

@@ -75,8 +75,8 @@ struct FreshnessInner {
     staleness_threshold_slots: AtomicU64,
 }
 
-/// Clone-cheap shared freshness handle (spec §2.4 — the pacifica BboCache
-/// pattern): the data client is this handle's only writer and reader. The
+/// Clone-cheap shared freshness handle (spec §2.4): the data client is this
+/// handle's only writer and reader. The
 /// execution client's MARKET bound (spec §1.4 `P_mkt`) reads the
 /// instrument account directly on each submit, never this handle.
 #[derive(Clone)]
@@ -847,7 +847,7 @@ impl DataClient for DeriverseDataClient {
             return Ok(());
         }
         // Discovery first: instruments must be in the engine cache before
-        // any subscribe (RiskEngine precedent from the pacifica adapter).
+        // any subscribe.
         let program_id = Pubkey::from_str(&self.config.effective_program_id())?;
         let dir =
             resolve_directory(self.rpc.as_ref(), &program_id, self.expected_version()).await?;

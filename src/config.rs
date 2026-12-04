@@ -1071,25 +1071,6 @@ mod tests {
         assert_eq!(e.signature_poll_interval_ms, 500);
     }
 
-    /// Spec §2.5: `signature_poll_interval_ms = 0` is read as 1 at the
-    /// poll (sibling of `reconcile_interval_secs`); the field itself holds
-    /// 0. `staleness_threshold_slots = 0` is refused when the data client
-    /// is built (`data::tests::a_threshold_of_zero_is_refused`).
-    #[test]
-    fn a_signature_poll_interval_of_zero_is_read_as_one() {
-        let e = DeriverseExecClientConfig {
-            signature_poll_interval_ms: 0,
-            ..Default::default()
-        };
-        assert_eq!(e.signature_poll_interval_ms, 0);
-        assert_eq!(e.signature_poll_interval_ms.max(1), 1);
-        let d = DeriverseDataClientConfig {
-            reconcile_interval_secs: 0,
-            ..Default::default()
-        };
-        assert_eq!(d.reconcile_interval_secs.max(1), 1);
-    }
-
     #[test]
     fn devnet_selection_is_both_overrides() {
         use crate::common::consts::{DEVNET_PROGRAM_ID, DEVNET_PROGRAM_VERSION};

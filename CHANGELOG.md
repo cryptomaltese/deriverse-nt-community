@@ -1,6 +1,10 @@
 # Changelog
 
-## Unreleased
+## 0.1.2 (2026-12-04)
+
+The venue's models crate moves to its current release, and a zero poll interval no longer
+polls without a pause. Which orders are sent and how they are built does not change: the
+signed bytes of the golden transactions are identical to 0.1.1's.
 
 ### Changed
 
@@ -24,6 +28,26 @@
 - **`signature_poll_interval_ms = 0` is read as 1.** A zero interval polled a sent
   transaction's status without a wait, one request after another for as long as the
   transaction was pending. Contributed by Beehtrix (#12).
+
+### Verified
+
+- 263 tests (`cargo test --locked`). CI now checks formatting and lint before the build.
+- Read on 2026-12-04, as CONTRIBUTING asks: no `drv-models` tag is newer than `v0.2.84`,
+  `@deriverse/kit` is at `1.0.77`, and the on-chain program is as the venue last changed it
+  at slot 475,835,000 (unchanged since 0.1.0).
+- Live on Solana mainnet on 2026-12-04, at commit `8265b7b`, against that program, without a
+  fill:
+  - Through the client (`drv-exec-live`): a GTC order denied locally; an IOC that cannot
+    match, signed, sent and refused by the program (`NoTradeIOC`), canceled 230 ms after its
+    submit at no cost.
+  - Through a `LiveNode` at its default configuration (`drv-node`): a post-only order denied
+    in `on_order_denied`; an IOC that cannot match, canceled 168 ms after its submit.
+  - The wallet's balances were the same before and after.
+
+  No order was filled in this run. 0.1.0's fills stand for the fill path, which this release
+  does not change.
+- The commits of this release after `8265b7b` change documentation and the crate's version
+  only.
 
 ## 0.1.1 (2026-12-02)
 

@@ -14,6 +14,9 @@
 
 ### Documentation
 
+- **Before a release or a live run, read the venue's `drv-models` tags** newer than the pin
+  (CONTRIBUTING). Of the venue's five program upgrades from September to November 2026, two
+  had no new tag before them.
 - The spec's line citations into the venue's Rust sources hold at `v0.2.84`.
 
 ### Fixed

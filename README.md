@@ -276,8 +276,10 @@ nothing. Not measured:
   the mint;
 - a first deposit, which also creates the client accounts, and
   `SpotOrderCancel`;
-- any program the venue deploys after that slot. It redeploys without
-  publishing; the slot of its last change is in the program-data account.
+- any program the venue deploys after that slot. A redeploy is not always
+  preceded by a new `drv-models` tag: of its five upgrades from September to
+  November 2026, two were not. The slot of its last change is in the
+  program-data account.
 
 What the program cannot check, the endpoint still decides: the first four
 items of what a hostile endpoint can do, above (decimals, which market a

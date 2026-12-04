@@ -30,5 +30,15 @@ unless it is `#[ignore]`d with a reason string.
 - A pull request is merged by rebase or by squash, never with a merge commit,
   so your commits keep you as their author.
 
+## Before a release or a live run
+
+- Read the tags of
+  [`deriverse/drv-smart-contract-common`](https://github.com/deriverse/drv-smart-contract-common/tags)
+  newer than the one `Cargo.toml` pins. Of the venue's five program upgrades
+  from September to November 2026, three came one to five days after a new
+  tag and two had no new tag before them: a new tag can announce a change,
+  and the absence of one does not rule a change out. The slot of the
+  program's last change is in its program-data account.
+
 To report a vulnerability, do not open an issue or a pull request: see
 [SECURITY.md](SECURITY.md).

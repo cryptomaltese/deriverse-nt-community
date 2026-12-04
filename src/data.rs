@@ -409,10 +409,20 @@ impl std::fmt::Debug for DeriverseDataClient {
 }
 
 impl DeriverseDataClient {
+    /// `Err` as the two endpoint clients and `FeedFreshness::new` are, and
+    /// at a `reconcile_interval_secs` past the clock's range: the reconcile
+    /// task's first tick is at `now` plus it.
     pub fn new(client_id: ClientId, config: DeriverseDataClientConfig) -> anyhow::Result<Self> {
         let rpc: Arc<dyn SolanaRpc> = Arc::new(config.rpc_client()?);
         let ws = Arc::new(config.subscription_client()?);
         let freshness = FeedFreshness::new(config.staleness_threshold_slots)?;
+        anyhow::ensure!(
+            tokio::time::Instant::now()
+                .checked_add(Duration::from_secs(config.reconcile_interval_secs))
+                .is_some(),
+            "DeriverseDataClientConfig.reconcile_interval_secs is {}: past the clock's range",
+            config.reconcile_interval_secs
+        );
         Ok(Self {
             client_id,
             config,
@@ -1127,6 +1137,49 @@ mod tests {
         let error = DeriverseDataClient::new(ClientId::from("DERIVERSE"), config)
             .expect_err("a threshold of 0");
         assert_eq!(error.to_string(), "staleness_threshold_slots is 0");
+    }
+
+    /// The reconcile task's first tick is at `now + reconcile_interval_secs`.
+    /// Past the clock's range that sum has no value, and the task ended by
+    /// panic: no client is built there, by hand or by the factory.
+    #[test]
+    fn a_reconcile_interval_past_the_clocks_range_is_refused() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        use nautilus_common::cache::{Cache, CacheView};
+        use nautilus_common::clock::VirtualClock;
+        use nautilus_common::factories::DataClientFactory;
+
+        use crate::factories::DeriverseDataClientFactory;
+
+        for (secs, builds) in [(0, true), (30, true), (u64::MAX, false)] {
+            let config = DeriverseDataClientConfig {
+                reconcile_interval_secs: secs,
+                ..DeriverseDataClientConfig::default()
+            };
+            let by_hand =
+                DeriverseDataClient::new(ClientId::from("DERIVERSE"), config.clone()).map(|_| ());
+            let by_factory = DeriverseDataClientFactory
+                .create(
+                    "DERIVERSE",
+                    &config,
+                    CacheView::new(Rc::new(RefCell::new(Cache::default()))),
+                    Rc::new(RefCell::new(VirtualClock::new())),
+                )
+                .map(|_| ());
+            for (how, built) in [("new", by_hand), ("factory", by_factory)] {
+                assert_eq!(built.is_ok(), builds, "{how} at {secs}");
+                if let Err(e) = built {
+                    let text = e.to_string();
+                    assert!(
+                        text.contains("reconcile_interval_secs")
+                            && text.contains(&secs.to_string()),
+                        "{how}: {text}"
+                    );
+                }
+            }
+        }
     }
 
     /// One read that contradicts the socket may have raced a notification

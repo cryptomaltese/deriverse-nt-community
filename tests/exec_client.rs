@@ -827,6 +827,45 @@ async fn connect_rpc_failure_is_err() {
     assert!(format!("{e:#}").contains("keypair_path"), "{e:#}");
 }
 
+/// At 10 000 bps or more a MARKET sell's bound is zero or below (spec §1.4
+/// `P_mkt`): no client is built from such a config, by hand or by the
+/// factory.
+#[tokio::test]
+async fn no_client_is_built_at_a_market_slippage_of_10_000_bps_or_more() {
+    let factory = DeriverseExecutionClientFactory::new(account_id());
+    let cache = || CacheView::new(Rc::new(RefCell::new(Cache::default())));
+    for (bps, builds) in [(9_999, true), (10_000, false), (u32::MAX, false)] {
+        let config = DeriverseExecClientConfig {
+            market_slippage_bps: bps,
+            ..Default::default()
+        };
+        let by_hand = DeriverseExecutionClient::new(
+            factory.core(trader_id(), "DERIVERSE", cache()),
+            config.clone(),
+        )
+        .map(|_| ());
+        let by_factory = factory
+            .create(
+                trader_id(),
+                "DERIVERSE",
+                &config,
+                cache(),
+                Rc::new(RefCell::new(VirtualClock::new())),
+            )
+            .map(|_| ());
+        for (how, built) in [("new", by_hand), ("factory", by_factory)] {
+            assert_eq!(built.is_ok(), builds, "{how} at {bps}");
+            if let Err(e) = built {
+                let text = e.to_string();
+                assert!(
+                    text.contains("market_slippage_bps") && text.contains(&bps.to_string()),
+                    "{how}: {text}"
+                );
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn account_read_slices_and_least_slot() {
     let ctx = venue_ctx().await;

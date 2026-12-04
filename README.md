@@ -190,7 +190,9 @@ byte-identical under `@deriverse/kit` `1.0.77`, and the on-chain program
 itself, as the venue last changed it at slot 475,835,000 (2026-11-30 16:49
 UTC), was exercised by real (not simulated) transactions in the mainnet run
 described under [Execution](#execution) below. On 2026-12-02 that program had
-not changed, and release 0.1.1 was run against it without a fill.
+not changed, and release 0.1.1 was run against it without a fill. On
+2026-12-04 it still had not changed, and release 0.1.2 was run against it the
+same way.
 
 The account, log and instruction layouts are `drv-models` `v0.2.84`
 (2026-11-25), read against `v0.2.74` on 2026-12-04: no struct, account type,
@@ -309,7 +311,7 @@ Reading market data needs no wallet, no key and no venue account. Three steps.
 
 ```toml
 [dependencies]
-deriverse-nt = { git = "https://github.com/cryptomaltese/deriverse-nt-community", tag = "v0.1.1" }
+deriverse-nt = { git = "https://github.com/cryptomaltese/deriverse-nt-community", tag = "v0.1.2" }
 ```
 
 The Nautilus crates are the published `0.68.0` line (`2.0.0rc9`) from
@@ -526,7 +528,7 @@ and a MARKET sell that closed the position back out. Then through a Nautilus
 filled. The transactions are listed in [CHANGELOG.md](CHANGELOG.md). Release
 0.1.1 repeated the steps that move no funds on 2026-12-02 at commit `9da3325`,
 through the client and through a `LiveNode`: the denials, and the IOC that
-cannot match.
+cannot match. Release 0.1.2 repeated them on 2026-12-04 at commit `8265b7b`.
 
 #### 4. Set up your wallet
 

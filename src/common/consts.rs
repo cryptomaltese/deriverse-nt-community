@@ -23,7 +23,8 @@ pub const DEFAULT_RPC_HTTP_URL: &str = "https://rpc-mainnet.deriverse.io";
 pub const DEFAULT_RPC_WS_URL: &str = "wss://rpc-mainnet.deriverse.io";
 pub const FALLBACK_RPC_HTTP_URL: &str = "https://api.mainnet-beta.solana.com";
 
-/// Ladder depth per side (kit `constants.ts::MARKET_DEPTH` / `types.rs`).
+/// Ladder depth per side (kit `constants.ts::MARKET_DEPTH` / drv-models
+/// `constants.rs`).
 pub const MARKET_DEPTH: usize = 20;
 /// Price decimal factor: raw prices divide by DF (kit `constants.ts::DF`).
 pub const DF: i64 = 1_000_000_000;

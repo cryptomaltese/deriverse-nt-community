@@ -138,7 +138,7 @@ its own preflight simulation (Invariant 15):
 | sell quantity ≤ holdings; never clamped | else `InsufficientFunds` (132) |
 | instr 0 quantity ≥ `20_000_000` raw (0.02 WSOL); not stepped | else `InvalidQuantity` (130, `errors.rs:193–201`) |
 | limit price quantized to the step (kit `utils.ts:27` `getSpotPriceStep`): bids floor, asks ceil | placed at the quantized price (instr 0: bid 100.123456789 → 100.12, ask 106.9999 → 107.00) |
-| an IOC (`ioc = 1`) matches at least one level | else the instruction fails `NoTradeIOC` (210, drv-models `errors.rs:377`); preflight rejects it and nothing lands |
+| an IOC (`ioc = 1`) matches at least one level | else the instruction fails `NoTradeIOC` (210, drv-errors `errors.rs:377`); preflight rejects it and nothing lands |
 
 Quantities are `CappedI64`; scaling splits per instruction:
 order `amount`/`qty` fields scale by `10^asset_token_decs_count` (kit
@@ -752,7 +752,7 @@ the adapter authenticates the venue, not the Strategy.
 | `DEFAULT_RPC_HTTP_URL` | `https://rpc-mainnet.deriverse.io` | venue-hosted, keyless |
 | `DEFAULT_RPC_WS_URL` | `wss://rpc-mainnet.deriverse.io` | |
 | `FALLBACK_RPC_HTTP_URL` | `https://api.mainnet-beta.solana.com` | kit-example config; an `rpc_url` value, never switched to by a client |
-| `MARKET_DEPTH` | 20 | kit `constants.ts` / `types.rs` |
+| `MARKET_DEPTH` | 20 | kit `constants.ts` / `constants.rs` |
 | `DF` (price decimal factor) | 1_000_000_000 | kit `constants.ts` |
 | `INSTR_HEADER_LEN` | 1064 bytes | kit `structure_models.ts` |
 | `INSTR_SNAPSHOT_LEN` | 2344 bytes (`INSTR_HEADER_LEN + 4·MARKET_DEPTH·16`) | derived |

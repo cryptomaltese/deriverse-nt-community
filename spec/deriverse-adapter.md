@@ -581,7 +581,7 @@ pub struct DeriverseExecClientConfig {
     pub program_id: Option<String>,     // default PROGRAM_ID (mainnet)
     pub program_version: Option<u32>,   // default PROGRAM_VERSION (mainnet)
     pub commitment: Commitment,
-    pub http_timeout_secs: u64,             // default 15; 0 is Err
+    pub http_timeout_secs: u64,             // default 15; 0 is Err at connect
     pub priority_fee_microlamports: u64,    // default 1_000 (compute_unit_price)
     pub compute_unit_limit: u32,        // budget includes crank CU
     pub signature_poll_interval_ms: u64,    // §1.6 status poll wait; 0 is read as 1

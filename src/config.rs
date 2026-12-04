@@ -388,11 +388,11 @@ pub struct DeriverseExecClientConfig {
     pub program_id: Option<String>,    // default PROGRAM_ID (mainnet)
     pub program_version: Option<u32>,  // default PROGRAM_VERSION (mainnet)
     pub commitment: Commitment,
-    pub http_timeout_secs: u64, // 0 is Err (§2.5)
+    pub http_timeout_secs: u64, // 0 is Err at connect (§2.5)
     pub priority_fee_microlamports: u64,
     pub compute_unit_limit: u32,         // budget includes crank CU (§4)
     pub signature_poll_interval_ms: u64, // 0 is read as 1 (§2.5)
-    pub market_slippage_bps: u32,        // → edge_price; 10_000 or more is Err (§2.5)
+    pub market_slippage_bps: u32,        // → price (P_mkt, §1.4); 10_000 or more is Err (§2.5)
     pub leverage: Option<u8>,            // 1–100; None = venue max (0)
 }
 

@@ -9,9 +9,10 @@
   10,000 a sell's bound is zero (above it, negative). `DeriverseExecutionClient::new` returns
   an error that names the field and the value, so the factory refuses the configuration too.
   A value below 10,000 prices as before.
-- **An `http_timeout_secs` of 0 builds no RPC client**, for the data client and the execution
-  client alike. Nautilus's HTTP client ends a request at its deadline: at zero every call
-  failed with a timeout, while its request could still reach the endpoint.
+- **An `http_timeout_secs` of 0 builds no RPC client.** The data client builds its RPC client
+  in `new`, so no data client is built. The execution client builds its own at `connect`, so
+  it is built and its `connect` fails. Nautilus's HTTP client ends a request at its deadline:
+  at zero every call failed with a timeout, while its request could still reach the endpoint.
 - **A `reconcile_interval_secs` past the clock's range builds no data client.** The reconcile
   task's first tick is at now plus the interval; a value such as `u64::MAX` gave that sum no
   value and ended the task by panic before its first read.

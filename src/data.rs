@@ -409,9 +409,9 @@ impl std::fmt::Debug for DeriverseDataClient {
 }
 
 impl DeriverseDataClient {
-    /// No I/O. `Err` as the two endpoint clients and `FeedFreshness::new`
-    /// are, and at a `reconcile_interval_secs` past the clock's range: the
-    /// reconcile task's first tick is at `now` plus it.
+    /// `Err` as the two endpoint clients and `FeedFreshness::new` are, and
+    /// at a `reconcile_interval_secs` past the clock's range: the reconcile
+    /// task's first tick is at `now` plus it.
     pub fn new(client_id: ClientId, config: DeriverseDataClientConfig) -> anyhow::Result<Self> {
         let rpc: Arc<dyn SolanaRpc> = Arc::new(config.rpc_client()?);
         let ws = Arc::new(config.subscription_client()?);

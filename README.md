@@ -365,7 +365,7 @@ Every field is optional and defaults to Deriverse mainnet:
 | `program_id` | mainnet program | The Deriverse on-chain program |
 | `program_version` | mainnet version | Override **together with** `program_id` to target devnet |
 | `commitment` | `Confirmed` | Solana commitment level |
-| `http_timeout_secs` | — | HTTP request timeout |
+| `http_timeout_secs` | — | HTTP request timeout, in seconds. 0 is refused |
 | `reconcile_interval_secs` | — | How often to re-fetch every instrument's snapshot and check it against the live feed |
 | `staleness_threshold_slots` | — | A slot heartbeat silent for this many slots, at 600 ms each, flags every subscription's feed degraded. 0 is refused |
 
@@ -585,8 +585,9 @@ Other exec-config fields: `priority_fee_microlamports` and
 `signature_poll_interval_ms` (how often a sent transaction's status is polled),
 `market_slippage_bps` (there is no native MARKET order on Deriverse — every
 MARKET order is actually sent as an IOC limit order, priced at a bound away
-from the top of book; this field sets how far), and `leverage` (1–100, or
-`None` for the venue maximum).
+from the top of book; this field sets how far, in basis points from 0 to
+9,999: at 10,000 a sell's bound would be zero, so no client is built with
+that or more), and `leverage` (1–100, or `None` for the venue maximum).
 
 **Node config.** This client never gives up on an order in flight: it polls
 until the transaction confirms or its expiry is proven, and it keeps polling

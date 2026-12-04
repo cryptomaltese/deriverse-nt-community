@@ -116,7 +116,9 @@ pub struct DeriverseRpcClient {
 impl DeriverseRpcClient {
     /// `api_key`, when given, authenticates every request by header; the
     /// URL is sent as given. `Err` when `rpc_url` is not an absolute `http`
-    /// or `https` URL.
+    /// or `https` URL, and at a `timeout_secs` of 0: the HTTP client ends a
+    /// request at `now + timeout`, so every call would fail with a timeout
+    /// while its request may still reach the endpoint.
     pub fn new(
         rpc_url: String,
         program_id: String,
@@ -124,6 +126,10 @@ impl DeriverseRpcClient {
         timeout_secs: u64,
         api_key: Option<ApiKey>,
     ) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            timeout_secs > 0,
+            "http_timeout_secs is 0: every request would time out"
+        );
         let host = super::endpoint_host("rpc_url", &rpc_url, super::HTTP_SCHEMES)?;
         super::warn_plain_scheme("rpc_url", &rpc_url, &host);
         let mut headers = HashMap::new();

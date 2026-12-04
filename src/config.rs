@@ -265,13 +265,13 @@ fn describe_endpoint(host: &str, keyed: bool) -> String {
 
 #[derive(Clone, Debug)]
 pub struct DeriverseDataClientConfig {
-    pub rpc_url: Option<String>,       // default DEFAULT_RPC_HTTP_URL
-    pub ws_url: Option<String>,        // default DEFAULT_RPC_WS_URL
-    pub api_key_path: Option<PathBuf>, // RPC provider key file; None = keyless
-    pub program_id: Option<String>,    // default PROGRAM_ID (mainnet)
-    pub program_version: Option<u32>,  // default PROGRAM_VERSION (mainnet)
-    pub commitment: Commitment,        // default Confirmed
-    pub http_timeout_secs: u64,
+    pub rpc_url: Option<String>,        // default DEFAULT_RPC_HTTP_URL
+    pub ws_url: Option<String>,         // default DEFAULT_RPC_WS_URL
+    pub api_key_path: Option<PathBuf>,  // RPC provider key file; None = keyless
+    pub program_id: Option<String>,     // default PROGRAM_ID (mainnet)
+    pub program_version: Option<u32>,   // default PROGRAM_VERSION (mainnet)
+    pub commitment: Commitment,         // default Confirmed
+    pub http_timeout_secs: u64,         // 0 is Err (§2.5)
     pub reconcile_interval_secs: u64,   // §3 REST reconcile timer
     pub staleness_threshold_slots: u64, // §3 alarm
 }
@@ -333,7 +333,7 @@ impl DeriverseDataClientConfig {
 
     /// The HTTP client of this config's endpoint, authenticated by the key
     /// of `api_key_path` when `rpc_url` is set. `Err` when `rpc_url` is not
-    /// an absolute `http` or `https` URL.
+    /// an absolute `http` or `https` URL, and at an `http_timeout_secs` of 0.
     pub fn rpc_client(&self) -> anyhow::Result<DeriverseRpcClient> {
         DeriverseRpcClient::new(
             self.effective_rpc_url(),
@@ -388,11 +388,11 @@ pub struct DeriverseExecClientConfig {
     pub program_id: Option<String>,    // default PROGRAM_ID (mainnet)
     pub program_version: Option<u32>,  // default PROGRAM_VERSION (mainnet)
     pub commitment: Commitment,
-    pub http_timeout_secs: u64,
+    pub http_timeout_secs: u64, // 0 is Err (§2.5)
     pub priority_fee_microlamports: u64,
     pub compute_unit_limit: u32,         // budget includes crank CU (§4)
     pub signature_poll_interval_ms: u64, // 0 is read as 1 (§2.5)
-    pub market_slippage_bps: u32,        // → edge_price
+    pub market_slippage_bps: u32,        // → edge_price; 10_000 or more is Err (§2.5)
     pub leverage: Option<u8>,            // 1–100; None = venue max (0)
 }
 
@@ -446,7 +446,8 @@ impl DeriverseExecClientConfig {
 
     /// The HTTP client of this config's endpoint, authenticated by the key
     /// of `api_key_path` when `rpc_url` is set. `Err` when `rpc_url` is not
-    /// an absolute `http` or `https` URL, and at `Commitment::Processed`:
+    /// an absolute `http` or `https` URL, at an `http_timeout_secs` of 0,
+    /// and at `Commitment::Processed`:
     /// the expiry proof (spec Invariant 5) reads the block height at this
     /// commitment and holds on a finalized bank, and the node refuses
     /// `getTransaction` below `confirmed`.
@@ -772,6 +773,31 @@ mod tests {
             ..Default::default()
         };
         assert!(data.rpc_client().is_ok());
+    }
+
+    /// Nautilus's HTTP client ends a request at `now + timeout`: at zero
+    /// every call fails with a timeout, and its request may still be sent.
+    #[test]
+    fn neither_config_builds_a_client_at_an_http_timeout_of_zero() {
+        for (secs, builds) in [(0, false), (1, true)] {
+            let data = DeriverseDataClientConfig {
+                http_timeout_secs: secs,
+                ..Default::default()
+            };
+            let exec = DeriverseExecClientConfig {
+                http_timeout_secs: secs,
+                ..Default::default()
+            };
+            for (config, built) in [
+                ("data", data.rpc_client().map(|_| ())),
+                ("exec", exec.rpc_client().map(|_| ())),
+            ] {
+                assert_eq!(built.is_ok(), builds, "{config} at {secs}");
+                if let Err(e) = built {
+                    assert!(e.to_string().contains("http_timeout_secs is 0"), "{e}");
+                }
+            }
+        }
     }
 
     /// `--rpc-url=https://p` was read as no flag at all, and of two

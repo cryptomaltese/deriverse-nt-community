@@ -962,11 +962,19 @@ impl fmt::Debug for DeriverseExecutionClient {
 }
 
 impl DeriverseExecutionClient {
-    /// A client around `core`; no I/O.
+    /// A client around `core`; no I/O. `Err` at a `market_slippage_bps` of
+    /// 10 000 or more: a MARKET sell's bound would be zero or below (spec
+    /// §1.4 `P_mkt`).
     pub fn new(
         core: ExecutionClientCore,
         config: DeriverseExecClientConfig,
     ) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            config.market_slippage_bps < 10_000,
+            "DeriverseExecClientConfig.market_slippage_bps is {}: at 10000 or more a MARKET \
+             sell's bound is zero or below",
+            config.market_slippage_bps
+        );
         let clock = get_atomic_clock_realtime();
         let emitter = ExecutionEventEmitter::new(
             clock,
@@ -2186,5 +2194,20 @@ mod tests {
             assert_eq!(market_price_raw(None, ask, side, 50), None);
             assert_eq!(market_price_raw(None, None, side, 50), None);
         }
+    }
+
+    /// The sell bound at the widest slippage a client is built with.
+    #[test]
+    fn market_price_sell_is_positive_at_9_999_bps() {
+        // 76_717_442_637 · 1 / 10_000 = 7_671_744.2637 ⇒ floor.
+        assert_eq!(
+            market_price_raw(
+                Some(76_717_442_637),
+                Some(76_720_000_001),
+                OrderSide::Sell,
+                9_999
+            ),
+            Some(7_671_744)
+        );
     }
 }

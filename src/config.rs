@@ -272,7 +272,7 @@ pub struct DeriverseDataClientConfig {
     pub program_version: Option<u32>,   // default PROGRAM_VERSION (mainnet)
     pub commitment: Commitment,         // default Confirmed
     pub http_timeout_secs: u64,         // 0 is Err (§2.5)
-    pub reconcile_interval_secs: u64,   // §3 REST reconcile timer
+    pub reconcile_interval_secs: u64,   // §3 REST reconcile timer; past the clock's range is Err
     pub staleness_threshold_slots: u64, // §3 alarm
 }
 

@@ -366,7 +366,7 @@ Every field is optional and defaults to Deriverse mainnet:
 | `program_version` | mainnet version | Override **together with** `program_id` to target devnet |
 | `commitment` | `Confirmed` | Solana commitment level |
 | `http_timeout_secs` | — | HTTP request timeout, in seconds. 0 is refused |
-| `reconcile_interval_secs` | — | How often to re-fetch every instrument's snapshot and check it against the live feed |
+| `reconcile_interval_secs` | — | How often to re-fetch every instrument's snapshot and check it against the live feed, in seconds. 0 is read as 1; a value past the clock's range (about 2^63) is refused |
 | `staleness_threshold_slots` | — | A slot heartbeat silent for this many slots, at 600 ms each, flags every subscription's feed degraded. 0 is refused |
 
 An instrument's first quote is a snapshot read. It is made when the
@@ -588,6 +588,14 @@ MARKET order is actually sent as an IOC limit order, priced at a bound away
 from the top of book; this field sets how far, in basis points from 0 to
 9,999: at 10,000 a sell's bound would be zero, so no client is built with
 that or more), and `leverage` (1–100, or `None` for the venue maximum).
+
+The priority fee asked on every transaction is `priority_fee_microlamports` ×
+`compute_unit_limit` / 10^6 lamports, on top of the base fee, and it is charged
+on the limit, not on the units the transaction uses. At the defaults (1,000 and
+400,000) that is 400 lamports: each of the three transactions the changelog
+lists for 0.1.0 paid 5,400 lamports, 5,000 of base fee and 400 of priority fee,
+and used about 24,200 units. A `priority_fee_microlamports` of 10^9 would be
+0.4 SOL a transaction. The adapter caps neither field.
 
 **Node config.** This client never gives up on an order in flight: it polls
 until the transaction confirms or its expiry is proven, and it keeps polling

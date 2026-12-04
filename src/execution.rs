@@ -999,7 +999,9 @@ impl DeriverseExecutionClient {
     }
 
     /// `connect` uses `rpc` and `key` instead of the configured RPC client
-    /// and keypair file.
+    /// and keypair file. The config's `commitment` is not read on this path:
+    /// `rpc` carries its own, and one that reads below `confirmed` voids the
+    /// expiry proof (spec Invariant 5).
     #[must_use]
     pub fn with_rpc(mut self, rpc: Arc<dyn SolanaRpc>, key: SigningKey) -> Self {
         self.seam = Some((rpc, Arc::new(key)));

@@ -570,7 +570,7 @@ pub struct DeriverseDataClientConfig {
     pub program_version: Option<u32>,   // default PROGRAM_VERSION (mainnet)
     pub commitment: Commitment,         // §2.1
     pub http_timeout_secs: u64,         // default 15; 0 is Err
-    pub reconcile_interval_secs: u64,   // §3 REST reconcile timer; 0 is read as 1
+    pub reconcile_interval_secs: u64,   // §3 REST reconcile timer; 0 is read as 1; past the clock's range is Err
     pub staleness_threshold_slots: u64, // §3 heartbeat silence; 0 is Err
 }
 pub struct DeriverseExecClientConfig {

@@ -12,6 +12,10 @@
 - **An `http_timeout_secs` of 0 builds no RPC client**, for the data client and the execution
   client alike. Nautilus's HTTP client ends a request at its deadline: at zero every call
   failed with a timeout, while its request could still reach the endpoint.
+- **A `reconcile_interval_secs` past the clock's range builds no data client.** The reconcile
+  task's first tick is at now plus the interval; a value such as `u64::MAX` gave that sum no
+  value and ended the task by panic before its first read.
+  `DeriverseDataClient::new` returns an error that names the field and the value.
 
 ## 0.1.2 (2026-12-04)
 

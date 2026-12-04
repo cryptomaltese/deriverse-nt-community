@@ -21,8 +21,9 @@ unless it is `#[ignore]`d with a reason string.
 
 ## How a pull request lands
 
-- CI must be green: the `build-test` job builds every target and runs the
-  tests. The `advisories` job checks the locked dependencies against the
+- CI must be green: the `build-test` job checks formatting (`cargo fmt --all --
+  --check`) and lint (`cargo clippy --all-targets --locked -- -D warnings`),
+  builds every target and runs the tests. The `advisories` job checks the locked dependencies against the
   RustSec database, which changes on its own: if it fails on a pull request
   that moves no dependency, that is for a maintainer to sort out.
 - On a first contribution, CI runs once a maintainer has approved the run.

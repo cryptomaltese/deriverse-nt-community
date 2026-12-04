@@ -390,10 +390,10 @@ pub struct DeriverseExecClientConfig {
     pub commitment: Commitment,
     pub http_timeout_secs: u64,
     pub priority_fee_microlamports: u64,
-    pub compute_unit_limit: u32, // budget includes crank CU (§4)
+    pub compute_unit_limit: u32,         // budget includes crank CU (§4)
     pub signature_poll_interval_ms: u64, // 0 is read as 1 (§2.5)
-    pub market_slippage_bps: u32, // → edge_price
-    pub leverage: Option<u8>,     // 1–100; None = venue max (0)
+    pub market_slippage_bps: u32,        // → edge_price
+    pub leverage: Option<u8>,            // 1–100; None = venue max (0)
 }
 
 impl Default for DeriverseExecClientConfig {

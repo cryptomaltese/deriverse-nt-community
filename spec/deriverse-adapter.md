@@ -4,7 +4,8 @@
 `deriverse-nt`, lib `deriverse_nt`).
 Venue sources cited below live in the research clone set (`deriverse/kit`,
 `deriverse/kit-example`, `deriverse/drv-smart-contract-common`). Line
-citations hold at kit 1.0.76 = `5f17de8`, drv-models v0.2.74 = `450f3d0`,
+citations hold at kit 1.0.76 = `5f17de8` (the kit is at 1.0.77; its
+citations are not re-read there), drv-models v0.2.84 = `97982ab`,
 NT `nautilus-*` 0.68.0 (`v2.0.0rc9`).
 
 ---
@@ -25,7 +26,7 @@ REST API, and no venue WebSocket:
 Rust decode source of truth: `drv-models` — git dependency on
 `https://github.com/deriverse/drv-smart-contract-common` (crate
 `crates/models`, package name `drv-models`), pinned by `rev` to the commit of
-release tag v0.2.74, by the https URL (never their ssh remotes). All
+release tag v0.2.84, by the https URL (never their ssh remotes). All
 account/log/instruction structs below are `#[repr(C)]` `bytemuck::Pod` types
 consumed from that crate, not re-declared.
 

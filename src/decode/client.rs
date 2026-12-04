@@ -10,7 +10,7 @@
 
 use anyhow::{bail, ensure};
 use drv_models::state::client_primary_account_header::ClientPrimaryAccountHeader;
-// At the pinned tag v0.2.74 the enum lives under the
+// At the pinned tag v0.2.84 the enum lives under the
 // `account_type` submodule, not directly in `types` (types.rs:77/:118).
 use drv_models::state::types::account_type::AccountType;
 use drv_models::state::types::{AssetRecord, AssetType};

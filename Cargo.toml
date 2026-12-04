@@ -46,9 +46,9 @@ serde_json = "1"
 
 # Venue byte SoT — account/log/instruction structs are consumed, never
 # re-declared (spec §1.2). Pinned over https to the commit of the release tag
-# v0.2.74: a build that does not read this repository's lockfile resolves the
+# v0.2.84: a build that does not read this repository's lockfile resolves the
 # same commit, wherever the tag points.
-drv-models = { git = "https://github.com/deriverse/drv-smart-contract-common", rev = "450f3d0be7a8a67ac1be8ea9b9d9efdf7eee289b", package = "drv-models" }
+drv-models = { git = "https://github.com/deriverse/drv-smart-contract-common", rev = "97982ab99f4a31c7327d1502dc4b59f2443cd404", package = "drv-models" }
 bytemuck = { version = "1", features = ["derive"] }
 
 # PDA derivation only (unifies with drv-models' solana-pubkey 3.0.0). The v0

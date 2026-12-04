@@ -17,7 +17,7 @@ use drv_models::instruction_data::{
     SpotOrderCancelData,
 };
 use drv_models::new_types::instrument::InstrId;
-// At the pinned tag v0.2.74 AccountType lives under
+// At the pinned tag v0.2.84 AccountType lives under
 // the `account_type` submodule (types.rs:77/:118); CappedI64 is top-level.
 use drv_models::state::types::account_type::AccountType;
 use drv_models::state::types::CappedI64;

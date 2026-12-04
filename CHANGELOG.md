@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+### Changed
+
+- **`drv-models` is pinned at `v0.2.84`** (commit `97982ab`, 2026-11-25), from `v0.2.74`.
+  Between the two tags the venue added three instructions (89 to 91), two log tags (49, 50),
+  an account type (54, which moves two unnumbered account types the adapter does not name)
+  and error codes 365 to 367 and 386 to 395; it renamed errors 330 and 332 and removed 361.
+  No struct, account type, log tag, mask bit or error code the adapter reads or writes
+  differs, and the signed bytes of the golden transactions are identical. A log line with a
+  tag the adapter does not decode is skipped, as before.
+
+### Documentation
+
+- The spec's line citations into the venue's Rust sources hold at `v0.2.84`.
+
 ### Fixed
 
 - **`signature_poll_interval_ms = 0` is read as 1.** A zero interval polled a sent

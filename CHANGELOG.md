@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **`signature_poll_interval_ms = 0` is read as 1.** A zero interval polled a sent
+  transaction's status without a wait, one request after another for as long as the
+  transaction was pending. Contributed by Beehtrix (#12).
+
 ## 0.1.1 (2026-12-02)
 
 Hardening and housekeeping. Which orders are sent and how they are built does not change:

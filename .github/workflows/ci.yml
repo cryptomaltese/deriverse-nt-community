@@ -28,8 +28,12 @@ jobs:
         run: |
           version=$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml)
           test -n "$version"
-          rustup toolchain install "$version" --profile minimal
+          rustup toolchain install "$version" --profile minimal --component rustfmt --component clippy
           rustup default "$version"
+      - name: Format
+        run: cargo fmt --all -- --check
+      - name: Lint
+        run: cargo clippy --all-targets --locked -- -D warnings
       - name: Build
         run: cargo build --all-targets --locked
       - name: Test

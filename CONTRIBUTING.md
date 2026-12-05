@@ -11,7 +11,7 @@ cargo build --locked
 cargo test --locked
 ```
 
-Rust 1.99.1 or newer: the manifest's `rust-version` is the floor, and CI
+Rust 1.100.0 or newer: the manifest's `rust-version` is the floor, and CI
 installs exactly that version. `Cargo.lock` is committed and CI builds with
 `--locked`, so a change that moves a dependency carries its lockfile change.
 

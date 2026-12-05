@@ -6,7 +6,7 @@ Venue sources cited below live in the research clone set (`deriverse/kit`,
 `deriverse/kit-example`, `deriverse/drv-smart-contract-common`). Line
 citations hold at kit 1.0.76 = `5f17de8` (the kit is at 1.0.77; its
 citations are not re-read there), drv-models v0.2.84 = `97982ab`,
-NT `nautilus-*` 0.68.0 (`v2.0.0rc9`).
+NT `nautilus-*` 0.69.0 (`v2.0.0rc10`).
 
 ---
 
@@ -534,9 +534,9 @@ The data client's `FeedFreshness` handle holds, per instrument, `last_slot`
 | `retain_unresolved_submissions` | `true` (Invariant 5) |
 | `provides_bulk_position_coverage` | `false` |
 
-Methods left at their `nautilus-common` 0.68.0 default
+Methods left at their `nautilus-common` 0.69.0 default
 (`clients/execution.rs:135–186, 305–310, 366–433`; `clients/data.rs:171, 393,
-574–705`):
+574–705`; `factories/client.rs:100–105`):
 
 | Method | Default |
 |---|---|
@@ -547,6 +547,7 @@ Methods left at their `nautilus-common` 0.68.0 default
 | `settles_contract_expirations` | `false` |
 | `batch_modify_orders` | one `modify_order` per member |
 | `generate_order_status_report_task`, `generate_order_status_reports_task`, `generate_fill_reports_task`, `generate_position_status_reports_task` | `None` |
+| `ExecutionClientFactory::requires_order_retention_on_command_timeout` | `false` |
 | `DataClient::subscribe_book_depth`, `unsubscribe_book_depth` | logged, `Ok(())` |
 | `DataClient::request_*` but `request_instrument(s)`, `request_option_chain_reference_price` included | `Err` |
 
@@ -704,8 +705,9 @@ the adapter authenticates the venue, not the Strategy.
     key back: an error and a reject reason hold the endpoint's own text
     (endpoint text, §2.1). Outside the crate:
     `tungstenite::handshake::client` logs the handshake request, the key
-    header included, at `trace` (`drv-probe` caps that module at `debug`),
-    and the HTTP client follows a redirect with the header.
+    header included, at `trace` (`drv-probe` caps that module at `debug`).
+    The HTTP client sends the header to `rpc_url`'s origin only: a redirect
+    to another origin ends the request.
 11. A session-local `ClientOrderId → TxRecord` entry is inserted before
     send. On a §1.9 row marked terminal it stays, terminal and never
     re-polled, until a block-height read shows the height past its

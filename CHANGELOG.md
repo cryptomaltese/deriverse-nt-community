@@ -2,6 +2,47 @@
 
 ## Unreleased
 
+### Changed
+
+- **Builds on NautilusTrader's Rust crates `0.69.0` (`2.0.0rc10`) and Rust 1.100.0**, from
+  `0.68.0` and 1.99.1. A project that depends on this crate must resolve the `nautilus-*`
+  crates to `0.69.0`. No line of the library changed. `0.69.0` adds one method with a default
+  to the traits the clients and factories implement,
+  `ExecutionClientFactory::requires_order_retention_on_command_timeout`, and it is left at
+  `false`: the client answers every cancel and modify at once, so no command of its orders
+  waits on the venue, and it keeps an unacknowledged order itself
+  (`retain_unresolved_submissions`) under either `submission_recovery_policy`. The signed
+  bytes of the golden transactions are identical.
+- **A redirect to another origin ends the call, and the API key is not sent there.** This is
+  `0.69.0`'s HTTP client: it refuses to take a request with a body to another origin, a
+  redirect from `https` to `http` included, and every call this crate makes has a body. On
+  `0.68.0` the same redirect delivered the request and the key. A test now holds the new
+  behaviour: it fails on `0.68.0`, where the other server received both.
+- **Two things `0.69.0` changes in the node around the client.** A node's
+  `submission_recovery_policy` defaults to `RetainUnresolved` (it was `ResolveLocally`):
+  the node keeps every client's unacknowledged order, as this client already had it do for
+  its own. And a process holds one `LiveNode` at a time.
+- **A send refused with an empty body marked `gzip` rejects its order at once.** A
+  `sendTransaction` answered 401, 403 or 429 is refused before any node sees the
+  transaction, and its order is rejected. When that answer had `Content-Encoding: gzip` and
+  no body, `0.68.0`'s HTTP client failed the request instead of handing over the status:
+  the order stayed in flight until its expiry was proven, some minutes later, and was then
+  canceled. `0.69.0` hands the response over, and the order is `OrderRejected` at once,
+  reason `HTTP 429: ` (or 401, 403). A test holds it; it fails on `0.68.0`. A read answered
+  429 that way is now waited out and sent again like any other 429, where on `0.68.0` it
+  failed at once (read from the code, not tested).
+- **An instrument request that sets `start` or `end` no longer updates the node's cache.**
+  `0.69.0`'s data engine treats a request with either bound as historical and does not cache
+  its answer (`0.68.0` cached what the answer held). What the answer holds is the same on
+  both. The client stamps every definition with the time of its last `connect` and repeats
+  the request's bounds, and the engine keeps of a `request_instruments` answer the
+  definitions stamped inside them: every instrument when the window contains that time, an
+  empty list when it does not (a `start` after the connect, or an `end` before it).
+  `request_instrument`, for one instrument, is not trimmed: its definition reaches the
+  requester whatever the bounds. A request with neither bound is answered whole and cached
+  as before, unless the cache holds a definition with a later `ts_init`. The instruments the
+  client publishes at `connect` are cached as before.
+
 ### Fixed
 
 - **A `market_slippage_bps` of 10,000 or more builds no execution client.** A MARKET order is

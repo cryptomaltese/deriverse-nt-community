@@ -173,6 +173,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
 
 [[package]]
+name = "blake3"
+version = "1.8.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "68fe79e887dd9b3d00ffb29973ff39df3d99b81e6fefbde49636989bd56264d6"
+dependencies = [
+ "arrayvec",
+ "cc",
+ "cfg-if",
+ "constant_time_eq",
+ "cpufeatures 0.3.1",
+]
+
+[[package]]
 name = "block-buffer"
 version = "0.10.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -360,6 +373,15 @@ name = "const-oid"
 version = "0.10.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "be95d4a884358a21a199689323c29e9256b4a1b315e22f183d155422041d3a9a"
+
+[[package]]
+name = "constant_time_eq"
+version = "0.6.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "144e7f1de087984240b7816d47f698b414979faa6f40839c5b86d6bd47db57b7"
+dependencies = [
+ "rustversion",
+]
 
 [[package]]
 name = "core-foundation"
@@ -1484,9 +1506,9 @@ dependencies = [
 
 [[package]]
 name = "nautilus-analysis"
-version = "0.68.0"
+version = "0.69.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bc1db58e80245694ad5e785cfae674eb7fcb96617e1e3530fc043b08c3818fa4"
+checksum = "2cb66faff4e2706d599f3d5f33c3e145508204340b6eb1e7711b1003daed69ca"
 dependencies = [
  "ahash",
  "anyhow",
@@ -1499,9 +1521,9 @@ dependencies = [
 
 [[package]]
 name = "nautilus-common"
-version = "0.68.0"
+version = "0.69.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "196149e6ed7e561f737e0e1be006849ce883d4ef0ba9d2a687660a8a4950552b"
+checksum = "72f01ff67fc469abaacd1bfa120109c84da28ccbbd07204a493cda9574653420"
 dependencies = [
  "ahash",
  "anyhow",
@@ -1533,9 +1555,9 @@ dependencies = [
 
 [[package]]
 name = "nautilus-core"
-version = "0.68.0"
+version = "0.69.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bdcacefc1487a9ad39e18c6338d50c587129883fa455d312ee2c9878379683ec"
+checksum = "3b82c93cf33a50e1f1feb8324acc4e6fd74ca7b93d42c719c5cee90b93e616f3"
 dependencies = [
  "ahash",
  "anyhow",
@@ -1550,7 +1572,6 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
- "toml",
  "ustr",
  "uuid",
  "zeroize",
@@ -1558,26 +1579,20 @@ dependencies = [
 
 [[package]]
 name = "nautilus-cryptography"
-version = "0.68.0"
+version = "0.69.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3d85d1efaed3259a2adb0efb90c6099c08791b33d1a29fe8cd9f88fce9e7162f"
+checksum = "1133bdc2af6256163258bc59886477097b4a849a6c1d914fa4fd00c45062c032"
 dependencies = [
- "anyhow",
- "aws-lc-rs",
- "base64 0.23.1",
- "ed25519-dalek",
  "log",
- "nautilus-core",
- "pem",
  "rustls",
  "webpki-roots 1.0.12",
 ]
 
 [[package]]
 name = "nautilus-data"
-version = "0.68.0"
+version = "0.69.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "32e7c37b5439787fd4586e674254afee877078449df4c7d48f78ecb607d1aa8e"
+checksum = "e96cd36c1885a1c8033899adf2d5a31a495e76b76335f263fe6688ff4f1b1ab1"
 dependencies = [
  "ahash",
  "anyhow",
@@ -1598,9 +1613,9 @@ dependencies = [
 
 [[package]]
 name = "nautilus-execution"
-version = "0.68.0"
+version = "0.69.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7ea5c4f65f4752b5ecad5edf5acebf79242cb3b362bbb2a3a740b40ef64db91d"
+checksum = "18af25bbb5dfc8e83fd5872e415219eba861b87ffae4c266c388ce95a622d780"
 dependencies = [
  "ahash",
  "anyhow",
@@ -1625,9 +1640,9 @@ dependencies = [
 
 [[package]]
 name = "nautilus-live"
-version = "0.68.0"
+version = "0.69.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "13813072a5df1cbe21f4f3c52aefc117dba145a98a3e00fd7caf929099547cc0"
+checksum = "30a3e283a2e35ad581ebefee2d0e8da8efc7001a14c6dc0991481a3b7773aa02"
 dependencies = [
  "ahash",
  "anyhow",
@@ -1659,9 +1674,9 @@ dependencies = [
 
 [[package]]
 name = "nautilus-macros"
-version = "0.68.0"
+version = "0.69.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eab3d315de2ecac2dfd4668ae2efcdb18adc34427be1a9efd7d1d11aba042b23"
+checksum = "19e799998870bdf15f409b03dda525c54084915445d972246c3919e534771f97"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1670,9 +1685,9 @@ dependencies = [
 
 [[package]]
 name = "nautilus-model"
-version = "0.68.0"
+version = "0.69.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "19a9297c57e5de4aa1713c1b7144921bec5c60708a8de822db6a69b2ed1bfec6"
+checksum = "d28afb435409132dcfe09156d34798e306bd31485c1a126395284e5eaf5ef1f2"
 dependencies = [
  "ahash",
  "anyhow",
@@ -1701,9 +1716,9 @@ dependencies = [
 
 [[package]]
 name = "nautilus-network"
-version = "0.68.0"
+version = "0.69.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ff23971f90c19711b1b689ab236e39251a632b4f26ac2d3337e813392d9bb63b"
+checksum = "1ce84e1eb78543e434123e65951b1b47470969fe7934cabdc58495cfdbc2cd13"
 dependencies = [
  "ahash",
  "anyhow",
@@ -1749,9 +1764,9 @@ dependencies = [
 
 [[package]]
 name = "nautilus-portfolio"
-version = "0.68.0"
+version = "0.69.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fb235e388cf67d0a3d756ecb12aea73aa1c3555ea6b575a2ac3f5451a3870917"
+checksum = "791aa8372330dc1f5c8a293d2985e46d33fd878ad9d94b24f30f7fd872126e67"
 dependencies = [
  "ahash",
  "anyhow",
@@ -1769,9 +1784,9 @@ dependencies = [
 
 [[package]]
 name = "nautilus-risk"
-version = "0.68.0"
+version = "0.69.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1412817ce810c4603eee09b4b82eb4400d4a3b55f9fbdbe59df9e35f550c3295"
+checksum = "8a803c64f9a4856bdb720e826efb4939b83af40d2fa7601f5675d804466f56cc"
 dependencies = [
  "ahash",
  "bon",
@@ -1790,9 +1805,9 @@ dependencies = [
 
 [[package]]
 name = "nautilus-system"
-version = "0.68.0"
+version = "0.69.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "09458f355c146d4c74ca45c602a155f5f56111f5cd8d3a973e10f6701e9f793b"
+checksum = "9785d14e909c0a22d1160ef2600fb83eabdb91735216d3faf4f1ab15b0fe2e9f"
 dependencies = [
  "ahash",
  "anyhow",
@@ -1817,12 +1832,13 @@ dependencies = [
 
 [[package]]
 name = "nautilus-trading"
-version = "0.68.0"
+version = "0.69.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bf2e6787a99c3b2b870a6fc2a18d330f457bea50d5c79417346126c7839e31d0"
+checksum = "9b00548adedc21eb85652d064203365e5032a4943e07a0cd8c89e872b4ac7f87"
 dependencies = [
  "ahash",
  "anyhow",
+ "blake3",
  "bon",
  "indexmap",
  "jiff 0.2.46",
@@ -1956,16 +1972,6 @@ name = "pastey"
 version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2ee67f1008b1ba2321834326597b8e186293b049a023cdef258527550b9935b4"
-
-[[package]]
-name = "pem"
-version = "4.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d354a98a3d1251555de99e8fdd8afda05573c31b82f59063a7b0a29b5527f120"
-dependencies = [
- "base64 0.23.1",
- "serde_core",
-]
 
 [[package]]
 name = "percent-encoding"

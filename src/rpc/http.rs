@@ -872,6 +872,42 @@ mod tests {
         assert!(!heads[0].contains("x-api-key"), "{}", heads[0]);
     }
 
+    /// Spec Invariant 10: the header goes to `rpc_url`'s origin only.
+    #[tokio::test]
+    async fn a_redirect_to_another_origin_ends_the_call_and_sends_nothing_there() {
+        let (other, _bodies, other_heads) =
+            spawn_capture_server(vec![SLOT_REPLY.to_string()]).await;
+        // A `Reply`'s header lines are static; the other origin's port is
+        // known only here.
+        let location: &'static str = Box::leak(format!("Location: {other}/").into_boxed_str());
+        let (url, _bodies, heads) = spawn_reply_server(vec![Reply {
+            status: "307 Temporary Redirect",
+            headers: Box::leak(Box::new([location])),
+            body: String::new(),
+        }])
+        .await;
+        let client = DeriverseRpcClient::new(
+            url,
+            crate::common::consts::PROGRAM_ID.to_string(),
+            Commitment::Confirmed,
+            5,
+            ApiKey::from_content("k-3f9a-secret"),
+        )
+        .unwrap();
+        let answer = client.get_slot().await;
+        let other_heads = other_heads.lock().unwrap();
+        assert!(
+            other_heads.is_empty(),
+            "sent to the other origin: {other_heads:?}"
+        );
+        let err = answer.unwrap_err().to_string();
+        assert!(err.contains("cross-origin redirect"), "{err}");
+        assert!(has_line(
+            &heads.lock().unwrap()[0],
+            "x-api-key: k-3f9a-secret"
+        ));
+    }
+
     #[test]
     fn rpc_client_debug_never_shows_the_api_key() {
         let client = DeriverseRpcClient::new(
@@ -1091,6 +1127,33 @@ mod tests {
                 panic!("{status}: expected Definitive, got {err}");
             };
             assert_eq!(reason, format!("HTTP {}: refused", &status[..3]));
+            assert_eq!(err, None);
+            assert_eq!(heads.lock().unwrap().len(), 1, "{status}: sent once");
+        }
+    }
+
+    /// The same refusal with no body, its header naming `gzip` as a
+    /// gateway's can: rejected now, like one with a body.
+    #[tokio::test]
+    async fn a_send_refused_at_the_door_with_an_empty_gzip_body_is_a_definitive_reject() {
+        for status in ["429 Too Many Requests", "401 Unauthorized", "403 Forbidden"] {
+            let (url, _bodies, heads) = spawn_reply_server(vec![
+                Reply {
+                    status,
+                    headers: &["Content-Encoding: gzip"],
+                    body: String::new(),
+                },
+                Reply::ok(r#"{"jsonrpc":"2.0","id":1,"result":"sig111"}"#.to_string()),
+            ])
+            .await;
+            let err = plain_client(url)
+                .send_transaction("AQID")
+                .await
+                .expect_err("refused");
+            let SendError::Definitive { reason, err } = err else {
+                panic!("{status}: expected Definitive, got {err}");
+            };
+            assert_eq!(reason, format!("HTTP {}: ", &status[..3]));
             assert_eq!(err, None);
             assert_eq!(heads.lock().unwrap().len(), 1, "{status}: sent once");
         }

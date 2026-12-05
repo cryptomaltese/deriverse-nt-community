@@ -7,7 +7,8 @@
 //! characters; a JSON-RPC error's message and logs whole). The file's path
 //! may appear. Outside the crate: at `trace`,
 //! `tungstenite::handshake::client` logs the handshake request with its
-//! headers, and the HTTP client follows a redirect with the header.
+//! headers. The HTTP client sends the header to `rpc_url`'s origin only: a
+//! redirect to another origin ends the request.
 
 use std::fmt;
 use std::path::Path;

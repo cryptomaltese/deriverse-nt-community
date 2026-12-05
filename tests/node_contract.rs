@@ -1,10 +1,11 @@
 //! The execution client inside a `LiveNode` (spec §2.4), offline over
-//! `common::ScriptedRpc`. At the default execution-engine config the node's
-//! in-flight check exhausts its retries on an order whose confirmation has
-//! not arrived, keeps the order in flight, and the later confirmation's
-//! fills apply (Invariant 5). With the position check on, the node leaves a
-//! filled order's position alone. A denied order is closed: the node keeps
-//! nothing in flight for it.
+//! `common::ScriptedRpc`. Under `SubmissionRecoveryPolicy::ResolveLocally`,
+//! the policy that leaves the keeping of an unacknowledged order to its
+//! client, the node's in-flight check exhausts its retries on an order whose
+//! confirmation has not arrived, keeps the order in flight, and the later
+//! confirmation's fills apply (Invariant 5). With the position check on, the
+//! node leaves a filled order's position alone. A denied order is closed: the
+//! node keeps nothing in flight for it.
 
 mod common;
 
@@ -27,7 +28,9 @@ use nautilus_common::factories::{ClientConfig, ExecutionClientFactory};
 use nautilus_common::msgbus::{self, MessagingSwitchboard, ShareableMessageHandler, TypedHandler};
 use nautilus_core::UnixNanos;
 use nautilus_live::config::LiveExecutionEngineConfig;
-use nautilus_live::execution::submission::{SubmissionRecoveryExhausted, SubmissionRecoverySource};
+use nautilus_live::execution::submission::{
+    SubmissionRecoveryExhausted, SubmissionRecoveryPolicy, SubmissionRecoverySource,
+};
 use nautilus_live::node::{LiveNode, NodeRunMode};
 use nautilus_model::enums::{OrderSide, OrderStatus, PositionSide, TimeInForce};
 use nautilus_model::events::OrderEventAny;
@@ -59,6 +62,10 @@ const PX: &str = "76.720000000";
 /// client's 500 ms poll interval, past the node's default in-flight budget
 /// (a first check after 5 s, then one every 5 s to the fifth: about 30 s).
 const POLLS_BEFORE_CONFIRMATION: usize = 90;
+
+/// A process holds one `LiveNode` at a time: a test holds this from before
+/// it builds its node until after the node is dropped.
+static ONE_NODE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// The factory's client, over `rpc` and the test signer.
 struct ScriptedFactory(Arc<ScriptedRpc>);
@@ -267,14 +274,20 @@ async fn run_until(
 
 #[tokio::test(start_paused = true)]
 async fn a_confirmation_after_the_inflight_budget_still_fills_the_order() {
+    let _one_node = ONE_NODE.lock().await;
     let mut late = SendScript::confirmed(TX_SLOT, fixture_logs("tx_2m7vZAmp"));
     late.status = Seq::of(
         std::iter::repeat_n(None, POLLS_BEFORE_CONFIRMATION)
             .chain([Some(confirmed_status(TX_SLOT, None))]),
     );
-    // The default config: in-flight check every 2 s, threshold 5 s, 5
-    // retries, `SubmissionRecoveryPolicy::ResolveLocally`.
-    let (mut node, seen) = node_with(LiveExecutionEngineConfig::default(), late, false).await;
+    // In-flight check every 2 s, threshold 5 s, 5 retries (the defaults).
+    // `ResolveLocally`: the node's default, `RetainUnresolved`, keeps every
+    // client's unacknowledged order, whatever the client answers.
+    let config = LiveExecutionEngineConfig {
+        submission_recovery_policy: SubmissionRecoveryPolicy::ResolveLocally,
+        ..Default::default()
+    };
+    let (mut node, seen) = node_with(config, late, false).await;
     let ran = run_until(&mut node, &seen, (2, "Filled"), Duration::ZERO).await;
 
     assert_eq!(
@@ -303,6 +316,7 @@ async fn a_confirmation_after_the_inflight_budget_still_fills_the_order() {
 
 #[tokio::test(start_paused = true)]
 async fn the_position_check_leaves_a_spot_holding_open() {
+    let _one_node = ONE_NODE.lock().await;
     // The position check on, every second (off by default): threshold 5 s,
     // 3 retries.
     let config = LiveExecutionEngineConfig {
@@ -334,6 +348,7 @@ async fn the_position_check_leaves_a_spot_holding_open() {
 
 #[tokio::test(start_paused = true)]
 async fn a_denied_order_is_closed_and_nothing_stays_in_flight() {
+    let _one_node = ONE_NODE.lock().await;
     let (mut node, seen) = node_with(
         LiveExecutionEngineConfig::default(),
         SendScript::default(),

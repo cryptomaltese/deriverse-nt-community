@@ -1132,6 +1132,30 @@ mod tests {
         }
     }
 
+    /// The same refusal with no body, its header naming `gzip` as a
+    /// gateway's can: rejected now, like one with a body.
+    #[tokio::test]
+    async fn a_send_refused_at_the_door_with_an_empty_gzip_body_is_a_definitive_reject() {
+        for status in ["429 Too Many Requests", "401 Unauthorized", "403 Forbidden"] {
+            let (url, _bodies, heads) = spawn_reply_server(vec![Reply {
+                status,
+                headers: &["Content-Encoding: gzip"],
+                body: String::new(),
+            }])
+            .await;
+            let err = plain_client(url)
+                .send_transaction("AQID")
+                .await
+                .expect_err("refused");
+            let SendError::Definitive { reason, err } = err else {
+                panic!("{status}: expected Definitive, got {err}");
+            };
+            assert_eq!(reason, format!("HTTP {}: ", &status[..3]));
+            assert_eq!(err, None);
+            assert_eq!(heads.lock().unwrap().len(), 1, "{status}: sent once");
+        }
+    }
+
     /// The same refusal with a JSON-RPC error body keeps the node's message.
     #[tokio::test]
     async fn a_send_answered_429_with_a_json_rpc_error_keeps_its_message() {

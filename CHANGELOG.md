@@ -22,6 +22,21 @@
   `submission_recovery_policy` defaults to `RetainUnresolved` (it was `ResolveLocally`):
   the node keeps every client's unacknowledged order, as this client already had it do for
   its own. And a process holds one `LiveNode` at a time.
+- **A send refused with an empty body marked `gzip` rejects its order at once.** A
+  `sendTransaction` answered 401, 403 or 429 is refused before any node sees the
+  transaction, and its order is rejected. When that answer had `Content-Encoding: gzip` and
+  no body, `0.68.0`'s HTTP client failed the request instead of handing over the status:
+  the order stayed in flight until its expiry was proven, some minutes later, and was then
+  canceled. `0.69.0` hands the response over, and the order is `OrderRejected` at once,
+  reason `HTTP 429: ` (or 401, 403). A test holds it; it fails on `0.68.0`. A read answered
+  429 that way is now waited out and sent again like any other 429, where on `0.68.0` it
+  failed at once (read from the code, not tested).
+- **An instrument request that sets `start` or `end` no longer updates the node's cache.**
+  `0.69.0`'s data engine treats a request with either bound as historical: the definitions
+  the client answers with reach the requester and are not cached (`0.68.0` cached every
+  answer). The client's answer repeats the request's bounds. A request with neither bound
+  is cached as before, unless the cache holds a definition with a later `ts_init`. The
+  instruments the client publishes at `connect` are cached as before.
 
 ### Fixed
 

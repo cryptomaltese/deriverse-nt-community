@@ -281,8 +281,9 @@ async fn a_confirmation_after_the_inflight_budget_still_fills_the_order() {
             .chain([Some(confirmed_status(TX_SLOT, None))]),
     );
     // In-flight check every 2 s, threshold 5 s, 5 retries (the defaults).
-    // `ResolveLocally`: the node's default, `RetainUnresolved`, keeps every
-    // client's unacknowledged order, whatever the client answers.
+    // The policy is named, not left at the node's default. The default,
+    // `RetainUnresolved`, keeps every client's unacknowledged order whatever
+    // the client answers; under `ResolveLocally` the client's answer keeps it.
     let config = LiveExecutionEngineConfig {
         submission_recovery_policy: SubmissionRecoveryPolicy::ResolveLocally,
         ..Default::default()

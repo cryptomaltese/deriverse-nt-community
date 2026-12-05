@@ -1137,11 +1137,14 @@ mod tests {
     #[tokio::test]
     async fn a_send_refused_at_the_door_with_an_empty_gzip_body_is_a_definitive_reject() {
         for status in ["429 Too Many Requests", "401 Unauthorized", "403 Forbidden"] {
-            let (url, _bodies, heads) = spawn_reply_server(vec![Reply {
-                status,
-                headers: &["Content-Encoding: gzip"],
-                body: String::new(),
-            }])
+            let (url, _bodies, heads) = spawn_reply_server(vec![
+                Reply {
+                    status,
+                    headers: &["Content-Encoding: gzip"],
+                    body: String::new(),
+                },
+                Reply::ok(r#"{"jsonrpc":"2.0","id":1,"result":"sig111"}"#.to_string()),
+            ])
             .await;
             let err = plain_client(url)
                 .send_transaction("AQID")

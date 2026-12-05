@@ -326,7 +326,8 @@ the Nautilus Rust crates change their API between `0.x` releases.
 Rust 1.99.1 or newer.
 
 The `main` branch, not yet tagged, builds on `0.69.0` (`2.0.0rc10`) and Rust
-1.100.0.
+1.100.0. This README describes `main`: the "Unreleased" section of
+[CHANGELOG.md](CHANGELOG.md) lists where `v0.1.2` differs.
 
 #### 2. Register the data client
 

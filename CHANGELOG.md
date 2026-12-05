@@ -32,11 +32,16 @@
   429 that way is now waited out and sent again like any other 429, where on `0.68.0` it
   failed at once (read from the code, not tested).
 - **An instrument request that sets `start` or `end` no longer updates the node's cache.**
-  `0.69.0`'s data engine treats a request with either bound as historical: the definitions
-  the client answers with reach the requester and are not cached (`0.68.0` cached every
-  answer). The client's answer repeats the request's bounds. A request with neither bound
-  is cached as before, unless the cache holds a definition with a later `ts_init`. The
-  instruments the client publishes at `connect` are cached as before.
+  `0.69.0`'s data engine treats a request with either bound as historical and does not cache
+  its answer (`0.68.0` cached what the answer held). What the answer holds is the same on
+  both. The client stamps every definition with the time of its last `connect` and repeats
+  the request's bounds, and the engine keeps of a `request_instruments` answer the
+  definitions stamped inside them: every instrument when the window contains that time, an
+  empty list when it does not (a `start` after the connect, or an `end` before it).
+  `request_instrument`, for one instrument, is not trimmed: its definition reaches the
+  requester whatever the bounds. A request with neither bound is answered whole and cached
+  as before, unless the cache holds a definition with a later `ts_init`. The instruments the
+  client publishes at `connect` are cached as before.
 
 ### Fixed
 

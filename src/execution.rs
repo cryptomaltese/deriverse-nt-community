@@ -310,7 +310,7 @@ fn taker_fills(
 
 /// `mantissa · 10^-decs` in `currency`, checked: the composition NT's
 /// `Price`/`Quantity::from_mantissa_exponent_checked` make (`nautilus-model`
-/// 0.68.0, `src/types/price.rs:589-604`), which `Money` lacks.
+/// 0.69.0, `src/types/price.rs:594-609`), which `Money` lacks.
 fn money(mantissa: i128, decs: u32, currency: Currency) -> anyhow::Result<Money> {
     let raw = mantissa_exponent_to_fixed_i128(mantissa, neg_exponent(decs)?, currency.precision)?;
     Ok(Money::from_raw_checked(MoneyRaw::try_from(raw)?, currency)?)

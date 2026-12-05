@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+### Changed
+
+- **Builds on NautilusTrader's Rust crates `0.69.0` (`2.0.0rc10`) and Rust 1.100.0**, from
+  `0.68.0` and 1.99.1. A project that depends on this crate must resolve the `nautilus-*`
+  crates to `0.69.0`. No line of the library changed. `0.69.0` adds one method with a default
+  to the traits the clients and factories implement,
+  `ExecutionClientFactory::requires_order_retention_on_command_timeout`, and it is left at
+  `false`: the client answers every cancel and modify at once, so no command of its orders
+  waits on the venue, and it keeps an unacknowledged order itself
+  (`retain_unresolved_submissions`) under either `submission_recovery_policy`. The signed
+  bytes of the golden transactions are identical.
+- **A redirect to another origin ends the call, and the API key is not sent there.** This is
+  `0.69.0`'s HTTP client: it refuses to take a request with a body to another origin, a
+  redirect from `https` to `http` included, and every call this crate makes has a body. On
+  `0.68.0` the same redirect delivered the request and the key. A test now holds the new
+  behaviour: it fails on `0.68.0`, where the other server received both.
+- **Two things `0.69.0` changes in the node around the client.** A node's
+  `submission_recovery_policy` defaults to `RetainUnresolved` (it was `ResolveLocally`):
+  the node keeps every client's unacknowledged order, as this client already had it do for
+  its own. And a process holds one `LiveNode` at a time.
+
 ### Fixed
 
 - **A `market_slippage_bps` of 10,000 or more builds no execution client.** A MARKET order is

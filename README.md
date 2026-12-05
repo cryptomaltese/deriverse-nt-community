@@ -295,8 +295,10 @@ Transport:
   A client built on one logs a `WARN` line that names the field and the host.
 - The HTTP client honours the proxy environment variables (`HTTPS_PROXY`,
   `HTTP_PROXY`, `ALL_PROXY`, `NO_PROXY`).
-- The HTTP client follows up to ten redirects and keeps the key header on each
-  of them, a redirect from `https` to `http` included.
+- The HTTP client sends the key header and the request to `rpc_url`'s origin
+  only (scheme, host and port). A redirect to another origin ends the call
+  with an error, a redirect from `https` to `http` included. A redirect within
+  the origin is followed, ten at most.
 - Both transports verify the server's certificate: the HTTP client against the
   operating system's trust store, the websocket against the Mozilla root
   bundle built into the binary.
@@ -314,12 +316,15 @@ Reading market data needs no wallet, no key and no venue account. Three steps.
 deriverse-nt = { git = "https://github.com/cryptomaltese/deriverse-nt-community", tag = "v0.1.2" }
 ```
 
-The Nautilus crates are the published `0.68.0` line (`2.0.0rc9`) from
+The Nautilus crates are the published `0.69.0` line (`2.0.0rc10`) from
 crates.io. Your project must resolve `nautilus-common`, `nautilus-core`,
 `nautilus-live`, `nautilus-model` and `nautilus-network` to that same version:
 the Nautilus Rust crates change their API between `0.x` releases.
 
-Rust 1.99.1 or newer.
+Rust 1.100.0 or newer.
+
+The tag `v0.1.2` and the tags before it build on `0.68.0` (`2.0.0rc9`) and
+Rust 1.99.1.
 
 #### 2. Register the data client
 
@@ -435,17 +440,21 @@ output or in a log line this crate writes; only the path does. That holds
 unless your provider sends the key back: an error and an `OrderRejected`
 reason quote the provider's own text (the first 200 characters of an error
 body; the first 16,384 of a JSON-RPC error's message and logs), so a provider
-that echoes the key puts it there. Two limits sit in the libraries underneath:
+that echoes the key puts it there. One limit sits in the libraries underneath:
 
 - At `trace` level the websocket library logs each handshake request whole,
   the key header included. Keep `tungstenite::handshake::client` at `debug` or
   above in your logger. `drv-probe` does. The HTTP side has no such line:
   measured at `trace` with `drv-probe version`, two keyed reads over HTTP/1.1
   and two over HTTP/2 wrote the key to the log zero times.
-- The HTTP client follows redirects and keeps the header on them: an endpoint
-  that redirects to another host passes your key to that host, and one that
-  redirects from `https` to `http` sends it in clear. The endpoint that can
-  do this already holds the key.
+
+A redirect does not carry the key to another origin: the HTTP client refuses
+to take a request with a body there, and every call this crate makes has one.
+Measured with a redirect to another port: the call fails and the other server
+receives nothing. The `https` to `http` case and the limit of ten redirects
+are read from the library's source and its own tests, not measured here. On
+the `0.68.0` crates, which `v0.1.2` and the tags before it build on, the same
+redirect delivered the request and the key.
 
 An endpoint works when it takes no credential in its URL and serves
 `accountSubscribe`, `getProgramAccounts` with `memcmp` and `dataSlice` (the
@@ -610,7 +619,9 @@ Your node's `LiveExecutionEngineConfig` has its own in-flight check
 (`inflight_check_threshold_ms × inflight_check_retries`, about half a minute
 by default), far shorter than that proof. It needs no sizing: the client
 tells the node to keep an unacknowledged order until the venue has answered
-for it (`retain_unresolved_submissions`). When the check runs out, the node
+for it (`retain_unresolved_submissions`), under either
+`submission_recovery_policy`. `RetainUnresolved`, the node's default from
+`0.69.0`, keeps every client's. When the check runs out, the node
 logs `Submission recovery exhausted` once and leaves the order in flight;
 the confirmation or the expiry proof then closes it. Two things follow. A
 node you stop while an order is still unresolved says so: `run()` returns
@@ -705,7 +716,7 @@ cargo build --locked
 cargo test --locked
 ```
 
-Rust 1.99.1 minimum. `Cargo.lock` is committed: `--locked` builds the
+Rust 1.100.0 minimum. `Cargo.lock` is committed: `--locked` builds the
 dependency versions CI tests. The test suite is hermetic and needs no network or
 credentials — the two live probes are `#[ignore]`d and run only on request:
 

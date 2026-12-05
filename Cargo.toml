@@ -8,13 +8,13 @@
 # Conformance gate: golden fixtures generated once from the @deriverse/kit
 # clone (kit 1.0.74 / contract v0.2.74), bytes checked in under tests/fixtures.
 # This manifest is workspace-independent: every dependency carries an explicit
-# source. The Nautilus crates are the published 0.68.0 line (`2.0.0rc9`), which
-# sets the toolchain floor (Rust 1.99.1).
+# source. The Nautilus crates are the published 0.69.0 line (`2.0.0rc10`), which
+# sets the toolchain floor (Rust 1.100.0).
 [package]
 name = "deriverse-nt"
 version = "0.1.2"
 edition = "2021"
-rust-version = "1.99.1"
+rust-version = "1.100.0"
 description = "Deriverse on-chain CLOB adapter for NautilusTrader (independent community project)"
 license = "MIT"
 repository = "https://github.com/cryptomaltese/deriverse-nt-community"
@@ -24,14 +24,14 @@ name = "deriverse_nt"
 crate-type = ["rlib"]
 
 [dependencies]
-nautilus-common = "0.68.0"
-nautilus-core = "0.68.0"
+nautilus-common = "0.69.0"
+nautilus-core = "0.69.0"
 # The event emitter and `ExecutionClientCore`; lights nautilus-common's `live`
 # feature (get_data_event_sender/get_runtime). Without `node`: this crate
 # builds no kernel.
-nautilus-live = { version = "0.68.0", default-features = false }
-nautilus-model = "0.68.0"
-nautilus-network = "0.68.0"
+nautilus-live = { version = "0.69.0", default-features = false }
+nautilus-model = "0.69.0"
+nautilus-network = "0.69.0"
 
 anyhow = "1"
 async-trait = "0.1"
@@ -72,8 +72,8 @@ hex = "0.4"
 tokio = { version = "1", features = ["test-util"] }
 # A `LiveNode` around the clients (tests/node_contract.rs, examples/node.rs).
 # Dev-only: the library builds no kernel.
-nautilus-live = { version = "0.68.0", default-features = false, features = ["node"] }
-nautilus-trading = "0.68.0"
+nautilus-live = { version = "0.69.0", default-features = false, features = ["node"] }
+nautilus-trading = "0.69.0"
 
 [[example]]
 name = "drv-node"

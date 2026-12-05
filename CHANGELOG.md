@@ -1,6 +1,13 @@
 # Changelog
 
-## Unreleased
+## 0.1.3 (2026-12-06)
+
+The crate moves to NautilusTrader's Rust crates `0.69.0` (`2.0.0rc10`) and Rust 1.100.0, and
+three configuration values are refused when a client is built: a slippage bound that prices
+a MARKET sell at zero or below, a zero HTTP timeout, and a reconcile interval past the
+clock's range. No line of the library changed for the move; what `0.69.0` itself changes
+around the client is listed below. Which orders are sent and how they are built does not
+change: the signed bytes of the golden transactions are identical to 0.1.2's.
 
 ### Changed
 
@@ -58,6 +65,13 @@
   task's first tick is at now plus the interval; a value such as `u64::MAX` gave that sum no
   value and ended the task by panic before its first read.
   `DeriverseDataClient::new` returns an error that names the field and the value.
+
+### Verified
+
+- 269 tests (`cargo test --locked`), after the format check and the lint, on Rust 1.100.0.
+- Read on 2026-12-05, as CONTRIBUTING asks: no `drv-models` tag is newer than `v0.2.84`,
+  `@deriverse/kit` is at `1.0.77`, and the on-chain program is as the venue last changed it
+  at slot 475,835,000 (unchanged since 0.1.0).
 
 ## 0.1.2 (2026-12-04)
 

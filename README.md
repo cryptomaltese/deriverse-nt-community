@@ -298,9 +298,9 @@ Transport:
 - The HTTP client sends the key header and the request to `rpc_url`'s origin
   only (scheme, host and port). A redirect to another origin ends the call
   with an error, a redirect from `https` to `http` included. A redirect within
-  the origin is followed, ten at most. That is `main`; the tags up to `v0.1.2`
-  follow a redirect to another origin with the key (see "Point it at an RPC
-  endpoint").
+  the origin is followed, ten at most. That holds from `v0.1.3`; the tags up
+  to `v0.1.2` follow a redirect to another origin with the key (see "Point it
+  at an RPC endpoint").
 - Both transports verify the server's certificate: the HTTP client against the
   operating system's trust store, the websocket against the Mozilla root
   bundle built into the binary.
@@ -315,19 +315,19 @@ Reading market data needs no wallet, no key and no venue account. Three steps.
 
 ```toml
 [dependencies]
-deriverse-nt = { git = "https://github.com/cryptomaltese/deriverse-nt-community", tag = "v0.1.2" }
+deriverse-nt = { git = "https://github.com/cryptomaltese/deriverse-nt-community", tag = "v0.1.3" }
 ```
 
-That tag builds on the Nautilus crates' published `0.68.0` line (`2.0.0rc9`)
-from crates.io. Your project must resolve `nautilus-common`, `nautilus-core`,
+The Nautilus crates are the published `0.69.0` line (`2.0.0rc10`) from
+crates.io. Your project must resolve `nautilus-common`, `nautilus-core`,
 `nautilus-live`, `nautilus-model` and `nautilus-network` to that same version:
 the Nautilus Rust crates change their API between `0.x` releases.
 
-Rust 1.99.1 or newer.
+Rust 1.100.0 or newer.
 
-The `main` branch, not yet tagged, builds on `0.69.0` (`2.0.0rc10`) and Rust
-1.100.0. This README describes `main`: the "Unreleased" section of
-[CHANGELOG.md](CHANGELOG.md) lists where `v0.1.2` differs.
+A project on the `0.68.0` crates (`2.0.0rc9`, Rust 1.99.1) uses the tag
+`v0.1.2`, and reads that tag's README: [CHANGELOG.md](CHANGELOG.md) lists
+what 0.1.3 changes.
 
 #### 2. Register the data client
 

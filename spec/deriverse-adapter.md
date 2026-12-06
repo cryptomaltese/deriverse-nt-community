@@ -470,7 +470,7 @@ line), `N` = a tag-12 line after `P` (with no `P`: any tag-12 line), `fees` =
 | submit of `o`, untruncated, with log lines: no `P`, no `F`, no `N` | `OrderCanceled` (no venue order id) |
 | submit of `o`, any other logs: none (`meta.logMessages` null), truncated, an `N` the first row does not admit, no `N` where `P.ioc = 0` and `P.qty − Σ F.qty > 0`, `F` without `P`, an `F` the mapping cannot convert, or a `fees` total it cannot (the commission is then 0) | the anomaly row: iff `P` exists, `OrderAccepted` and one `OrderFilled` per `F` the mapping converts; no terminal event, no entry; error logged; ledger retained |
 | any transaction, untruncated: a tag-11 line with `client_id = c` naming an entry (instrument per §1.5), `F.side` the entry's and `F.qty ≤ remaining` | `OrderFilled` (maker); `remaining −= F.qty`; at 0 the entry goes |
-| any transaction, untruncated: a tag-13 or tag-14 line with `client_id = c`, or a tag-17 line under a tag-16 line with `client_id = c`, naming an entry | `OrderCanceled`; the entry goes. A line whose `qty <` the entry's `remaining`: the entry's `OrderStatusReport` (below), CANCELED, in place of the `OrderCanceled`; whose `qty >` it: one `error` |
+| any transaction, untruncated: a tag-13 or tag-14 line with `client_id = c`, or a tag-17 line under a tag-16 line with `client_id = c`, naming an entry | `OrderCanceled`; the entry goes. A line with `0 ≤ qty <` the entry's `remaining`: the entry's `OrderStatusReport` (below), CANCELED, in place of the `OrderCanceled`; with any other `qty ≠ remaining`: one `error` |
 | any transaction not of the ledger, truncated or null logs | no line is read, one `error`; the settling read decides (below) |
 | any transaction, untruncated: a tag-11 or tag-14 line with `client_id = c` whose instrument §1.5 does not give, or a tag-11 line naming an entry that the fourth row does not admit | that line yields nothing, one `error`; the other lines are read; the settling read decides |
 
@@ -484,9 +484,9 @@ line names. The fourth and fifth rows do not read a line with
 A cancel or a mass cancel of the ledger is the exception: each of its
 tag-13 lines, and of its tag-17 lines under a tag-16 line, whatever the
 line's `seq_no`, whatever `client_id` it or its tag-16 line carries and
-whether or not `c` is known, is the `OrderCanceled` of the entry it names,
-else of the order the cache held open under that `VenueOrderId` at the last
-cache read (Table). A line
+whether or not `c` is known, is the fifth row's of the entry it names, else
+the `OrderCanceled` of the order the cache held open under that
+`VenueOrderId` at the last cache read (Table). A line
 that names neither gives no event and one `error`, unless its
 instrument has an open submit, a submit entry of the ledger that a poll can
 still resolve: neither terminal, nor retained on the anomaly row, nor left
@@ -494,9 +494,10 @@ unpolled at `connect` (Invariant 17). Its `(instr_id, order_id)` is then a
 held order, one `warn`. A
 submit whose `P` names a held order takes it out, on the anomaly row too; on
 the first row with `N`, `OrderCanceled` then follows its `OrderFilled`s in
-place of the entry and of `OrderUpdated`, or, the held line's `qty < N.qty`,
-the order's `OrderStatusReport`, CANCELED, in that `OrderCanceled`'s place. Every apply ends by dropping the
-held orders of each instrument with no open submit.
+place of the entry and of `OrderUpdated`, or, the held line's `0 ≤ qty <
+N.qty`, the order's `OrderStatusReport`, CANCELED, in that
+`OrderCanceled`'s place; any other `qty ≠ N.qty`: one `error`. Every apply
+ends by dropping the held orders of each instrument with no open submit.
 
 **Fill path.** Three feeders hand transactions to Apply: the §1.6 step-7
 poll of each ledger entry; the hint; the scan.
@@ -516,8 +517,10 @@ poll of each ledger entry; the hint; the scan.
   instrument with an open submit (Apply) left out: per order of `R`,
   `quantity` = the `P.qty` of the submit that placed it, else the quantity
   of the cache's order under its `VenueOrderId` at the last cache read
-  (Table), when that is ≥ `remaining`; else `remaining`; `base = (s, head)`. A read that fails at `connect` is
-  `connect`'s `Err`; any other is logged at `error` and skipped.
+  (Table), when that is ≥ `remaining`; else `remaining`; `base = (s, head)`,
+  for an instrument whose orders are left out too. A read Settle would drop
+  is not taken as the table. A read that fails at `connect` is `connect`'s
+  `Err`; any other is logged at `error` and skipped.
 - Settle: a read `(s, head, R)` is settled at the next read of its
   instrument, before that one is taken; one with `s ≤ base.slot` or `head <
   base.head` is dropped, one `warn`. It is compared with the table as of

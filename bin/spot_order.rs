@@ -37,7 +37,7 @@ use deriverse_nt::decode::client::{
     client_spot_token_balance, decode_client_primary, qty_target_from_balance,
 };
 use deriverse_nt::decode::instr::decode_instr_account;
-use deriverse_nt::decode::logs::{decode_program_data_line, DeriverseLogEvent};
+use deriverse_nt::decode::logs::{decode_program_data_line, venue_lines, DeriverseLogEvent};
 use deriverse_nt::rpc::SolanaRpc;
 use deriverse_nt::tx::accounts::{resolve_directory, resolve_instrument_lut, VenueContext};
 use deriverse_nt::tx::build::{
@@ -57,11 +57,11 @@ const VALUE_FLAGS: &[(&str, Takes)] = &[
 ];
 const SWITCHES: &[&str] = &["--flatten", "--marketable", "--ioc", "--allow-large"];
 
-fn print_own_reports(logs: &[String]) -> (Option<i64>, bool, bool) {
+fn print_own_reports(logs: &[String], program_id: &str) -> (Option<i64>, bool, bool) {
     let mut order_id = None;
     let mut saw_fill = false;
     let mut saw_cancel = false;
-    for line in logs {
+    for line in venue_lines(logs, program_id) {
         match decode_program_data_line(line) {
             Some(DeriverseLogEvent::SpotPlaceOrder(r)) => {
                 order_id = Some(r.order_id);
@@ -318,7 +318,8 @@ async fn main() -> anyhow::Result<()> {
                         );
                     }
                     println!("TxOutcome::Confirmed at slot {slot}");
-                    let (order_id, saw_fill, _c) = print_own_reports(&logs);
+                    let (order_id, saw_fill, _c) =
+                        print_own_reports(&logs, &cfg.effective_program_id());
                     if let Some(id) = order_id {
                         ledger.bind_order_id(&local_key, id);
                         println!("venue order_id bound: {id}");
@@ -373,7 +374,8 @@ async fn main() -> anyhow::Result<()> {
                         );
                     }
                     println!("TxOutcome::Confirmed at slot {slot}");
-                    let (_o, _f, saw_cancel) = print_own_reports(&logs);
+                    let (_o, _f, saw_cancel) =
+                        print_own_reports(&logs, &cfg.effective_program_id());
                     anyhow::ensure!(saw_cancel, "no SpotOrderCancelReport in own logs");
                 }
                 SubmitOutcome::Expired => anyhow::bail!("cancel EXPIRED — re-run once"),

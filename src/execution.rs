@@ -322,7 +322,9 @@ pub struct Applied {
 /// Apply one landed transaction with `err = null` (spec §1.9 Apply): `logs`
 /// as `getTransaction` returned them, `role` what the ledger holds it as,
 /// `c` the ClientPrimary id (`None`: not read yet, so no line is ours by its
-/// `client_id`), `ctxs` the directory's instruments by `instr_id`.
+/// `client_id`), `program_id` the venue program (a line is a report only
+/// inside its invocation, spec §1.5), `ctxs` the directory's instruments by
+/// `instr_id`.
 ///
 /// A submit: `P` = the first tag-10 line; `F` = the tag-11 lines after `P`
 /// (every tag-11 line when there is no `P`); `N` = a tag-12 line after `P`
@@ -357,6 +359,7 @@ pub fn apply(
     c: Option<u32>,
     role: Role,
     logs: &[String],
+    program_id: &str,
     ctxs: &HashMap<u32, InstrCtx>,
 ) -> Applied {
     let mut out = Applied::default();
@@ -372,7 +375,7 @@ pub fn apply(
         out.anomaly = unread.map(str::to_owned);
         return out;
     }
-    let reports = decode_reports(logs);
+    let reports = decode_reports(logs, program_id);
 
     // The submit's own lines, and whether they are its first row's.
     let mut anomalies: Vec<String> = unread.map(str::to_owned).into_iter().collect();
@@ -934,6 +937,8 @@ struct EmitGate {
 struct Transport {
     rpc: Arc<dyn SolanaRpc>,
     ctx: Arc<VenueContext>,
+    /// The venue program, as log lines name it.
+    program_id: String,
     key: Arc<SigningKey>,
     /// The spot instruments.
     instruments: HashMap<InstrumentId, InstrMeta>,
@@ -1481,7 +1486,8 @@ impl Runner {
         let at = format!("deriverse: {op} tx {signature} confirmed at slot {slot}");
         let mut resting = self.reader.resting.lock().expect("resting lock");
         let c = resting.client;
-        let applied = apply(&mut resting.table, c, role, logs, &self.transport.ctxs);
+        let t = &self.transport;
+        let applied = apply(&mut resting.table, c, role, logs, &t.program_id, &t.ctxs);
         match &applied.anomaly {
             Some(reason) => {
                 log::error!("{at}: {reason}; no terminal event, ledger entry retained");
@@ -1819,6 +1825,7 @@ impl DeriverseExecutionClient {
                 poll_interval_ms: cfg.signature_poll_interval_ms,
             },
             rpc,
+            program_id: ctx.dir.program_id.to_string(),
             ctx,
             key,
             instruments,
@@ -2442,7 +2449,7 @@ mod tests {
     use solana_pubkey::Pubkey;
 
     use super::*;
-    use crate::common::consts::{USDC_MINT, WSOL_MINT};
+    use crate::common::consts::{PROGRAM_ID, USDC_MINT, WSOL_MINT};
     use crate::decode::logs::{LOG_TRUNCATED, PROGRAM_DATA_PREFIX};
     use crate::tx::accounts::{InstrMeta, VenueToken};
 
@@ -2652,12 +2659,12 @@ mod tests {
         let role = Role::Submit {
             wire_price: Some(PRICE),
         };
-        apply(table, Some(C), role, logs, &ctxs())
+        apply(table, Some(C), role, logs, PROGRAM_ID, &ctxs())
     }
 
     /// `logs` applied as a transaction the ledger does not hold.
     fn other(table: &mut OrderTable, logs: &[String]) -> Applied {
-        apply(table, Some(C), Role::Other, logs, &ctxs())
+        apply(table, Some(C), Role::Other, logs, PROGRAM_ID, &ctxs())
     }
 
     /// Each effect as text: its kind, its venue order id, then a fill's
@@ -2798,7 +2805,14 @@ mod tests {
                 ..Default::default()
             });
             let lines = logs(&[head, fill_of_ours(1, 2, 10, 0, seq_no)]);
-            let out = apply(&mut table, Some(C), Role::Other, &lines, &widest);
+            let out = apply(
+                &mut table,
+                Some(C),
+                Role::Other,
+                &lines,
+                PROGRAM_ID,
+                &widest,
+            );
             let id = fills(&out)[0].trade_id.to_string();
             assert_eq!(id, format!("{}-{seq_no}-M", u32::MAX));
             assert!(id.len() <= 36, "{id} is {} chars", id.len());
@@ -2904,7 +2918,7 @@ mod tests {
             fill(13, 690, 1_000, 76_000_000_000, 11),
             new_order(2_000, 12),
         ]);
-        let out = apply(&mut table, Some(C), role, &lines, &ctxs());
+        let out = apply(&mut table, Some(C), role, &lines, PROGRAM_ID, &ctxs());
         assert_eq!(
             shown(&out),
             [
@@ -2921,6 +2935,7 @@ mod tests {
             Some(C),
             role,
             &logs(&[place(701, 3_000, 10)]),
+            PROGRAM_ID,
             &ctxs(),
         );
         assert_eq!(kinds(&out), ["Accepted", "Canceled"]);
@@ -3131,7 +3146,7 @@ mod tests {
             place_by(13, 1, 900, 1_000, 10),
             fill_of_ours(1, 690, 1_000, 0, 11),
         ]);
-        let out = apply(&mut entries, None, Role::Other, &ours, &ctxs());
+        let out = apply(&mut entries, None, Role::Other, &ours, PROGRAM_ID, &ctxs());
         assert_eq!(out, Applied::default());
         assert_eq!(entries, before);
     }
@@ -3252,6 +3267,7 @@ mod tests {
             Some(C),
             Role::Cancel,
             &logs(&[cancel(C, 692, 5)]),
+            PROGRAM_ID,
             &ctxs(),
         );
         assert_eq!(shown(&out), ["EntryCanceled 0-692"]);
@@ -3266,12 +3282,19 @@ mod tests {
         let mut entries = table(&[(700, 0, 1)]);
         let single = logs(&[cancel(C, 701, 20)]);
         assert_eq!(other(&mut entries, &single), Applied::default());
-        let out = apply(&mut entries, None, Role::Cancel, &single, &ctxs());
+        let out = apply(
+            &mut entries,
+            None,
+            Role::Cancel,
+            &single,
+            PROGRAM_ID,
+            &ctxs(),
+        );
         assert_eq!(shown(&out), ["EntryCanceled 0-701"]);
         assert_eq!(order_ids(&entries), [700]);
 
         let mass = logs(&[mass_head(C, 21), mass_cancel(700, 22), mass_cancel(702, 23)]);
-        let out = apply(&mut entries, None, Role::Cancel, &mass, &ctxs());
+        let out = apply(&mut entries, None, Role::Cancel, &mass, PROGRAM_ID, &ctxs());
         assert_eq!(shown(&out), ["EntryCanceled 0-700", "EntryCanceled 0-702"]);
         assert_eq!((out.anomaly, out.errors), (None, vec![]));
         assert!(entries.entries.is_empty());
@@ -3294,6 +3317,7 @@ mod tests {
             Some(C),
             Role::Cancel,
             &mass_of_700_and_701(),
+            PROGRAM_ID,
             &ctxs(),
         );
         assert_eq!(shown(&out), ["EntryCanceled 0-700", "EntryCanceled 0-701"]);
@@ -3338,6 +3362,7 @@ mod tests {
             Some(C),
             Role::Cancel,
             &mass_of_700_and_701(),
+            PROGRAM_ID,
             &ctxs(),
         );
         assert_eq!(shown(&out), ["EntryCanceled 0-700", "EntryCanceled 0-701"]);
@@ -3389,13 +3414,14 @@ mod tests {
                 Some(C),
                 role,
                 &truncated(&[cancel(C, 690, 20)]),
+                PROGRAM_ID,
                 &ctxs(),
             );
             assert_eq!(out.effects, vec![], "{role:?}");
             let reason = out.anomaly.expect("an anomaly");
             assert!(reason.contains("truncated"), "{reason}");
 
-            let out = apply(&mut entries, Some(C), role, &[], &ctxs());
+            let out = apply(&mut entries, Some(C), role, &[], PROGRAM_ID, &ctxs());
             assert_eq!(out.effects, vec![], "{role:?}");
             let reason = out.anomaly.expect("an anomaly");
             assert!(reason.contains("no log messages"), "{reason}");

@@ -14,7 +14,7 @@
 mod common;
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::mem::offset_of;
 use std::rc::Rc;
 use std::str::FromStr;
@@ -3449,12 +3449,13 @@ fn the_resting_entry() -> BTreeMap<(u32, i64), Entry> {
     BTreeMap::from([((0, VID), entry)])
 }
 
-/// Tag 13: our cancel of `order_id` on instrument 0.
-fn cancel_report(order_id: i64) -> SpotOrderCancelReport {
+/// Tag 13: our cancel of `order_id` on instrument 0, which left `qty` of it.
+fn cancel_report(order_id: i64, qty: i64) -> SpotOrderCancelReport {
     SpotOrderCancelReport {
         tag: log_type::SPOT_ORDER_CANCEL,
         client_id: ClientId(65),
         order_id,
+        qty,
         seq_no: 20,
         ..Default::default()
     }
@@ -3560,7 +3561,7 @@ async fn a_repriced_post_only_order_is_updated_to_the_price_it_rests_at() {
 async fn a_cancel_that_confirms_cancels_the_order_and_its_entry_goes() {
     let spot = spot_id().await;
     let rpc = Arc::new(ScriptedRpc::mainnet());
-    let report = program_data_lines(&[bytemuck::bytes_of(&cancel_report(VID))]);
+    let report = program_data_lines(&[bytemuck::bytes_of(&cancel_report(VID, QTY_RAW))]);
     let scripts = vec![SendScript::confirmed(TX_SLOT + 1, report)];
     let (client, mut rx, _cache) = with_resting_order(&rpc, scripts).await;
     client.cancel_order(cancel(spot, "O-REST", None)).unwrap();
@@ -3704,7 +3705,7 @@ async fn a_cancel_that_cannot_be_signed_is_rejected_and_nothing_is_sent() {
 #[tokio::test]
 async fn a_confirmed_cancel_without_its_report_is_rejected_or_retained() {
     let spot = spot_id().await;
-    let mut cut = program_data_lines(&[bytemuck::bytes_of(&cancel_report(VID))]);
+    let mut cut = program_data_lines(&[bytemuck::bytes_of(&cancel_report(VID, QTY_RAW))]);
     cut.pop();
     cut.push(LOG_TRUNCATED.to_string());
     let rows = [
@@ -3816,6 +3817,7 @@ async fn a_mass_cancel_cancels_each_entry_of_the_instrument() {
     let one = |order_id: i64, seq_no: i64| SpotMassCancelReport {
         tag: log_type::SPOT_MASS_CANCEL,
         order_id,
+        qty: QTY_RAW,
         seq_no,
         ..Default::default()
     };
@@ -3879,7 +3881,7 @@ async fn a_rejected_mass_cancel_rejects_the_cancel_of_each_entry() {
 async fn cancel_all_with_a_side_cancels_each_entry_of_that_side() {
     let spot = spot_id().await;
     let rpc = Arc::new(ScriptedRpc::mainnet());
-    let report = program_data_lines(&[bytemuck::bytes_of(&cancel_report(701))]);
+    let report = program_data_lines(&[bytemuck::bytes_of(&cancel_report(701, QTY_RAW))]);
     let scripts = vec![SendScript::confirmed(TX_SLOT + 1, report)];
     let (client, mut rx, _cache) = with_two_resting_orders(&rpc, scripts).await;
     client
@@ -4061,7 +4063,7 @@ async fn reconnect_repolls_a_pending_cancel_to_its_row() {
     let spot = spot_id().await;
     let rpc = Arc::new(ScriptedRpc::mainnet());
     // Pending at the first status read; confirmed with its report at the next.
-    let report = program_data_lines(&[bytemuck::bytes_of(&cancel_report(VID))]);
+    let report = program_data_lines(&[bytemuck::bytes_of(&cancel_report(VID, QTY_RAW))]);
     let mut script = SendScript::confirmed(TX_SLOT + 1, report);
     script.status = Seq::of([None, Some(confirmed_status(TX_SLOT + 1, None))]);
     let (mut client, mut rx, _cache) = with_resting_order(&rpc, vec![script]).await;
@@ -4106,6 +4108,7 @@ async fn a_mass_cancel_line_naming_no_entry_cancels_the_cached_open_order() {
         .map(|order_id| SpotMassCancelReport {
             tag: log_type::SPOT_MASS_CANCEL,
             order_id,
+            qty: QTY_RAW,
             seq_no: 31,
             ..Default::default()
         })
@@ -4145,20 +4148,22 @@ async fn a_mass_cancel_line_naming_no_entry_cancels_the_cached_open_order() {
     assert_eq!(client.in_flight(), 0, "terminal");
 }
 
-/// The logs of our mass cancel of instrument 0 that took `order_ids` off the
-/// book: its tag-16 line, then one tag-17 line each.
-fn mass_cancel_logs(order_ids: &[i64]) -> Vec<String> {
+/// The logs of our mass cancel of instrument 0 that took `orders` off the
+/// book: its tag-16 line, then one tag-17 line each, `(order_id, qty)`, the
+/// `qty` what was left of the order.
+fn mass_cancel_logs(orders: &[(i64, i64)]) -> Vec<String> {
     let head = SpotPlaceMassCancelReport {
         tag: log_type::SPOT_PLACE_MASS_CANCEL,
         client_id: ClientId(65),
         seq_no: 30,
         ..Default::default()
     };
-    let lines: Vec<SpotMassCancelReport> = order_ids
+    let lines: Vec<SpotMassCancelReport> = orders
         .iter()
-        .map(|&order_id| SpotMassCancelReport {
+        .map(|&(order_id, qty)| SpotMassCancelReport {
             tag: log_type::SPOT_MASS_CANCEL,
             order_id,
+            qty,
             seq_no: 31,
             ..Default::default()
         })
@@ -4204,7 +4209,10 @@ async fn with_a_mass_cancel_applied_before_a_submit(
     let late_logs = program_data_lines(&[bytemuck::bytes_of(&place), bytemuck::bytes_of(&new)]);
     let mut late = SendScript::confirmed(TX_SLOT + 1, Vec::new());
     late.transaction = Seq::of([None, Some((TX_SLOT + 1, None, late_logs))]);
-    let mass = SendScript::confirmed(TX_SLOT + 2, mass_cancel_logs(&[VID, 701]));
+    let mass = SendScript::confirmed(
+        TX_SLOT + 2,
+        mass_cancel_logs(&[(VID, QTY_RAW), (701, late_raw)]),
+    );
     let (client, mut rx, cache) = with_resting_order(rpc, vec![late, mass]).await;
 
     // Twice `O-REST`'s quantity: identical orders sign identical transactions.
@@ -4303,7 +4311,15 @@ async fn a_mass_cancel_applied_before_a_submit_cancels_its_order_across_a_reconn
 async fn an_order_a_mass_cancel_names_ahead_of_its_submit_stays_held_across_a_reconnect() {
     let spot = spot_id().await;
     let rpc = Arc::new(ScriptedRpc::mainnet());
-    let mass = SendScript::confirmed(TX_SLOT + 1, mass_cancel_logs(&[700, 701, 705, 706]));
+    let mass = SendScript::confirmed(
+        TX_SLOT + 1,
+        mass_cancel_logs(&[
+            (700, QTY_RAW),
+            (701, QTY_RAW),
+            (705, QTY_RAW),
+            (706, QTY_RAW),
+        ]),
+    );
     let (mut client, mut rx, cache) =
         with_two_resting_orders(&rpc, vec![pending_script(), mass]).await;
     // Open in the cache under venue order 705, and no entry of the table.
@@ -4327,7 +4343,7 @@ async fn an_order_a_mass_cancel_names_ahead_of_its_submit_stays_held_across_a_re
     );
     // 705 had an order to name. 706 had none, and `O-PEND` may be the one
     // that placed it.
-    let held = BTreeSet::from([(0, 706)]);
+    let held = BTreeMap::from([((0, 706), QTY_RAW)]);
     assert_eq!(client.table().canceled, held);
     assert_eq!(errors_naming_sent(&rpc, 3), Vec::<String>::new());
 
@@ -4380,7 +4396,10 @@ async fn a_submit_pending_on_another_instrument_holds_no_order_of_a_mass_cancel(
         .expect("instrument 1")
         .0;
 
-    let mass = SendScript::confirmed(TX_SLOT + 1, mass_cancel_logs(&[VID, 706]));
+    let mass = SendScript::confirmed(
+        TX_SLOT + 1,
+        mass_cancel_logs(&[(VID, QTY_RAW), (706, QTY_RAW)]),
+    );
     let (client, mut rx, cache) = with_resting_order(&rpc, vec![pending_script(), mass]).await;
     // Send 1: a submit on instrument 1, sent and never confirmed.
     submit(&client, &cache, &ioc_buy("O-OTHER", other, qty()));
@@ -4420,7 +4439,10 @@ async fn an_order_held_for_a_submit_that_did_not_place_it_goes_when_that_submit_
     let mut late = SendScript::confirmed(TX_SLOT + 1, Vec::new());
     late.transaction = Seq::of([None, Some((TX_SLOT + 1, None, cut))]);
     // Send 2, the mass cancel: order 706 is no order of this client.
-    let mass = SendScript::confirmed(TX_SLOT + 2, mass_cancel_logs(&[VID, 706]));
+    let mass = SendScript::confirmed(
+        TX_SLOT + 2,
+        mass_cancel_logs(&[(VID, QTY_RAW), (706, QTY_RAW)]),
+    );
     let (client, mut rx, cache) = with_resting_order(&rpc, vec![late, mass]).await;
     let order = ioc_buy("O-CUT", spot, Quantity::from("0.200000000"));
     submit(&client, &cache, &order);
@@ -4432,7 +4454,10 @@ async fn an_order_held_for_a_submit_that_did_not_place_it_goes_when_that_submit_
         shape(&events),
         [("Submitted", None), ("Canceled", vid(VID))]
     );
-    assert_eq!(client.table().canceled, BTreeSet::from([(0, 706)]));
+    assert_eq!(
+        client.table().canceled,
+        BTreeMap::from([((0, 706), QTY_RAW)])
+    );
     assert_eq!(errors_naming_sent(&rpc, 2), Vec::<String>::new());
 
     let events = settled(&client, &mut rx).await;
@@ -4671,7 +4696,7 @@ async fn a_connect_with_a_table_keeps_it() {
 fn cancel_script() -> SendScript {
     SendScript::confirmed(
         TX_SLOT,
-        program_data_lines(&[bytemuck::bytes_of(&cancel_report(700))]),
+        program_data_lines(&[bytemuck::bytes_of(&cancel_report(700, 60_000_000))]),
     )
 }
 
@@ -4840,7 +4865,8 @@ const A_LITTLE: Duration = Duration::from_millis(100);
 /// The logs of another party's swap on instrument 0 that fills our resting
 /// order `order_id` (on `side`, at `PX`) for `qty`, paying it `rebates`: the
 /// swap's head (`seq_no`), the fill (`seq_no + 1`), and with `revoked` the
-/// program's revoke of what is left (`seq_no + 2`); then the taker's fees.
+/// program's revoke of what is left, which is nothing here (`seq_no + 2`);
+/// then the taker's fees.
 fn swap_logs(
     order_id: i64,
     side: u8,
@@ -4848,6 +4874,19 @@ fn swap_logs(
     rebates: i64,
     seq_no: i64,
     revoked: bool,
+) -> Vec<String> {
+    swap_logs_leaving(order_id, side, qty, rebates, seq_no, revoked.then_some(0))
+}
+
+/// `swap_logs`, the program's revoke saying `left` was left of the order
+/// when it gives one.
+fn swap_logs_leaving(
+    order_id: i64,
+    side: u8,
+    qty: i64,
+    rebates: i64,
+    seq_no: i64,
+    left: Option<i64>,
 ) -> Vec<String> {
     let head = PlaceSwapOrderReport {
         tag: log_type::SWAP_ORDER,
@@ -4871,6 +4910,7 @@ fn swap_logs(
         side,
         client_id: ClientId(65),
         order_id,
+        qty: left.unwrap_or_default(),
         seq_no: seq_no + 2,
         ..Default::default()
     };
@@ -4879,7 +4919,7 @@ fn swap_logs(
         ..fees_report(450)
     };
     let mut reports = vec![bytemuck::bytes_of(&head), bytemuck::bytes_of(&fill)];
-    if revoked {
+    if left.is_some() {
         reports.push(bytemuck::bytes_of(&revoke));
     }
     reports.push(bytemuck::bytes_of(&fees));
@@ -5309,7 +5349,7 @@ async fn a_revoke_read_before_its_order_s_submit_is_applied_ends_in_the_entry_go
         &rpc,
         "SWAP",
         906,
-        swap_logs(700, 0, 99_999_990, 56, 5_002, true),
+        swap_logs_leaving(700, 0, 99_999_990, 56, 5_002, Some(10)),
     );
     page(&rpc, &[("SWAP", 906), (&submit_signature, 905)]);
     let other = (705, 1, 40_000_000, 77_000_000_000);
@@ -5510,7 +5550,7 @@ async fn a_notification_names_a_signature_only_by_a_fill_or_a_revoke_of_ours() {
             &rpc,
             signature,
             905,
-            swap_logs(700, 0, 59_999_990, 56, 5_000, true),
+            swap_logs_leaving(700, 0, 59_999_990, 56, 5_000, Some(10)),
         );
     }
 
@@ -5525,7 +5565,7 @@ async fn a_notification_names_a_signature_only_by_a_fill_or_a_revoke_of_ours() {
     let theirs = program_data_lines(&[bytemuck::bytes_of(&fill_report(10_000_000, 5_001))]);
     assert!(feed.notify("THEIRS", 905, theirs));
     // Our own cancel's line: neither a fill nor a revoke.
-    let cancel_line = program_data_lines(&[bytemuck::bytes_of(&cancel_report(700))]);
+    let cancel_line = program_data_lines(&[bytemuck::bytes_of(&cancel_report(700, 60_000_000))]);
     assert!(feed.notify("CANCEL", 905, cancel_line));
     // Our fill line, emitted inside another program's invocation.
     let other = "Sett1erwx2eqT5A8uvu8GBxDFT2W5TNnhirL7hLmb8m";
@@ -5770,14 +5810,16 @@ async fn the_same_transaction_by_hint_and_by_scan_gives_one_fill() {
 
 /// A fill of a held order, read before the order's own submit is applied
 /// (spec §1.9 Apply). The mass cancel of the ledger is applied first and
-/// names order 700, which is no entry yet: it is held. Another party's swap
-/// had filled part of 700 before that cancel; its hint finds no entry and
-/// leaves it to the scan. The submit, applied last, takes the held order
-/// out: `OrderAccepted`, then `OrderCanceled`, and no entry. The table then
-/// agrees with the read, no scan runs, and the fill of 700 is never
-/// reported: the spec's outcome, and a fill the node does not learn of.
+/// names order 700, which is no entry yet: it is held, with the 0.06 its
+/// line says was left of it. Another party's swap had filled 0.04 of 700
+/// before that cancel; its hint finds no entry and leaves it. The submit,
+/// applied last, placed 0.1 and left 0.1 resting: more than the cancel's
+/// line left. `OrderAccepted`, then the order's report, `CANCELED` with
+/// 0.04 filled, in the `OrderCanceled`'s place, and no entry: the node
+/// books the fill from that report, once. The table then agrees with the
+/// read, no scan runs, and nothing reports the fill again.
 #[tokio::test(start_paused = true)]
-async fn a_fill_of_a_held_order_read_before_its_submit_is_applied_is_not_reported() {
+async fn a_fill_of_a_held_order_reaches_the_node_by_the_report_of_its_cancel() {
     let spot = spot_id().await;
     let primary = primary_address().await;
     let rpc = Arc::new(ScriptedRpc::mainnet());
@@ -5787,12 +5829,13 @@ async fn a_fill_of_a_held_order_read_before_its_submit_is_applied_is_not_reporte
         hinted_with_a_submit_confirmed_late(&rpc, &resting, 14).await;
     rpc.set_send_scripts(vec![
         SendScript::default(),
-        SendScript::confirmed(907, mass_cancel_logs(&[699, 700])),
+        SendScript::confirmed(907, mass_cancel_logs(&[(699, QTY_RAW), (700, 60_000_000)])),
     ]);
     client.cancel_all_orders(cancel_all(spot, None)).unwrap();
     let events = order_events(&mut rx, 1).await;
     assert_eq!(shape(&events), [("Canceled", vid(699))]);
-    assert_eq!(client.table().canceled, BTreeSet::from([(0, 700)]), "held");
+    let held = BTreeMap::from([((0, 700), 60_000_000)]);
+    assert_eq!(client.table().canceled, held, "held, with what was left");
 
     let swap = swap_logs(700, 0, 40_000_000, 56, 5_002, false);
     landed(&rpc, "SWAP", 906, swap.clone());
@@ -5802,22 +5845,47 @@ async fn a_fill_of_a_held_order_read_before_its_submit_is_applied_is_not_reporte
     tokio::time::sleep(3 * PASS + A_LITTLE).await;
 
     let (reports, events) = drained_reports(&mut rx);
+    assert_eq!(shape(&events), [("Accepted", vid(700))]);
+    assert_eq!(reports.len(), 1, "{reports:?}");
     assert_eq!(
-        shape(&events),
-        [("Accepted", vid(700)), ("Canceled", vid(700))]
+        report_shown(&reports[0]),
+        (
+            "0-700".to_string(),
+            Some("O-LATE".to_string()),
+            OrderStatus::Canceled,
+            "0.100000000".to_string(),
+            "0.040000000".to_string()
+        )
     );
-    assert!(reports.is_empty(), "{reports:?}");
     assert_eq!(
-        rpc.transaction_calls()
-            .iter()
-            .filter(|s| *s == "SWAP")
-            .count(),
-        1
+        (reports[0].order_side, reports[0].price),
+        (Some(OrderSide::Buy), Some(Price::from(PX)))
     );
+    let swap_reads = |rpc: &ScriptedRpc| {
+        let calls = rpc.transaction_calls();
+        calls.iter().filter(|s| *s == "SWAP").count()
+    };
+    assert_eq!(swap_reads(&rpc), 1, "read by its hint, and left");
     assert_eq!(rpc.calls(Method::GetSignaturesForAddress), 0, "no scan");
     let table = client.table();
     assert!(table.entries.is_empty() && table.canceled.is_empty());
     assert_eq!(table.base[&0], (911, 5_010), "two reads settled");
+    assert_eq!(client.in_flight(), 0, "terminal");
+
+    // The fill's own transaction, named again: no entry, nothing.
+    let again = swap_logs(700, 0, 40_000_000, 56, 5_002, false);
+    assert!(feed.notify("SWAP", 906, again));
+    tokio::time::sleep(2 * PASS).await;
+    let (reports, events) = drained_reports(&mut rx);
+    assert!(
+        events.is_empty() && reports.is_empty(),
+        "{events:?} {reports:?}"
+    );
+    let fills = client
+        .generate_fill_reports(fill_reports(None, None, None, None))
+        .await
+        .unwrap();
+    assert!(fills.is_empty(), "{fills:?}");
 }
 
 /// Spec Invariant 17: the task that reads the notifications and each
@@ -6060,7 +6128,7 @@ async fn cancel_all_with_a_side_cancels_an_entry_with_no_order() {
     let (client, mut rx, _cache) = with_two_orders_on_chain(&rpc).await;
     let line = SpotOrderCancelReport {
         side: 1,
-        ..cancel_report(701)
+        ..cancel_report(701, 40_000_000)
     };
     rpc.set_send_scripts(vec![SendScript::confirmed(
         TX_SLOT,
@@ -6108,8 +6176,8 @@ async fn a_mass_cancel_targets_an_entry_with_no_order() {
     let (client, mut rx, _cache) = with_two_orders_on_chain(&rpc).await;
     // The mass cancel's logs name 700 alone.
     rpc.set_send_scripts(vec![
-        SendScript::confirmed(TX_SLOT, mass_cancel_logs(&[700])),
-        SendScript::confirmed(TX_SLOT + 1, mass_cancel_logs(&[701])),
+        SendScript::confirmed(TX_SLOT, mass_cancel_logs(&[(700, 60_000_000)])),
+        SendScript::confirmed(TX_SLOT + 1, mass_cancel_logs(&[(701, 40_000_000)])),
     ]);
     // A blockhash per transaction: two mass cancels of one instrument are
     // one transaction otherwise.
@@ -6429,4 +6497,259 @@ async fn a_connect_does_not_take_a_read_not_past_the_base_as_its_table() {
         .filter(|(level, msg)| *level == log::Level::Warn && msg.contains("order-state read"))
         .count();
     assert_eq!(warned, 1);
+}
+
+// ── Client: a cancel line's quantity (spec §1.9 Apply, the fifth row) ──
+
+/// The `get_transaction` calls for `signature`.
+fn reads_of(rpc: &ScriptedRpc, signature: &str) -> usize {
+    let calls = rpc.transaction_calls();
+    calls.iter().filter(|s| *s == signature).count()
+}
+
+/// `(venue_order_id, client_order_id, CANCELED, quantity, filled_qty)`.
+fn canceled_report(
+    order_id: i64,
+    client_order_id: Option<&str>,
+    quantity: &str,
+    filled: &str,
+) -> (String, Option<String>, OrderStatus, String, String) {
+    (
+        format!("0-{order_id}"),
+        client_order_id.map(str::to_string),
+        OrderStatus::Canceled,
+        quantity.to_string(),
+        filled.to_string(),
+    )
+}
+
+/// Our cancel of bid 700, confirmed at `slot`: its tag-13 line at `seq_no`
+/// says `left` was left of the order.
+fn cancel_leaving(slot: u64, left: i64, seq_no: i64) -> SendScript {
+    let line = SpotOrderCancelReport {
+        seq_no,
+        ..cancel_report(700, left)
+    };
+    SendScript::confirmed(slot, program_data_lines(&[bytemuck::bytes_of(&line)]))
+}
+
+/// Spec §1.9 Apply, the fifth row: a cancel's line says what was left of
+/// the order. A fill of 0.01 landed that no feeder applied (its hint was
+/// missed), and the strategy then cancels: the line leaves 0.05 where the
+/// table holds 0.06. The entry goes, and the entry's report, `CANCELED`
+/// with the 0.05 filled, takes the `OrderCanceled`'s place: the node books
+/// the missed fill from it. The next reads agree with the table, so no scan
+/// runs; the fill's own transaction, named by a late hint, names no entry
+/// and gives nothing. One fill at the node, by one path.
+#[tokio::test(start_paused = true)]
+async fn a_cancel_that_left_less_than_the_table_held_reports_the_fill_no_feeder_applied() {
+    let spot = spot_id().await;
+    let primary = primary_address().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let (client, mut rx, _cache, feed) = hinted_with_an_order_on_chain(&rpc).await;
+    let fill = swap_logs(700, 0, 10_000_000, 56, 5_000, false);
+    landed(&rpc, "FILL", 905, fill.clone());
+    page(&rpc, &[("FILL", 905)]);
+
+    rpc.set_send_scripts(vec![cancel_leaving(907, 50_000_000, 5_004)]);
+    client
+        .cancel_order(cancel(spot, "O-REST", vid(700)))
+        .unwrap();
+    eventually(|| rpc.sent().len() == 1 && client.task_count() == HINTED_TASKS).await;
+    let (reports, orders) = drained_reports(&mut rx);
+    assert!(orders.is_empty(), "no OrderCanceled: {orders:?}");
+    assert_eq!(reports.len(), 1);
+    assert_eq!(
+        report_shown(&reports[0]),
+        canceled_report(700, Some("O-REST"), "0.100000000", "0.050000000")
+    );
+    assert!(client.table().entries.is_empty());
+    assert_eq!(client.in_flight(), 0, "terminal");
+
+    // The reads after it hold no order, as the table: no scan.
+    script_order_state(&rpc, &primary, 910, 5_005, &[]);
+    tokio::time::sleep(2 * PASS + A_LITTLE).await;
+    assert_eq!(rpc.calls(Method::GetSignaturesForAddress), 0);
+    assert_eq!(client.table().base[&0], (910, 5_005));
+    // The fill's transaction, named late.
+    assert!(feed.notify("FILL", 905, fill));
+    tokio::time::sleep(2 * PASS).await;
+    assert_eq!(reads_of(&rpc, "FILL"), 1, "read by its hint, and left");
+    let (reports, orders) = drained_reports(&mut rx);
+    assert!(
+        orders.is_empty() && reports.is_empty(),
+        "{orders:?} {reports:?}"
+    );
+    let fills = client
+        .generate_fill_reports(fill_reports(None, None, None, None))
+        .await
+        .unwrap();
+    assert!(fills.is_empty(), "{fills:?}");
+}
+
+/// The same by a mass cancel (tag 17), for an entry with a known order and
+/// for one with none: each line that left less than the table held sends
+/// its entry's `CANCELED` report with what the line left.
+#[tokio::test]
+async fn a_mass_cancel_reports_each_entry_its_line_left_less_of() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    // 700: `O-700`, 0.1, 0.06 remaining. 701: no order, 0.04.
+    let (client, mut rx, _cache) = with_two_orders_on_chain(&rpc).await;
+    rpc.set_send_scripts(vec![SendScript::confirmed(
+        TX_SLOT,
+        mass_cancel_logs(&[(700, 50_000_000), (701, 30_000_000)]),
+    )]);
+    capture_logs();
+    client.cancel_all_orders(cancel_all(spot, None)).unwrap();
+    eventually(|| rpc.sent().len() == 1 && client.task_count() == IDLE_TASKS).await;
+
+    let (reports, orders) = drained_reports(&mut rx);
+    assert!(orders.is_empty(), "{orders:?}");
+    let shown: Vec<_> = reports.iter().map(report_shown).collect();
+    assert_eq!(
+        shown,
+        [
+            canceled_report(700, Some("O-700"), "0.100000000", "0.050000000"),
+            canceled_report(701, None, "0.040000000", "0.010000000"),
+        ]
+    );
+    assert!(client.table().entries.is_empty());
+    assert_eq!(errors_naming_sent(&rpc, 0), Vec::<String>::new());
+    assert_eq!(client.in_flight(), 0, "terminal");
+}
+
+/// The same by the program's revoke in another party's transaction (tag
+/// 14). A first fill of 0.01 was not applied. A second swap, named by its
+/// hint, fills 0.04999999 and the program revokes what is left, 10 raw
+/// units by its line. The second fill is the order's maker `OrderFilled`;
+/// the revoke's line left less than the table then held, so the report,
+/// `CANCELED` with all but those 10 units filled, takes the
+/// `OrderCanceled`'s place, and the node books the first fill from it.
+#[tokio::test]
+async fn a_revoke_that_left_less_than_the_table_held_reports_the_fill_no_feeder_applied() {
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let (client, mut rx, _cache, feed) = hinted_with_an_order_on_chain(&rpc).await;
+    landed(
+        &rpc,
+        "FIRST",
+        905,
+        swap_logs(700, 0, 10_000_000, 56, 5_000, false),
+    );
+    let second = swap_logs_leaving(700, 0, 49_999_990, 56, 5_004, Some(10));
+    landed(&rpc, "SECOND", 906, second.clone());
+    assert!(feed.notify("SECOND", 906, second));
+    eventually(|| reads_of(&rpc, "SECOND") == 1).await;
+    eventually(|| client.task_count() == HINTED_TASKS).await;
+    let (reports, orders) = drained_reports(&mut rx);
+
+    assert_eq!(shape(&orders), [("Filled", vid(700))], "no OrderCanceled");
+    assert_eq!(
+        fills_shown(&orders),
+        [maker_usdc(
+            "0-5005-M",
+            "0.049999990",
+            PX,
+            "-0.00005600 USDC"
+        )]
+    );
+    assert_eq!(reports.len(), 1);
+    assert_eq!(
+        report_shown(&reports[0]),
+        canceled_report(700, Some("O-REST"), "0.100000000", "0.099999990")
+    );
+    assert!(client.table().entries.is_empty());
+    assert_eq!(rpc.transaction_calls(), ["SECOND"]);
+}
+
+/// Spec §1.9 Settle and Apply, with a read between the fill and the cancel.
+/// The fill of 0.01 is not applied; a read after it holds 0.05; the cancel
+/// lands after that read and is applied before the read is settled, and its
+/// line reports the fill. The read's settle then finds the table, as of its
+/// head, with the 0.06 the client held: it differs, the scan applies the
+/// fill's transaction, whose line names no entry and gives nothing, and the
+/// re-base has no entry to move and reports nothing. The reads after agree.
+/// The fill reaches the node once, by the cancel's report.
+#[tokio::test(start_paused = true)]
+async fn a_read_between_a_fill_no_feeder_applied_and_its_cancel_reports_nothing_twice() {
+    let spot = spot_id().await;
+    let primary = primary_address().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let (client, mut rx, _cache) = with_a_cached_order_on_chain(&rpc).await;
+    landed(
+        &rpc,
+        "FILL",
+        905,
+        swap_logs(700, 0, 10_000_000, 56, 5_000, false),
+    );
+    page(&rpc, &[("FILL", 905)]);
+    script_order_state(&rpc, &primary, 910, 5_004, &[(700, 0, 50_000_000, PX_RAW)]);
+    tokio::time::sleep(PASS + A_LITTLE).await;
+    assert!(drain(&mut rx).is_empty(), "the read is taken, not settled");
+
+    rpc.set_send_scripts(vec![cancel_leaving(912, 50_000_000, 5_004)]);
+    client
+        .cancel_order(cancel(spot, "O-REST", vid(700)))
+        .unwrap();
+    eventually(|| rpc.sent().len() == 1 && client.task_count() == IDLE_TASKS).await;
+    let (reports, orders) = drained_reports(&mut rx);
+    assert!(orders.is_empty(), "{orders:?}");
+    assert_eq!(reports.len(), 1);
+    assert_eq!(
+        report_shown(&reports[0]),
+        canceled_report(700, Some("O-REST"), "0.100000000", "0.050000000")
+    );
+    script_order_state(&rpc, &primary, 915, 5_005, &[]);
+
+    // 10 s: the settle of the read from before the cancel.
+    tokio::time::sleep(PASS).await;
+    assert_eq!(reads_of(&rpc, "FILL"), 1, "the scan read the fill");
+    let (reports, orders) = drained_reports(&mut rx);
+    assert!(
+        orders.is_empty() && reports.is_empty(),
+        "{orders:?} {reports:?}"
+    );
+    assert_eq!(client.table().base[&0], (910, 5_004));
+
+    // 15 s on: the reads after the cancel agree; no page is asked again.
+    tokio::time::sleep(3 * PASS).await;
+    let (reports, orders) = drained_reports(&mut rx);
+    assert!(
+        orders.is_empty() && reports.is_empty(),
+        "{orders:?} {reports:?}"
+    );
+    assert_eq!(rpc.calls(Method::GetSignaturesForAddress), 1);
+    assert_eq!(reads_of(&rpc, "FILL"), 1);
+    let table = client.table();
+    assert!(table.entries.is_empty());
+    assert_eq!(table.base[&0].1, 5_005);
+    let fills = client
+        .generate_fill_reports(fill_reports(None, None, None, None))
+        .await
+        .unwrap();
+    assert!(fills.is_empty(), "{fills:?}");
+}
+
+/// Spec §1.9 Apply, the fifth row: a line that left more than the table
+/// holds is one `error`, and the order's `OrderCanceled` all the same; one
+/// that left as much is the `OrderCanceled` and no error.
+#[tokio::test]
+async fn a_cancel_that_left_more_than_the_table_held_is_one_error_and_the_cancel() {
+    let spot = spot_id().await;
+    for (left, errors) in [(70_000_000, 1), (60_000_000, 0)] {
+        let rpc = Arc::new(ScriptedRpc::mainnet());
+        let (client, mut rx, _cache) = with_a_cached_order_on_chain(&rpc).await;
+        rpc.set_send_scripts(vec![cancel_leaving(TX_SLOT, left, 5_000)]);
+        capture_logs();
+        client
+            .cancel_order(cancel(spot, "O-REST", vid(700)))
+            .unwrap();
+        eventually(|| rpc.sent().len() == 1 && client.task_count() == IDLE_TASKS).await;
+        let (reports, orders) = drained_reports(&mut rx);
+        assert!(reports.is_empty(), "left {left}: {reports:?}");
+        assert_eq!(shape(&orders), [("Canceled", vid(700))], "left {left}");
+        assert_eq!(orders[0].client_order_id(), ClientOrderId::from("O-REST"));
+        assert_eq!(errors_naming_sent(&rpc, 0).len(), errors, "left {left}");
+        assert!(client.table().entries.is_empty());
+    }
 }

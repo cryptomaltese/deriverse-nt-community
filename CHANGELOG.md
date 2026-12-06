@@ -66,6 +66,15 @@ change: the signed bytes of the golden transactions are identical to 0.1.2's.
   value and ended the task by panic before its first read.
   `DeriverseDataClient::new` returns an error that names the field and the value.
 
+### Documentation
+
+- **The spec states five behaviours of the code it had left out or misstated:** an instrument
+  over a token outside the registry is skipped; the execution config does not check `ws_url`;
+  which ledger entries a reconnect does not poll again; `generate_fill_reports` covers the
+  client's life; an argument that begins with `--` is no flag value. Three of its statements
+  no longer contradict another (a confirmed transaction whose logs hold only a tag-12 line, a
+  read whose top is no quote, the moment the degraded flag moves). No behaviour changes.
+
 ### Verified
 
 - 269 tests (`cargo test --locked`), after the format check and the lint, on Rust 1.100.0.

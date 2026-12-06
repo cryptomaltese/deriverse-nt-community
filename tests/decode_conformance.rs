@@ -4,9 +4,12 @@
 //! The instr-0 `SpotClientInfos` account decodes row for row as the kit
 //! decodes it; two crossing IOCs' logs decode to the spec §1.5 shape.
 
-use deriverse_nt::common::consts::PROGRAM_VERSION;
+use deriverse_nt::common::consts::{PROGRAM_ID, PROGRAM_VERSION};
 use deriverse_nt::decode::instr::decode_instr_account;
-use deriverse_nt::decode::logs::{decode_program_data_line, logs_truncated, DeriverseLogEvent};
+use deriverse_nt::decode::logs::{
+    decode_program_data_line, decode_reports, logs_truncated, venue_lines, DeriverseLogEvent,
+    PROGRAM_DATA_PREFIX,
+};
 use deriverse_nt::decode::spot::{
     client_orders, order_count, spot_client_info, RestingOrder, SPOT_TRADE_HEADER_LEN,
 };
@@ -176,8 +179,9 @@ fn fixture_events(json: &str, want_slot: u64) -> Vec<DeriverseLogEvent> {
         .map(|l| l.as_str().unwrap().to_string())
         .collect();
     assert!(!logs_truncated(&logs));
-    logs.iter()
-        .filter_map(|l| decode_program_data_line(l))
+    venue_lines(&logs, PROGRAM_ID)
+        .into_iter()
+        .filter_map(decode_program_data_line)
         .collect()
 }
 
@@ -303,4 +307,299 @@ fn a_client_s_resting_orders_are_walked_from_mainnet_order_accounts() {
 
     // A row read for another client's id is refused at its first entry.
     assert!(client_orders(&row, 13, bids, asks, lines, PROGRAM_VERSION, 0).is_err());
+}
+
+// ── Whole `getTransaction` replies read from mainnet 2026-12-06 (spec §1.5,
+// Invariant 21): `fixtures/mainnet_tx/<signature>.json`, unmodified. ──
+
+/// The log lines of the reply cached at `path`.
+fn reply_logs(path: &std::path::Path) -> Vec<String> {
+    let reply: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(path).expect("reply file"))
+            .expect("reply json");
+    assert!(reply["result"]["meta"]["err"].is_null(), "{path:?}");
+    reply["result"]["meta"]["logMessages"]
+        .as_array()
+        .expect("logMessages")
+        .iter()
+        .map(|l| l.as_str().expect("log line").to_string())
+        .collect()
+}
+
+fn mainnet_logs(signature: &str) -> Vec<String> {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/mainnet_tx");
+    reply_logs(&std::path::Path::new(dir).join(format!("{signature}.json")))
+}
+
+/// The §1.5 tag of a decoded spot report.
+fn tag(event: &DeriverseLogEvent) -> u8 {
+    match event {
+        DeriverseLogEvent::SpotPlaceOrder(_) => 10,
+        DeriverseLogEvent::SpotFillOrder(_) => 11,
+        DeriverseLogEvent::SpotNewOrder(_) => 12,
+        DeriverseLogEvent::SpotOrderCancel(_) => 13,
+        DeriverseLogEvent::SpotOrderRevoke(_) => 14,
+        DeriverseLogEvent::SpotFees(_) => 15,
+        DeriverseLogEvent::SpotPlaceMassCancel(_) => 16,
+        DeriverseLogEvent::SpotMassCancel(_) => 17,
+        DeriverseLogEvent::SwapOrder(_) => 31,
+        _ => 0,
+    }
+}
+
+/// The tag and instrument of each report `decode_reports` reads.
+fn venue_tags(logs: &[String]) -> Vec<(u8, Option<u32>)> {
+    decode_reports(logs, PROGRAM_ID)
+        .iter()
+        .map(|(e, instr)| (tag(e), *instr))
+        .collect()
+}
+
+/// The tag of every `Program data: ` line that decodes, whichever program
+/// emitted it.
+fn all_tags(logs: &[String]) -> Vec<u8> {
+    logs.iter()
+        .filter_map(|l| decode_program_data_line(l))
+        .map(|e| tag(&e))
+        .collect()
+}
+
+/// Two aggregator routes in which another program
+/// (`Sett1erwx2eqT5A8uvu8GBxDFT2W5TNnhirL7hLmb8m`) emits `Program data: `
+/// lines whose first byte is 13 and that are long enough for a
+/// `SpotOrderCancelReport`: two and three of them. None is a report.
+#[test]
+fn a_line_another_program_emits_is_no_report() {
+    for (signature, foreign) in [
+        (
+            "25upGYE46KDdpYrh7ERuujeo1pkysBkcCnrkTCyUiU56XfJVaYF6VCGEz1z27XVuAQbCikAQVxJXczLMB2jCUPM3",
+            2,
+        ),
+        (
+            "3KhTCfk6e6ozXcPHqEvjjoU88eopFPECEF8uD1B6ntfwq9iyD7qo6m8ThqjE71roDeD2WW5nsPb2K4gLpBPWFbj1",
+            3,
+        ),
+    ] {
+        let logs = mainnet_logs(signature);
+        let every = all_tags(&logs);
+        assert_eq!(
+            every.iter().filter(|t| **t == 13).count(),
+            foreign,
+            "the fixture holds the foreign lines"
+        );
+        // The venue program's own: a swap, its fill, its fees.
+        assert_eq!(
+            venue_tags(&logs),
+            [(31, Some(0)), (11, Some(0)), (15, Some(0))],
+            "{signature}"
+        );
+        let foreign_client = decode_reports(&logs, PROGRAM_ID).iter().any(|(e, _)| {
+            matches!(e, DeriverseLogEvent::SpotOrderCancel(c) if c.client_id.0 == 1_871_662_681)
+        });
+        assert!(!foreign_client);
+    }
+}
+
+/// The venue program invoked at depth 3, under an aggregator and a router.
+#[test]
+fn a_report_of_the_venue_program_invoked_at_depth_3_is_read() {
+    let logs = mainnet_logs(
+        "3HEZQSUUsNq3uFzmTySMPaCLYPMYXi1TrkYKCfJMku16pVPrpbWqkV4U1GNbXTHPpsGQkDkVvebBSxLNG2VhXvUA",
+    );
+    assert!(logs.contains(&format!("Program {PROGRAM_ID} invoke [3]")));
+    assert_eq!(
+        venue_tags(&logs),
+        [(31, Some(0)), (11, Some(0)), (15, Some(0))]
+    );
+    let reports = decode_reports(&logs, PROGRAM_ID);
+    let DeriverseLogEvent::SpotFillOrder(f) = reports[1].0 else {
+        panic!("a fill");
+    };
+    // A pool fill: no client, no order.
+    assert_eq!(
+        (f.client_id.0, f.order_id, f.qty, f.seq_no),
+        (0, 0, 71_851_024, 497_278_509)
+    );
+}
+
+/// Two invocations of the venue program in one transaction, one per
+/// instrument: each report has the instrument of its own invocation's head.
+#[test]
+fn two_invocations_give_each_report_its_own_instrument() {
+    let logs = mainnet_logs(
+        "2Scp6xATPC1QidFT13V73T6txyk862YvV6agK9SMHNUgjUuPtQJqaXpeZRamb7bRo7LBQXWnweys89MMj1a79hd1",
+    );
+    assert_eq!(
+        venue_tags(&logs),
+        [
+            (31, Some(0)),
+            (11, Some(0)),
+            (11, Some(0)),
+            (11, Some(0)),
+            (11, Some(0)),
+            (15, Some(0)),
+            (31, Some(1)),
+            (11, Some(1)),
+        ]
+    );
+}
+
+/// A truncated log: its venue invocation closed before the marker, and one
+/// line follows the marker.
+#[test]
+fn a_truncated_log_keeps_the_reports_before_its_marker() {
+    let logs = mainnet_logs(
+        "4U6w1hco2Hrk57NPD6TsNQGR3jiV7MiBp4ahZD6PsVszrDpBshWUmbD1cRRq8JMwSPvuBc14WhRdt71CMF36iSzd",
+    );
+    assert!(logs_truncated(&logs));
+    let marker = logs.iter().position(|l| l == "Log truncated").unwrap();
+    assert_eq!((marker, logs.len()), (135, 137), "a line after the marker");
+    assert_eq!(
+        venue_tags(&logs),
+        [(31, Some(0)), (11, Some(0)), (15, Some(0))]
+    );
+}
+
+/// A resting order of client 13 placed by a quotes instruction (tag 10, then
+/// tag 12), and its fill inside another party's swap two slots later: the
+/// fill names the order, its client and its side, at the price it rests at.
+#[test]
+fn a_resting_order_and_its_fill_by_another_party() {
+    let placed = decode_reports(
+        &mainnet_logs(
+            "3HbD8CUKCXv7TsDZBrhdg3AwhvNj98PnVrknVfu6obrnX5FgNKr161UCmRErxBhdphAEAiXMPtsnXvqxemy27LNT",
+        ),
+        PROGRAM_ID,
+    );
+    let at = placed
+        .iter()
+        .position(
+            |(e, _)| matches!(e, DeriverseLogEvent::SpotPlaceOrder(p) if p.order_id == 163_551_925),
+        )
+        .expect("the place report");
+    let (DeriverseLogEvent::SpotPlaceOrder(p), DeriverseLogEvent::SpotNewOrder(n)) =
+        (placed[at].0, placed[at + 1].0)
+    else {
+        panic!("tag 10 then tag 12");
+    };
+    assert_eq!(
+        (p.client_id.0, p.ioc, p.side, p.qty, p.price, p.instr_id.0),
+        (13, 0, 0, 2_975_642_000, 58_575_000_000, 0)
+    );
+    assert_eq!((n.side, n.qty), (0, 2_975_642_000));
+
+    let filled = decode_reports(
+        &mainnet_logs(
+            "62Sdd18yJsqq2ZhhJ4naBqhBCcqDuq6aettcGUHRFDRTMTpuCa3tKRcH1a4RUxdDmLg9zVuPC6UoiLGQ3YzntnaR",
+        ),
+        PROGRAM_ID,
+    );
+    let tags: Vec<u8> = filled.iter().map(|(e, _)| tag(e)).collect();
+    assert_eq!(tags, [31, 11, 11, 15]);
+    let DeriverseLogEvent::SpotFillOrder(f) = filled[1].0 else {
+        panic!("a fill");
+    };
+    assert_eq!(
+        (f.client_id.0, f.order_id, f.side, f.qty, f.price, f.rebates),
+        (13, 163_551_925, 0, 78_098_529, 58_575_000_000, 56)
+    );
+    assert_eq!((f.seq_no, filled[1].1), (497_276_321, Some(0)));
+}
+
+/// A `SpotMassCancel`: its tag-16 line, then one tag-17 line per order,
+/// each under the head's instrument.
+#[test]
+fn a_mass_cancel_is_its_head_then_one_line_per_order() {
+    let logs = mainnet_logs(
+        "5y5ZdRWgL6wERX75XBw1y8kQYCCR9hyheFn2AVivvefTU6E1EpEr3zwrvkGh5oeeSC21giHU7nAUV7db2HPmcCER",
+    );
+    let reports = decode_reports(&logs, PROGRAM_ID);
+    let DeriverseLogEvent::SpotPlaceMassCancel(head) = reports[0].0 else {
+        panic!("a tag-16 head");
+    };
+    assert_eq!((head.client_id.0, head.instr_id.0), (97, 0));
+    let orders: Vec<i64> = reports[1..]
+        .iter()
+        .map(|(e, instr)| match e {
+            DeriverseLogEvent::SpotMassCancel(c) => {
+                assert_eq!(*instr, Some(0));
+                c.order_id
+            }
+            _ => panic!("a tag-17 line"),
+        })
+        .collect();
+    assert_eq!(orders.len(), 16);
+    assert_eq!((orders[0], orders[15]), (163_547_475, 163_547_476));
+}
+
+/// A revoke: the program took a resting order off the book inside a swap,
+/// after a fill that left 18 raw units of it.
+#[test]
+fn a_revoke_follows_the_fill_that_left_under_the_minimum() {
+    let logs = mainnet_logs(
+        "2UCcN5crCjCpKuRBqLUi7g4HhuK2dReh6r8487yADonHHKgoaMJE64iUorSZYwhDC2sdioiuuqokHjf5CyrDMQNF",
+    );
+    let reports = decode_reports(&logs, PROGRAM_ID);
+    let tags: Vec<u8> = reports.iter().map(|(e, _)| tag(e)).collect();
+    assert_eq!(tags, [31, 11, 11, 14, 15]);
+    let (DeriverseLogEvent::SpotFillOrder(f), DeriverseLogEvent::SpotOrderRevoke(r)) =
+        (reports[2].0, reports[3].0)
+    else {
+        panic!("a fill then a revoke");
+    };
+    assert_eq!((f.client_id.0, f.order_id), (13, 163_550_785));
+    assert_eq!(
+        (r.client_id.0, r.order_id, r.qty, r.seq_no, reports[3].1),
+        (13, 163_550_785, 18, f.seq_no + 1, Some(0))
+    );
+}
+
+/// Every reply of a directory of cached `getTransaction` replies, when
+/// `DERIVERSE_TX_SAMPLE_DIR` names one (the sample is not in the
+/// repository): the counts per tag of the 598 transactions read 2026-12-06,
+/// and no line of another program. Without the variable the test reads
+/// nothing.
+#[test]
+fn a_sample_of_mainnet_transactions_gives_the_counts_of_its_venue_reports() {
+    let Some(dir) = std::env::var_os("DERIVERSE_TX_SAMPLE_DIR") else {
+        return;
+    };
+    let mut venue = std::collections::BTreeMap::<u8, usize>::new();
+    let mut every_13 = 0;
+    let mut files = 0;
+    for entry in std::fs::read_dir(&dir).expect("sample directory") {
+        let path = entry.expect("entry").path();
+        if path.extension().is_none_or(|e| e != "json") {
+            continue;
+        }
+        files += 1;
+        let logs = reply_logs(&path);
+        for (t, instr) in venue_tags(&logs) {
+            assert!(instr.is_some(), "{path:?}: a report with no instrument");
+            *venue.entry(t).or_default() += 1;
+        }
+        every_13 += all_tags(&logs).iter().filter(|t| **t == 13).count();
+        // `venue_lines` and a line-by-line read agree on the prefix.
+        assert!(venue_lines(&logs, PROGRAM_ID)
+            .iter()
+            .all(|l| l.starts_with(PROGRAM_DATA_PREFIX)));
+    }
+    assert_eq!(files, 598);
+    let want = [
+        (10, 5_565),
+        (11, 627),
+        (12, 5_565),
+        (13, 4_635),
+        (14, 4),
+        (15, 361),
+        (16, 68),
+        (17, 796),
+        (31, 378),
+    ];
+    assert_eq!(venue.into_iter().collect::<Vec<_>>(), want);
+    assert_eq!(
+        every_13,
+        4_635 + 5,
+        "the five foreign lines are in the sample"
+    );
 }

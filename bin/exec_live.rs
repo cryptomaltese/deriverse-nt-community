@@ -67,7 +67,9 @@ use deriverse_nt::config::{CliArgs, DeriverseExecClientConfig, Takes};
 use deriverse_nt::data::instrument_from_meta;
 use deriverse_nt::decode::client::client_spot_token_balance;
 use deriverse_nt::decode::instr::decode_instr_account;
-use deriverse_nt::decode::logs::{decode_program_data_line, logs_truncated, DeriverseLogEvent};
+use deriverse_nt::decode::logs::{
+    decode_program_data_line, logs_truncated, venue_lines, DeriverseLogEvent,
+};
 use deriverse_nt::decode::spot::order_count;
 use deriverse_nt::execution::{
     read_spot_state, DeriverseExecutionClient, SpotState, ACCOUNT_STATE_INTERVAL_SECS,
@@ -349,14 +351,14 @@ struct TxReports {
     truncated: bool,
 }
 
-fn tx_reports(signature: &str, slot: u64, logs: &[String]) -> TxReports {
+fn tx_reports(signature: &str, slot: u64, logs: &[String], program_id: &str) -> TxReports {
     let mut tx = TxReports {
         signature: signature.to_owned(),
         slot,
         truncated: logs_truncated(logs),
         ..TxReports::default()
     };
-    for line in logs {
+    for line in venue_lines(logs, program_id) {
         match decode_program_data_line(line) {
             Some(DeriverseLogEvent::SpotPlaceOrder(p)) if tx.place.is_none() => {
                 tx.place = Some(Place {
@@ -807,7 +809,10 @@ impl Venue {
         let signature = signature?;
         for _ in 0..TX_ATTEMPTS {
             match self.rpc.get_transaction(signature).await {
-                Ok(Some((slot, _, logs))) => return Some(tx_reports(signature, slot, &logs)),
+                Ok(Some((slot, _, logs))) => {
+                    let program_id = self.ctx.dir.program_id.to_string();
+                    return Some(tx_reports(signature, slot, &logs, &program_id));
+                }
                 Ok(None) => {}
                 Err(e) => log::warn!("getTransaction {signature} failed ({e:#}): retrying"),
             }

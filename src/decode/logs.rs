@@ -1,6 +1,8 @@
-//! Transaction-log decode (spec §1.5): log lines with prefix
-//! `Program data: ` carry base64-encoded tag-prefixed Pod reports
-//! (drv-models `log.rs`; reference decoder kit `logs-decoder.ts`).
+//! Transaction-log decode (spec §1.5): a log line with prefix
+//! `Program data: ` that the venue program emitted carries one
+//! base64-encoded tag-prefixed Pod report (drv-models `log.rs`; reference
+//! decoder kit `logs-decoder.ts`). Other programs emit lines with that
+//! prefix: [`venue_lines`] keeps the venue program's (spec Invariant 21).
 //! `DeriverseLogEvent` is the tag union over the §1.5 report structs.
 //! Unknown tags and non-report lines return `None` (the venue logs many
 //! other tags; only the §1.5 set is adapter-relevant). All ids are integer
@@ -18,8 +20,11 @@ use drv_models::log::{
 /// Prefix of a program-data log line.
 pub const PROGRAM_DATA_PREFIX: &str = "Program data: ";
 
-/// The line the Solana runtime appends once a transaction's log bytes hit
-/// the cap; every line after it is lost (spec §1.9).
+/// The line the Solana runtime writes in place of the first line that does
+/// not fit under the cap on a transaction's log bytes (spec §1.9). A later
+/// line that still fits is kept: three of eight truncated mainnet logs read
+/// 2026-12-06 carry one line after it. Lines are missing from such logs, at
+/// and after the marker.
 pub const LOG_TRUNCATED: &str = "Log truncated";
 
 /// Tag union over the §1.5 report structs.
@@ -90,16 +95,65 @@ pub fn decode_program_data_line(line: &str) -> Option<DeriverseLogEvent> {
     }
 }
 
-/// A transaction's reports in log order, each with its instrument (spec
-/// §1.5): a spot report that carries `instr_id` (tags 10, 13, 16, 31) has its
-/// own; one that carries none (tags 11, 12, 14, 15, 17) has that of the
-/// nearest such report before it, and `None` with none before it. A perp
-/// report has `None` and gives none to the lines after it.
+/// `Program <id> invoke [<depth>]`: `(id, true)`; `Program <id> success` and
+/// `Program <id> failed…`: `(id, false)`; `None` for any other line. An id
+/// is base58 text, which no `log:`, `data:` or `return:` is.
+fn invocation_edge(line: &str) -> Option<(&str, bool)> {
+    let (id, tail) = line.strip_prefix("Program ")?.split_once(' ')?;
+    let base58 = |c: char| c.is_ascii_alphanumeric() && !matches!(c, '0' | 'O' | 'I' | 'l');
+    if id.is_empty() || !id.chars().all(base58) {
+        return None;
+    }
+    if tail.starts_with("invoke [") {
+        Some((id, true))
+    } else if tail == "success" || tail.starts_with("failed") {
+        Some((id, false))
+    } else {
+        None
+    }
+}
+
+/// The `Program data: ` lines of `logs` that the program `program_id`
+/// emitted, in log order (spec §1.5, Invariant 21): a line is the program's
+/// iff the innermost `Program <id> invoke [<depth>]` line open before it
+/// names `program_id`. An invocation is open until the `Program <id>
+/// success` or `Program <id> failed` line of its own id. A program id is
+/// base58 text: `Program log: …`, `Program data: …` and `Program return: …`
+/// lines open and close nothing, whatever text a program logs.
 #[must_use]
-pub fn decode_reports(logs: &[String]) -> Vec<(DeriverseLogEvent, Option<u32>)> {
+pub fn venue_lines<'a>(logs: &'a [String], program_id: &str) -> Vec<&'a str> {
+    // The ids of the invocations open, outermost first.
+    let mut open: Vec<&str> = Vec::new();
+    let mut out = Vec::new();
+    for line in logs {
+        match invocation_edge(line) {
+            Some((id, true)) => open.push(id),
+            Some((id, false)) => {
+                if open.last() == Some(&id) {
+                    open.pop();
+                }
+            }
+            None if line.starts_with(PROGRAM_DATA_PREFIX) && open.last() == Some(&program_id) => {
+                out.push(line.as_str());
+            }
+            None => {}
+        }
+    }
+    out
+}
+
+/// A transaction's reports in log order, each with its instrument (spec
+/// §1.5): the reports of [`venue_lines`]. A spot report that carries
+/// `instr_id` (tags 10, 13, 16, 31) has its own; one that carries none (tags
+/// 11, 12, 14, 15, 17) has that of the nearest such report before it, and
+/// `None` with none before it. A perp report has `None` and gives none to
+/// the lines after it.
+#[must_use]
+pub fn decode_reports(logs: &[String], program_id: &str) -> Vec<(DeriverseLogEvent, Option<u32>)> {
     let mut heading = None;
-    logs.iter()
-        .filter_map(|line| decode_program_data_line(line))
+    venue_lines(logs, program_id)
+        .into_iter()
+        .filter_map(decode_program_data_line)
         .map(|event| {
             let own = match &event {
                 DeriverseLogEvent::SpotPlaceOrder(r) => Some(r.instr_id.0),
@@ -286,8 +340,133 @@ mod tests {
         })
     }
 
-    fn instruments(logs: &[String]) -> Vec<Option<u32>> {
-        decode_reports(logs).into_iter().map(|(_, i)| i).collect()
+    const VENUE: &str = "DRVSpZ2YUYYKgZP8XtLhAGtT1zYSCKzeHfb4DgRnrgqD";
+    const OTHER: &str = "Sett1erwx2eqT5A8uvu8GBxDFT2W5TNnhirL7hLmb8m";
+
+    /// `lines` inside one top-level invocation of the venue program.
+    fn venue(lines: &[String]) -> Vec<String> {
+        let mut v = vec![format!("Program {VENUE} invoke [1]")];
+        v.extend_from_slice(lines);
+        v.push(format!("Program {VENUE} success"));
+        v
+    }
+
+    fn instruments(lines: &[String]) -> Vec<Option<u32>> {
+        decode_reports(&venue(lines), VENUE)
+            .into_iter()
+            .map(|(_, i)| i)
+            .collect()
+    }
+
+    fn lines(ls: &[&str]) -> Vec<String> {
+        ls.iter().map(|l| (*l).to_string()).collect()
+    }
+
+    /// The `order_id` of each tag-10 report read.
+    fn placed(logs: &[String], program_id: &str) -> Vec<i64> {
+        decode_reports(logs, program_id)
+            .into_iter()
+            .filter_map(|(e, _)| match e {
+                DeriverseLogEvent::SpotPlaceOrder(p) => Some(p.order_id),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn place_order(order_id: i64) -> String {
+        line_for(&SpotPlaceOrderReport {
+            tag: log_type::SPOT_PLACE_ORDER,
+            order_id,
+            ..Default::default()
+        })
+    }
+
+    /// Spec §1.5, Invariant 21: a line is a report only when the innermost
+    /// invocation open before it is the venue program's. Orders 1 to 8 are
+    /// logged by another program, or outside any invocation; 10 to 13 by the
+    /// venue program, at depth 1, at depth 3, and after an inner program of
+    /// its own returned.
+    #[test]
+    fn a_line_is_a_report_only_inside_an_invocation_of_the_venue_program() {
+        let mut logs = vec![place_order(1)];
+        logs.push(format!("Program {OTHER} invoke [1]"));
+        logs.push(place_order(2));
+        logs.push(format!("Program {VENUE} invoke [2]"));
+        logs.push(place_order(10));
+        logs.push(format!("Program {OTHER} invoke [3]"));
+        logs.push(place_order(3));
+        logs.push(format!("Program {OTHER} success"));
+        logs.push(place_order(11));
+        logs.push(format!(
+            "Program {VENUE} consumed 39972 of 186781 compute units"
+        ));
+        logs.push(format!("Program {VENUE} success"));
+        logs.push(place_order(4));
+        logs.push(format!("Program {OTHER} invoke [2]"));
+        logs.push(format!("Program {OTHER} invoke [3]"));
+        logs.push(format!("Program {VENUE} invoke [4]"));
+        logs.push(place_order(12));
+        logs.push(format!("Program {VENUE} success"));
+        logs.push(place_order(5));
+        logs.push(format!("Program {OTHER} success"));
+        logs.push(format!("Program {OTHER} failed: custom program error: 0x1"));
+        logs.push(place_order(6));
+        logs.push(format!("Program {OTHER} success"));
+        logs.push(place_order(7));
+        logs.push(format!("Program {VENUE} invoke [1]"));
+        logs.push(place_order(13));
+        logs.push(format!(
+            "Program {VENUE} failed: custom program error: 0xd2"
+        ));
+        logs.push(place_order(8));
+        assert_eq!(placed(&logs, VENUE), [10, 11, 12, 13]);
+        // The same logs read for the other program: its own lines.
+        assert_eq!(placed(&logs, OTHER), [2, 3, 4, 5, 6]);
+    }
+
+    /// A program logs any text it likes: none of it opens or closes an
+    /// invocation. Each of these lines stands between the venue program's
+    /// `invoke` and a report, or tries to open the venue program's invocation
+    /// from inside another's.
+    #[test]
+    fn text_a_program_logs_opens_and_closes_no_invocation() {
+        for logged in [
+            "Program log: success",
+            "Program log: invoke [1]",
+            "Program log: failed: custom program error: 0x1",
+            "Program data: success",
+            "Program return: DRVSpZ2YUYYKgZP8XtLhAGtT1zYSCKzeHfb4DgRnrgqD AQ==",
+            "Program failed to complete: exceeded CUs meter at BPF instruction",
+            "Program is not deployed",
+            "Program consumption: 100 units remaining",
+            "success",
+        ] {
+            let mut logs = vec![format!("Program {VENUE} invoke [1]")];
+            logs.push(logged.to_string());
+            logs.push(place_order(10));
+            logs.push(format!("Program {VENUE} success"));
+            assert_eq!(placed(&logs, VENUE), [10], "{logged}");
+        }
+        for logged in [
+            format!("Program log: Program {VENUE} invoke [2]"),
+            format!("Program log: {VENUE} invoke [2]"),
+            format!("Program data: {VENUE} invoke [2]"),
+            format!("Program  {VENUE} invoke [2]"),
+            format!("program {VENUE} invoke [2]"),
+        ] {
+            let mut logs = vec![format!("Program {OTHER} invoke [1]")];
+            logs.push(logged.clone());
+            logs.push(place_order(1));
+            logs.push(format!("Program {OTHER} success"));
+            assert_eq!(placed(&logs, VENUE), Vec::<i64>::new(), "{logged}");
+        }
+        // The close of another program's id does not close the venue's.
+        let logs = lines(&[
+            &format!("Program {VENUE} invoke [1]"),
+            &format!("Program {OTHER} success"),
+            &place_order(10),
+        ]);
+        assert_eq!(placed(&logs, VENUE), [10]);
     }
 
     /// Spec §1.5: a report without `instr_id` belongs to the instrument of

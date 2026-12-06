@@ -735,8 +735,12 @@ kit and getting a byte-identical result is how we confirm the adapter still
 matches the venue.
 
 The design spec is [`spec/deriverse-adapter.md`](spec/deriverse-adapter.md):
-"spec §…" in the code's comments points into it. Why the expiry proof holds
-is in [`spec/expiry-proof.md`](spec/expiry-proof.md).
+"spec §…" in the code's comments points into it. On `main` the spec is ahead
+of the code: it defines resting orders, their cancel and their fill path,
+which the code does not send or read yet
+([What the adapter does today](#what-the-adapter-does-today) says what it
+does). The spec of a release is the file at its tag. Why the expiry proof
+holds is in [`spec/expiry-proof.md`](spec/expiry-proof.md).
 
 ## Contributing
 

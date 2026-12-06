@@ -95,7 +95,7 @@ instructions.ts, context-builders.ts, account-helpers.ts}` (builders
 `buildPerpChangeLeverageInstruction`, `buildPerpDepositInstruction`,
 `buildPerpBuySeatInstruction`, `buildPerpSellSeatInstruction`,
 `buildNewSpotOrderInstruction`, `buildSpotOrderCancelInstruction`,
-`buildDepositInstruction` — the last in `instructions.ts`, with account
+`buildSpotMassCancelInstruction`, `buildDepositInstruction` — the last in `instructions.ts`, with account
 metas conditional on account existence / community / referral branches).
 `PerpWithdraw` has no kit builder; its encoding truth is the
 `PerpWithdrawData` struct alone (`instruction_data.rs:305`).
@@ -111,6 +111,7 @@ order `{tag, version}`.
 |---|---|---|---|
 | NewSpotOrder | 12 | 14 | `NewSpotOrderData { tag, ioc, order_type, side, instr_id, price, amount, edge_price }` |
 | SpotOrderCancel | 13 | 10 | `SpotOrderCancelData { tag, side, instr_id, order_id }` |
+| SpotMassCancel | 15 | 13 | `SpotMassCancelData { tag, instr_id }`: every order of the client on the instrument, both sides |
 | Deposit | 7 | 9 | `DepositData { tag, competition_id, deposit_all, padding_u8, token_id, amount, lut_slot, ref_id, custom_id }` |
 | NewPerpOrder | 19 | 21 | `NewPerpOrderData { tag, ioc, leverage, order_type, side, instr_id, price, amount, edge_price }` |
 | PerpOrderCancel | 30 | 20 | `PerpOrderCancelData { tag, side, instr_id, order_id }` |
@@ -124,7 +125,7 @@ order `{tag, version}`.
 
 Order semantics (`state/types.rs`): `OrderType { Limit = 0, Market = 1,
 MarginCall = 2, MakerOnly = 3, MakerPriceDeviation = 4 }`. The spot client
-sends `order_type = 0` and `edge_price = 0` only.
+sends `edge_price = 0`.
 Perp sends 0|1 (`NewPerpOrderArgsSchema`: "0 - Limit, 1 - Market").
 `side: 0 = Bid, 1 = Ask`, `ioc: u8` flag,
 `leverage: u8` 1–100, isolated only (0 = venue max), `edge_price` = slippage bound for
@@ -138,6 +139,10 @@ its own preflight simulation (Invariant 15):
 | instr 0 quantity ≥ `20_000_000` raw (0.02 WSOL); not stepped | else `InvalidQuantity` (130, `errors.rs:193–201`) |
 | limit price quantized to the step (kit `utils.ts:27` `getSpotPriceStep`): bids floor, asks ceil | placed at the quantized price (instr 0: bid 100.123456789 → 100.12, ask 106.9999 → 107.00) |
 | an IOC (`ioc = 1`) matches at least one level | else the instruction fails `NoTradeIOC` (210, drv-errors `errors.rs:377`); preflight rejects it and nothing lands |
+| an order with `ioc = 0` | matches in its own transaction like any other, against resting orders and the pool; what is left rests (tag 12, §1.5) |
+| `order_type = 3` at a price that would trade | not refused: placed whole at another price, the one its tag-10 line carries (the rule that picks it is open: §7) |
+| `SpotOrderCancel` of an order that does not rest on that side | `NodeWasNotFound` (175, `errors.rs:314`) |
+| `SpotOrderCancel` or `SpotMassCancel` by a client with no `SpotOrders` row for the instrument (§1.8) | 212 (`errors.rs:380`) |
 
 Quantities are `CappedI64`; scaling splits per instruction:
 order `amount`/`qty` fields scale by `10^asset_token_decs_count` (kit
@@ -156,11 +161,12 @@ DENIED row it meets, in row order (Invariant 6); the reason is the rendered
 | NT order | Venue encoding |
 |---|---|
 | client not connected | DENIED `SUBMIT_FAILED: not connected` |
-| perp-typed instrument | DENIED `VALIDATION_FAILED: perpetual instruments are not tradable` |
+| the cache holds the order's instrument as anything but a `CurrencyPair` | DENIED `VALIDATION_FAILED: not a spot instrument` |
 | instrument outside the directory | DENIED `INSTRUMENT_NOT_FOUND: <instrument id>` |
-| `post_only = true` | DENIED `UNSUPPORTED_POST_ONLY` |
+| `post_only = true` on anything but `LIMIT` + `GTC` | DENIED `UNSUPPORTED_POST_ONLY` |
 | `reduce_only = true` | DENIED `UNSUPPORTED_REDUCE_ONLY` |
 | `quote_quantity` | DENIED `UNSUPPORTED_QUOTE_QUANTITY` |
+| `LIMIT` + `GTC` | `ioc = 0`, `price` = order price, `order_type = 3` iff `post_only`, else 0 |
 | `LIMIT` + `IOC` | `order_type = 0`, `ioc = 1`, `price` = order price |
 | `MARKET` + `IOC` or `GTC` | `order_type = 0`, `ioc = 1`, `price = P_mkt` |
 | `LIMIT` or `MARKET` + any other TIF | DENIED `UNSUPPORTED_TIME_IN_FORCE: <TIF>` |
@@ -171,7 +177,9 @@ DENIED row it meets, in row order (Invariant 6); the reason is the rendered
 `P_mkt`, integer arithmetic over the spot level-0 `bid`/`ask` `px` of a
 `get_account_info(instr, data_slice = (0, INSTR_SNAPSHOT_LEN))` read made for this
 submit, `b = market_slippage_bps`: buy `⌈ask·(10 000 + b) / 10 000⌉`, sell
-`⌊bid·(10 000 − b) / 10 000⌋`; no two-sided book ⇒ §1.9 pre-send row.
+`⌊bid·(10 000 − b) / 10 000⌋`; no two-sided book, or a bound past `i64`, ⇒
+§1.9 pre-send row. A LIMIT's wire `price` is the order's `Price` in raw `DF`
+units, by integer arithmetic.
 
 ### 1.5 Transaction logs (the fill path)
 
@@ -185,8 +193,12 @@ Log lines with prefix `Program data: ` carry base64-encoded tag-prefixed
 | 10 `SPOT_PLACE_ORDER` | `SpotPlaceOrderReport { tag, ioc, side, order_type, client_id, order_id, qty, price, instr_id, time, seq_no }` | `P`, §1.9 |
 | 11 `SPOT_FILL_ORDER` | `SpotFillOrderReport { tag, side, client_id, order_id, qty, crncy, price, rebates, seq_no }`; `side`, `client_id`, `order_id` are the matched resting order's; a spot-pool line has `client_id = 0`, `order_id = 0`, `rebates = 0` and a price off the step | `F`, §1.9 |
 | 12 `SPOT_NEW_ORDER` | `SpotNewOrderReport { tag, side, qty, crncy, seq_no }`: a remainder rests; no `order_id` | `N`, §1.9 |
-| 13 `SPOT_ORDER_CANCEL` | `SpotOrderCancelReport` | `drv-spot-order cancel`: the cancel's proof |
+| 13 `SPOT_ORDER_CANCEL` | `SpotOrderCancelReport { tag, side, client_id, instr_id, time, order_id, qty, crncy, seq_no }` | `C`, §1.9; `drv-spot-order cancel`: the cancel's proof |
+| 14 `SPOT_ORDER_REVOKE` | `SpotOrderRevokeReport { tag, side, client_id, order_id, qty, crncy, seq_no }`: the program took a resting order off the book inside another order's matching | `C`, §1.9 |
 | 15 `SPOT_FEES` | `SpotFeesReport { tag, ref_client_id, fees, ref_payment, seq_no }`, `fees` in crncy raw | commission, §1.9 |
+| 16 `SPOT_PLACE_MASS_CANCEL` | `SpotPlaceMassCancelReport { tag, client_id, instr_id, time, seq_no }` | heads a mass cancel's tag-17 lines |
+| 17 `SPOT_MASS_CANCEL` | `SpotMassCancelReport { tag, side, order_id, qty, crncy, seq_no }`: one per order a mass cancel took off | `C`, §1.9 |
+| 31 `SWAP_ORDER` | `PlaceSwapOrderReport { …, instr_id, …, seq_no }` | heads a swap's tag-11 lines |
 | 18 `PERP_PLACE_ORDER` | `PerpPlaceOrderReport { tag, ioc, side, order_type, client_id, order_id, perps, price, instr_id, leverage, time, seq_no }` | decoded, no use |
 | 19 `PERP_FILL_ORDER` | `PerpFillOrderReport { tag, side, client_id, order_id, perps, crncy, price, rebates, seq_no }` | decoded, no use |
 | 20 `PERP_NEW_ORDER` | `PerpNewOrderReport { tag, side, perps, crncy, seq_no }` | decoded, no use |
@@ -198,7 +210,12 @@ Log lines with prefix `Program data: ` carry base64-encoded tag-prefixed
 | 28 `PERP_CHANGE_LEVERAGE` | `PerpChangeLeverageReport` | decoded, no use |
 
 Instrument-scoped reports carry `seq_no: i64`, one sequence per instrument
-shared by all clients (head: the header's `log_seq_no`).
+shared by all clients, over the reports of transactions with `err = null`;
+the header's `log_seq_no` is the last report's `seq_no` plus one. A failed
+transaction's reports carry numbers the sequence gives again. A
+report without `instr_id` (tags 11, 12, 14, 15, 17) belongs to the instrument
+of the nearest report before it, in its transaction, that carries one (tags
+10, 13, 16, 31); with none before it, it has no instrument (§1.9).
 
 A crossing order logs one tag-11 line per resting order or pool fill
 matched.
@@ -213,7 +230,9 @@ binds `venue_order_id`; the execution client leaves it `None`.
 A transaction goes through, in order (reference:
 `kit-example/src/lib/transactions.ts` + `solana.ts`):
 
-1. Build instruction(s): data bytes (§1.4) + account metas.
+1. Build the venue instruction: data bytes (§1.4) + account metas. With
+   `memo_tag` set (§2.5), one SPL Memo instruction follows it: program
+   `MEMO_PROGRAM_ID`, no account, data = `MEMO_TEXT`.
 2. Assemble a v0 transaction message; compress with the touched
    instrument's `lut_address` table.
 3. Set fee payer = the hot wallet; set lifetime from a
@@ -297,6 +316,21 @@ funding.
   64·(temp_id + 1))`; `client ≠` header `id` ⇒ `Err`.
   Bid / ask order count = the high u16 of `bids_entry` / `asks_entry`
   (`client-queries.ts:182–185`).
+- Order-state read of instrument `i`: one `getMultipleAccounts` at
+  `commitment` of ClientPrimary and `i`'s `Instr`, `SpotClientInfos`,
+  `SpotBidOrders` (`AccountType` 16), `SpotAskOrders` (17) and `SpotLines`
+  (18) accounts, all at the reply's one `context.slot` `s`. It yields
+  `head` = the `Instr` header's `log_seq_no` and the client's resting orders
+  `R`: none with no `SpotOrders` row for `i`; else, per side, from the head
+  entry (low u16 of `bids_entry` / `asks_entry`) along `cl_next`, exactly
+  the entry count (high u16) of `Order`s (`state/types.rs:338`, 64 B, entry
+  `e` at `24 + 64·e` of that side's orders account), each `{ order_id,
+  side, remaining = qty, price = PxOrders[line].price }`, `PxOrders`
+  (`state/types.rs:377`, 40 B) at `24 + 40·line` of `SpotLines`. An entry
+  whose `orig_client_id ≠` the header `id`, an entry or a line past its
+  account's end, or `NULL_ORDER` (`0xFFFF`) before the count is reached: the
+  read is `Err` (Invariant 7). Entries outside the walk hold stale orders
+  and are not read.
 - Spot `AccountState`, per token `t` of the directory's spot instruments,
   raw `10^-decs(t)` units, `[t = asset_i]` / `[t = crncy_i]` selecting the
   `SpotClientInfo` side of instrument `i`:
@@ -318,11 +352,11 @@ funding.
   outside it is skipped, one `warn`); its slot = the least
   `context.slot` over its calls, an answer that carries none counting as 0. A read
   with no ClientPrimary emits no `AccountState` and logs once at `warn`,
-  naming the account. Read and emitted (`reported = true`) at connect, after each
-  own `Confirmed` transaction's §1.9 events, on `query_account`, and every
+  naming the account. Read and emitted (`reported = true`) at connect, after the
+  §1.9 events of each applied transaction, on `query_account`, and every
   `ACCOUNT_STATE_INTERVAL_SECS`; a read is emitted only at a slot ≥ the last
-  emitted read's slot and ≥ the highest `Confirmed.slot` whose §1.9 events
-  are emitted. A read that fails (an RPC error, a failed decode) at `connect`
+  emitted read's slot and ≥ the highest slot of a transaction whose §1.9
+  events are emitted. A read that fails (an RPC error, a failed decode) at `connect`
   is `connect`'s `Err`: the client is not connected and has started no
   task. Any other read that fails is logged at `error`.
 
@@ -331,7 +365,8 @@ Instrument provider: `getProgramAccounts` filtered to
 `CurrencyPair` per `Instr` account, whatever its `mask`; the token registry (`state/token.rs` / kit
 `TokenStateModel`) resolves `asset_token_id` / `crncy_token_id` to mint +
 decimals — it carries no ticker names. An `Instr` account over a token the
-registry does not hold is skipped, one `warn`. Price precision 9, from `DF`, and
+registry does not hold is skipped, one `warn`; a registry with no token, and a
+directory with no instrument, are `connect`'s `Err`. Price precision 9, from `DF`, and
 `price_increment` = `1/DF`; size precision `min(asset_token_decs_count, 9)`
 and `size_increment` = one unit of it. Symbol grammar: `Symbol` =
 `{ASSET}-{CRNCY}` (mainnet instr_id 0 ⇒ `WSOL-USDC`); `InstrumentId` =
@@ -345,44 +380,155 @@ NT built-in `Currency` uses it (USDC: precision 8), any other registers at
 
 ### 1.9 Spot order events
 
-Each spot-client transaction carries exactly one `NewSpotOrder` (`ioc = 1`);
-in its own confirmed logs `P` = the tag-10 line, `F` = the tag-11 lines after
-`P`, `N` = a tag-12 line after `P` (with no `P`: every tag-11 line, any
-tag-12 line), `fees` = Σ tag-15 `fees`; logs holding
-a `Log truncated` line are truncated. A `SubmitOrder` whose order is absent
-from the cache or closed is logged and emits nothing; every other submit
-emits a §1.4 DENIED row's `OrderDenied` and nothing else, or
-`OrderSubmitted` and then one row below;
-`OrderRejected` per Invariant 6. A submit whose task the session's end
-(Invariant 17) aborts before its ledger entry is inserted, which follows the
-MARKET book read and the blockhash read, has emitted `OrderSubmitted`, has
-sent nothing and emits nothing after it, at the next `connect` neither: its
-order stays in flight. `ts_event` of every event below and of
-every §1.8 `AccountState` = wall-clock time (`UnixNanos`) at which the
-response resolving it arrives; for a pre-send failure, the failure's time.
+`c` = the ClientPrimary `id`. `VenueOrderId` = `{instr_id}-{order_id}`.
+`ts_event` of every event below and of every §1.8 `AccountState` = wall-clock
+time (`UnixNanos`) at which the response resolving it arrives; for a pre-send
+failure, the failure's time. Prices and quantities of an event come from the
+logs, never the NT order.
+
+**Table.** The client holds its resting orders, `(instr_id, order_id) →
+{ side, price, quantity, remaining }` in raw units, and per instrument `base
+= (slot, head)`, the last settled order-state read (§1.8). An entry's
+`ClientOrderId` is the cache's for its `VenueOrderId`; an event for an entry
+the cache holds no order for is not emitted, one `error`.
+
+**Submit.** Each submit transaction carries exactly one `NewSpotOrder`. A
+`SubmitOrder` whose order is absent from the cache or closed is logged and
+emits nothing; every other submit emits a §1.4 DENIED row's `OrderDenied`
+and nothing else, or `OrderSubmitted` and then one row below; `OrderRejected`
+per Invariant 6. A submit whose task the session's end (Invariant 17) aborts
+before its ledger entry is inserted, which follows the MARKET book read and
+the blockhash read, has emitted `OrderSubmitted`, has sent nothing and emits
+nothing after it, at the next `connect` neither: its order stays in flight.
 
 | Outcome | NT events | Ledger (Inv 11) |
 |---|---|---|
-| pre-send failure: MARKET with no two-sided book; a MARKET book read that fails (an error reply, no account, a failed decode), a blockhash or build error, a signature equal to another key's ledger entry (Inv 11) | `OrderRejected(DERIVERSE_NO_QUOTE)` for the first; `OrderRejected(DERIVERSE_SUBMIT_ERROR: <e>)` for the others; nothing sent | none |
+| pre-send failure: MARKET with no two-sided book or a bound past `i64`; a MARKET book read that fails (an error reply, no account, a failed decode), a blockhash or build error, a signature equal to another entry's (Inv 11) | `OrderRejected(DERIVERSE_NO_QUOTE)` for the first; `OrderRejected(DERIVERSE_SUBMIT_ERROR: <e>)` for the others; nothing sent | none |
 | `Rejected` or `Confirmed` whose `err` equals `{"InstructionError":[2,{"Custom":210}]}`: `NoTradeIOC` (§1.4) from the spot instruction, at index 2 of its transaction | `OrderCanceled` (no venue order id) | terminal |
 | any other `Rejected{reason}` (§1.6) | `OrderRejected(reason)` | terminal |
 | `Expired` (§1.6 step 7) | `OrderCanceled` (no venue order id) | pruned |
 | any other `Confirmed{err: Some(e)}` | `OrderRejected(DERIVERSE_PROGRAM_ERROR: <e>)`, `<e>` as endpoint text (§2.1) | terminal |
-| `Confirmed{err: None}`, untruncated: `P`, `F` × k ≥ 0 each convertible by the mapping below, no `N` | `OrderAccepted(P.order_id)`, `OrderFilled` × k, then `OrderCanceled` iff `Σ F.qty < P.qty` | terminal |
-| `Confirmed{err: None}`, untruncated, with log lines: no `P`, no `F`, no `N` | `OrderCanceled` (no venue order id) | terminal |
-| `Confirmed{err: None}`: no log lines (`meta.logMessages` null), truncated, `N` present, `F` without `P`, or an `F` the mapping below cannot convert | `OrderAccepted` + `OrderFilled` × k iff `P` exists; no terminal event; error logged | retained |
+| `Confirmed{err: None}` | the transaction is applied (below) | terminal; retained on the anomaly row |
 | transport failure (§1.6) | none until a row above | retained |
 
+**Cancel.** `cancel_order` reads the command's `venue_order_id`, else the
+cached order's. None, or one that names no entry:
+`OrderCancelDenied(DERIVERSE_NOT_RESTING)`, nothing sent. Else one
+transaction carrying `SpotOrderCancel { side, instr_id, order_id }` of the
+entry, through §1.6; every `OrderCancelRejected` and `OrderCancelDenied`
+carries `causation_id` = the command's id:
+
+| Outcome | NT events | Ledger |
+|---|---|---|
+| pre-send failure: a blockhash or build error, a signature equal to another entry's | `OrderCancelRejected(DERIVERSE_SUBMIT_ERROR: <e>)`; nothing sent | none |
+| `Confirmed{err: None}` | the transaction is applied (below): its tag-13 line is the order's `OrderCanceled`; with no such line, untruncated, `OrderCancelRejected(DERIVERSE_PROGRAM_ERROR: no cancel report)`; truncated or null logs: nothing, error logged | terminal; retained when truncated or null |
+| `Rejected` or `Confirmed` whose `err` equals `{"InstructionError":[2,{"Custom":175}]}` or the same with 212 (§1.4) | `OrderCancelRejected(DERIVERSE_NOT_RESTING)` | terminal |
+| any other `Rejected{reason}` | `OrderCancelRejected(reason)` | terminal |
+| any other `Confirmed{err: Some(e)}` | `OrderCancelRejected(DERIVERSE_PROGRAM_ERROR: <e>)` | terminal |
+| `Expired` | `OrderCancelRejected(DERIVERSE_EXPIRED)` | pruned |
+| transport failure | none until a row above | retained |
+
+`cancel_all_orders` targets the entries of the command's instrument, of its
+side when it names one. No such entry: nothing. With a side: one
+`cancel_order` per entry. With none: one transaction carrying
+`SpotMassCancel { instr_id }`, whose rows are the cancel's with every
+targeted entry in the order's place (applied, each tag-17 line is an
+`OrderCanceled`). `batch_cancel_orders`: one `cancel_order` per member.
+
+**Apply.** Every event of a landed transaction comes from applying it: its
+signature, slot, `err` and log lines as `getTransaction` returned them (§1.6
+step 7, §2.1). A transaction is applied once, by signature, and only with
+`err = null`. In a submit transaction of the ledger, of order `o`: `P` = the
+tag-10 line, `F` = the tag-11 lines after `P` (with no `P`: every tag-11
+line), `N` = a tag-12 line after `P` (with no `P`: any tag-12 line), `fees` =
+Σ tag-15 `fees`; logs holding a `Log truncated` line are truncated.
+
+| Lines | Effect |
+|---|---|
+| submit of `o`, untruncated: `P`, `F` × k ≥ 0 each convertible by the mapping below, and `N` iff `ioc = 0` and `P.qty − Σ F.qty > 0`, with `N.qty` equal to it | `OrderAccepted(P.order_id)`, `OrderFilled` × k (taker). With `N`: the entry `{P.side, P.price, quantity = P.qty, remaining = N.qty}`, and `OrderUpdated(price = P.price)` iff `P.price ≠` the wire price sent. Without `N`: `OrderCanceled` iff `Σ F.qty < P.qty` |
+| submit of `o`, untruncated, with log lines: no `P`, no `F`, no `N` | `OrderCanceled` (no venue order id) |
+| submit of `o`, any other logs: none (`meta.logMessages` null), truncated, an `N` the first row does not admit, `F` without `P`, or an `F` the mapping cannot convert | the anomaly row: iff `P` exists, `OrderAccepted` and one `OrderFilled` per `F` the mapping converts; no terminal event, no entry; error logged; ledger retained |
+| any transaction, untruncated: a tag-11 line with `client_id = c` naming an entry (instrument per §1.5), `F.side` the entry's and `F.qty ≤ remaining` | `OrderFilled` (maker); `remaining −= F.qty`; at 0 the entry goes |
+| any transaction, untruncated: a tag-13 or tag-14 line with `client_id = c`, or a tag-17 line under a tag-16 line with `client_id = c`, naming an entry | `OrderCanceled`; the entry goes |
+| any transaction not of the ledger, truncated or null logs | no line is read, one `error`; the settling read decides (below) |
+| any transaction, untruncated: a tag-11 or tag-14 line with `client_id = c` whose instrument §1.5 does not give, or a tag-11 line naming an entry that the fourth row does not admit | that line yields nothing, one `error`; the other lines are read; the settling read decides |
+
+One line may meet the first row and the fourth (an own order matched
+against an own entry). The fourth and fifth rows do not read a line with
+`seq_no <` its instrument's `base.head`.
+A cancel or a mass cancel of the ledger is the exception: each of its
+tag-13 or tag-17 lines, whatever its `seq_no`, is the `OrderCanceled` of the
+entry it names, else of the order the cache holds open under that
+`VenueOrderId`.
+
+**Fill path.** Three feeders hand transactions to Apply: the §1.6 step-7
+poll of each ledger entry; the hint; the scan.
+
+- Hint: the client's `logs_subscribe(program_id)` (§2.1). A notification
+  with `err = null` that holds a tag-11 or tag-14 line with `client_id = c`,
+  and whose signature is no ledger entry's: `getTransaction`, up to
+  `HINT_ATTEMPTS` times `signature_poll_interval_ms` apart while it returns
+  nothing, then Apply, unless such a line of the reply names no entry: the
+  transaction then stays unapplied, for the scan. The notification's own
+  lines yield nothing (Invariant 4).
+- Read: at `connect`, after its account-state read (§1.8), then every
+  `order_state_interval_secs`, an order-state read (§1.8) of each directory
+  instrument that has an entry, or a `SpotOrders` row in the ClientPrimary
+  the client last read. A `connect`
+  with an empty table takes the read as the table: per order of `R`,
+  `quantity` = the cached order's of that `VenueOrderId` when the cache
+  holds one with `quantity ≥ remaining`, else `remaining`; `base = (s,
+  head)`. A read that fails at `connect` is
+  `connect`'s `Err`; any other is logged at `error` and skipped.
+- Settle: a read `(s, head, R)` is settled at the next read of its
+  instrument, before that one is taken. It is compared with the table as of
+  `head`: the table with every applied report of `seq_no ≥ head` undone.
+  Equal: `base = (s, head)`. Else the scan, then the comparison again; equal
+  now: `base = (s, head)`; else the re-base.
+- Scan of `(base.slot, s]`: one `getSignaturesForAddress` page of the
+  `Instr` account, its newest `HISTORY_SCAN_MAX` entries. A page of
+  `HISTORY_SCAN_MAX` entries whose oldest is at a slot > `base.slot` is not
+  scanned: nothing is applied. Else each entry with `err = null`, a slot in
+  the window and a signature not yet applied: `getTransaction`, then Apply,
+  oldest first; one that cannot be read is skipped, logged at `error`.
+- Re-base on `R`, then `base = (s, head)`:
+  - an entry whose `remaining` as of `head` differs from `R`'s: `remaining`
+    moves by the difference, and one `OrderStatusReport` of the entry
+    (below) is sent: the node books a lower `remaining` as one fill at the
+    order's price, with no commission;
+  - an entry `R` does not hold: it goes, with no event and one `error` that
+    names it;
+  - an order of `R` the table does not hold, once the ledger holds no
+    `Pending` submit on its instrument: it becomes an entry, `quantity =
+    remaining`, and one `OrderStatusReport` of it is sent.
+
+Bound: a fill of an entry in a transaction at slot `f` is an `OrderFilled`,
+or inside a re-base, by the settling of the first read at a slot ≥ `f`: `2 ·
+order_state_interval_secs` after the endpoint serves `f` at `commitment`,
+plus the scan's reads, each bounded by §2.1. With the hint, and the order an
+entry when its transaction is read, it is one notification and one
+`getTransaction` after that slot.
+
 ```
-OrderFilled per F:  venue_order_id = P.order_id      side = P.side = 1 − F.side
+OrderFilled, taker, per F of a submit:
+                    venue_order_id = P's           side = P.side = 1 − F.side
                     trade_id = "{instr_id}-{F.seq_no}"
                     last_qty = F.qty / 10^asset_decs  last_px = F.price / DF
                     commission = fees / 10^crncy_decs (crncy) on the last OrderFilled, 0 on the others
                     liquidity_side = Taker
+OrderFilled, maker, per F naming an entry:
+                    venue_order_id = the entry's   side = F.side
+                    trade_id = "{instr_id}-{F.seq_no}-M"
+                    last_qty, last_px as above
+                    commission = −F.rebates / 10^crncy_decs (crncy)
+                    liquidity_side = Maker
+OrderStatusReport of an entry:
+                    venue_order_id, client_order_id = the cache's or none
+                    LIMIT, GTC, side, price, quantity, filled_qty = quantity − remaining
+                    status = ACCEPTED iff filled_qty = 0, else PARTIALLY_FILLED
 ```
 
-`TradeId` ≤ 36 chars (NT `model/src/identifiers/trade_id.rs:67`). Prices
-come from the logs, never the NT order.
+`TradeId` ≤ 36 chars (NT `model/src/identifiers/trade_id.rs:67`).
 
 ## 2. Interfaces
 
@@ -398,13 +544,19 @@ pub struct DeriverseRpcSubscriptionClient   // JSON-RPC over WS
 // account_subscribe(pubkey)
 //   -> stream of (slot, bytes)         [base64+zstd; full account per notification]
 // logs_subscribe(program_id)          [mentions: [program_id]]
-//   -> stream of (slot, signature, logs)     [latency hint only]
+//   -> stream of (slot, signature, err, logs)
 // slot_subscribe() -> stream of slot         [liveness heartbeat]
 ```
 
 `Commitment` = enum `processed | confirmed | finalized`; adapter default
 `confirmed`. `DeriverseExecClientConfig::rpc_client()` is `Err` at
 `processed`; the data config builds at all three.
+
+Transaction reads: `getTransaction` asks for
+`maxSupportedTransactionVersion` 1 and yields `(slot, err, logs)`; a
+transaction of a later version is an error reply. `getSignaturesForAddress`
+yields one page of `(signature, slot, err)` entries, newest first.
+`getMultipleAccounts` yields its accounts at one `context.slot`.
 
 Account data (`decode_account_data`): `["<b64>", "base64"]` or
 `["<b64>", "base64+zstd"]`, the encoding read from the reply. Data longer than
@@ -468,6 +620,10 @@ pub fn qty_target_from_balance(raw_balance: i64, token_decs: u32, size_step: f64
 pub fn spot_orders_records(records: &[AssetRecord]) -> Vec<(u32, u32)>;   // (instr_id, temp_id) of SpotOrders rows, §1.8
 pub fn spot_client_info(bytes: &[u8], expected_version: u32, instr_id: u32, temp_id: u32)
     -> Result<SpotClientInfo>;                                             // AccountType::SpotClientInfos, §1.8
+pub struct RestingOrder { pub order_id: i64, pub side: u8, pub remaining: i64, pub price: i64 }
+pub fn client_orders(info: &SpotClientInfo, client_id: u32, bid_orders: &[u8], ask_orders: &[u8],
+                     lines: &[u8], expected_version: u32, instr_id: u32)
+    -> Result<Vec<RestingOrder>>;                                          // the walk of §1.8's order-state read
 ```
 
 `DeriverseLogEvent` = the tag union over the §1.5 report structs.
@@ -487,8 +643,9 @@ pub enum TxOutcome {
 }
 ```
 
-`build_signed_tx(...) -> VersionedTransaction` is byte-identical to
-`@deriverse/kit`'s for identical `(keypair, blockhash, order)`.
+`build_signed_tx(...) -> VersionedTransaction`, with `memo_tag` unset, is
+byte-identical to `@deriverse/kit`'s for identical `(keypair, blockhash,
+order)`.
 
 ### 2.4 Clients and factories
 
@@ -520,11 +677,11 @@ The data client's `FeedFreshness` handle holds, per instrument, `last_slot`
 |---|---|
 | `submit_order` | §1.4 mapping, §1.9 events |
 | `submit_order_list` | §1.4: the `UNSUPPORTED_ORDER_LIST` row, per order |
-| `modify_order` | `OrderModifyDenied(DERIVERSE_NOTHING_RESTS)`, `venue_order_id` = the command's, else the cached order's, `causation_id` = the command's id |
-| `cancel_order`, `batch_cancel_orders`, `cancel_all_orders` | one `OrderCancelDenied(DERIVERSE_NOTHING_RESTS)` per targeted order (`cancel_all_orders`: the open cached orders of its instrument and side, or of both sides when the command names none), `causation_id` = the command's id (`batch_cancel_orders`: the member cancel's) |
+| `modify_order` | `OrderModifyDenied(DERIVERSE_NO_MODIFY)`, `venue_order_id` = the command's, else the cached order's, `causation_id` = the command's id |
+| `cancel_order`, `batch_cancel_orders`, `cancel_all_orders` | §1.9 Cancel |
 | `query_order` | no event; a `Pending` transaction's poll resolves its order (§1.6 step 7, which states the bound and what it needs of the endpoint) |
 | `query_account` | a §1.8 read |
-| `generate_order_status_reports` | §1.8 `SpotClientInfo` read of the command's instrument, else of every `SpotOrders` row inside the directory: a bid or ask count > 0 ⇒ `Err(DERIVERSE_RESTING_ORDERS)`, else `Ok(vec![])`; `generate_order_status_report` ⇒ `Ok(None)` |
+| `generate_order_status_reports` | one §1.9 `OrderStatusReport` per entry of the command's instrument, else per entry; `generate_order_status_report`: the entry's that the command's venue order id names, else the cached order's of its client order id, else `Ok(None)` |
 | `generate_fill_reports` | the `OrderFilled`s this client has emitted since `new`, as `FillReport`s, filtered per the command |
 | `generate_position_status_reports` | `Ok(vec![])` |
 | `generate_mass_status` | the trait's default (`clients/execution.rs:458–468`): the three report sets above; an `Err` propagates under the default's context |
@@ -544,18 +701,19 @@ Methods left at their `nautilus-common` 0.69.0 default
 | `settles_contract_expirations` | `false` |
 | `batch_modify_orders` | one `modify_order` per member |
 | `generate_order_status_report_task`, `generate_order_status_reports_task`, `generate_fill_reports_task`, `generate_position_status_reports_task` | `None` |
-| `ExecutionClientFactory::requires_order_retention_on_command_timeout` | `false` |
 | `DataClient::subscribe_book_depth`, `unsubscribe_book_depth` | logged, `Ok(())` |
 | `DataClient::request_*` but `request_instrument(s)`, `request_option_chain_reference_price` included | `Err` |
 
-Cancel, modify, `query_order` and `generate_fill_reports` make no RPC call
-and build no transaction; fills come from own-transaction confirmation
-only (§1.9), no `logsSubscribe`.
+Modify, `query_order` and the report methods make no RPC call and build no
+transaction.
 
 Factories: `DeriverseDataClientFactory` / `DeriverseExecutionClientFactory`
 implement `DataClientFactory` / `ExecutionClientFactory`
 (`nautilus_common::factories`; `create` takes `CacheView`); configs implement
-`ClientConfig` via `as_any`.
+`ClientConfig` via `as_any`. The execution factory's
+`requires_order_retention_on_command_timeout` is `true`: a node whose
+`submission_recovery_policy` is not `RetainUnresolved` does not build with
+this client (NT `live/src/node/builder.rs:675–693`).
 
 ### 2.5 Config
 
@@ -584,6 +742,8 @@ pub struct DeriverseExecClientConfig {
     pub compute_unit_limit: u32,        // budget includes crank CU
     pub signature_poll_interval_ms: u64,    // §1.6 status poll wait; 0 is read as 1
     pub market_slippage_bps: u32,       // MARKET bound P_mkt, §1.4; 10 000 or more is Err
+    pub order_state_interval_secs: u64, // §1.9 Read; 0 is read as 1; past the clock's range is Err
+    pub memo_tag: bool,                 // §1.6 step 1; default false
     pub leverage: Option<u8>,           // §1.4; None = venue max
 }
 ```
@@ -599,23 +759,20 @@ or a `u16` port;
 for any other value `endpoints()`, the config's builder of that transport and
 the transport's constructor (`DeriverseRpcClient::new`,
 `DeriverseRpcSubscriptionClient::new`) are `Err`, and the error names the
-field and no part of the value. The execution config builds no websocket and
-does not check `ws_url`. A transport's constructor given an `http` or a
+field and no part of the value. A transport's constructor given an `http` or a
 `ws` URL logs one `warn` record naming the field and `<host>[:<port>]`.
 `api_key_path` names
 a file holding one API key: visible ASCII, surrounding whitespace ignored, and
 not a JSON byte array (the keypair file's format); `ApiKey::load` reads it. A
 config builds a transport with the key iff it sets that transport's URL:
-`rpc_client()` iff `rpc_url`, the data config's `subscription_client()` iff
-`ws_url`. A transport on a default endpoint is built without the key, and
+`rpc_client()` iff `rpc_url`, `subscription_client()` iff `ws_url`. A transport on a default endpoint is built without the key, and
 `api_key_path` with neither URL set is `Err` from every builder. The key is
 sent as the `x-api-key` header of every HTTP request and every websocket
 handshake of a transport built with it, and held nowhere but the `ApiKey`
 (Invariant 10).
 
 `endpoints()` of a config is `rpc <host>[:<port>] (api key)` or
-`(no api key)`, followed for the data config by `, ws …` in the same form: no
-other part of a URL. A bin's command line is
+`(no api key)`, followed by `, ws …` in the same form: no other part of a URL. A bin's command line is
 `[<subcommand>] [--flag <value>]… [--switch]…`, read whole by
 `CliArgs::parse` before any request or file write. Every bin
 takes `--rpc-url <url>`, `--ws-url <url>` and `--api-key-file <path>`, and
@@ -624,7 +781,7 @@ text, one of a word list, `u32`, `u64`, `i64`, a finite number).
 Errors: a first argument that is not a declared subcommand, or none where the
 bin declares any; `--flag=value`; a flag the bin does not take; a value flag
 without a value (an argument that begins with `--` is not one), with a value
-it does not take, or given twice; any other argument. No error of `CliArgs::parse` echoes a flag's value or a positional
+it does not take, or given twice; a switch given twice; any other argument. No error of `CliArgs::parse` echoes a flag's value or a positional
 argument; a flag is named, one the bin does not take included. A check a bin
 makes after it may name a value it has parsed. Each bin writes
 `endpoints: <endpoints()>` to stderr before any request, and `drv-exec-live`
@@ -676,10 +833,13 @@ the adapter authenticates the venue, not the Strategy.
      or not it emits a quote (§1.3).
 
    A read that fails is logged and not repeated.
-4. Own-transaction truth = signature polling. `logsSubscribe` never
-   creates an order event by itself; every event it hints is confirmed by
-   `get_signature_status` + `get_transaction` before any NT state
-   transition that releases funds or a latch.
+4. A transaction's truth is its `getTransaction` reply; an order's, the
+   order-state read. `logsSubscribe` never creates an order event by itself:
+   a notification names a signature to read (§1.9 Hint). With no
+   notification the table settles to every order-state read all the same
+   (§1.9 Settle); a notification moves a fill's event earlier, and makes it
+   an `OrderFilled` where the scan does not apply its transaction and the
+   re-base would report it.
 5. A sent transaction is `Pending` until `Confirmed` or expiry is proven
    per §1.6 step 7; no code path treats "not yet visible" as "not landed",
    and a node closes no unacknowledged order of this client
@@ -691,7 +851,10 @@ the adapter authenticates the venue, not the Strategy.
    is dropped to admit an order, MARKET's TIF excepted (§1.4); every
    `OrderRejected` reason constant (`DERIVERSE_NO_QUOTE`,
    `DERIVERSE_SUBMIT_ERROR`, `DERIVERSE_PROGRAM_ERROR`) meets the consuming
-   strategy's reject-reason contract (§6).
+   strategy's reject-reason contract (§6). A cancel or a modify refused
+   synchronously, with no RPC call, is an `OrderCancelDenied` or
+   `OrderModifyDenied`
+   (`DERIVERSE_NOT_RESTING`, `DERIVERSE_NO_MODIFY`).
 7. Decode is offset-exact against the pinned `drv-models` commit; account
    discriminator (tag + version) is verified before any field read;
    mismatch fails loud, never a partial parse.
@@ -708,12 +871,13 @@ the adapter authenticates the venue, not the Strategy.
     header included, at `trace` (`drv-probe` caps that module at `debug`).
     The HTTP client sends the header to `rpc_url`'s origin only: a redirect
     to another origin ends the request.
-11. A session-local `ClientOrderId → TxRecord` entry is inserted before
-    send. On a §1.9 row marked terminal it stays, terminal and never
-    re-polled, until a block-height read shows the height past its
+11. A session-local ledger entry, the `TxRecord` of one submit, one cancel
+    or one mass cancel, is inserted before send; an order has one submit
+    entry at most. On a §1.9 row marked terminal it stays, terminal and
+    never re-polled, until a block-height read shows the height past its
     `last_valid_block_height`; on a row marked pruned it goes; every other
     outcome, `Pending` included, retains it. A transaction whose signature
-    equals another key's entry, terminal or not, is never sent.
+    equals another entry's, terminal or not, is never sent.
 12. The configured wallet holds only venue capital + fee-level SOL.
 13. A new order's wire quantity (`qty_to_raw(order.quantity(),
     asset_token_decs_count)`) is verified `> 0` before any instruction is
@@ -725,11 +889,11 @@ the adapter authenticates the venue, not the Strategy.
     exists in the execution client or `drv-spot-order` beyond Invariant 13's wire-encoding
     guard and Invariant 14's balance-derivation guard; the venue's 130 /
     131 / 132 rejections (§1.4) and the NT RiskEngine own that policy.
-16. A report method that reads the venue returns `Err` on an RPC or decode
-    failure, never an empty `Vec`.
-17. Every task the execution client spawns (each submit's confirm/expire
-    poll, unbounded at the transport layer; the account-state interval) is
-    tracked; `stop`, `disconnect` and `dispose` abort and drain them
+16. `generate_order_status_report(s)` is `Err` while the client is not
+    connected, never an empty answer.
+17. Every task the execution client spawns (each ledger entry's
+    confirm/expire poll, unbounded at the transport layer; each hint's read;
+    the account-state and order-state intervals) is tracked; `stop`, `disconnect` and `dispose` abort and drain them
     idempotently. An aborted poll's ledger entry is retained (Invariant 11).
     The next `connect` restarts the §1.6 step-7 poll of every retained entry
     but three kinds, which stay as they are: one that a §1.9 retained row
@@ -745,6 +909,14 @@ the adapter authenticates the venue, not the Strategy.
     opens a new subscription client and feeds every quote subscription held;
     `reset` clears them, and every per-instrument value of the
     `FeedFreshness` handle.
+19. The client is the one writer of its orders' fills. An `OrderFilled`
+    comes from one applied report, once (§1.9 Apply). An `OrderStatusReport`
+    states the table, never the chain ahead of it: the node infers a fill
+    only from a re-base's report and from the reports of its startup
+    reconciliation.
+20. The table moves only by an applied report, by a `connect` with an empty
+    table and by a re-base (§1.9). `stop`, `disconnect` and `dispose` keep
+    it; a later `connect` settles it like any read.
 
 ## 4. Constants
 
@@ -762,7 +934,6 @@ the adapter authenticates the venue, not the Strategy.
 | `DF` (price decimal factor) | 1_000_000_000 | kit `constants.ts` |
 | `INSTR_HEADER_LEN` | 1064 bytes | kit `structure_models.ts` |
 | `INSTR_SNAPSHOT_LEN` | 2344 bytes (`INSTR_HEADER_LEN + 4·MARKET_DEPTH·16`) | derived |
-| Fees | per-instrument, governable: `spot_fee_rate` × `FEE_RATE_STEP`, `ZERO_FEES`/`FIXED_FEES` mask flags | `state/instrument.rs`, `constants.rs` |
 | `compute_unit_limit` default | 400_000 | adapter default |
 | `signature_poll_interval_ms` default | 500 ms | adapter default |
 | `ROOTING_MARGIN_SLOTS` | 512 slots | expiry proof slot gate (§1.6 step 7, Invariant 5) |
@@ -779,10 +950,12 @@ the adapter authenticates the venue, not the Strategy.
 | `UNSERVED_AFTER` | 2 | `contradictions` at which a subscription is unserved (Invariant 2) |
 | `market_slippage_bps` default | 50 bps | adapter default |
 | `ACCOUNT_STATE_INTERVAL_SECS` | 30 s | adapter default (§1.8) |
-| expiry-proof bound: a blockhash read to its transaction's `Expired` outcome | `(151 + ROOTING_MARGIN_SLOTS)·t_block + signature_poll_interval_ms`, `t_block` ≤ `SLOT_TIME_MAX`: `≤ 398 300 ms` at the default `signature_poll_interval_ms` | 151 = blocks from `getLatestBlockhash` to `blockHeight > last_valid_block_height` (Solana `MAX_PROCESSING_AGE` = 150) |
-
-Non-bps cost surface (tracked, not modeled in fees): account rent, seat
-purchase, priority fees, crank CU.
+| `order_state_interval_secs` default | 5 s | adapter default (§1.9 Read) |
+| `HINT_ATTEMPTS` | 3 | `getTransaction` reads of a hinted signature (§1.9 Hint) |
+| `HISTORY_SCAN_MAX` | 1 000 | entries of one scan: one `getSignaturesForAddress` page (§1.9 Scan) |
+| `MEMO_PROGRAM_ID` | `MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr` | SPL Memo v2 (§1.6 step 1) |
+| `MEMO_TEXT` | `drv-nt/<crate version>` | the memo of a transaction built with `memo_tag` (§1.6 step 1); it names the software that built the transaction and nothing else |
+| expiry-proof bound: a blockhash read to its transaction's `Expired` outcome | `(151 + ROOTING_MARGIN_SLOTS)·t_block + 2·signature_poll_interval_ms`, `t_block` ≤ `SLOT_TIME_MAX`: `≤ 398 800 ms` at the default `signature_poll_interval_ms` | 151 = blocks from `getLatestBlockhash` to `blockHeight > last_valid_block_height` (Solana `MAX_PROCESSING_AGE` = 150); one poll interval before the read that records `slot_A`, one before the searched read past the margin |
 
 ## 5. Acceptance
 
@@ -795,7 +968,7 @@ The repository's tests: `tests/` and the unit tests under `src/`, run with
 | Rule | Owner | This adapter | Change there |
 |---|---|---|---|
 | `FundingRateUpdate.rate` unit, per producer | the consuming strategy's rate conversion (outside this repository) | `rate` = the signed per-1H decimal fraction, `interval = None` | a `"DERIVERSE"` case in its ×1e4 group |
-| reject-reason contract | the consuming strategy's reject classification (outside this repository) | an `OrderDenied` reason is an `OrderDeniedReason` code; an `OrderRejected` reason opens with one of Invariant 6's three constants, or is a send error's reason (§1.6) | a test there: each of the three constants classifies as terminal |
+| reject-reason contract | the consuming strategy's reject classification (outside this repository) | an `OrderDenied` reason is an `OrderDeniedReason` code; an `OrderRejected` reason opens with one of Invariant 6's three constants, or is a send error's reason (§1.6); an `OrderCancelRejected` reason is `DERIVERSE_NOT_RESTING`, `DERIVERSE_EXPIRED`, opens with `DERIVERSE_SUBMIT_ERROR` or `DERIVERSE_PROGRAM_ERROR`, or is a send error's reason | a test there: each of the three constants classifies as terminal |
 | reduce-only closes | the consuming system's execution contract (outside this repository) | `reduce_only = true` ⇒ `OrderDenied(UNSUPPORTED_REDUCE_ONLY)` (§1.4) | none (§7) |
 
 ## 7. Scope
@@ -804,7 +977,9 @@ In:
 
 - The transports, the decoders and the transaction pipeline (§2.1 to §2.3).
 - The data client: quotes of spot instruments.
-- The spot execution client, IOC-only (§1.4), with its account-state reads.
+- The spot execution client: IOC orders and resting LIMIT orders, post-only
+  included, their cancel and mass cancel (§1.4, §1.9), with its
+  account-state and order-state reads.
 - The operator binaries: `drv-probe`, `drv-capture`, `drv-setup`,
   `drv-spot-order`, `drv-exec-live`.
 - For perps, the instruction data of `NewPerpOrder`, `PerpOrderCancel` and
@@ -816,11 +991,13 @@ Out:
 - A perp execution client and perp account state; funding (Invariant 9);
   Python bindings; a taxonomy of reject reasons; a `flatten` binary.
 - Venue questions carried open: `MakerOnly` via `NewPerpOrder`; the band
-  reference (mid vs EMA) and its perp applicability.
+  reference (mid vs EMA) and its perp applicability; the price a spot
+  `MakerOnly` order is placed at when its own would trade; when the program
+  revokes a resting order (tag 14).
 - L2 depth beyond TOB in NT (the ladders are decoded; only `QuoteTick`
   is emitted).
 - RB-tree book reconstruction; candles; LP/launchpad/swap/Kamino surfaces;
   liquidation (`PerpForcedClose`) as an action; seat resale strategy.
-- Resting spot orders (GTC, post-only, maker fills, the spot open-order
-  decode, `SpotMassCancel`) and `modify_order`.
+- `modify_order` (§2.4); the venue's `SpotQuotesReplace` instructions (34,
+  88).
 - Wiring into a consuming strategy; the reduce-only conflict: §6.

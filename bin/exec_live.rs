@@ -84,7 +84,7 @@ const SELL_BACK_MAX_QTY: f64 = 0.03;
 const MAX_NOTIONAL_USD: f64 = 4.0;
 const NOMATCH_PX_FACTOR: f64 = 0.95;
 const FILL_PX_FACTOR: f64 = 1.01;
-/// Longer than the spec §4 bound of 398 300 ms.
+/// Longer than the spec §4 bound of 398 800 ms.
 const TERMINAL_WAIT: Duration = Duration::from_secs(420);
 /// The GTC check: its event is emitted synchronously by `submit_order`.
 const GTC_WAIT: Duration = Duration::from_secs(2);

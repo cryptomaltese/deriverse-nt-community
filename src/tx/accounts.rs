@@ -80,6 +80,28 @@ pub fn spot_client_infos_address(dir: &VenueDirectory, meta: &InstrMeta) -> Pubk
     )
 }
 
+/// Instrument `meta`'s `SpotBidOrders`, `SpotAskOrders` and `SpotLines`
+/// accounts (`AccountType` 16, 17, 18), in that order: what the order-state
+/// read walks a client's resting orders through (spec §1.8).
+#[must_use]
+pub fn spot_order_accounts(dir: &VenueDirectory, meta: &InstrMeta) -> [Pubkey; 3] {
+    [
+        AccountType::SpotBidOrders,
+        AccountType::SpotAskOrders,
+        AccountType::SpotLines,
+    ]
+    .map(|tag| {
+        instr_account_by_tag(
+            &dir.program_id,
+            dir.version,
+            tag as u32,
+            meta.asset_token_id,
+            meta.crncy_token_id,
+            &dir.drvs_authority,
+        )
+    })
+}
+
 /// kit `account-helpers.ts:174–180` (findClientPrimaryAccount /
 /// findClientCommunityAccount) — seeds [version_le ++ tag_le, SIGNER]
 /// (signer, not drvs_authority).

@@ -778,7 +778,7 @@ impl Venue {
             .await?
             .with_context(|| format!("instr {INSTR} account missing"))?;
         let snap = decode_instr_account(&bytes, book_slot, version)?;
-        let spot = read_spot_state(&self.rpc, &self.ctx, None, get_atomic_clock_realtime()).await?;
+        let spot = read_spot_state(&self.rpc, &self.ctx, get_atomic_clock_realtime()).await?;
         let mut s = state_of(&self.ctx.dir, spot.as_ref());
         s.book_slot = book_slot;
         (s.bid_px, s.bid_qty) = snap.spot_bids.top().map(|l| (l.px, l.qty)).unzip();

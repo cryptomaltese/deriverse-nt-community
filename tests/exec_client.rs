@@ -64,8 +64,7 @@ use deriverse_nt::decode::spot::spot_client_info;
 use deriverse_nt::execution::{
     venue_order_id, DeriverseExecutionClient, Entry, OrderTable, ACCOUNT_STATE_INTERVAL_SECS,
     DERIVERSE_EXPIRED, DERIVERSE_NOT_RESTING, DERIVERSE_NO_MODIFY, DERIVERSE_NO_QUOTE,
-    DERIVERSE_PROGRAM_ERROR, DERIVERSE_RESTING_ORDERS, DERIVERSE_SUBMIT_ERROR, HINT_ATTEMPTS,
-    HISTORY_SCAN_MAX,
+    DERIVERSE_PROGRAM_ERROR, DERIVERSE_SUBMIT_ERROR, HINT_ATTEMPTS, HISTORY_SCAN_MAX,
 };
 use deriverse_nt::factories::DeriverseExecutionClientFactory;
 use deriverse_nt::rpc::http::definitive_reject;
@@ -3098,134 +3097,6 @@ async fn query_order_emits_nothing_no_rpc() {
 }
 
 #[tokio::test]
-async fn order_status_reports_err_on_rpc_failure() {
-    let rpc = Arc::new(ScriptedRpc::mainnet());
-    let (primary, infos) = script_spot_orders(&rpc, resting(0, 0)).await;
-    let (mut client, _rx, _cache) = connected(rpc.clone()).await;
-    let all = order_reports(None);
-    let reports = || client.generate_order_status_reports(&all);
-    assert!(reports().await.expect("nothing rests").is_empty());
-
-    for address in [&primary, &infos] {
-        rpc.set_account_info_failure(address, true);
-        let e = reports().await.expect_err("an RPC failure is Err");
-        assert!(
-            e.to_string().contains("scripted getAccountInfo failure"),
-            "{e:#}"
-        );
-        assert!(
-            client.generate_mass_status(None).await.is_err(),
-            "propagated"
-        );
-        rpc.set_account_info_failure(address, false);
-    }
-
-    // Decode failures: a row of another account type, and another client's
-    // row (spec §1.8).
-    rpc.set_account(&infos, &[200], vec![0; 24 + 64 * 2]);
-    reports().await.expect_err("an undecodable row is Err");
-    rpc.set_account(
-        &infos,
-        &[200],
-        infos_with(
-            1,
-            SpotClientInfo {
-                client: ClientId(13),
-                ..resting(0, 0)
-            },
-        ),
-    );
-    let e = reports().await.expect_err("another client's row is Err");
-    assert!(e.to_string().contains("client 13"), "{e:#}");
-
-    // Disconnected: no read, Err.
-    client.disconnect().await.unwrap();
-    let calls = rpc.total_calls();
-    client
-        .generate_order_status_reports(&order_reports(None))
-        .await
-        .expect_err("not connected is Err");
-    assert_eq!(rpc.total_calls(), calls);
-}
-
-#[tokio::test]
-async fn order_status_reports_err_when_venue_holds_resting_orders() {
-    let spot = spot_id().await;
-    let rpc = Arc::new(ScriptedRpc::mainnet());
-    let (_, infos) = script_spot_orders(&rpc, resting(0, 0)).await;
-    let (client, _rx, _cache) = connected(rpc.clone()).await;
-    for (bids, asks) in [(1 << 16 | 5, 0), (0, 2 << 16 | 9)] {
-        rpc.set_account(&infos, &[200], infos_with(1, resting(bids, asks)));
-        for instrument in [None, Some(spot)] {
-            let e = client
-                .generate_order_status_reports(&order_reports(instrument))
-                .await
-                .expect_err("a resting order is Err");
-            assert!(e.to_string().starts_with(DERIVERSE_RESTING_ORDERS), "{e:#}");
-        }
-    }
-    // The low u16 is the entry index, not a count.
-    rpc.set_account(&infos, &[200], infos_with(1, resting(5, 9)));
-    assert!(client
-        .generate_order_status_reports(&order_reports(None))
-        .await
-        .expect("nothing rests")
-        .is_empty());
-}
-
-#[tokio::test]
-async fn order_status_reports_empty_when_nothing_rests_single_is_none() {
-    let spot = spot_id().await;
-    let rpc = Arc::new(ScriptedRpc::mainnet());
-    let (primary, infos) = script_spot_orders(&rpc, resting(0, 0)).await;
-    let (client, _rx, _cache) = connected(rpc.clone()).await;
-    for instrument in [Some(spot), None] {
-        let before = rpc.account_calls().len();
-        assert!(client
-            .generate_order_status_reports(&order_reports(instrument))
-            .await
-            .expect("nothing rests")
-            .is_empty());
-        assert_eq!(
-            rpc.account_calls()[before..],
-            [
-                (primary.clone(), None),
-                (infos.clone(), Some((0, 24 + 64 * 2)))
-            ]
-        );
-    }
-    // A Deriverse instrument outside the spot map has no row to read.
-    let calls = rpc.total_calls();
-    client
-        .generate_order_status_reports(&order_reports(Some(perp_id())))
-        .await
-        .expect_err("no spot instrument");
-    assert!(client
-        .generate_order_status_report(&GenerateOrderStatusReport::new(
-            UUID4::new(),
-            UnixNanos::default(),
-            Some(spot),
-            Some(ClientOrderId::from("O-1")),
-            None,
-            None,
-            None,
-        ))
-        .await
-        .expect("single report")
-        .is_none());
-    assert_eq!(rpc.total_calls(), calls, "neither reads the venue");
-
-    // No ClientPrimary account: nothing rests.
-    let bare = Arc::new(ScriptedRpc::mainnet());
-    let (client, _rx, _cache) = connected(bare).await;
-    assert!(client
-        .generate_order_status_reports(&order_reports(None))
-        .await
-        .expect("no account")
-        .is_empty());
-}
-
-#[tokio::test]
 async fn fill_reports_served_from_session_record_no_rpc() {
     let spot = spot_id().await;
     let rpc = Arc::new(ScriptedRpc::mainnet());
@@ -3368,25 +3239,6 @@ async fn mass_status_after_connect_reports_nothing_resting() {
             (0, 0, 0)
         );
     }
-}
-
-#[tokio::test]
-async fn mass_status_errs_when_venue_holds_resting_orders() {
-    let rpc = Arc::new(ScriptedRpc::mainnet());
-    let (_, infos) = script_spot_orders(&rpc, resting(0, 0)).await;
-    let (client, _rx, _cache) = connected(rpc.clone()).await;
-    rpc.set_account(&infos, &[200], infos_with(1, resting(1 << 16, 0)));
-    let e = client
-        .generate_mass_status(None)
-        .await
-        .expect_err("a resting order is Err");
-    // The reason is the error's cause, under the trait default's context.
-    assert!(
-        e.root_cause()
-            .to_string()
-            .starts_with(DERIVERSE_RESTING_ORDERS),
-        "{e:#}"
-    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -5990,4 +5842,201 @@ async fn the_hint_tasks_stop_at_disconnect_and_connect_subscribes_again() {
     assert!(feed.notify("SWAP", 905, lines));
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(shape(&drained_orders(&mut rx)), [("Filled", vid(700))]);
+}
+
+// ── Client: the order-status reports (spec §2.4, Invariants 16, 19) ──
+
+fn order_report(
+    client_order_id: Option<&str>,
+    venue_order_id: Option<VenueOrderId>,
+) -> GenerateOrderStatusReport {
+    GenerateOrderStatusReport::new(
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+        client_order_id.map(ClientOrderId::from),
+        venue_order_id,
+        None,
+        None,
+    )
+}
+
+/// A connected client whose table holds, from the read at `connect`, bid
+/// 700 of the cached order `O-700` (0.1 at `PX`, 0.06 remaining) and ask
+/// 701, of which the node knows nothing (0.04 at 77).
+async fn with_two_orders_on_chain(
+    rpc: &Arc<ScriptedRpc>,
+) -> (
+    DeriverseExecutionClient,
+    UnboundedReceiver<ExecutionEvent>,
+    Rc<RefCell<Cache>>,
+) {
+    let spot = spot_id().await;
+    let resting = [
+        (700, 0, 60_000_000, PX_RAW),
+        (701, 1, 40_000_000, 77_000_000_000),
+    ];
+    script_order_state(rpc, &primary_address().await, 900, 5_000, &resting);
+    let (mut client, mut rx, cache) = test_client(rpc.clone());
+    cache_open(&cache, &gtc("O-700", spot, OrderSide::Buy), 700);
+    client.connect().await.expect("connect");
+    drain(&mut rx);
+    (client, rx, cache)
+}
+
+/// Spec §2.4: `generate_order_status_reports` is one report per entry of
+/// the command's instrument, else per entry, from the table and with no RPC
+/// call: orders that rested before `connect` are reported after it. The
+/// single report is the entry's that the venue order id names, else the
+/// cached order's of the client order id, else none. The mass status holds
+/// the same reports.
+#[tokio::test]
+async fn the_order_status_reports_state_the_table_and_read_nothing() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let (client, _rx, _cache) = with_two_orders_on_chain(&rpc).await;
+    let calls = rpc.total_calls();
+    let bid = (
+        "0-700".to_string(),
+        Some("O-700".to_string()),
+        OrderStatus::PartiallyFilled,
+        "0.100000000".to_string(),
+        "0.040000000".to_string(),
+    );
+    let ask = (
+        "0-701".to_string(),
+        None,
+        OrderStatus::Accepted,
+        "0.040000000".to_string(),
+        "0.000000000".to_string(),
+    );
+    for instrument in [None, Some(spot)] {
+        let reports = client
+            .generate_order_status_reports(&order_reports(instrument))
+            .await
+            .expect("reports");
+        let shown: Vec<_> = reports.iter().map(report_shown).collect();
+        assert_eq!(shown, [bid.clone(), ask.clone()]);
+        assert_eq!(
+            (
+                reports[1].order_side,
+                reports[1].price,
+                reports[1].instrument_id
+            ),
+            (
+                Some(OrderSide::Sell),
+                Some(Price::from("77.000000000")),
+                spot
+            )
+        );
+    }
+    // An instrument with no entry: none, and no error.
+    assert!(client
+        .generate_order_status_reports(&order_reports(Some(perp_id())))
+        .await
+        .expect("no entry")
+        .is_empty());
+
+    let single = |cmd: GenerateOrderStatusReport| {
+        let client = &client;
+        async move {
+            let report = client.generate_order_status_report(&cmd).await;
+            report.expect("single").as_ref().map(report_shown)
+        }
+    };
+    assert_eq!(single(order_report(None, vid(701))).await, Some(ask));
+    assert_eq!(
+        single(order_report(Some("O-700"), None)).await,
+        Some(bid.clone())
+    );
+    // The venue order id comes first.
+    assert_eq!(
+        single(order_report(Some("O-NONE"), vid(700))).await,
+        Some(bid)
+    );
+    assert_eq!(single(order_report(Some("O-NONE"), None)).await, None);
+    assert_eq!(single(order_report(None, vid(999))).await, None);
+    assert_eq!(single(order_report(None, None)).await, None);
+
+    let mass = client
+        .generate_mass_status(None)
+        .await
+        .expect("mass status")
+        .expect("Some");
+    assert_eq!(
+        (mass.order_reports().len(), mass.fill_reports().len()),
+        (2, 0)
+    );
+    assert_eq!(rpc.total_calls(), calls, "no RPC");
+}
+
+/// Spec Invariant 16: `generate_order_status_report(s)` is `Err` while the
+/// client is not connected, never an empty answer: before the first
+/// `connect`, and after a `disconnect` that kept a table.
+#[tokio::test]
+async fn the_order_status_reports_are_err_while_not_connected() {
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let resting = [(700, 0, 60_000_000, PX_RAW)];
+    script_order_state(&rpc, &primary_address().await, 900, 5_000, &resting);
+    let (mut client, _rx, _cache) = test_client(rpc.clone());
+    for connected_before in [false, true] {
+        if connected_before {
+            client.connect().await.expect("connect");
+            client
+                .generate_order_status_reports(&order_reports(None))
+                .await
+                .expect("connected");
+            client.disconnect().await.unwrap();
+            assert_eq!(client.table().entries.len(), 1, "the table is kept");
+        }
+        let calls = rpc.total_calls();
+        let bulk = client
+            .generate_order_status_reports(&order_reports(None))
+            .await
+            .expect_err("bulk");
+        assert!(bulk.to_string().contains("not connected"), "{bulk:#}");
+        client
+            .generate_order_status_report(&order_report(None, vid(700)))
+            .await
+            .expect_err("single");
+        assert!(client.generate_mass_status(None).await.is_err());
+        assert_eq!(rpc.total_calls(), calls, "no RPC");
+    }
+}
+
+/// Spec Invariant 19: a report states the table, never the chain ahead of
+/// it. A fill has landed and the order-state read has seen it; until its
+/// transaction is applied, and its `OrderFilled` emitted, the report holds
+/// what the table holds. After, it holds the fill.
+#[tokio::test(start_paused = true)]
+async fn a_report_never_runs_ahead_of_the_events() {
+    let primary = primary_address().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let (client, mut rx, _cache) = with_a_cached_order_on_chain(&rpc).await;
+    let filled = |client: &DeriverseExecutionClient| {
+        let cmd = order_reports(None);
+        let reports =
+            futures_util::FutureExt::now_or_never(client.generate_order_status_reports(&cmd))
+                .expect("no await point")
+                .expect("reports");
+        reports[0].filled_qty.to_string()
+    };
+    assert_eq!(filled(&client), "0.040000000");
+    landed(
+        &rpc,
+        "SWAP",
+        905,
+        swap_logs(700, 0, 10_000_000, 56, 5_000, false),
+    );
+    page(&rpc, &[("SWAP", 905)]);
+    script_order_state(&rpc, &primary, 910, 5_003, &[(700, 0, 50_000_000, PX_RAW)]);
+
+    // The read has the fill; the table has not.
+    tokio::time::sleep(PASS + A_LITTLE).await;
+    assert!(drained_orders(&mut rx).is_empty());
+    assert_eq!(filled(&client), "0.040000000", "not ahead of the event");
+
+    tokio::time::sleep(PASS).await;
+    assert_eq!(shape(&drained_orders(&mut rx)), [("Filled", vid(700))]);
+    assert_eq!(filled(&client), "0.050000000");
 }

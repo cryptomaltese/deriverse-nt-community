@@ -12,8 +12,8 @@
 //! | `ioc-nomatch` | LIMIT FOK BUY `LIVE_QTY` (denied locally, nothing sent), then LIMIT IOC BUY `LIVE_QTY` at best bid × 0.95 |
 //! | `ioc-fill` | LIMIT IOC BUY `LIVE_QTY` at best ask × 1.01 |
 //! | `sell-back` | MARKET SELL `--qty q`, `0.02 ≤ q ≤ 0.03` (`--qty` only here) |
-//! | `rest-cancel` | LIMIT GTC post-only BUY `LIVE_QTY`, `--below-bps b` under the best bid (default 500, `1 ≤ b ≤ 900`), on the venue's price step; then its cancel. Fees only |
-//! | `rest-touch` | LIMIT GTC post-only BUY `LIVE_QTY` at the best bid, on the price step; a maker fill is waited for `--wait-secs s` (default 120), then what is left is cancelled. Uses funds |
+//! | `rest-cancel` | LIMIT GTC post-only BUY `LIVE_QTY`, `--below-bps b` under the best bid (default 500, `200 ≤ b ≤ 800`), on the venue's price step; then its cancel. No fill is intended, and a fill fails the run |
+//! | `rest-touch` | LIMIT GTC post-only BUY `LIVE_QTY` at the best bid, on the price step; a maker fill is waited for `--wait-secs s` (default 120), then what is left is cancelled. Uses funds; a fill under the venue's minimum cannot be sold with `sell-back` |
 //!
 //! The two resting rungs have not run on mainnet. `rest-cancel`: the order
 //! is accepted and rests (the client's order status reports and a direct
@@ -22,18 +22,36 @@
 //! order id; the new client cancels it, and the cancel comes back as the
 //! order's `CANCELED` status report, the new client holding no order of the
 //! node's for it (spec §1.9 Table); the venue then holds 0 bids, 0 asks.
-//! `rest-touch`: each `OrderFilled` inside the wait must be a maker fill at
-//! the order's price; what is left is cancelled; no fill inside the wait is
-//! no failure. The asset bought stays in the wallet, for `sell-back`. Both
-//! write a `plan` line (price, quantity, the quote the order locks) before
-//! the order. After the order is sent, a run that fails reads what the
-//! wallet still has resting, sends one mass cancel through a new client if
-//! anything does, and says in its verdict what still rests and the
+//! The bid rests 2 % to 8 % under the best bid: far enough that no fill is
+//! expected, and one that happens fails the run; near enough to stay inside
+//! the venue's price band. A bid the band refuses all the same (the venue's
+//! error 131) is rejected at preflight: nothing lands, and the run fails
+//! with nothing resting.
+//! `rest-touch`: each `OrderFilled` must be a maker fill at the order's
+//! price; what is left is cancelled; no fill inside the wait is no failure.
+//! A fill counts as the client stated it: by an `OrderFilled`, or by a
+//! status report of the order, which the client sends for a fill whose
+//! transaction it could not read (fact `fill_form`). When the cancel is
+//! refused because the order rests no more, or the wallet shows more than
+//! the client has stated, the rung keeps watching for two order-state
+//! intervals and 5 s (spec §1.9 Bound) before its verdict; a wallet that
+//! moved by more than the client stated by then is `a fill the client did
+//! not report`. The asset bought stays in the wallet: `sell-back` sells a
+//! fill of the whole 0.02, and a smaller one is under the venue's minimum,
+//! so no command of this harness sells it (fact `sell_back`).
+//! Both write a `plan` line (price, quantity, the quote the order locks)
+//! before the order, and one more state line: `rest-cancel` the venue while
+//! the order rests (`resting_state`), `rest-touch` the venue before that
+//! last watch (`probe_state`). After the order is sent, a run that fails
+//! reads what the wallet still has resting, sends one mass cancel through a
+//! new client if anything does, and says in its verdict what still rests
+//! and the
 //! `drv-spot-order cancel` command that removes each order.
 //!
 //! A run appends JSON lines to `--out`: `run` (the command, the signer and
 //! the endpoints: host and key use), `pre_state`, one `event` per
-//! execution event, `tx` (the order's own transaction reports, read by
+//! execution event (a client that is stopped has its channel read to the
+//! end first), `tx` (the order's own transaction reports, read by
 //! `get_transaction` on the signature the client logged), `post_state` and
 //! `verdict`; it exits 0 iff the verdict passes. A state line holds the
 //! instrument-0 TOB and bid/ask order counts, per token the raw spec §1.8
@@ -135,9 +153,14 @@ const STRATEGY: &str = "S-M1C-LIVE";
 /// `rest-cancel`: how far under the best bid the order rests, in bps, when
 /// `--below-bps` is not given.
 const REST_BELOW_BPS: u32 = 500;
-/// The most `--below-bps` takes: the venue refuses a limit price outside its
-/// band of 9.375 % (spec §1.4, error 131).
-const REST_BELOW_BPS_MAX: u32 = 900;
+/// The least `--below-bps` takes: the order is to rest and not trade, and a
+/// bid a few bps under the touch is a step or two from a taker.
+const REST_BELOW_BPS_MIN: u32 = 200;
+/// The most it takes: the venue refuses a limit price outside its band of
+/// 9.375 % of a reference that is the mid or an average (spec §1.4, error
+/// 131; which, §7), so one that can sit above the best bid. 800 leaves it
+/// 1.375 % of room.
+const REST_BELOW_BPS_MAX: u32 = 800;
 /// `rest-touch`: seconds a maker fill is waited for when `--wait-secs` is
 /// not given, and the most it takes.
 const TOUCH_WAIT_SECS: u64 = 120;
@@ -146,6 +169,9 @@ const TOUCH_WAIT_SECS_MAX: u64 = 3_600;
 /// events of the same transaction follow at once; any other is waited for
 /// this long.
 const REST_SETTLE: Duration = Duration::from_secs(3);
+/// Beyond two order-state intervals, what a fill found by the client's own
+/// read is waited for: the scan's reads (spec §1.9 Bound).
+const FILL_BOUND_MARGIN: Duration = Duration::from_secs(5);
 /// `getTransaction` reads in search of a maker fill's own transaction.
 const FILL_LOOKUP_READS: usize = 30;
 /// Reads of what still rests after a failed run's mass cancel, `TX_RETRY`
@@ -874,10 +900,12 @@ struct RestTouchRun {
     /// Every event of the order, to the end of the run.
     order: Run,
     waited_secs: u64,
-    /// The cancel of what was left: whether one was sent, the order status
-    /// reports that followed it, and its signatures.
+    /// Every order status report of the run, each with how many of the
+    /// order's events came before it.
+    reports: Vec<(usize, ReportShown)>,
+    /// The cancel of what was left: whether one was sent, and its
+    /// signatures.
     cancel_sent: bool,
-    cancel_reports: Vec<ReportShown>,
     cancel_signatures: Vec<String>,
     /// The slot the endpoint was at when the first fill's event arrived.
     event_slot: Option<u64>,
@@ -898,7 +926,8 @@ struct Left {
 
 /// A resting order's events, read as `[Submitted, Accepted(vid),
 /// (Updated(px)), …]` and then, in any order, `Filled` × k ≥ 0, one
-/// `Canceled(vid)` with no fill after it, one `CancelRejected`.
+/// `Canceled(vid)` with no fill after it, one `CancelRejected` or
+/// `CancelDenied`.
 #[derive(Debug, PartialEq)]
 struct Rested<'a> {
     vid: &'a str,
@@ -906,7 +935,11 @@ struct Rested<'a> {
     updated: Option<i64>,
     fills: Vec<&'a FillStep>,
     canceled: bool,
-    cancel_rejected: Option<&'a str>,
+    /// The reason of the one `OrderCancelRejected` or `OrderCancelDenied`.
+    cancel_refused: Option<&'a str>,
+    /// That refusal was the client's own `OrderCancelDenied`: no cancel
+    /// transaction was signed.
+    cancel_denied: bool,
 }
 
 // ── Resting rungs: the order, its verdicts (pure) ────────────────────────────
@@ -986,8 +1019,8 @@ fn rest_flags(cmd: Cmd, cli: &CliArgs) -> anyhow::Result<(u32, u64)> {
     let below_bps = match (cmd, cli.u32("--below-bps")) {
         (Cmd::RestCancel, Some(b)) => {
             anyhow::ensure!(
-                (1..=REST_BELOW_BPS_MAX).contains(&b),
-                "--below-bps {b}: rest-cancel takes 1 ≤ b ≤ {REST_BELOW_BPS_MAX}"
+                (REST_BELOW_BPS_MIN..=REST_BELOW_BPS_MAX).contains(&b),
+                "--below-bps {b}: rest-cancel takes {REST_BELOW_BPS_MIN} ≤ b ≤ {REST_BELOW_BPS_MAX}"
             );
             b
         }
@@ -1023,14 +1056,19 @@ fn rested(steps: &[Step]) -> Option<Rested<'_>> {
         updated,
         fills: Vec::new(),
         canceled: false,
-        cancel_rejected: None,
+        cancel_refused: None,
+        cancel_denied: false,
     };
     for step in rest {
         match step {
             Step::Filled(f) if !r.canceled => r.fills.push(f),
             Step::Canceled(Some(c)) if c == vid && !r.canceled => r.canceled = true,
-            Step::CancelRejected(reason) if r.cancel_rejected.is_none() => {
-                r.cancel_rejected = Some(reason);
+            Step::CancelRejected(reason) if r.cancel_refused.is_none() => {
+                r.cancel_refused = Some(reason);
+            }
+            Step::CancelDenied(reason) if r.cancel_refused.is_none() => {
+                r.cancel_refused = Some(reason);
+                r.cancel_denied = true;
             }
             _ => return None,
         }
@@ -1097,7 +1135,7 @@ fn verdict_rest_cancel(
     total_moved(&mut v, (pre, post), pair.crncy, 0);
     one_signature(&mut v, &run.order);
     let shape = rested(&run.order.steps)
-        .filter(|r| r.fills.is_empty() && !r.canceled && r.cancel_rejected.is_none());
+        .filter(|r| r.fills.is_empty() && !r.canceled && r.cancel_refused.is_none());
     let Some(r) = shape else {
         v.failures.push(format!(
             "events {:?}, expected [Submitted, Accepted(vid), (Updated)] and no fill, no cancel",
@@ -1162,17 +1200,22 @@ fn verdict_rest_cancel(
 }
 
 /// `rest-touch`: the order's events are `[Submitted, Accepted(vid),
-/// (Updated)]`, then its fills and the end of its cancel; each fill is a
-/// maker fill of `vid` at the price it rests at, its trade id ending in
-/// `-M`; what is left is cancelled: `OrderCanceled`, or the order's
-/// `CANCELED` report when the cancel's line left less than the client held
-/// (its filled quantity then counts), or no cancel for an order filled
-/// whole, or a cancel the venue refused because the order was filled whole
-/// first; post counts 0/0 and the WSOL total up by what was filled. No fill
-/// is no failure. Facts: `venue_order_id`, `price_raw`, `qty_raw`,
-/// `updated_price_raw`, `waited_secs`, `fills` (`"no fill"` or each fill),
-/// `filled_qty_raw`, `cancel_form`, `usdc_delta_raw`, `event_slot`,
-/// `fill_tx`, `fill_delay_slots`, `sol_spent_lamports`, `times_ns`.
+/// (Updated)]`, then its fills and the end of its cancel; each
+/// `OrderFilled` is a maker fill of `vid` at the price it rests at, its
+/// trade id ending in `-M`. What the client stated filled is read from its
+/// `OrderFilled`s and its status reports of the order alike
+/// ([`stated_filled`]): a fill the client found by its own read comes as a
+/// report. What is left is cancelled: `OrderCanceled`; or the order's one
+/// `CANCELED` report in its place, when the cancel's line left less than
+/// the client held; or no cancel for an order stated filled whole; or a
+/// cancel refused as not resting, the order stated filled whole.
+/// Post counts 0/0, and the WSOL total up by exactly what the client
+/// stated: up by more is `a fill the client did not report`. No fill is no
+/// failure. Facts: `venue_order_id`, `price_raw`, `qty_raw`,
+/// `updated_price_raw`, `waited_secs`, `fills` (`"no fill"` or each
+/// `OrderFilled`), `filled_qty_raw`, `fill_form`, `cancel_form`,
+/// `sell_back`, `usdc_delta_raw`, `event_slot`, `fill_tx`,
+/// `fill_delay_slots`, `sol_spent_lamports`, `times_ns`.
 fn verdict_rest_touch(
     run: &RestTouchRun,
     plan: &RestPlan,
@@ -1188,7 +1231,7 @@ fn verdict_rest_touch(
     let Some(r) = rested(&run.order.steps) else {
         v.failures.push(format!(
             "events {:?}, expected [Submitted, Accepted(vid), (Updated), Filled × k ≥ 0, \
-             (Canceled(vid) | CancelRejected)]",
+             (Canceled(vid) | CancelRejected | CancelDenied)]",
             run.order.steps
         ));
         return v;
@@ -1206,55 +1249,63 @@ fn verdict_rest_touch(
             )
         });
     }
-    let by_events: i128 = r.fills.iter().filter_map(|f| f.qty).map(i128::from).sum();
-    let whole = i128::from(plan.qty_raw);
-    // The submit's transaction: its new-order report iff something rested.
+    // A post-only bid under the ask rests whole when it is placed.
     placed(&mut v, tx, r.vid, plan, true);
 
-    let reports: Vec<&ReportShown> = run
-        .cancel_reports
-        .iter()
-        .filter(|c| c.venue_order_id == r.vid && c.status == "CANCELED")
-        .collect();
-    let reported = match reports[..] {
-        [one] => one.filled.map(i128::from),
-        _ => None,
-    };
-    let form = match (run.cancel_sent, r.canceled, r.cancel_rejected, reported) {
-        (false, false, None, None) if by_events == whole => Some("none: filled whole"),
-        (true, true, None, None) if run.cancel_reports.is_empty() => Some("order_canceled"),
-        (true, false, None, Some(filled)) if filled > by_events && reports.len() == 1 => {
-            Some("status_report")
-        }
-        (true, false, Some(DERIVERSE_NOT_RESTING), None) if by_events == whole => {
+    let whole = i128::from(plan.qty_raw);
+    let stated = stated_filled(&run.order.steps, &run.reports, r.vid);
+    // The reports that close the order: the cancel's, in its event's place.
+    let closes =
+        |(_, c): &&(usize, ReportShown)| c.venue_order_id == r.vid && c.status == "CANCELED";
+    let closing = run.reports.iter().filter(closes).count();
+    let form = match (run.cancel_sent, r.canceled, r.cancel_refused, closing) {
+        (false, false, None, 0) if stated.total == whole => Some("none: filled whole"),
+        (true, true, None, 0) => Some("order_canceled"),
+        (true, false, None, 1) => Some("status_report"),
+        (true, false, Some(DERIVERSE_NOT_RESTING), 0) if stated.total == whole => {
             Some("rejected: filled whole first")
         }
         _ => None,
     };
     v.check(form.is_some(), || {
         format!(
-            "cancel of what was left: sent {}, events {:?}, reports {:?}, with {by_events} of \
-             {whole} raw filled",
-            run.cancel_sent, run.order.steps, run.cancel_reports
+            "cancel of what was left: sent {}, events {:?}, reports {:?}, with {} of {whole} raw \
+             stated filled",
+            run.cancel_sent, run.order.steps, run.reports, stated.total
         )
     });
     v.fact("cancel_form", json!(form));
-    v.check(
-        run.cancel_signatures.len() == usize::from(run.cancel_sent),
-        || {
-            format!(
-                "cancel signatures {:?}, cancel sent: {}",
-                run.cancel_signatures, run.cancel_sent
-            )
-        },
-    );
-    let filled = reported.map_or(by_events, |f| f.max(by_events));
-    v.check(filled <= whole, || {
-        format!("{filled} raw filled of an order of {whole}")
+    // One cancel transaction, unless the client denied the cancel itself.
+    let signed = usize::from(run.cancel_sent && !r.cancel_denied);
+    v.check(run.cancel_signatures.len() == signed, || {
+        format!(
+            "cancel signatures {:?}, expected {signed} (cancel sent: {})",
+            run.cancel_signatures, run.cancel_sent
+        )
     });
-    total_moved(&mut v, (pre, post), pair.asset, filled);
+    v.check(stated.total <= whole, || {
+        format!("{} raw stated filled of an order of {whole}", stated.total)
+    });
+    // The wallet received what the client stated, by either form.
+    let moved = total(post, pair.asset) - total(pre, pair.asset);
+    v.check(moved == stated.total, || {
+        let asset = name(post, pair.asset);
+        let unreported = if moved > stated.total {
+            ": a fill the client did not report"
+        } else {
+            ""
+        };
+        format!(
+            "{asset} total moved {moved} raw and the client stated {} raw filled{unreported}",
+            stated.total
+        )
+    });
 
-    v.fact("filled_qty_raw", i64::try_from(filled).unwrap_or(i64::MAX));
+    v.fact(
+        "filled_qty_raw",
+        i64::try_from(stated.total).unwrap_or(i64::MAX),
+    );
+    v.fact("fill_form", fill_form(&stated));
     v.fact(
         "fills",
         if r.fills.is_empty() {
@@ -1263,6 +1314,8 @@ fn verdict_rest_touch(
             json!(r.fills)
         },
     );
+    let asset_decs = token(post, pair.asset).map_or(0, |t| t.decimals);
+    v.fact("sell_back", sell_back_fact(stated.total, asset_decs));
     let usdc = total(post, pair.crncy) - total(pre, pair.crncy);
     v.fact("usdc_delta_raw", i64::try_from(usdc).unwrap_or(i64::MAX));
     v.fact("event_slot", json!(run.event_slot));
@@ -1273,6 +1326,120 @@ fn verdict_rest_touch(
         .map(|(seen, (_, landed))| seen.saturating_sub(*landed));
     v.fact("fill_delay_slots", json!(delay));
     v
+}
+
+/// What the client stated filled of an order, raw, by its `OrderFilled`s
+/// and its order status reports in the order they came: a fill adds its
+/// quantity; a report states everything filled so far, the fills before it
+/// included.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Stated {
+    total: i128,
+    /// What `OrderFilled`s carried.
+    by_events: i128,
+    /// What a report alone carried: `total − by_events`.
+    by_reports: i128,
+}
+
+/// [`Stated`] of venue order `vid`: `steps` are its events, and each of
+/// `reports` came after that many of them.
+fn stated_filled(steps: &[Step], reports: &[(usize, ReportShown)], vid: &str) -> Stated {
+    let mut s = Stated::default();
+    let fill = |s: &mut Stated, step: &Step| {
+        if let Step::Filled(f) = step {
+            let qty = f.qty.map_or(0, i128::from);
+            s.total += qty;
+            s.by_events += qty;
+        }
+    };
+    let mut next = 0;
+    for (after, report) in reports.iter().filter(|(_, r)| r.venue_order_id == vid) {
+        let upto = (*after).min(steps.len());
+        for step in &steps[next.min(upto)..upto] {
+            fill(&mut s, step);
+        }
+        next = next.max(upto);
+        let filled = report.filled.map_or(0, i128::from);
+        if filled > s.total {
+            s.by_reports += filled - s.total;
+            s.total = filled;
+        }
+    }
+    for step in &steps[next..] {
+        fill(&mut s, step);
+    }
+    s
+}
+
+/// How the fill reached the rung: fact `fill_form`.
+fn fill_form(stated: &Stated) -> &'static str {
+    match (stated.by_events > 0, stated.by_reports > 0) {
+        (false, false) => "none",
+        (true, false) => "order_filled",
+        (false, true) => "status_report",
+        (true, true) => "order_filled and status_report",
+    }
+}
+
+/// The client has not stated everything that left the order: the wallet's
+/// asset total is up by `bought`, more than it stated; or the cancel was
+/// refused as not resting, by the venue (its error 175: a fill took the
+/// order off the book first) or by the client, whose table holds the order
+/// no more, and the client has not stated the order filled whole. A rung
+/// keeps watching then, for [`fill_bound`].
+fn unexplained(
+    steps: &[Step],
+    reports: &[(usize, ReportShown)],
+    vid: &str,
+    whole: i128,
+    bought: i128,
+) -> bool {
+    let stated = stated_filled(steps, reports, vid).total;
+    let not_resting = |s: &Step| {
+        matches!(
+            s,
+            Step::CancelRejected(r) | Step::CancelDenied(r) if r == DERIVERSE_NOT_RESTING
+        )
+    };
+    bought > stated || (stated < whole && steps.iter().any(not_resting))
+}
+
+/// How long a fill no notification named takes to reach the node by the
+/// client's own read, at the most (spec §1.9 Bound): two order-state
+/// intervals (0 is read as 1, spec §2.5) and [`FILL_BOUND_MARGIN`].
+fn fill_bound(order_state_interval_secs: u64) -> Duration {
+    let interval = Duration::from_secs(order_state_interval_secs.max(1));
+    interval.saturating_mul(2).saturating_add(FILL_BOUND_MARGIN)
+}
+
+/// `raw · 10^-decs`, without trailing zeros.
+fn decimal_of(raw: i128, decs: u32) -> String {
+    let unit = 10_i128.pow(decs);
+    let frac = format!("{:0width$}", raw % unit, width = decs as usize);
+    let frac = frac.trim_end_matches('0');
+    if frac.is_empty() {
+        (raw / unit).to_string()
+    } else {
+        format!("{}.{frac}", raw / unit)
+    }
+}
+
+/// What can be done with `filled` raw of the asset a rung bought: fact
+/// `sell_back`. `sell-back` takes `LIVE_QTY`, the venue's minimum, to
+/// `SELL_BACK_MAX_QTY`; less than the minimum is no order the venue takes
+/// (its error 130), and stays in the wallet.
+fn sell_back_fact(filled: i128, asset_decs: u32) -> String {
+    let least = i128::from(qty_to_raw(LIVE_QTY, asset_decs));
+    let most = i128::from(qty_to_raw(SELL_BACK_MAX_QTY, asset_decs));
+    if filled <= 0 {
+        "nothing bought".to_owned()
+    } else if filled < least {
+        "under the venue's minimum: stays in the wallet".to_owned()
+    } else if filled <= most {
+        format!("sell-back --qty {}", decimal_of(filled, asset_decs))
+    } else {
+        "above what sell-back takes".to_owned()
+    }
 }
 
 /// The `drv-spot-order` command that takes order `order_id` off `side` of
@@ -1540,11 +1707,17 @@ impl Out {
 struct Watched {
     /// The order's events.
     steps: Vec<Step>,
-    /// Every order status report.
-    reports: Vec<ReportShown>,
+    /// Every order status report, each with how many of the order's events
+    /// came before it.
+    reports: Vec<(usize, ReportShown)>,
 }
 
 impl Watched {
+    /// The order status reports, in the order they came.
+    fn reports(&self) -> Vec<ReportShown> {
+        self.reports.iter().map(|(_, r)| r.clone()).collect()
+    }
+
     /// The venue order id of the order's `OrderAccepted`.
     fn accepted(&self) -> Option<&str> {
         self.steps.iter().find_map(|s| match s {
@@ -1577,7 +1750,8 @@ impl Watched {
                 Step::Canceled(_) | Step::CancelRejected(_) | Step::CancelDenied(_)
             )
         };
-        let by_report = |r: &ReportShown| r.venue_order_id == vid && r.status == "CANCELED";
+        let by_report =
+            |(_, r): &(usize, ReportShown)| r.venue_order_id == vid && r.status == "CANCELED";
         self.steps.iter().any(by_event) || self.reports.iter().any(by_report)
     }
 }
@@ -1782,22 +1956,64 @@ impl Live {
                 Ok(None) => anyhow::bail!("execution event channel closed"),
                 Err(_) => return Ok(false),
             };
-            out.event(&ev)?;
-            match &ev {
-                ExecutionEvent::Order(e) if e.client_order_id() == cid => {
-                    seen.steps.push(step(e, self.decs.0, self.decs.1));
-                    // Best effort: the cache's order follows the events.
-                    if let Err(err) = self.cache.borrow_mut().update_order(e) {
-                        log::warn!("cache.update_order({cid}): {err}");
-                    }
-                }
-                ExecutionEvent::Report(ExecutionReport::Order(r)) => {
-                    seen.reports.push(report_shown(r, self.decs.0));
-                }
-                _ => {}
-            }
+            self.note(out, &ev, cid, seen)?;
         }
         Ok(true)
+    }
+
+    /// One event of the client: written to `out`; an order event of `cid`
+    /// is a step, and moves the cached order; an order status report is
+    /// kept, with how many of the order's events came before it.
+    fn note(
+        &self,
+        out: &mut Out,
+        ev: &ExecutionEvent,
+        cid: ClientOrderId,
+        seen: &mut Watched,
+    ) -> anyhow::Result<()> {
+        out.event(ev)?;
+        match ev {
+            ExecutionEvent::Order(e) if e.client_order_id() == cid => {
+                seen.steps.push(step(e, self.decs.0, self.decs.1));
+                // Best effort: the cache's order follows the events.
+                if let Err(err) = self.cache.borrow_mut().update_order(e) {
+                    log::warn!("cache.update_order({cid}): {err}");
+                }
+            }
+            ExecutionEvent::Report(ExecutionReport::Order(r)) => {
+                let after = seen.steps.len();
+                seen.reports.push((after, report_shown(r, self.decs.0)));
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Take, without waiting, what the client has sent and nothing has read.
+    fn take(
+        &mut self,
+        out: &mut Out,
+        cid: ClientOrderId,
+        seen: &mut Watched,
+    ) -> anyhow::Result<()> {
+        while let Ok(ev) = self.rx.try_recv() {
+            self.note(out, &ev, cid, seen)?;
+        }
+        Ok(())
+    }
+
+    /// Stop the client, then take what its channel still holds: every event
+    /// the client sent is an `event` line and is in `seen`, before this
+    /// `Live` is replaced or dropped.
+    fn halt(
+        &mut self,
+        out: &mut Out,
+        cid: ClientOrderId,
+        seen: &mut Watched,
+    ) -> anyhow::Result<()> {
+        let stopped = self.client.stop();
+        self.take(out, cid, seen)?;
+        stopped
     }
 
     /// The order's quantity in raw `10^-asset_decs` units.
@@ -2008,11 +2224,16 @@ async fn rest(
             rest_cancel(&mut live, cfg, venue, out, &plan, cid, pre, &mut accepted).await
         }
         _ => {
-            let wait = args.wait_secs;
-            rest_touch(&mut live, venue, out, &plan, cid, pre, wait, &mut accepted).await
+            let waits = (
+                Duration::from_secs(args.wait_secs),
+                fill_bound(cfg.order_state_interval_secs),
+            );
+            rest_touch(&mut live, venue, out, &plan, cid, pre, waits, &mut accepted).await
         }
     };
-    if let Err(e) = live.client.stop() {
+    // Whatever the steps came to: the client is stopped, and what it sent
+    // and no step read is in the record.
+    if let Err(e) = live.halt(out, cid, &mut Watched::default()) {
         log::warn!("client stop: {e:#}");
     }
     drop(live);
@@ -2052,16 +2273,11 @@ async fn rest_cancel(
     live.watch(out, cid, &mut seen, REST_SETTLE, |_| false)
         .await?;
     *accepted = seen.accepted().map(str::to_owned);
-    run.order = Run {
-        steps: seen.steps,
-        signatures: signatures(&cid),
-        account_after: None,
-    };
     let Some(vid) = accepted.clone() else {
-        anyhow::bail!("no OrderAccepted: events {:?}", run.order.steps);
+        anyhow::bail!("no OrderAccepted: events {:?}", seen.steps);
     };
     run.reports = live.reports().await?;
-    let tx = venue.tx(run.order.signatures.first()).await;
+    let tx = venue.tx(signatures(&cid).first()).await;
     if let Some(tx) = &tx {
         out.line("tx", tx)?;
     }
@@ -2073,7 +2289,13 @@ async fn rest_cancel(
     run.times_ns.insert("rested", now_ns());
 
     // A restarted process: a new client, over a cache that holds no order.
-    live.client.stop()?;
+    // What the first client sent while the venue was read is the order's.
+    live.halt(out, cid, &mut seen)?;
+    run.order = Run {
+        steps: seen.steps,
+        signatures: signatures(&cid),
+        account_after: None,
+    };
     *live = Live::connect(cfg, venue, out).await?;
     run.restarted_reports = live.reports().await?;
     run.times_ns.insert("restarted", now_ns());
@@ -2090,9 +2312,9 @@ async fn rest_cancel(
     run.times_ns.insert("cancel_answered", now_ns());
     live.watch(out, external, &mut seen, REST_SETTLE, |_| false)
         .await?;
-    live.client.stop()?;
+    live.halt(out, external, &mut seen)?;
     run.cancel = CancelSeen {
-        reports: seen.reports,
+        reports: seen.reports(),
         steps: seen.steps,
         signatures: cancel_signatures(&vid),
     };
@@ -2125,11 +2347,11 @@ async fn rest_touch(
     plan: &RestPlan,
     cid: ClientOrderId,
     pre: &State,
-    wait_secs: u64,
+    (wait, fill_bound): (Duration, Duration),
     accepted: &mut Option<String>,
 ) -> anyhow::Result<Verdict> {
     let mut run = RestTouchRun {
-        waited_secs: wait_secs,
+        waited_secs: wait.as_secs(),
         ..Default::default()
     };
     run.times_ns.insert("submitted", now_ns());
@@ -2148,7 +2370,6 @@ async fn rest_touch(
     }
 
     // A maker fill, inside the wait.
-    let wait = Duration::from_secs(wait_secs);
     let touched = |s: &Watched| s.fills() > 0 || s.ended();
     live.watch(out, cid, &mut seen, wait, touched).await?;
     if seen.fills() > 0 {
@@ -2162,7 +2383,6 @@ async fn rest_touch(
     // What is left is cancelled.
     let open = live.cache.borrow().order(&cid).is_some_and(|o| o.is_open());
     if open {
-        let before = seen.reports.len();
         live.cancel(cid, &vid)?;
         run.cancel_sent = true;
         run.times_ns.insert("cancel_sent", now_ns());
@@ -2172,10 +2392,37 @@ async fn rest_touch(
         run.times_ns.insert("cancel_answered", now_ns());
         live.watch(out, cid, &mut seen, REST_SETTLE, |_| false)
             .await?;
-        run.cancel_reports = seen.reports.split_off(before);
         run.cancel_signatures = cancel_signatures(&vid);
     }
-    live.client.stop()?;
+
+    // A fill the client has not stated yet: the wallet shows more than the
+    // client stated, or the cancel was refused because a fill took the
+    // order first. Without its notification the client finds a fill by its
+    // own read, within `fill_bound` (spec §1.9 Bound): as an `OrderFilled`
+    // by the scan, else as a status report. A refused cancel has no
+    // transaction to wait for.
+    let pair = venue.pair();
+    let refused = |s: &Step| matches!(s, Step::CancelRejected(_) | Step::CancelDenied(_));
+    let cancel_tx = if seen.steps.iter().any(refused) {
+        None
+    } else {
+        venue.tx(run.cancel_signatures.first()).await
+    };
+    let landed = [tx.as_ref().map(|t| t.slot), cancel_tx.map(|t| t.slot)];
+    let landed = landed.into_iter().flatten().max().unwrap_or(0);
+    let probe = venue.state_at_least(landed).await?;
+    out.line("probe_state", &probe)?;
+    let bought = total(&probe, pair.asset) - total(pre, pair.asset);
+    let whole = i128::from(plan.qty_raw);
+    live.take(out, cid, &mut seen)?;
+    if unexplained(&seen.steps, &seen.reports, &vid, whole, bought) {
+        run.times_ns.insert("fill_awaited", now_ns());
+        let stated = |s: &Watched| !unexplained(&s.steps, &s.reports, &vid, whole, bought);
+        live.watch(out, cid, &mut seen, fill_bound, stated).await?;
+        run.times_ns.insert("fill_settled", now_ns());
+    }
+    live.halt(out, cid, &mut seen)?;
+    run.reports = seen.reports;
     run.order = Run {
         steps: seen.steps,
         signatures: signatures(&cid),
@@ -2193,18 +2440,10 @@ async fn rest_touch(
     if let (Some(seq_no), Some(order_id), Some(upto)) = (first, order_id, run.event_slot) {
         run.fill_tx = venue.fill_tx(order_id, seq_no, upto).await;
     }
-    let cancel_tx = venue.tx(run.cancel_signatures.first()).await;
-    let landed = [
-        tx.as_ref().map(|t| t.slot),
-        cancel_tx.map(|t| t.slot),
-        run.fill_tx.as_ref().map(|(_, slot)| *slot),
-    ];
-    let post = venue
-        .state_at_least(landed.into_iter().flatten().max().unwrap_or(0))
-        .await?;
+    let fill_slot = run.fill_tx.as_ref().map_or(0, |(_, slot)| *slot);
+    let post = venue.state_at_least(landed.max(fill_slot)).await?;
     out.line("post_state", &post)?;
     run.times_ns.insert("post_state", now_ns());
-    let pair = venue.pair();
     Ok(verdict_rest_touch(
         &run,
         plan,
@@ -2234,18 +2473,23 @@ async fn clean_up(cfg: &DeriverseExecClientConfig, venue: &Venue, out: &mut Out)
     }
     let asked = async {
         let mut live = Live::connect(cfg, venue, out).await?;
-        live.mass_cancel()?;
-        // Until nothing rests, or the reads are spent.
         let nobody = ClientOrderId::from("CLEAN-UP");
         let mut seen = Watched::default();
-        for _ in 0..CLEANUP_READS {
-            live.watch(out, nobody, &mut seen, TX_RETRY, |_| false)
-                .await?;
-            if venue.resting().await.is_ok_and(|orders| orders.is_empty()) {
-                break;
+        let followed = async {
+            live.mass_cancel()?;
+            // Until nothing rests, or the reads are spent.
+            for _ in 0..CLEANUP_READS {
+                live.watch(out, nobody, &mut seen, TX_RETRY, |_| false)
+                    .await?;
+                if venue.resting().await.is_ok_and(|orders| orders.is_empty()) {
+                    break;
+                }
             }
+            anyhow::Ok(())
         }
-        live.client.stop()
+        .await;
+        let halted = live.halt(out, nobody, &mut seen);
+        followed.and(halted)
     };
     let mass_cancel = match asked.await {
         Ok(()) => "asked of a new client".to_owned(),
@@ -2977,8 +3221,10 @@ mod tests {
             (a.cmd, a.below_bps, a.wait_secs, a.qty),
             (Cmd::RestCancel, 500, 0, LIVE_QTY)
         );
-        let a = args(&["rest-cancel", "--below-bps", "900"]).expect("900");
-        assert_eq!(a.below_bps, 900);
+        for within in ["200", "800"] {
+            let a = args(&["rest-cancel", "--below-bps", within]).expect(within);
+            assert_eq!(a.below_bps.to_string(), within);
+        }
         let a = args(&["rest-touch"]).expect("rest-touch");
         assert_eq!(
             (a.cmd, a.below_bps, a.wait_secs, a.qty),
@@ -2991,7 +3237,8 @@ mod tests {
         assert_eq!((a.cmd, a.below_bps, a.wait_secs), (Cmd::IocFill, 0, 0));
         for refused in [
             &["rest-cancel", "--below-bps", "0"][..],
-            &["rest-cancel", "--below-bps", "901"],
+            &["rest-cancel", "--below-bps", "199"],
+            &["rest-cancel", "--below-bps", "801"],
             &["rest-cancel", "--wait-secs", "30"],
             &["rest-cancel", "--qty", "0.02"],
             &["rest-touch", "--wait-secs", "0"],
@@ -3224,8 +3471,8 @@ mod tests {
                 None,
             ),
             waited_secs: 120,
+            reports: Vec::new(),
             cancel_sent: true,
-            cancel_reports: Vec::new(),
             cancel_signatures: vec!["cancel0".to_owned()],
             event_slot: Some(1_010),
             fill_tx: Some(("fill0".to_owned(), 1_007)),
@@ -3246,6 +3493,12 @@ mod tests {
         assert_eq!(v.facts["venue_order_id"], VID);
         assert_eq!(v.facts["filled_qty_raw"], 10_000_000);
         assert_eq!(v.facts["cancel_form"], "order_canceled");
+        assert_eq!(v.facts["fill_form"], "order_filled");
+        // Half the minimum quantity: no order of it is one the venue takes.
+        assert_eq!(
+            v.facts["sell_back"],
+            "under the venue's minimum: stays in the wallet"
+        );
         assert_eq!(v.facts["fills"][0]["trade_id"], "0-41-M");
         assert_eq!(v.facts["fills"][0]["commission"], -56);
         assert_eq!(v.facts["usdc_delta_raw"], -721_944);
@@ -3263,6 +3516,8 @@ mod tests {
         assert!(v.pass(), "{:?}", v.failures);
         assert_eq!(v.facts["fills"], "no fill");
         assert_eq!(v.facts["filled_qty_raw"], 0);
+        assert_eq!(v.facts["fill_form"], "none");
+        assert_eq!(v.facts["sell_back"], "nothing bought");
         assert_eq!(v.facts["fill_delay_slots"], Value::Null);
         let mut not_cancelled = untouched.clone();
         not_cancelled.order.steps.pop();
@@ -3274,39 +3529,11 @@ mod tests {
         assert!(!rest_touch(&untouched, &pre, &resting).pass());
 
         // Filled whole: nothing is left to cancel.
-        let bought = state((0, QTY.into()), (3_556_112, 0), SOL - 5_400);
-        let mut whole = r.clone();
-        whole.order.steps = vec![
-            Step::Submitted,
-            Step::Accepted(VID.to_owned()),
-            maker_fill(41, QTY),
-        ];
-        whole.cancel_sent = false;
-        whole.cancel_signatures.clear();
+        let (whole, _, bought) = filled_whole_case();
         let v = rest_touch(&whole, &pre, &bought);
         assert!(v.pass(), "{:?}", v.failures);
         assert_eq!(v.facts["cancel_form"], "none: filled whole");
-        // ... or the venue refused a cancel that came after the last fill.
-        let mut raced = whole.clone();
-        let not_resting = Step::CancelRejected(DERIVERSE_NOT_RESTING.to_owned());
-        raced.order.steps.push(not_resting.clone());
-        raced.cancel_sent = true;
-        raced.cancel_signatures = vec!["cancel0".to_owned()];
-        let v = rest_touch(&raced, &pre, &bought);
-        assert!(v.pass(), "{:?}", v.failures);
-        assert_eq!(v.facts["cancel_form"], "rejected: filled whole first");
-
-        // The cancel's line left less than the client held: its `CANCELED`
-        // report carries the fill, and no `OrderCanceled` follows.
-        let mut by_report = r.clone();
-        by_report.order.steps.truncate(2);
-        by_report.cancel_reports = vec![report(Some("O-1"), "CANCELED", 10_000_000)];
-        let v = rest_touch(&by_report, &pre, &post);
-        assert!(v.pass(), "{:?}", v.failures);
-        assert_eq!(v.facts["cancel_form"], "status_report");
-        assert_eq!(v.facts["filled_qty_raw"], 10_000_000);
-        assert_eq!(v.facts["fills"], "no fill");
-
+        assert_eq!(v.facts["sell_back"], "sell-back --qty 0.02");
         let varied = |vary: fn(&mut RestTouchRun)| {
             let mut bad = r.clone();
             vary(&mut bad);
@@ -3369,7 +3596,7 @@ mod tests {
             (
                 "a cancel event and a cancel report",
                 varied(|r| {
-                    r.cancel_reports = vec![report(Some("O-1"), "CANCELED", 10_000_000)];
+                    r.reports = vec![(4, report(Some("O-1"), "CANCELED", 10_000_000))];
                 }),
             ),
             (
@@ -3488,6 +3715,150 @@ mod tests {
         assert!(!holds_fill(&logs[1..2], PROGRAM_ID, 700, 5_001));
     }
 
+    fn said(v: &Verdict, text: &str) -> bool {
+        v.failures.iter().any(|f| f.contains(text))
+    }
+
+    /// `rest_touch_case` with the order filled whole by one maker fill and
+    /// no cancel sent: (run, pre, post).
+    fn filled_whole_case() -> (RestTouchRun, State, State) {
+        let (mut r, pre, _) = rest_touch_case();
+        r.order.steps = vec![
+            Step::Submitted,
+            Step::Accepted(VID.to_owned()),
+            maker_fill(41, QTY),
+        ];
+        r.cancel_sent = false;
+        r.cancel_signatures.clear();
+        let bought = state((0, QTY.into()), (3_556_112, 0), SOL - 5_400);
+        (r, pre, bought)
+    }
+
+    /// The venue refused the cancel because a taker filled the order whole
+    /// first (its error 175). The fill's `OrderFilled` may reach the rung
+    /// before the refusal, or after it, by the scan: both pass.
+    #[test]
+    fn verdict_rest_touch_takes_a_cancel_refused_as_not_resting_and_a_late_order_filled() {
+        let (whole, pre, bought) = filled_whole_case();
+        let not_resting = Step::CancelRejected(DERIVERSE_NOT_RESTING.to_owned());
+        for fill_first in [true, false] {
+            let mut raced = whole.clone();
+            raced.order.steps.push(not_resting.clone());
+            if !fill_first {
+                raced.order.steps.swap(2, 3);
+            }
+            raced.cancel_sent = true;
+            raced.cancel_signatures = vec!["cancel0".to_owned()];
+            let v = rest_touch(&raced, &pre, &bought);
+            assert!(v.pass(), "{fill_first}: {:?}", v.failures);
+            assert_eq!(v.facts["cancel_form"], "rejected: filled whole first");
+            assert_eq!(v.facts["fill_form"], "order_filled");
+            assert_eq!(v.facts["sell_back"], "sell-back --qty 0.02");
+        }
+    }
+
+    /// The fill came as a re-base's status report (no hint, and a scan that
+    /// could not read its transaction), then the cancel as its event.
+    #[test]
+    fn verdict_rest_touch_counts_a_fill_stated_by_a_re_base_s_report_before_the_cancel() {
+        let (r, pre, _) = rest_touch_case();
+        let re_based = |filled: i64| report(Some("O-1"), "PARTIALLY_FILLED", filled);
+        // 0.005 bought.
+        let half = state((0, 5_000_000), (4_639_000, 0), SOL - 10_800);
+        let mut by_re_base = r.clone();
+        by_re_base.order.steps.remove(2);
+        by_re_base.reports = vec![(2, re_based(5_000_000))];
+        let v = rest_touch(&by_re_base, &pre, &half);
+        assert!(v.pass(), "{:?}", v.failures);
+        assert_eq!(v.facts["cancel_form"], "order_canceled");
+        assert_eq!(v.facts["fill_form"], "status_report");
+        assert_eq!(v.facts["filled_qty_raw"], 5_000_000);
+        // A report states everything filled so far; a fill after it adds.
+        let more = state((0, 8_000_000), (4_422_400, 0), SOL - 10_800);
+        let mut then_a_fill = r.clone();
+        then_a_fill.order.steps[2] = maker_fill(41, 3_000_000);
+        then_a_fill.reports = vec![(2, re_based(5_000_000))];
+        let v = rest_touch(&then_a_fill, &pre, &more);
+        assert!(v.pass(), "{:?}", v.failures);
+        assert_eq!(v.facts["fill_form"], "order_filled and status_report");
+        assert_eq!(v.facts["filled_qty_raw"], 8_000_000);
+        // ... and one after a fill holds that fill.
+        let mut fill_then_report = then_a_fill.clone();
+        fill_then_report.reports = vec![(3, re_based(8_000_000))];
+        let v = rest_touch(&fill_then_report, &pre, &more);
+        assert!(v.pass(), "{:?}", v.failures);
+        assert_eq!(v.facts["filled_qty_raw"], 8_000_000);
+        // The client stated more than the wallet received: a failure, and
+        // not the one of a fill it did not report.
+        let unmoved = state((0, 0), (5_000_000, 0), SOL - 10_800);
+        let v = rest_touch(&by_re_base, &pre, &unmoved);
+        assert!(!v.pass());
+        assert!(
+            !said(&v, "a fill the client did not report"),
+            "{:?}",
+            v.failures
+        );
+    }
+
+    /// The cancel's line left less than the client held: its `CANCELED`
+    /// report carries the fill, and no `OrderCanceled` follows.
+    #[test]
+    fn verdict_rest_touch_counts_the_fill_the_cancel_s_canceled_report_carries() {
+        let (r, pre, post) = rest_touch_case();
+        let mut by_report = r.clone();
+        by_report.order.steps.truncate(2);
+        by_report.reports = vec![(2, report(Some("O-1"), "CANCELED", 10_000_000))];
+        let v = rest_touch(&by_report, &pre, &post);
+        assert!(v.pass(), "{:?}", v.failures);
+        assert_eq!(v.facts["cancel_form"], "status_report");
+        assert_eq!(v.facts["filled_qty_raw"], 10_000_000);
+        assert_eq!(v.facts["fills"], "no fill");
+        assert_eq!(v.facts["fill_form"], "status_report");
+    }
+
+    /// The wallet's total moved and the client stated nothing, by an event
+    /// or by a report: the run fails, and says which failure it is.
+    #[test]
+    fn verdict_rest_touch_fails_a_fill_the_client_did_not_report() {
+        let (r, pre, _) = rest_touch_case();
+        // The order was cancelled; the wallet holds 0.005 more.
+        let half = state((0, 5_000_000), (4_639_000, 0), SOL - 10_800);
+        let mut untouched = r.clone();
+        untouched.order.steps.remove(2);
+        let v = rest_touch(&untouched, &pre, &half);
+        assert!(!v.pass());
+        assert!(
+            said(&v, "a fill the client did not report"),
+            "{:?}",
+            v.failures
+        );
+        // The cancel was refused as not resting, by the venue or by the
+        // client, whose table had dropped the order with no event; no fill
+        // was stated by the end of the watch, and the wallet holds the
+        // whole order.
+        let (whole, pre, bought) = filled_whole_case();
+        let reason = DERIVERSE_NOT_RESTING.to_owned();
+        for refusal in [
+            Step::CancelRejected(reason.clone()),
+            Step::CancelDenied(reason.clone()),
+        ] {
+            let mut unreported = whole.clone();
+            unreported.order.steps[2] = refusal.clone();
+            unreported.cancel_sent = true;
+            // A denial is the client's own: no transaction was signed.
+            if matches!(refusal, Step::CancelRejected(_)) {
+                unreported.cancel_signatures = vec!["cancel0".to_owned()];
+            }
+            let v = rest_touch(&unreported, &pre, &bought);
+            assert!(!v.pass());
+            assert!(
+                said(&v, "a fill the client did not report"),
+                "{refusal:?}: {:?}",
+                v.failures
+            );
+        }
+    }
+
     #[test]
     fn a_resting_rung_waits_for_the_accept_a_fill_and_the_cancel_s_answer() {
         let mut seen = Watched::default();
@@ -3516,9 +3887,10 @@ mod tests {
             assert!(answered.cancel_answered(VID), "{:?}", answered.steps);
         }
         let mut reported = seen.clone();
-        reported.reports = vec![report(None, "ACCEPTED", 0)];
+        reported.reports = vec![(3, report(None, "ACCEPTED", 0))];
         assert!(!reported.cancel_answered(VID));
-        reported.reports.push(report(None, "CANCELED", 0));
+        reported.reports.push((3, report(None, "CANCELED", 0)));
+        assert_eq!(reported.reports().len(), 2);
         assert!(reported.cancel_answered(VID));
         assert!(!reported.cancel_answered("0-701"));
         // An order that never rested has ended.
@@ -3536,6 +3908,108 @@ mod tests {
     }
 
     #[test]
+    fn what_the_client_stated_filled_is_read_in_the_order_it_came() {
+        let partly = |filled: i64| report(Some("O-1"), "PARTIALLY_FILLED", filled);
+        let stated = |steps: &[Step], reports: &[(usize, ReportShown)]| {
+            let s = stated_filled(steps, reports, VID);
+            (s.total, s.by_events, s.by_reports)
+        };
+        let accepted = vec![Step::Submitted, Step::Accepted(VID.to_owned())];
+        assert_eq!(stated(&accepted, &[]), (0, 0, 0));
+        // Fills add up.
+        let two = [accepted.clone(), vec![maker_fill(41, 3), maker_fill(42, 4)]].concat();
+        assert_eq!(stated(&two, &[]), (7, 7, 0));
+        // A report states everything filled so far: one that came after the
+        // first fill holds it, and the second fill adds.
+        assert_eq!(stated(&two, &[(3, partly(5))]), (9, 7, 2));
+        // One that came before any fill: both fills add.
+        assert_eq!(stated(&two, &[(2, partly(5))]), (12, 7, 5));
+        // One that came after both and states no more than they did.
+        assert_eq!(stated(&two, &[(4, partly(7))]), (7, 7, 0));
+        // Two reports: the later states the whole.
+        assert_eq!(
+            stated(&accepted, &[(2, partly(5)), (2, partly(8))]),
+            (8, 0, 8)
+        );
+        // A report of another order states nothing of this one.
+        let mut other = partly(5);
+        other.venue_order_id = "0-701".to_owned();
+        assert_eq!(stated(&two, &[(2, other)]), (7, 7, 0));
+        for (s, form) in [
+            ((0, 0), "none"),
+            ((7, 0), "order_filled"),
+            ((0, 5), "status_report"),
+            ((7, 2), "order_filled and status_report"),
+        ] {
+            let s = Stated {
+                total: s.0 + s.1,
+                by_events: s.0,
+                by_reports: s.1,
+            };
+            assert_eq!(fill_form(&s), form);
+        }
+    }
+
+    #[test]
+    fn a_rung_keeps_watching_while_a_fill_is_not_stated() {
+        let whole = i128::from(QTY);
+        let accepted = vec![Step::Submitted, Step::Accepted(VID.to_owned())];
+        let not_resting = Step::CancelRejected(DERIVERSE_NOT_RESTING.to_owned());
+        let refused = [accepted.clone(), vec![not_resting.clone()]].concat();
+        // The cancel was refused as not resting: the order left the book by
+        // a fill, and the client has stated none yet.
+        assert!(unexplained(&refused, &[], VID, whole, 0));
+        // ... until it states the whole of it, by an event or by a report.
+        let late = [refused.clone(), vec![maker_fill(41, QTY)]].concat();
+        assert!(!unexplained(&late, &[], VID, whole, whole));
+        let filled = report(Some("O-1"), "FILLED", QTY);
+        assert!(!unexplained(&refused, &[(3, filled)], VID, whole, whole));
+        let part = [refused.clone(), vec![maker_fill(41, QTY - 1)]].concat();
+        assert!(unexplained(&part, &[], VID, whole, whole));
+        // The same when the client denied the cancel: its table held no
+        // entry of the order any more.
+        let denied = Step::CancelDenied(DERIVERSE_NOT_RESTING.to_owned());
+        let denied = [accepted.clone(), vec![denied]].concat();
+        assert!(unexplained(&denied, &[], VID, whole, 0));
+        // Refused for another reason: nothing says a fill is owed.
+        let expired = Step::CancelRejected("DERIVERSE_EXPIRED".to_owned());
+        let other = [accepted.clone(), vec![expired]].concat();
+        assert!(!unexplained(&other, &[], VID, whole, 0));
+
+        // The wallet is up by more than the client stated.
+        let canceled = [accepted.clone(), vec![Step::Canceled(Some(VID.to_owned()))]].concat();
+        assert!(!unexplained(&canceled, &[], VID, whole, 0));
+        assert!(unexplained(&canceled, &[], VID, whole, 5));
+        let partly = report(Some("O-1"), "PARTIALLY_FILLED", 5);
+        assert!(!unexplained(&canceled, &[(2, partly)], VID, whole, 5));
+        let by_event = [accepted.clone(), vec![maker_fill(41, 5)]].concat();
+        assert!(!unexplained(&by_event, &[], VID, whole, 5));
+        assert!(unexplained(&by_event, &[], VID, whole, 6));
+
+        // The bound: two order-state intervals (0 is read as 1) and a margin.
+        assert_eq!(fill_bound(5), Duration::from_secs(15));
+        assert_eq!(fill_bound(1), Duration::from_secs(7));
+        assert_eq!(fill_bound(0), Duration::from_secs(7));
+        assert!(fill_bound(u64::MAX) >= Duration::from_secs(u64::MAX / 2));
+    }
+
+    #[test]
+    fn what_a_rung_bought_is_sold_with_sell_back_or_stays_in_the_wallet() {
+        let stays = "under the venue's minimum: stays in the wallet";
+        for (filled, says) in [
+            (0, "nothing bought"),
+            (1, stays),
+            (19_999_999, stays),
+            (20_000_000, "sell-back --qty 0.02"),
+            (25_000_000, "sell-back --qty 0.025"),
+            (30_000_000, "sell-back --qty 0.03"),
+            (30_000_001, "above what sell-back takes"),
+        ] {
+            assert_eq!(sell_back_fact(filled, 9), says, "{filled}");
+        }
+    }
+
+    #[test]
     fn a_resting_order_s_events_are_read_by_their_shape() {
         let accepted = vec![Step::Submitted, Step::Accepted(VID.to_owned())];
         let r = rested(&accepted).expect("shape");
@@ -3545,10 +4019,19 @@ mod tests {
                 r.updated,
                 r.fills.len(),
                 r.canceled,
-                r.cancel_rejected
+                r.cancel_refused
             ),
             (VID, None, 0, false, None)
         );
+        // A cancel refused, by the venue or by the client.
+        for refusal in [
+            Step::CancelRejected("x".to_owned()),
+            Step::CancelDenied("x".to_owned()),
+        ] {
+            let refused = [accepted.clone(), vec![refusal]].concat();
+            let r = rested(&refused).expect("shape");
+            assert_eq!((r.canceled, r.cancel_refused), (false, Some("x")));
+        }
         let mut all = accepted.clone();
         all.extend([
             Step::Updated(Some(REST_PX)),
@@ -3573,7 +4056,15 @@ mod tests {
             ]
             .concat(),
             [accepted.clone(), vec![Step::Canceled(None)]].concat(),
-            [accepted.clone(), vec![Step::CancelDenied("x".to_owned())]].concat(),
+            // Two refusals of a cancel.
+            [
+                accepted.clone(),
+                vec![
+                    Step::CancelDenied("x".to_owned()),
+                    Step::CancelRejected("y".to_owned()),
+                ],
+            ]
+            .concat(),
             // A fill after the cancel.
             [all.clone(), vec![maker_fill(43, 1)]].concat(),
         ] {

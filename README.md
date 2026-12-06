@@ -556,14 +556,16 @@ wallet's resting orders from the chain. None of this has run on mainnet yet.
 `drv-exec-live` has two commands for that first run. They are built and
 tested offline, and have not run on mainnet yet. `rest-cancel` rests a
 post-only bid of the minimum quantity 5% under the best bid (`--below-bps`,
-in basis points), checks the client's order status reports and the venue,
-connects a new client as a restarted process would, and cancels the order
-from it: it costs transaction fees only. `rest-touch` rests the same bid at
-the best bid, waits for a maker fill (`--wait-secs`, 120 by default) and
-cancels what is left: it uses funds, and what it buys is sold with
-`sell-back`. A run that fails after its order is sent asks for one mass
-cancel, and its verdict names every order that still rests with the
-`drv-spot-order cancel` command that removes it.
+200 to 800 basis points), checks the client's order status reports and the
+venue, connects a new client as a restarted process would, and cancels the
+order from it. No fill is intended at that distance, and a fill fails the
+run. `rest-touch` rests the same bid at the best bid, waits for a maker fill
+(`--wait-secs`, 120 by default) and cancels what is left: it uses funds.
+`sell-back` sells what it bought when the whole 0.02 was filled; a smaller
+fill is under the venue's minimum order, and stays in the wallet. A run that
+fails after its order is sent asks for one mass cancel, and its verdict names
+every order that still rests with the `drv-spot-order cancel` command that
+removes it.
 
 An order's own fill arrives as one or more `OrderFilled` events, read
 straight out of your own confirmed transaction's logs. An IOC that matches nothing comes

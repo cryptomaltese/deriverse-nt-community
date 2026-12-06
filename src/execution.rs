@@ -2795,25 +2795,48 @@ impl Runner {
     }
 }
 
-/// Every task the client spawns (spec Invariant 17).
+/// The tasks of one session, and whether the session takes more.
+#[derive(Default)]
+struct Tasks {
+    /// `connect` opened the registry and no teardown has drained it since.
+    open: bool,
+    handles: Vec<JoinHandle<()>>,
+}
+
+/// Every task the client spawns (spec Invariant 17). Closed until `connect`
+/// opens it, and again from the drain of `stop`, `disconnect` or `dispose`:
+/// a task is spawned and registered under one lock, so none is registered
+/// after a drain, and one asked for while the registry is closed never runs.
 #[derive(Clone, Default)]
-struct TaskRegistry(Arc<Mutex<Vec<JoinHandle<()>>>>);
+struct TaskRegistry(Arc<Mutex<Tasks>>);
 
 impl TaskRegistry {
-    /// Spawn on the calling runtime (NT's, in a node), else on NT's.
+    /// Spawn on the calling runtime (NT's, in a node), else on NT's, while
+    /// the registry is open. Closed: the session has ended, and `fut` is
+    /// dropped unpolled.
     fn spawn(&self, fut: impl Future<Output = ()> + Send + 'static) {
+        let mut tasks = self.0.lock().expect("task registry lock");
+        if !tasks.open {
+            return;
+        }
         let handle = match tokio::runtime::Handle::try_current() {
             Ok(rt) => rt.spawn(fut),
             Err(_) => get_runtime().spawn(fut),
         };
-        let mut tasks = self.0.lock().expect("task registry lock");
-        tasks.retain(|h| !h.is_finished());
-        tasks.push(handle);
+        tasks.handles.retain(|h| !h.is_finished());
+        tasks.handles.push(handle);
     }
 
-    /// Abort and drain every task.
+    /// A session begins: its tasks are taken.
+    fn open(&self) {
+        self.0.lock().expect("task registry lock").open = true;
+    }
+
+    /// The session ends: abort and drain every task, and take no more.
     fn abort_all(&self) {
-        for h in self.0.lock().expect("task registry lock").drain(..) {
+        let mut tasks = self.0.lock().expect("task registry lock");
+        tasks.open = false;
+        for h in tasks.handles.drain(..) {
             h.abort();
         }
     }
@@ -2821,17 +2844,13 @@ impl TaskRegistry {
     /// The tasks not yet finished.
     fn count(&self) -> usize {
         let mut tasks = self.0.lock().expect("task registry lock");
-        tasks.retain(|h| !h.is_finished());
-        tasks.len()
+        tasks.handles.retain(|h| !h.is_finished());
+        tasks.handles.len()
     }
 
     fn abort_handles(&self) -> Vec<AbortHandle> {
-        self.0
-            .lock()
-            .expect("task registry lock")
-            .iter()
-            .map(JoinHandle::abort_handle)
-            .collect()
+        let tasks = self.0.lock().expect("task registry lock");
+        tasks.handles.iter().map(JoinHandle::abort_handle).collect()
     }
 }
 
@@ -3545,6 +3564,8 @@ impl ExecutionClient for DeriverseExecutionClient {
             (None, None) => None,
         };
         self.ws = ws;
+        // Every fallible step is behind: the session takes its tasks.
+        self.tasks.open();
         self.spawn_account_interval(reader);
         self.spawn_order_state_interval(runner.clone());
         if let Some(hints) = hints {
@@ -4085,6 +4106,56 @@ mod tests {
         for other in ["17782742", "0-", "-7", "a-7", "0-7x", "4294967296-7"] {
             assert_eq!(order_key(&VenueOrderId::new(other)), None, "{other}");
         }
+    }
+
+    // ── The task registry (spec Invariant 17) ───────────────────────────
+
+    /// Spec Invariant 17: `stop`, `disconnect` and `dispose` abort and drain
+    /// every task. A task of the session that ended can still reach `spawn`
+    /// (the task that reads the notifications, aborted between a
+    /// notification and the spawn of its read): what it spawns after the
+    /// drain never runs and is not counted. `connect` opens the registry
+    /// again.
+    #[tokio::test]
+    async fn a_task_spawned_after_the_registry_is_drained_does_not_run() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let ran = Arc::new(AtomicUsize::new(0));
+        let task = |ran: &Arc<AtomicUsize>| {
+            let ran = Arc::clone(ran);
+            async move {
+                ran.fetch_add(1, Ordering::SeqCst);
+                std::future::pending::<()>().await;
+            }
+        };
+        let settle = || async {
+            for _ in 0..3 {
+                tokio::task::yield_now().await;
+            }
+        };
+        let tasks = TaskRegistry::default();
+        tasks.open();
+        tasks.spawn(task(&ran));
+        settle().await;
+        assert_eq!((ran.load(Ordering::SeqCst), tasks.count()), (1, 1));
+
+        tasks.abort_all();
+        settle().await;
+        assert_eq!(tasks.count(), 0);
+        tasks.spawn(task(&ran));
+        settle().await;
+        assert_eq!(
+            ran.load(Ordering::SeqCst),
+            1,
+            "spawned after the drain, and ran"
+        );
+        assert_eq!(tasks.count(), 0, "and is counted");
+
+        tasks.open();
+        tasks.spawn(task(&ran));
+        settle().await;
+        assert_eq!((ran.load(Ordering::SeqCst), tasks.count()), (2, 1));
+        tasks.abort_all();
     }
 
     // ── An entry's order and its report (spec §1.9 Table) ───────────────

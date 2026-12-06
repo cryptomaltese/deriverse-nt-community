@@ -6291,3 +6291,53 @@ async fn the_calls_a_resting_order_costs_the_endpoint_in_a_minute() {
     assert_eq!(drained_orders(&mut rx).len(), 6, "six maker fills");
     assert_eq!(client.table().entries[&(0, 700)].remaining, 30_000_000);
 }
+
+/// Spec §1.9 Table, Invariant 19: a fill line that names an entry with no
+/// order sends the entry's report in place of its `OrderFilled`, which is
+/// never emitted and has no fill report: `PARTIALLY_FILLED` with what the
+/// table then holds, `FILLED` when nothing remains. The report is
+/// cumulative, so the node books each fill once from it.
+#[tokio::test]
+async fn a_fill_of_an_entry_with_no_order_is_its_report_and_no_order_filled() {
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let resting = [(700, 0, 60_000_000, PX_RAW)];
+    script_order_state(&rpc, &primary_address().await, 900, 5_000, &resting);
+    let (mut client, mut rx, _cache, feed) = test_client_hinted(rpc.clone());
+    client.connect().await.expect("connect");
+    drain(&mut rx);
+
+    let mut reported = Vec::new();
+    for (signature, qty, seq_no) in [("FIRST", 10_000_000, 5_000), ("LAST", 50_000_000, 5_004)] {
+        let logs = swap_logs(700, 0, qty, 56, seq_no, false);
+        landed(&rpc, signature, 905, logs.clone());
+        assert!(feed.notify(signature, 905, logs));
+        eventually(|| rpc.transaction_calls().len() == reported.len() + 1).await;
+        eventually(|| client.task_count() == HINTED_TASKS).await;
+        let (reports, orders) = drained_reports(&mut rx);
+        assert!(orders.is_empty(), "{signature}: {orders:?}");
+        assert_eq!(reports.len(), 1, "{signature}");
+        reported.push(report_shown(&reports[0]));
+    }
+    let shown = |status, filled: &str| {
+        (
+            "0-700".to_string(),
+            None,
+            status,
+            "0.060000000".to_string(),
+            filled.to_string(),
+        )
+    };
+    assert_eq!(
+        reported,
+        [
+            shown(OrderStatus::PartiallyFilled, "0.010000000"),
+            shown(OrderStatus::Filled, "0.060000000"),
+        ]
+    );
+    assert!(client.table().entries.is_empty(), "filled out");
+    let fills = client
+        .generate_fill_reports(fill_reports(None, None, None, None))
+        .await
+        .unwrap();
+    assert!(fills.is_empty(), "{fills:?}");
+}

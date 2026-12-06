@@ -875,6 +875,30 @@ async fn no_client_is_built_at_a_market_slippage_of_10_000_bps_or_more() {
     }
 }
 
+/// Spec §2.5: the order-state interval's first tick is at `now` plus it; an
+/// interval past the clock's range builds no client. 0 is read as 1.
+#[tokio::test]
+async fn no_client_is_built_at_an_order_state_interval_past_the_clock_s_range() {
+    let factory = DeriverseExecutionClientFactory::new(account_id());
+    let cache = || CacheView::new(Rc::new(RefCell::new(Cache::default())));
+    for (secs, builds) in [(0, true), (5, true), (u64::MAX, false)] {
+        let config = DeriverseExecClientConfig {
+            order_state_interval_secs: secs,
+            ..Default::default()
+        };
+        let built = DeriverseExecutionClient::new(
+            factory.core(trader_id(), "DERIVERSE", cache()),
+            config.clone(),
+        )
+        .map(|_| ());
+        assert_eq!(built.is_ok(), builds, "at {secs}");
+        if let Err(e) = built {
+            let text = e.to_string();
+            assert!(text.contains("order_state_interval_secs"), "{text}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn account_read_slices_and_least_slot() {
     let ctx = venue_ctx().await;

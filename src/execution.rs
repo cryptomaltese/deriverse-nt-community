@@ -100,10 +100,12 @@
 //! not applied yet, the order is held (`OrderTable::canceled`), with what
 //! its line says was left of it, until the submit whose place report
 //! carries its id is applied: `OrderAccepted`, its fills, `OrderCanceled`,
-//! and no entry. An order is held only while such a
-//! submit is left on its instrument: every apply drops the others. `stop`,
-//! `disconnect`, `dispose` and `connect` keep the held orders with the
-//! table, since `connect` polls that submit again.
+//! and no entry. A read taken between the two on chain holds the order: for
+//! the table as of that read's head it is an entry from the submit's `N` to
+//! the held line, which the submit's apply journals. An order is held only
+//! while such a submit is left on its instrument: every apply drops the
+//! others. `stop`, `disconnect`, `dispose` and `connect` keep the held
+//! orders with the table, since `connect` polls that submit again.
 //!
 //! # Fill path (spec §1.9)
 //!
@@ -329,11 +331,12 @@ pub struct OrderTable {
     pub entries: BTreeMap<OrderKey, Entry>,
     pub base: BTreeMap<u32, (u64, i64)>,
     /// The held orders: those a cancel or a mass cancel of the ledger took
-    /// off the book that were no entry, each with its line's `qty`, what
-    /// was left of it then. The transaction was applied before the submit
-    /// that placed the order. That submit, applied, takes its order from
-    /// here and is canceled in place of becoming an entry.
-    pub canceled: BTreeMap<OrderKey, i64>,
+    /// off the book that were no entry, each with its line's `(qty,
+    /// seq_no)`: what was left of it then, and where in the instrument's
+    /// report sequence it left. The transaction was applied before the
+    /// submit that placed the order. That submit, applied, takes its order
+    /// from here and is canceled in place of becoming an entry.
+    pub canceled: BTreeMap<OrderKey, (i64, i64)>,
 }
 
 /// What the ledger holds an applied transaction as (spec §1.9 Apply).
@@ -650,11 +653,14 @@ pub struct Applied {
 ///
 /// A cancel of the ledger may be applied before the submit of an order it
 /// took off the book: its line names no entry then, and the order is held
-/// in `table.canceled` with its line's `qty`. A submit takes its `P`'s
-/// order out of there, whatever its row; on the first row with `N`, the
-/// effect is `Canceled` with `P`'s order in place of the entry and of
-/// `Updated`, or `CanceledShort` when the held `qty` is below `N.qty`. The
-/// caller decides which of these orders stay held between two transactions.
+/// in `table.canceled` with its line's `qty` and `seq_no`. A submit takes
+/// its `P`'s order out of there, whatever its row; on the first row with
+/// `N`, the effect is `Canceled` with `P`'s order in place of the entry and
+/// of `Updated`, or `CanceledShort` when the held `qty` is below `N.qty`.
+/// For the table as of a head ([`as_of`]) that order is the entry
+/// `{P.side, P.price, P.qty, N.qty}` from `N.seq_no` to the held line's
+/// `seq_no`: `moves` holds its making and its leaving. The caller decides
+/// which of these orders stay held between two transactions.
 pub fn apply(
     table: &mut OrderTable,
     c: Option<u32>,
@@ -805,15 +811,24 @@ pub fn apply(
         return out;
     }
     match (place, rests, held) {
-        (Some(p), Some(n), Some(left)) => {
+        (Some(p), Some(n), Some((left, left_at))) => {
             let key = (p.instr_id.0, p.order_id);
+            // No entry is made. As of a head between its `N` and the held
+            // line, the order rested with what `N` left.
+            let rested = Entry {
+                side: p.side,
+                price: p.price,
+                quantity: p.qty,
+                remaining: n.qty,
+            };
+            for (seq_no, moved) in [(n.seq_no, Moved::Made), (left_at, Moved::Gone(rested))] {
+                out.moves.push(Move { seq_no, key, moved });
+            }
             if (0..n.qty).contains(&left) {
                 // Fills the client has not applied came before the cancel.
                 let reported = Entry {
-                    side: p.side,
-                    price: p.price,
-                    quantity: p.qty,
                     remaining: left,
+                    ..rested
                 };
                 out.effects.push(Effect::CanceledShort(key, reported));
             } else {
@@ -1047,8 +1062,8 @@ fn maker_fill(
 /// and says `qty` was left of it. `of_ledger`: a tag-13 or tag-17 line of a
 /// cancel or a mass cancel of the ledger, read whatever its `seq_no` and
 /// whether or not `key` is an entry; an order that is no entry is held, in
-/// `table.canceled`, with its `qty`. Any other line is read iff it is ours,
-/// at or past its instrument's base head, and names an entry.
+/// `table.canceled`, with its `qty` and `seq_no`. Any other line is read iff
+/// it is ours, at or past its instrument's base head, and names an entry.
 ///
 /// The entry goes. With `qty` below its `remaining`, fills the client has
 /// not applied came before the line: `EntryCanceledShort`, the entry's
@@ -1065,7 +1080,7 @@ fn cancel_line(
     let entry = if of_ledger {
         let entry = table.entries.remove(&key);
         if entry.is_none() {
-            table.canceled.insert(key, qty);
+            table.canceled.insert(key, (qty, seq_no));
         }
         entry
     } else if !ours || table.below_head(key.0, seq_no) {
@@ -5252,20 +5267,37 @@ mod tests {
             apply(&mut t, Some(C), role, &mass, PROGRAM_ID, &ctxs());
             assert_eq!(
                 t.canceled,
-                BTreeMap::from([((0, 700), 1), ((0, 701), left)])
+                BTreeMap::from([((0, 700), (1, 22)), ((0, 701), (left, 23))])
             );
             let out = submit_on(&mut t, &submit);
             assert_eq!(shown(&out), ["Accepted 0-701", filled, last], "left {left}");
             assert_eq!(out.errors.len(), errors, "left {left}: {:?}", out.errors);
-            assert_eq!((out.anomaly, &out.moves), (None, &vec![]));
+            // Journal only: made at its `N`, gone at the held line, with
+            // what `N` left, whatever the held line left.
+            let rested = Entry {
+                side: 0,
+                price: PRICE,
+                quantity: 3_000,
+                remaining: 2_000,
+            };
+            let pair = [(12, Moved::Made), (23, Moved::Gone(rested))]
+                .map(|(seq_no, moved)| Move {
+                    seq_no,
+                    key: (0, 701),
+                    moved,
+                })
+                .to_vec();
+            assert_eq!((out.anomaly, out.moves), (None, pair), "left {left}");
             assert!(t.entries.is_empty());
-            assert_eq!(t.canceled, BTreeMap::from([((0, 700), 1)]), "taken out");
+            assert_eq!(
+                t.canceled,
+                BTreeMap::from([((0, 700), (1, 22))]),
+                "taken out"
+            );
             if let Effect::CanceledShort(_, reported) = &out.effects[2] {
                 let of_p = Entry {
-                    side: 0,
-                    price: PRICE,
-                    quantity: 3_000,
                     remaining: left,
+                    ..rested
                 };
                 assert_eq!(*reported, of_p);
             }
@@ -5273,11 +5305,12 @@ mod tests {
         // The anomaly row takes the held order out and gives no terminal
         // effect, whatever its line left.
         let mut t = OrderTable {
-            canceled: BTreeMap::from([((0, 701), 1_200)]),
+            canceled: BTreeMap::from([((0, 701), (1_200, 23))]),
             ..Default::default()
         };
         let out = submit_on(&mut t, &truncated(&[place_gtc(701, 3_000, 10)]));
         assert_eq!(kinds(&out), ["Accepted"]);
+        assert_eq!(out.moves, [], "no entry as of any head");
         assert_eq!(t, OrderTable::default());
     }
 
@@ -5571,6 +5604,66 @@ mod tests {
         assert_eq!(remaining(&t.entries), [(700, 2_000)]);
     }
 
+    /// The table and its journal after: our mass cancel is applied first,
+    /// its line of order 701 (`seq_no` 23) leaving `left` and naming no
+    /// entry; then the submit that placed 701: `P` 3 000 (`seq_no` 10), `N`
+    /// 3 000 (`seq_no` 12).
+    fn held_then_submitted(left: i64) -> (OrderTable, Vec<Move>) {
+        let mut t = OrderTable::default();
+        let mass = mass_of_700_and_701(left);
+        let held = apply(&mut t, Some(C), Role::Cancel, &mass, PROGRAM_ID, &ctxs());
+        assert_eq!(held.moves, [], "a held line moves no entry");
+        let submit = logs(&[place_gtc(701, 3_000, 10), new_order(3_000, 12)]);
+        let journal = submit_on(&mut t, &submit).moves;
+        assert!(t.entries.is_empty(), "left {left}: no entry");
+        (t, journal)
+    }
+
+    /// Spec §1.9 Apply, for the table as of a head: an order a held line
+    /// took out at its submit is an entry `{P.side, P.price, P.qty, N.qty}`
+    /// from `N.seq_no` to the held line's `seq_no`, whether that line left
+    /// as much as `N` or less. The table itself holds no entry.
+    #[test]
+    fn a_held_order_its_submit_took_out_is_an_entry_as_of_a_head_from_its_n_to_its_line() {
+        let rested = Entry {
+            side: 0,
+            price: PRICE,
+            quantity: 3_000,
+            remaining: 3_000,
+        };
+        for left in [3_000, 1_200] {
+            let (t, journal) = held_then_submitted(left);
+            let at = |head| as_of(&t, &journal, 0, head);
+            for head in [0, 12] {
+                assert_eq!(at(head), BTreeMap::new(), "left {left}, head {head}");
+            }
+            for head in [13, 23] {
+                let between = BTreeMap::from([((0, 701), rested)]);
+                assert_eq!(at(head), between, "left {left}, head {head}");
+            }
+            assert_eq!(at(24), BTreeMap::new(), "left {left}: past its line");
+        }
+    }
+
+    /// The held line left less than `N`: the fill between reached the node
+    /// by the report at the submit's apply. A read between that holds the
+    /// order with what was left differs from the table as of its head, and
+    /// the re-base on it has no entry to move: nothing is reported, made or
+    /// dropped, and the reads after it agree.
+    #[test]
+    fn a_read_between_of_a_held_order_filled_before_its_line_re_bases_onto_no_entry() {
+        let (mut t, mut journal) = held_then_submitted(1_200);
+        let between = read(77, 15, &[(701, 0, 1_200)]);
+        assert!(!agrees(&as_of(&t, &journal, 0, 15), 0, &between));
+        let out = rebase(&mut t, &mut journal, 0, &between, false, |_, q| q);
+        assert_eq!(out, Rebased::default());
+        assert!(t.entries.is_empty());
+        assert_eq!(t.base[&0], (77, 15));
+        let later = read(78, 20, &[(701, 0, 1_200)]);
+        assert!(agrees(&as_of(&t, &journal, 0, 20), 0, &later));
+        assert!(agrees(&as_of(&t, &journal, 0, 24), 0, &read(79, 24, &[])));
+    }
+
     /// A cancel or a mass cancel of the ledger: each tag-13 or tag-17 line
     /// names the order it cancels, an entry or not (the caller holds the
     /// cache's order for the second). `c` is not needed for it.
@@ -5635,7 +5728,7 @@ mod tests {
             ["EntryCanceled 0-700", "NoEntryCanceled 0-701 2000"]
         );
         // Held, with what its line says was left of it.
-        assert_eq!(entries.canceled, BTreeMap::from([((0, 701), 2_000)]));
+        assert_eq!(entries.canceled, BTreeMap::from([((0, 701), (2_000, 23))]));
 
         let out = submit_on(
             &mut entries,
@@ -5691,7 +5784,7 @@ mod tests {
     #[test]
     fn an_order_canceled_ahead_of_its_submit_goes_with_the_submit_that_carries_its_id() {
         let canceled_701 = || OrderTable {
-            canceled: BTreeMap::from([((0, 701), 3_000)]),
+            canceled: BTreeMap::from([((0, 701), (3_000, 23))]),
             ..Default::default()
         };
         let mut entries = canceled_701();
@@ -5701,7 +5794,7 @@ mod tests {
         );
         assert_eq!(shown(&out), ["Accepted 0-702"]);
         assert_eq!(order_ids(&entries), [702]);
-        assert_eq!(entries.canceled, BTreeMap::from([((0, 701), 3_000)]));
+        assert_eq!(entries.canceled, BTreeMap::from([((0, 701), (3_000, 23))]));
 
         let rows = [
             // The anomaly row: accepted, no terminal effect.
@@ -5713,6 +5806,7 @@ mod tests {
             let mut entries = canceled_701();
             let out = submit_on(&mut entries, &lines);
             assert_eq!(kinds(&out), expected);
+            assert_eq!(out.moves, [], "no `N`: nothing rested");
             assert_eq!(entries, OrderTable::default());
         }
     }

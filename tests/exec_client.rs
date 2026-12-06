@@ -4447,7 +4447,7 @@ async fn an_order_a_mass_cancel_names_ahead_of_its_submit_stays_held_across_a_re
             "0.000000000".to_string()
         )
     );
-    let held = BTreeMap::from([((0, 706), QTY_RAW)]);
+    let held = BTreeMap::from([((0, 706), (QTY_RAW, 31))]);
     assert_eq!(client.table().canceled, held);
     assert_eq!(errors_naming_sent(&rpc, 3), Vec::<String>::new());
 
@@ -4560,7 +4560,7 @@ async fn an_order_held_for_a_submit_that_did_not_place_it_goes_when_that_submit_
     );
     assert_eq!(
         client.table().canceled,
-        BTreeMap::from([((0, 706), QTY_RAW)])
+        BTreeMap::from([((0, 706), (QTY_RAW, 31))])
     );
     assert_eq!(errors_naming_sent(&rpc, 2), Vec::<String>::new());
 
@@ -5938,7 +5938,7 @@ async fn a_fill_of_a_held_order_reaches_the_node_by_the_report_of_its_cancel() {
     client.cancel_all_orders(cancel_all(spot, None)).unwrap();
     let events = order_events(&mut rx, 1).await;
     assert_eq!(shape(&events), [("Canceled", vid(699))]);
-    let held = BTreeMap::from([((0, 700), 60_000_000)]);
+    let held = BTreeMap::from([((0, 700), (60_000_000, 31))]);
     assert_eq!(client.table().canceled, held, "held, with what was left");
 
     let swap = swap_logs(700, 0, 40_000_000, 56, 5_002, false);
@@ -6972,4 +6972,241 @@ async fn a_submit_this_connect_leaves_unpolled_holds_no_order_out_of_the_table()
     let table = client.table();
     assert_eq!(table.entries.keys().collect::<Vec<_>>(), [&(0, 705)]);
     assert_eq!(table.base[&0], (910, 5_003));
+}
+
+// ── Client: a held order in the table as of a head (spec §1.9 Apply, Settle) ──
+
+/// The logs of our mass cancel of instrument 0: its tag-16 line at
+/// `seq_no`, then one tag-17 line per `(order_id, qty)` at the sequence
+/// numbers after it, the `qty` what was left of the order.
+fn mass_cancel_logs_from(seq_no: i64, orders: &[(i64, i64)]) -> Vec<String> {
+    let head = SpotPlaceMassCancelReport {
+        tag: log_type::SPOT_PLACE_MASS_CANCEL,
+        client_id: ClientId(65),
+        seq_no,
+        ..Default::default()
+    };
+    let lines: Vec<SpotMassCancelReport> = (seq_no + 1..)
+        .zip(orders)
+        .map(|(seq_no, &(order_id, qty))| SpotMassCancelReport {
+            tag: log_type::SPOT_MASS_CANCEL,
+            order_id,
+            qty,
+            seq_no,
+            ..Default::default()
+        })
+        .collect();
+    let mut reports = vec![bytemuck::bytes_of(&head)];
+    reports.extend(lines.iter().map(bytemuck::bytes_of));
+    program_data_lines(&reports)
+}
+
+/// What rests of bid 40, and what `O-LATE`'s submit placed as bid 41.
+const REST_40: i64 = 5_000_000;
+const PLACED_41: i64 = 50_000_000;
+
+/// A client 5.1 s or more after `connect`, on instrument 0, with a mass
+/// cancel applied before the submit of an order it took off, and a read
+/// taken between the two on chain:
+///
+/// - bid 40, of the cached order `O-40`, rested with 0.005 left; `base =
+///   (990, 95)`;
+/// - the submit of `O-LATE` (send 0) landed at slot 1000: `P` (`seq_no`
+///   100, order 41, 0.05) and `N` (101, 0.05). Its transaction is readable
+///   at its 15th read, 7 s in, and is not applied yet;
+/// - the mass cancel (send 1) landed at slot 1002: tag 16 (`seq_no` 110),
+///   order 40 (111, 0.005 left), order 41 (112, `left` left). It is applied:
+///   `O-40` is canceled, and order 41 is held;
+/// - the pass at 5 s took the read at slot 1001, from before the mass
+///   cancel: sequence head `head`, bid 40 with 0.005 and bid 41 with `left`;
+/// - the pass at 10 s will settle that read, and take the one at slot 1003:
+///   sequence head 113, no order.
+async fn with_a_held_order_and_a_read_between(
+    rpc: &Arc<ScriptedRpc>,
+    left: i64,
+    head: i64,
+) -> (DeriverseExecutionClient, UnboundedReceiver<ExecutionEvent>) {
+    let spot = spot_id().await;
+    let primary = primary_address().await;
+    script_order_state(rpc, &primary, 990, 95, &[(40, 0, REST_40, PX_RAW)]);
+    let place = SpotPlaceOrderReport {
+        ioc: 0,
+        order_id: 41,
+        seq_no: 100,
+        ..place_report(PLACED_41)
+    };
+    let new = SpotNewOrderReport {
+        seq_no: 101,
+        ..new_order_report(PLACED_41)
+    };
+    let placed = program_data_lines(&[bytemuck::bytes_of(&place), bytemuck::bytes_of(&new)]);
+    let mut late = SendScript::confirmed(1_000, Vec::new());
+    let mut answers = vec![None; 14];
+    answers.push(Some((1_000, None, placed)));
+    late.transaction = Seq::of(answers);
+    let mass = SendScript::confirmed(
+        1_002,
+        mass_cancel_logs_from(110, &[(40, REST_40), (41, left)]),
+    );
+    rpc.set_send_scripts(vec![late, mass]);
+    let (mut client, mut rx, cache) = test_client(rpc.clone());
+    cache_open(&cache, &gtc("O-40", spot, OrderSide::Buy), 40);
+    client.connect().await.expect("connect");
+    drain(&mut rx);
+    let table = client.table();
+    assert_eq!(table.base, BTreeMap::from([(0, (990, 95))]));
+    let resting = entry(0, PX_RAW, QTY_RAW, REST_40);
+    assert_eq!(table.entries, BTreeMap::from([((0, 40), resting)]));
+
+    let order = limit(
+        "O-LATE",
+        spot,
+        OrderSide::Buy,
+        Quantity::from("0.050000000"),
+        TimeInForce::Gtc,
+        NO_FLAGS,
+    );
+    submit(&client, &cache, &order);
+    // The submit's first read of its transaction, which is empty.
+    eventually(|| rpc.calls(Method::GetTransaction) == 1).await;
+    client.cancel_all_orders(cancel_all(spot, None)).unwrap();
+    let events = order_events(&mut rx, 2).await;
+    assert_eq!(
+        shape(&events),
+        [("Submitted", None), ("Canceled", vid(40))],
+        "the mass cancel is applied first"
+    );
+    assert_eq!(events[1].client_order_id(), ClientOrderId::from("O-40"));
+    let table = client.table();
+    assert!(table.entries.is_empty() && table.canceled.contains_key(&(0, 41)));
+
+    let between = [(40, 0, REST_40, PX_RAW), (41, 0, left, PX_RAW)];
+    script_order_state(rpc, &primary, 1_001, head, &between);
+    tokio::time::sleep(PASS + A_LITTLE).await;
+    assert!(drain(&mut rx).is_empty(), "the submit is not applied yet");
+    script_order_state(rpc, &primary, 1_003, 113, &[]);
+    (client, rx)
+}
+
+/// The error records this thread logged.
+fn errors_logged() -> Vec<String> {
+    errors_holding("")
+}
+
+/// Spec §1.9 Apply and Settle: for the table as of a head, an order a held
+/// line took out at its submit is an entry from its `N` to the held line.
+/// The read between the submit and the mass cancel (sequence head 102)
+/// holds both orders. When it is settled both transactions are applied, in
+/// the other order, and the table holds neither order: as of 102 it holds
+/// bid 40, whose line of `seq_no` 111 is undone, and bid 41 with the 0.05
+/// its `N` left, taken out by the held line of `seq_no` 112. The read
+/// agrees: no signature page is asked, nothing is re-based or reported, and
+/// order 41 is no entry. The node holds `O-LATE` accepted, then canceled.
+#[tokio::test(start_paused = true)]
+async fn a_read_between_a_submit_and_the_cancel_applied_before_it_agrees_with_the_table() {
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    capture_logs();
+    let (client, mut rx) = with_a_held_order_and_a_read_between(&rpc, PLACED_41, 102).await;
+
+    // 7 s: the submit is applied. 10 s: the read between is settled.
+    tokio::time::sleep(PASS).await;
+    let (reports, events) = drained_reports(&mut rx);
+    assert_eq!(
+        shape(&events),
+        [("Accepted", vid(41)), ("Canceled", vid(41))]
+    );
+    for e in &events {
+        assert_eq!(e.client_order_id(), ClientOrderId::from("O-LATE"));
+    }
+    let shown: Vec<_> = reports.iter().map(report_shown).collect();
+    assert!(shown.is_empty(), "no report: {shown:?}");
+    assert_eq!(rpc.calls(Method::GetSignaturesForAddress), 0, "no scan");
+    let table = client.table();
+    assert!(
+        table.entries.is_empty() && table.canceled.is_empty(),
+        "{table:?}"
+    );
+    assert_eq!(table.base[&0], (1_001, 102));
+    assert_eq!(client.in_flight(), 0, "terminal");
+
+    // 15 s and 20 s: the reads from after the mass cancel agree as well.
+    tokio::time::sleep(2 * PASS).await;
+    let (reports, events) = drained_reports(&mut rx);
+    assert!(
+        events.is_empty() && reports.is_empty(),
+        "{events:?} {reports:?}"
+    );
+    assert_eq!(rpc.calls(Method::GetSignaturesForAddress), 0);
+    let table = client.table();
+    assert!(table.entries.is_empty(), "{table:?}");
+    assert_eq!(table.base[&0].1, 113);
+    assert_eq!(errors_logged(), Vec::<String>::new());
+}
+
+/// The same with a fill between: another party's swap (`seq_no` 102 to
+/// 105, slot 1001) took 0.02 of bid 41 before the mass cancel, whose line
+/// left 0.03. The submit, applied after the mass cancel, is `OrderAccepted`
+/// and the order's report, `CANCELED` with the 0.02 filled, in the
+/// `OrderCanceled`'s place: the node books the fill from it. The read
+/// between (sequence head 106) holds bid 41 with 0.03, and the table as of
+/// 106 holds it with the 0.05 its `N` left: they differ. The scan reads the
+/// swap, whose line names no entry and gives nothing, and the re-base has
+/// no entry to move: no report, no entry, no error. The reads after agree.
+/// The fill reaches the node once.
+#[tokio::test(start_paused = true)]
+async fn a_read_between_that_holds_a_held_order_with_less_reports_nothing_twice() {
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    capture_logs();
+    let (client, mut rx) = with_a_held_order_and_a_read_between(&rpc, 30_000_000, 106).await;
+    let submit_signature = tx_signature(&rpc.sent()[0]);
+    landed(
+        &rpc,
+        "FILL",
+        1_001,
+        swap_logs(41, 0, 20_000_000, 56, 102, false),
+    );
+    page(&rpc, &[("FILL", 1_001), (&submit_signature, 1_000)]);
+
+    // 7 s: the submit is applied. 10 s: the read between is settled.
+    tokio::time::sleep(PASS).await;
+    let (reports, events) = drained_reports(&mut rx);
+    assert_eq!(shape(&events), [("Accepted", vid(41))]);
+    let shown: Vec<_> = reports.iter().map(report_shown).collect();
+    assert_eq!(
+        shown,
+        [canceled_report(
+            41,
+            Some("O-LATE"),
+            "0.050000000",
+            "0.020000000"
+        )],
+        "the fill, by the report at the submit's apply, and no other"
+    );
+    assert_eq!(rpc.calls(Method::GetSignaturesForAddress), 1, "one scan");
+    assert_eq!(reads_of(&rpc, "FILL"), 1);
+    let table = client.table();
+    assert!(
+        table.entries.is_empty() && table.canceled.is_empty(),
+        "{table:?}"
+    );
+    assert_eq!(table.base[&0], (1_001, 106));
+
+    // 15 s and 20 s: the reads from after the mass cancel agree.
+    tokio::time::sleep(2 * PASS).await;
+    let (reports, events) = drained_reports(&mut rx);
+    assert!(
+        events.is_empty() && reports.is_empty(),
+        "{events:?} {reports:?}"
+    );
+    assert_eq!(rpc.calls(Method::GetSignaturesForAddress), 1);
+    assert_eq!(reads_of(&rpc, "FILL"), 1);
+    let table = client.table();
+    assert!(table.entries.is_empty(), "{table:?}");
+    assert_eq!(table.base[&0].1, 113);
+    let fills = client
+        .generate_fill_reports(fill_reports(None, None, None, None))
+        .await
+        .unwrap();
+    assert!(fills.is_empty(), "{fills:?}");
+    assert_eq!(errors_logged(), Vec::<String>::new());
 }

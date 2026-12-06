@@ -6753,3 +6753,119 @@ async fn a_cancel_that_left_more_than_the_table_held_is_one_error_and_the_cancel
         assert!(client.table().entries.is_empty());
     }
 }
+
+// ── Client: the table at a `connect` with an open submit (spec §1.9 Read) ──
+
+/// Spec §1.9 Read: a `connect` with an empty table takes its read as the
+/// table, the orders of an instrument with an open submit left out. The
+/// client was disconnected with a submit still in flight; the submit landed
+/// and a swap filled 0.04 of its order while it was away. At `connect` the
+/// read holds that order for 0.06, and it is no entry: its instrument has
+/// an open submit, which may have placed it. The submit's poll, restarted,
+/// applies its transaction: `OrderAccepted`, and the entry under the
+/// submit's own order, for the 0.1 its own logs left. The next settle
+/// re-bases on the read: one `PARTIALLY_FILLED` report with the 0.04, once.
+#[tokio::test(start_paused = true)]
+async fn a_connect_with_an_empty_table_leaves_out_the_orders_of_an_instrument_with_an_open_submit()
+{
+    let spot = spot_id().await;
+    let primary = primary_address().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    script_order_state(&rpc, &primary, 900, 5_000, &[]);
+    // The submit's status reads as unknown for its first six polls.
+    let mut late = SendScript::confirmed(905, resting_logs(700, 0, PX_RAW));
+    let mut status = vec![None; 6];
+    status.push(Some(confirmed_status(905, None)));
+    late.status = Seq::of(status);
+    rpc.set_send_scripts(vec![late]);
+    let (mut client, mut rx, cache) = test_client(rpc.clone());
+    client.connect().await.expect("connect");
+    drain(&mut rx);
+    submit(&client, &cache, &gtc("O-LATE", spot, OrderSide::Buy));
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    assert_eq!(shape(&drained_orders(&mut rx)), [("Submitted", None)]);
+    client.disconnect().await.unwrap();
+    assert_eq!(client.in_flight(), 1, "retained");
+
+    let submit_signature = tx_signature(&rpc.sent()[0]);
+    landed(
+        &rpc,
+        "SWAP",
+        906,
+        swap_logs(700, 0, 40_000_000, 56, 5_002, false),
+    );
+    page(&rpc, &[("SWAP", 906), (&submit_signature, 905)]);
+    script_order_state(&rpc, &primary, 910, 5_006, &[(700, 0, 60_000_000, PX_RAW)]);
+    client.connect().await.expect("reconnect");
+    let table = client.table();
+    assert_eq!(table.entries, BTreeMap::new(), "left to its open submit");
+    assert_eq!(table.base[&0], (910, 5_006));
+    assert!(drained_orders(&mut rx).is_empty());
+
+    // The submit's poll confirms 1.5 s after the reconnect.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let (reports, events) = drained_reports(&mut rx);
+    assert_eq!(shape(&events), [("Accepted", vid(700))]);
+    assert_eq!(events[0].client_order_id(), ClientOrderId::from("O-LATE"));
+    assert!(reports.is_empty(), "{reports:?}");
+    assert_eq!(
+        client.table().entries[&(0, 700)],
+        entry(0, PX_RAW, QTY_RAW, QTY_RAW)
+    );
+
+    // The first read after the reconnect, then its settle.
+    tokio::time::sleep(2 * PASS).await;
+    let (reports, events) = drained_reports(&mut rx);
+    assert!(events.is_empty(), "{events:?}");
+    assert_eq!(reports.len(), 1);
+    assert_eq!(
+        report_shown(&reports[0]),
+        (
+            "0-700".to_string(),
+            Some("O-LATE".to_string()),
+            OrderStatus::PartiallyFilled,
+            "0.100000000".to_string(),
+            "0.040000000".to_string()
+        )
+    );
+    assert_eq!(client.table().entries[&(0, 700)].remaining, 60_000_000);
+    tokio::time::sleep(3 * PASS).await;
+    let (reports, events) = drained_reports(&mut rx);
+    assert!(
+        events.is_empty() && reports.is_empty(),
+        "{events:?} {reports:?}"
+    );
+}
+
+/// Spec §1.9 Read and Apply: an open submit is one a poll can still
+/// resolve, as this `connect` finds it. A submit this `connect` leaves
+/// unpolled (its order is no more in the cache) is none: the orders of its
+/// instrument are taken into the table.
+#[tokio::test(start_paused = true)]
+async fn a_submit_this_connect_leaves_unpolled_holds_no_order_out_of_the_table() {
+    let spot = spot_id().await;
+    let primary = primary_address().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    script_order_state(&rpc, &primary, 900, 5_000, &[]);
+    rpc.set_send_scripts(vec![pending_script()]);
+    let (mut client, mut rx, cache) = test_client(rpc.clone());
+    client.connect().await.expect("connect");
+    submit(
+        &client,
+        &cache,
+        &ioc_buy("O-PEND", spot, Quantity::from("0.200000000")),
+    );
+    eventually(|| rpc.sent().len() == 1).await;
+    client.disconnect().await.unwrap();
+    // The node's cache is gone: the pending submit's order with it.
+    cache.borrow_mut().reset();
+    drain(&mut rx);
+
+    let resting = [(705, 1, 40_000_000, 77_000_000_000)];
+    script_order_state(&rpc, &primary, 910, 5_003, &resting);
+    client.connect().await.expect("reconnect");
+    assert_eq!(client.in_flight(), 1, "retained, and not polled");
+    let table = client.table();
+    assert_eq!(table.entries.keys().collect::<Vec<_>>(), [&(0, 705)]);
+    assert_eq!(table.base[&0], (910, 5_003));
+}

@@ -1630,8 +1630,22 @@ impl Resting {
 
     /// The read at a `connect` that found the table empty is the table
     /// (spec §1.9 Read): each order of `R` an entry, `base = (s, head)`.
-    fn take_as_table(&mut self, instr_id: u32, read: &OrderState) {
+    /// `open_submit`: the instrument has one, which may have placed any of
+    /// these orders: they are left out, to that submit's own apply and to
+    /// the re-base of a later settle.
+    fn take_as_table(&mut self, instr_id: u32, read: &OrderState, open_submit: bool) {
         self.journal.retain(|m| m.key.0 != instr_id);
+        self.table.base.insert(instr_id, (read.slot, read.head));
+        if open_submit {
+            if !read.orders.is_empty() {
+                log::info!(
+                    "deriverse: connect: instrument {instr_id} has an open submit: the {} \
+                     order(s) resting on it are left to that submit and to the next settle",
+                    read.orders.len()
+                );
+            }
+            return;
+        }
         for o in &read.orders {
             let key = (instr_id, o.order_id);
             let entry = Entry {
@@ -1642,7 +1656,6 @@ impl Resting {
             };
             self.table.entries.insert(key, entry);
         }
-        self.table.base.insert(instr_id, (read.slot, read.head));
     }
 }
 
@@ -2469,7 +2482,8 @@ impl Runner {
     }
 
     /// What `connect` does with its reads (spec §1.9 Read, Invariant 20):
-    /// with an empty table they are the table; with any entry, each is its
+    /// with an empty table they are the table, the orders of an instrument
+    /// with an open submit left out; with any entry, each is its
     /// instrument's read to settle. A read left from the session before is
     /// dropped either way: the one that replaces it covers its window. A
     /// read that is not past the `base` the table kept is not taken as the
@@ -2484,7 +2498,8 @@ impl Runner {
             } else if resting.table.behind_base(instr_id, &read) {
                 warn_behind_base(&resting.table, instr_id, &read);
             } else {
-                resting.take_as_table(instr_id, &read);
+                let open = self.open_submit(&resting.submits, instr_id);
+                resting.take_as_table(instr_id, &read, open);
             }
         }
     }
@@ -2954,6 +2969,13 @@ impl TaskRegistry {
     }
 }
 
+/// One retained ledger entry whose poll `connect` restarts: its operation,
+/// its signature and its `last_valid_block_height`.
+enum Repoll {
+    Submit(Box<OrderAny>, String, u64),
+    Cancel(Cancel, String, u64),
+}
+
 /// A source of log notifications: one receiver per `connect`.
 type HintSource = Box<dyn Fn() -> UnboundedReceiver<LogsNotification>>;
 
@@ -3303,29 +3325,27 @@ impl DeriverseExecutionClient {
         });
     }
 
-    /// Restart the spec §1.6 step-7 poll of every ledger entry neither
-    /// terminal nor in `anomalies` (spec Invariant 17). A submit whose order
-    /// is not cached, or whose instrument is not a spot instrument of
-    /// `transport`, is logged, retained and recorded in `unpolled`: no poll
-    /// resolves it, so it is no open submit (spec §1.9 Apply). A cached
-    /// in-flight Deriverse order with no ledger entry is logged.
-    fn repoll(&self, transport: &Arc<Transport>) {
+    /// What the retained ledger entries are to the session that begins (spec
+    /// Invariant 17): the polls to restart, one per entry neither terminal
+    /// nor in `anomalies`. A submit whose order is not cached, or whose
+    /// instrument is not a spot instrument of `transport`, is logged,
+    /// retained and recorded in `unpolled`: no poll resolves it, so it is no
+    /// open submit (spec §1.9 Apply). `unpolled` is this session's from here
+    /// on: `connect` calls this before it takes its reads as the table.
+    fn plan_repoll(&self, transport: &Transport) -> Vec<Repoll> {
         let anomalies = self.anomalies.lock().expect("anomalies lock").clone();
         let mut unpolled = HashSet::new();
+        let mut polls = Vec::new();
         for (op, record) in self.ledger.entries() {
             if anomalies.contains(&op) {
                 continue;
             }
             let signature = record.signature;
             let lvbh = record.last_valid_block_height;
-            let runner = self.runner(Arc::clone(transport));
             let cid = match op {
                 Operation::Submit(cid) => cid,
                 Operation::Cancel(cancel) => {
-                    log::info!("deriverse: re-polling {cancel}: signature={signature} lvbh={lvbh}");
-                    self.tasks.spawn(async move {
-                        runner.poll_cancel(&cancel, &signature, lvbh).await;
-                    });
+                    polls.push(Repoll::Cancel(cancel, signature, lvbh));
                     continue;
                 }
             };
@@ -3353,12 +3373,34 @@ impl DeriverseExecutionClient {
                 unpolled.insert(Operation::Submit(cid));
                 continue;
             }
-            log::info!("deriverse: re-polling {cid}: signature={signature} lvbh={lvbh}");
-            self.tasks.spawn(async move {
-                runner.poll_submit(&order, &signature, lvbh).await;
-            });
+            polls.push(Repoll::Submit(Box::new(order), signature, lvbh));
         }
         *self.unpolled.lock().expect("unpolled lock") = unpolled;
+        polls
+    }
+
+    /// Restart the spec §1.6 step-7 poll of each of `polls` (spec Invariant
+    /// 17). A cached in-flight Deriverse order with no ledger entry is
+    /// logged.
+    fn repoll(&self, transport: &Arc<Transport>, polls: Vec<Repoll>) {
+        for poll in polls {
+            let runner = self.runner(Arc::clone(transport));
+            match poll {
+                Repoll::Cancel(cancel, signature, lvbh) => {
+                    log::info!("deriverse: re-polling {cancel}: signature={signature} lvbh={lvbh}");
+                    self.tasks.spawn(async move {
+                        runner.poll_cancel(&cancel, &signature, lvbh).await;
+                    });
+                }
+                Repoll::Submit(order, signature, lvbh) => {
+                    let cid = order.client_order_id();
+                    log::info!("deriverse: re-polling {cid}: signature={signature} lvbh={lvbh}");
+                    self.tasks.spawn(async move {
+                        runner.poll_submit(&order, &signature, lvbh).await;
+                    });
+                }
+            }
+        }
         let inflight =
             self.core
                 .cache()
@@ -3631,10 +3673,11 @@ impl ExecutionClient for DeriverseExecutionClient {
 
     /// The RPC client and signer, the venue directory, the spot instruments
     /// and their LUTs, one spec §1.8 account-state read, the order-state
-    /// read of each instrument due (the table, when the table is empty:
-    /// spec §1.9 Read), the log subscription on the client's own websocket,
-    /// the two intervals and the task that reads the notifications, then
-    /// the re-poll of the retained ledger entries (spec Invariant 17). A
+    /// read of each instrument due (the table, when the table is empty, the
+    /// orders of an instrument with an open submit left out: spec §1.9
+    /// Read), the log subscription on the client's own websocket, the two
+    /// intervals and the task that reads the notifications, then the re-poll
+    /// of the retained ledger entries (spec Invariant 17). A
     /// read that fails, and a websocket the config cannot build, are `Err`,
     /// and no task is started.
     async fn connect(&mut self) -> anyhow::Result<()> {
@@ -3652,6 +3695,10 @@ impl ExecutionClient for DeriverseExecutionClient {
             .flat_map(|(i, read)| read.orders.iter().map(|o| (*i, o.order_id)))
             .collect();
         self.read_cache(Some(&transport), &found);
+        // Which submits this session polls again, before the reads are
+        // taken: an open submit holds its instrument's orders out of the
+        // table, and one left unpolled is none.
+        let polls = self.plan_repoll(&transport);
         runner.take_reads(reads);
         // The log subscription, on the client's own websocket.
         let hints = match (&self.hint_seam, &ws) {
@@ -3671,7 +3718,7 @@ impl ExecutionClient for DeriverseExecutionClient {
         if let Some(hints) = hints {
             self.spawn_hints(runner, hints);
         }
-        self.repoll(&transport);
+        self.repoll(&transport, polls);
         log::info!(
             "Connected Deriverse execution client {}: signer {}, {} spot instruments",
             self.core.client_id,

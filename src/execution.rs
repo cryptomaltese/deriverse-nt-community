@@ -78,6 +78,15 @@
 //! `dispose` keep it. Beside each entry the client holds the order whose
 //! submit made it: an entry's events name that order.
 //!
+//! Each transaction is confirmed by its own poll, so a cancel or a mass
+//! cancel can be applied before the submit of an order it took off the book.
+//! Its line then names no entry. With no cached open order under that venue
+//! order id either, and a submit on that instrument in the ledger that is
+//! not applied yet, the order is held (`OrderTable::canceled`) until the
+//! submit whose place report carries its id is applied: `OrderAccepted`, its
+//! fills, `OrderCanceled`, and no entry. An order is held only while such a
+//! submit is left on its instrument, and `connect` drops every one held.
+//!
 //! # Account state (spec §1.8)
 //!
 //! A read is one `get_account_info` of the ClientPrimary account, then one per
@@ -125,7 +134,7 @@
 //! Modify, `query_order` and `generate_fill_reports` make no RPC call and
 //! build no transaction (spec §2.4).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::future::Future;
 use std::str::FromStr;
@@ -235,11 +244,16 @@ pub struct Entry {
 
 /// The client's resting orders, and per instrument `base = (slot, head)`,
 /// the last settled order-state read (spec §1.9 Table). [`apply`] moves
-/// `entries` and reads `base`.
+/// `entries` and `canceled` and reads `base`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct OrderTable {
     pub entries: BTreeMap<OrderKey, Entry>,
     pub base: BTreeMap<u32, (u64, i64)>,
+    /// The orders a cancel or a mass cancel of the ledger took off the book
+    /// that were no entry: the transaction was applied before the submit
+    /// that placed the order. That submit, applied, takes its order from
+    /// here and is canceled in place of becoming an entry.
+    pub canceled: BTreeSet<OrderKey>,
 }
 
 /// What the ledger holds an applied transaction as (spec §1.9 Apply).
@@ -322,13 +336,20 @@ pub struct Applied {
 /// | submit, any other logs (null, truncated, an `N` the first row does not admit or one it wants and does not find, `F` without `P`, an `F` not convertible) | `anomaly`: `Accepted` and one `Filled` per convertible `F` iff `P`; no terminal effect, no entry |
 /// | any transaction, untruncated: a tag-11 line of `c` naming an entry, on the entry's side, `F.qty ≤ remaining` | `EntryFilled`; `remaining −= F.qty`; at 0 the entry goes |
 /// | any transaction, untruncated: a tag-13 or tag-14 line of `c`, or a tag-17 line under a tag-16 line of `c`, naming an entry | `EntryCanceled`; the entry goes |
-/// | a cancel of the ledger, untruncated: each tag-13 line, and each tag-17 line under a tag-16 line | `EntryCanceled` of the order it names, an entry or not, whatever its `seq_no` |
+/// | a cancel of the ledger, untruncated: each tag-13 line, and each tag-17 line under a tag-16 line | `EntryCanceled` of the order it names, an entry or not, whatever its `seq_no`; one that is no entry goes to `table.canceled` |
 /// | no submit, truncated or null logs | `anomaly`; no line is read |
 /// | any transaction, untruncated: a tag-11 or tag-14 line of `c` with no instrument (spec §1.5), or a tag-11 line naming an entry that does not admit it | one text in `errors`; the other lines are read |
 ///
 /// The fourth and fifth rows do not read a line whose `seq_no` is below its
 /// instrument's `base.head`. The caller applies a transaction once, by
 /// signature.
+///
+/// A cancel of the ledger may be applied before the submit of an order it
+/// took off the book: its line names no entry then, and the order is held
+/// in `table.canceled`. A submit takes its `P`'s order out of there,
+/// whatever its row; on the first row with `N`, the effect is `Canceled`
+/// with `P`'s order in place of the entry and of `Updated`. The caller
+/// decides which of these orders stay held between two transactions.
 pub fn apply(
     table: &mut OrderTable,
     c: Option<u32>,
@@ -470,11 +491,14 @@ pub fn apply(
     let Role::Submit { wire_price } = role else {
         return out;
     };
+    // A cancel of the ledger, applied before this submit, took its order off.
+    let canceled = own_key.is_some_and(|key| table.canceled.remove(&key));
     if !anomalies.is_empty() {
         out.anomaly = Some(anomalies.join("; "));
         return out;
     }
     match (place, rests) {
+        (Some(_), Some(_)) if canceled => out.effects.push(Effect::Canceled(own_key)),
         (Some(p), Some(remaining)) => {
             let key = (p.instr_id.0, p.order_id);
             let entry = Entry {
@@ -637,7 +661,8 @@ fn maker_fill(
 
 /// A line that takes `key` off the book (spec §1.9 Apply, the fifth row).
 /// `of_ledger`: a tag-13 or tag-17 line of a cancel or a mass cancel of the
-/// ledger, read whatever its `seq_no` and whether or not `key` is an entry.
+/// ledger, read whatever its `seq_no` and whether or not `key` is an entry;
+/// an order that is no entry goes to `table.canceled`.
 /// Any other line is read iff it is ours, at or past its instrument's base
 /// head, and names an entry.
 fn cancel_line(
@@ -649,7 +674,9 @@ fn cancel_line(
     effects: &mut Vec<Effect>,
 ) {
     if of_ledger {
-        table.entries.remove(&key);
+        if table.entries.remove(&key).is_none() {
+            table.canceled.insert(key);
+        }
     } else if !ours || table.below_head(key.0, seq_no) || table.entries.remove(&key).is_none() {
         return;
     }
@@ -991,6 +1018,9 @@ struct Resting {
     orders: BTreeMap<OrderKey, OrderAny>,
     /// `c`, once a spec §1.8 read has seen the ClientPrimary account.
     client: Option<u32>,
+    /// The instrument of each submit sent and not resolved yet: the ledger
+    /// keys a submit by its client order id alone.
+    submits: HashMap<ClientOrderId, u32>,
 }
 
 /// One account-state read and its emission, owned by the task that runs it.
@@ -1244,6 +1274,10 @@ impl Runner {
             let e = anyhow::anyhow!("transaction identical to {holder}'s ({signature})");
             return Err(submit_error(&e));
         }
+        if let Operation::Submit(client_order_id) = op {
+            let mut resting = self.reader.resting.lock().expect("resting lock");
+            resting.submits.insert(*client_order_id, instr_id);
+        }
         let what = match op {
             Operation::Submit(client_order_id) => format!("client_order_id={client_order_id}"),
             Operation::Cancel(cancel) => cancel.to_string(),
@@ -1313,6 +1347,10 @@ impl Runner {
             } => {
                 self.apply_and_emit(&op, Some(order), &HashMap::new(), &logs, slot, ts);
             }
+        }
+        {
+            let mut resting = self.reader.resting.lock().expect("resting lock");
+            resting.submits.remove(&order.client_order_id());
         }
         if confirmed {
             self.reader.read_and_emit_logged().await;
@@ -1395,6 +1433,18 @@ impl Runner {
         }
     }
 
+    /// The ledger holds a submit on instrument `instr_id` that is not applied
+    /// yet: an entry neither terminal nor retained on its anomaly. `submits`
+    /// gives each submit's instrument.
+    fn submit_unapplied(&self, submits: &HashMap<ClientOrderId, u32>, instr_id: u32) -> bool {
+        let entries = self.ledger.entries();
+        let anomalies = self.anomalies.lock().expect("anomalies lock");
+        entries.iter().any(|(op, _)| {
+            matches!(op, Operation::Submit(id) if submits.get(id) == Some(&instr_id))
+                && !anomalies.contains(op)
+        })
+    }
+
     /// Apply `op`'s landed transaction (spec §1.9 Apply) and emit its events
     /// at `ts`. Before them the ledger entry is marked terminal, or, on an
     /// anomaly, logged at error, retained and recorded in `anomalies`.
@@ -1404,6 +1454,12 @@ impl Runner {
     /// order that is no entry names `cached`'s, the cache's open order under
     /// that venue order id when the command came. An event with no order to
     /// name is not emitted, and logged at error.
+    ///
+    /// The exception is a cancel's line that names no entry and no cached
+    /// order while [`Self::submit_unapplied`] holds for its instrument: that
+    /// submit may have placed the order. It stays in the table's `canceled`
+    /// for the submit's own apply, and is logged at warn. Every apply drops
+    /// from `canceled` the orders of an instrument no such submit is left on.
     fn apply_and_emit(
         &self,
         op: &Operation,
@@ -1437,6 +1493,11 @@ impl Runner {
         for e in &applied.errors {
             log::error!("{at}: {e}");
         }
+        // Held: no order to name, and a submit that may have placed it.
+        let Resting { table, submits, .. } = &mut *resting;
+        table
+            .canceled
+            .retain(|key| !cached.contains_key(key) && self.submit_unapplied(submits, key.0));
         for effect in &applied.effects {
             let order = match effect {
                 Effect::Accepted(_)
@@ -1447,7 +1508,16 @@ impl Runner {
                 Effect::EntryCanceled(key) => resting.orders.get(key).or_else(|| cached.get(key)),
             };
             let Some(order) = order else {
-                log::error!("{at}: no order to name: {effect:?} is not emitted");
+                match effect {
+                    Effect::EntryCanceled(key) if resting.table.canceled.contains(key) => {
+                        log::warn!(
+                            "{at}: {} is no entry and no cached order: held for a submit \
+                             on its instrument that is not applied yet",
+                            venue_order_id(*key)
+                        );
+                    }
+                    _ => log::error!("{at}: no order to name: {effect:?} is not emitted"),
+                }
                 continue;
             };
             match effect {
@@ -2139,6 +2209,9 @@ impl ExecutionClient for DeriverseExecutionClient {
         let reader = self.account_reader(&transport);
         reader.read_and_emit().await?;
         self.spawn_account_interval(reader);
+        // No order is held as canceled ahead of its submit from one
+        // connection to the next.
+        self.resting.lock().expect("resting lock").table.canceled = BTreeSet::new();
         self.repoll(&transport);
         log::info!(
             "Connected Deriverse execution client {}: signer {}, {} spot instruments",
@@ -2563,7 +2636,7 @@ mod tests {
                     ((0, order_id), entry)
                 })
                 .collect(),
-            base: BTreeMap::new(),
+            ..Default::default()
         }
     }
 
@@ -3203,6 +3276,106 @@ mod tests {
         assert_eq!(shown(&out), ["EntryCanceled 0-700", "EntryCanceled 0-702"]);
         assert_eq!((out.anomaly, out.errors), (None, vec![]));
         assert!(entries.entries.is_empty());
+    }
+
+    /// Our mass cancel of instrument 0 that took orders 700 and 701 off.
+    fn mass_of_700_and_701() -> Vec<String> {
+        logs(&[mass_head(C, 21), mass_cancel(700, 22), mass_cancel(701, 23)])
+    }
+
+    /// A mass cancel of the ledger applied before the submit of an order it
+    /// took off (the two are confirmed by separate polls): its line names no
+    /// entry. The submit, applied after it, is accepted, filled by its own
+    /// lines and canceled, and makes no entry.
+    #[test]
+    fn a_cancel_of_the_ledger_applied_before_a_submit_cancels_its_order_when_applied() {
+        let mut entries = table(&[(700, 0, 1)]);
+        let out = apply(
+            &mut entries,
+            Some(C),
+            Role::Cancel,
+            &mass_of_700_and_701(),
+            &ctxs(),
+        );
+        assert_eq!(shown(&out), ["EntryCanceled 0-700", "EntryCanceled 0-701"]);
+
+        let out = submit_on(
+            &mut entries,
+            &logs(&[
+                place_gtc(701, 3_000, 10),
+                fill(13, 690, 1_000, 76_000_000_000, 11),
+                new_order(2_000, 12),
+                fees(5, 13),
+            ]),
+        );
+        assert_eq!(
+            shown(&out),
+            [
+                "Accepted 0-701",
+                "Filled 0-701 0-11 0.000001000 76.000000000 0.00000500 USDC",
+                "Canceled 0-701",
+            ]
+        );
+        assert_eq!((out.anomaly, out.errors), (None, vec![]));
+        // No entry, and the order is no longer held as canceled.
+        assert_eq!(entries, OrderTable::default());
+    }
+
+    /// The same two transactions applied in the order they landed: the
+    /// submit makes an entry and the mass cancel's line takes it off. No
+    /// order is held as canceled ahead of its submit.
+    #[test]
+    fn a_submit_applied_before_the_cancel_of_the_ledger_is_canceled_as_an_entry() {
+        let mut entries = table(&[(700, 0, 1)]);
+        let out = submit_on(
+            &mut entries,
+            &logs(&[place_gtc(701, 3_000, 10), new_order(3_000, 11)]),
+        );
+        assert_eq!(shown(&out), ["Accepted 0-701"]);
+        assert_eq!(order_ids(&entries), [700, 701]);
+
+        let out = apply(
+            &mut entries,
+            Some(C),
+            Role::Cancel,
+            &mass_of_700_and_701(),
+            &ctxs(),
+        );
+        assert_eq!(shown(&out), ["EntryCanceled 0-700", "EntryCanceled 0-701"]);
+        assert_eq!((out.anomaly, out.errors), (None, vec![]));
+        assert_eq!(entries, OrderTable::default());
+    }
+
+    /// An order held as canceled ahead of its submit goes with the submit
+    /// whose place report carries its id, whatever that submit's row; the
+    /// submit of another order leaves it.
+    #[test]
+    fn an_order_canceled_ahead_of_its_submit_goes_with_the_submit_that_carries_its_id() {
+        let canceled_701 = || OrderTable {
+            canceled: BTreeSet::from([(0, 701)]),
+            ..Default::default()
+        };
+        let mut entries = canceled_701();
+        let out = submit_on(
+            &mut entries,
+            &logs(&[place_gtc(702, 3_000, 10), new_order(3_000, 11)]),
+        );
+        assert_eq!(shown(&out), ["Accepted 0-702"]);
+        assert_eq!(order_ids(&entries), [702]);
+        assert_eq!(entries.canceled, BTreeSet::from([(0, 701)]));
+
+        let rows = [
+            // The anomaly row: accepted, no terminal effect.
+            (truncated(&[place_gtc(701, 3_000, 10)]), vec!["Accepted"]),
+            // An IOC that traded nothing: its own row's cancel.
+            (logs(&[place(701, 3_000, 10)]), vec!["Accepted", "Canceled"]),
+        ];
+        for (lines, expected) in rows {
+            let mut entries = canceled_701();
+            let out = submit_on(&mut entries, &lines);
+            assert_eq!(kinds(&out), expected);
+            assert_eq!(entries, OrderTable::default());
+        }
     }
 
     /// Truncated or null logs of a transaction that is no submit: no line

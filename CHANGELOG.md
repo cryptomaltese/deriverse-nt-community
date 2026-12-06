@@ -24,6 +24,10 @@ identical.
   the venue refuses because the order no longer rests (its errors 175 and 212) is
   `OrderCancelRejected(DERIVERSE_NOT_RESTING)`; one whose transaction expires is
   `OrderCancelRejected(DERIVERSE_EXPIRED)`, and the order still rests.
+- **A cancel read before the submit of an order it took off the book.** Each transaction is
+  confirmed by its own poll, so a mass cancel's reports can be applied before those of a
+  submit that landed ahead of it. That order is `OrderAccepted`, then `OrderCanceled`, when
+  its submit is applied, and is not kept as resting.
 - **A fill of a resting order inside this client's own transaction** (its own order matched
   against it) is an `OrderFilled` of the resting order: maker, the trade id ending in `-M`,
   the venue's rebate as a negative commission.

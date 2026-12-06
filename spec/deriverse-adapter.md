@@ -400,9 +400,20 @@ logs, never the NT order.
 **Table.** The client holds its resting orders, `(instr_id, order_id) →
 { side, price, quantity, remaining }` in raw units, and per instrument `base
 = (slot, head)`, the last settled order-state read (§1.8). An entry's
-order, whose `ClientOrderId` its events carry, is the order of the submit
-that made the entry; of an entry a `connect` read or a re-base made, the
-cache's order under its `VenueOrderId`. An event for an entry with no order
+order, whose `ClientOrderId` its events carry, is the first of: the order
+of the submit whose `P` carried the entry's `order_id`, whichever made the
+entry, Apply's first row or a re-base for a submit retained on the anomaly
+row; the order the node registered under the entry's `VenueOrderId`
+(`register_external_order`, §2.4); the cache's order under that
+`VenueOrderId` at the client's last read of the cache. The cache is read on
+the node's thread only, at `connect` and in each command and report method
+(§2.4); a task takes the last read. A line that names an entry with no
+order moves the table like any other (Invariant 20); in place of its event
+the entry's `OrderStatusReport` (below) is sent, as the line leaves the
+entry. The node books its fill as it does a re-base's and, holding no order
+under that `VenueOrderId`, creates one and registers it (NT
+`execution/src/engine/mod.rs:1084–1112, 1472–1525`; a node that filters
+unclaimed external orders: §7). Any other event for an entry with no order
 is not emitted, one `error`.
 
 **Submit.** Each submit transaction carries exactly one `NewSpotOrder`. A
@@ -461,20 +472,24 @@ line), `N` = a tag-12 line after `P` (with no `P`: any tag-12 line), `fees` =
 |---|---|
 | submit of `o`, untruncated: `P`, `F` × k ≥ 0 each convertible by the mapping below, and `N` iff `P.ioc = 0` and `P.qty − Σ F.qty > 0`, with `N.qty` equal to it | `OrderAccepted(P.order_id)`, then `OrderFilled` × k (taker). With `N`: the entry `{P.side, P.price, quantity = P.qty, remaining = N.qty}`, then `OrderUpdated(price = P.price)` iff `P.price ≠` the wire price sent. Without `N`: then `OrderCanceled` iff `Σ F.qty < P.qty` |
 | submit of `o`, untruncated, with log lines: no `P`, no `F`, no `N` | `OrderCanceled` (no venue order id) |
-| submit of `o`, any other logs: none (`meta.logMessages` null), truncated, an `N` the first row does not admit, no `N` where `P.ioc = 0` and `P.qty − Σ F.qty > 0`, `F` without `P`, or an `F` the mapping cannot convert | the anomaly row: iff `P` exists, `OrderAccepted` and one `OrderFilled` per `F` the mapping converts; no terminal event, no entry; error logged; ledger retained |
+| submit of `o`, any other logs: none (`meta.logMessages` null), truncated, an `N` the first row does not admit, no `N` where `P.ioc = 0` and `P.qty − Σ F.qty > 0`, `F` without `P`, an `F` the mapping cannot convert, or a `fees` total it cannot (the commission is then 0) | the anomaly row: iff `P` exists, `OrderAccepted` and one `OrderFilled` per `F` the mapping converts; no terminal event, no entry; error logged; ledger retained |
 | any transaction, untruncated: a tag-11 line with `client_id = c` naming an entry (instrument per §1.5), `F.side` the entry's and `F.qty ≤ remaining` | `OrderFilled` (maker); `remaining −= F.qty`; at 0 the entry goes |
 | any transaction, untruncated: a tag-13 or tag-14 line with `client_id = c`, or a tag-17 line under a tag-16 line with `client_id = c`, naming an entry | `OrderCanceled`; the entry goes |
 | any transaction not of the ledger, truncated or null logs | no line is read, one `error`; the settling read decides (below) |
 | any transaction, untruncated: a tag-11 or tag-14 line with `client_id = c` whose instrument §1.5 does not give, or a tag-11 line naming an entry that the fourth row does not admit | that line yields nothing, one `error`; the other lines are read; the settling read decides |
 
 One line may meet the first row and the fourth (an own order matched
-against an own entry). The fourth and fifth rows do not read a line with
+against an own entry). A transaction's events come in this order: the
+submit's `OrderAccepted`; each line's in log order, a line's taker
+`OrderFilled` before its maker one; the submit's `OrderUpdated` or
+`OrderCanceled` last. The fourth and fifth rows do not read a line with
 `seq_no <` its instrument's `base.head`.
 A cancel or a mass cancel of the ledger is the exception: each of its
 tag-13 lines, and of its tag-17 lines under a tag-16 line, whatever the
 line's `seq_no`, whatever `client_id` it or its tag-16 line carries and
 whether or not `c` is known, is the `OrderCanceled` of the entry it names,
-else of the order the cache holds open under that `VenueOrderId`. A line
+else of the order the cache held open under that `VenueOrderId` at the last
+cache read (Table). A line
 that names neither gives no event and one `error`, unless the ledger holds a
 submit entry on that instrument, neither terminal nor retained on the
 anomaly row: its `(instr_id, order_id)` is then a held order, one `warn`. A
@@ -548,7 +563,9 @@ OrderFilled, maker, per F naming an entry:
 OrderStatusReport of an entry:
                     venue_order_id, client_order_id = the entry's order's (Table) or none
                     LIMIT, GTC, side, price, quantity, filled_qty = quantity − remaining
-                    status = ACCEPTED iff filled_qty = 0, else PARTIALLY_FILLED
+                    status = ACCEPTED iff filled_qty = 0, else PARTIALLY_FILLED;
+                             in place of a line's event (Table): CANCELED for a
+                             cancel, FILLED at remaining = 0
 ```
 
 `TradeId` ≤ 36 chars (NT `model/src/identifiers/trade_id.rs:67`).
@@ -702,6 +719,7 @@ The data client's `FeedFreshness` handle holds, per instrument, `last_slot`
 | `submit_order_list` | §1.4: the `UNSUPPORTED_ORDER_LIST` row, per order |
 | `modify_order` | `OrderModifyDenied(DERIVERSE_NO_MODIFY)`, `venue_order_id` = the command's, else the cached order's, `causation_id` = the command's id |
 | `cancel_order`, `batch_cancel_orders`, `cancel_all_orders` | §1.9 Cancel |
+| `register_external_order` | records the order the node registered under a `VenueOrderId` (§1.9 Table); no event. The node calls it once it has created an external order: at its startup reconciliation (NT `live/src/node/mod.rs:1056–1075`) and for a report at run time (NT `execution/src/engine/mod.rs:1472–1525`) |
 | `query_order` | no event; a `Pending` transaction's poll resolves its order (§1.6 step 7, which states the bound and what it needs of the endpoint) |
 | `query_account` | a §1.8 read |
 | `generate_order_status_reports` | one §1.9 `OrderStatusReport` per entry of the command's instrument, else per entry; `generate_order_status_report`: the entry's that the command's venue order id names, else the cached order's of its client order id, else `Ok(None)` |
@@ -936,8 +954,9 @@ the adapter authenticates the venue, not the Strategy.
 19. The client is the one writer of its orders' fills. An `OrderFilled`
     comes from one applied report, once (§1.9 Apply). An `OrderStatusReport`
     states the table, never the chain ahead of it: the node infers a fill
-    only from a re-base's report and from the reports of its startup
-    reconciliation.
+    only from a re-base's report, from a report sent in place of a line's
+    event (§1.9 Table), whose `OrderFilled` is never emitted, and from the
+    reports of its startup reconciliation.
 20. The table moves only by an applied report, by a `connect` with an empty
     table and by a re-base (§1.9); the held orders (§1.9 Apply) only by an
     apply. `stop`, `disconnect` and `dispose` keep both; a later `connect`
@@ -1025,8 +1044,11 @@ Out:
   against a resting order of the same client (the venue's user guide says
   such an order is rejected; it says the same of a `MakerOnly` order that
   would trade, which the program places, §1.4).
-- Adapter question carried open: what closes the node's order of an entry a
-  re-base removes with no event (§1.9).
+- Adapter questions carried open: what closes the node's order of an entry a
+  re-base removes with no event (§1.9); a line of an entry with no order
+  under a node that filters unclaimed external orders
+  (`filter_unclaimed_external_orders`), which drops the report and creates
+  no order (§1.9 Table).
 - L2 depth beyond TOB in NT (the ladders are decoded; only `QuoteTick`
   is emitted).
 - RB-tree book reconstruction; candles; LP/launchpad/swap/Kamino surfaces;

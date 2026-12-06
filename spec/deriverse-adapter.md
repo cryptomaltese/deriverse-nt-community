@@ -22,12 +22,10 @@ REST API, and no venue WebSocket:
 
 ### 1.2 Byte source of truth
 
-Rust decode source of truth: `drv-models` — git dependency on
-`https://github.com/deriverse/drv-smart-contract-common` (crate
-`crates/models`, package name `drv-models`), pinned by `rev` to the commit of
-release tag v0.2.84, by the https URL (never their ssh remotes). All
-account/log/instruction structs below are `#[repr(C)]` `bytemuck::Pod` types
-consumed from that crate, not re-declared.
+Byte source of truth: `drv-models`, crate `crates/models` of
+`https://github.com/deriverse/drv-smart-contract-common`, at the commit of
+release tag v0.2.84. All account/log/instruction structs below are its
+`#[repr(C)]` `bytemuck::Pod` types.
 
 ### 1.3 Instrument account (the market-data account)
 
@@ -355,12 +353,12 @@ The unit of `perp_funding_rate`: Invariant 9; the emitted unit: §6.
   outside it is skipped, one `warn`); its slot = the least
   `context.slot` over its calls, an answer that carries none counting as 0. A read
   with no ClientPrimary emits no `AccountState` and logs once at `warn`,
-  naming the account. Read and emitted (`reported = true`) at connect, after the
-  §1.9 events of each applied transaction that has any and of each
-  `Confirmed{err: Some(e)}` outcome, on `query_account`, and every
-  `ACCOUNT_STATE_INTERVAL_SECS`; a read is emitted only at a slot ≥ the last
-  emitted read's slot and ≥ the highest slot of a transaction whose §1.9
-  events are emitted. A read that fails (an RPC error, a failed decode) at `connect`
+  naming the account. Read and emitted (`reported = true`) at connect, after
+  each `Confirmed` outcome of a poll and its §1.9 events, after the §1.9
+  events of each other applied transaction that has any, on `query_account`,
+  and every `ACCOUNT_STATE_INTERVAL_SECS`; a read is emitted only at a slot ≥
+  the last emitted read's slot and ≥ the highest slot of a poll's `Confirmed`
+  outcome or of a transaction whose §1.9 events are emitted. A read that fails (an RPC error, a failed decode) at `connect`
   is `connect`'s `Err`: the client is not connected and has started no
   task. Any other read that fails is logged at `error`.
 
@@ -442,7 +440,7 @@ order_id }` and goes through §1.6; every `OrderCancelRejected` and
 |---|---|---|
 | client not connected | `OrderCancelDenied(DERIVERSE_SUBMIT_ERROR: not connected)` (Invariant 6); nothing built or sent | none |
 | pre-send failure: a blockhash or build error, a signature equal to another entry's | `OrderCancelRejected(DERIVERSE_SUBMIT_ERROR: <e>)`; nothing sent | none |
-| `Confirmed{err: None}` | the transaction is applied (below): a tag-13 line that names the order is its `OrderCanceled`; with no such line, untruncated, `OrderCancelRejected(DERIVERSE_PROGRAM_ERROR: no cancel report)`; truncated or null logs: nothing, error logged | terminal; retained when truncated or null |
+| `Confirmed{err: None}` | the transaction is applied (below): a tag-13 line that names the order is its cancel (Apply, the fifth row and the exception); with no such line, untruncated, `OrderCancelRejected(DERIVERSE_PROGRAM_ERROR: no cancel report)`; truncated or null logs: nothing, error logged | terminal; retained when truncated or null |
 | `Rejected` or `Confirmed` whose `err` equals `{"InstructionError":[2,{"Custom":175}]}` or the same with 212 (§1.4) | `OrderCancelRejected(DERIVERSE_NOT_RESTING)`; the entry stays (Invariant 20): the settling read decides (below) | terminal |
 | any other `Rejected{reason}` | `OrderCancelRejected(reason)` | terminal |
 | any other `Confirmed{err: Some(e)}` | `OrderCancelRejected(DERIVERSE_PROGRAM_ERROR: <e>)` | terminal |
@@ -498,7 +496,9 @@ submit whose `P` names a held order takes it out, on the anomaly row too; on
 the first row with `N`, `OrderCanceled` then follows its `OrderFilled`s in
 place of the entry and of `OrderUpdated`, or, the held line's `0 ≤ qty <
 N.qty`, the order's `OrderStatusReport`, CANCELED, in that
-`OrderCanceled`'s place; any other `qty ≠ N.qty`: one `error`. Every apply
+`OrderCanceled`'s place; any other `qty ≠ N.qty`: one `error`. For the
+table as of a head (Settle) that order is an entry `{P.side, P.price,
+P.qty, N.qty}` from `N.seq_no` to the held line's `seq_no`. Every apply
 ends by dropping the held orders of each instrument with no open submit.
 
 **Fill path.** Three feeders hand transactions to Apply: the §1.6 step-7
@@ -555,8 +555,9 @@ Bound: a fill of an entry in a transaction at slot `f` is an `OrderFilled`,
 the report in its place (Table), or inside a re-base, by the settling of the
 first read at a slot ≥ `f`: `2 · order_state_interval_secs` after the
 endpoint serves `f` at `commitment`, plus the scan's reads, each bounded by
-§2.1. With the hint, and every order the client's lines of its transaction
-name an entry when it is read, it is one notification and up to
+§2.1. With the hint, a `getTransaction` of it that returns the transaction,
+and every order the client's lines of it name an entry when it is read, it
+is one notification and up to
 `HINT_ATTEMPTS` `getTransaction` reads, `signature_poll_interval_ms` apart,
 after that slot.
 
@@ -580,7 +581,8 @@ OrderStatusReport of an entry:
                     status = ACCEPTED iff filled_qty = 0, else PARTIALLY_FILLED;
                              in place of a line's event (Table, Apply): FILLED at
                              remaining = 0; CANCELED for a cancel line, with
-                             filled_qty = quantity − min(remaining, the line's qty)
+                             filled_qty = quantity − the line's qty at
+                             0 ≤ qty < remaining, else quantity − remaining
 OrderStatusReport of a held order (Apply):
                     as an entry's, with side, price, quantity = P's, CANCELED,
                     filled_qty = P.qty − the held line's qty
@@ -931,8 +933,8 @@ the adapter authenticates the venue, not the Strategy.
     into a log record this crate writes, unless the endpoint sends the API
     key back: an error and a reject reason hold the endpoint's own text
     (endpoint text, §2.1). Outside the crate:
-    `tungstenite::handshake::client` logs the handshake request, the key
-    header included, at `trace` (`drv-probe` caps that module at `debug`).
+    the websocket library logs the handshake request, the key header
+    included, at `trace` (`drv-probe` caps its log at `debug`).
     The HTTP client sends the header to `rpc_url`'s origin only: a redirect
     to another origin ends the request.
 11. A session-local ledger entry, the `TxRecord` of one submit, one cancel

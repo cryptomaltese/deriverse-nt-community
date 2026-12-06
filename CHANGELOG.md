@@ -82,15 +82,20 @@ order id: with `memo_tag` unset, the signed bytes of the golden transactions are
   Neither reads the endpoint, and both are an error while the client is not connected.
 - **Two operator commands that rest an order: `drv-exec-live rest-cancel` and `rest-touch`.**
   Built and tested offline, not run on mainnet yet. `rest-cancel` rests a post-only bid of the
-  minimum quantity under the best bid (`--below-bps`, default 500, at most 900) on the venue's
+  minimum quantity under the best bid (`--below-bps`, default 500, 200 to 800) on the venue's
   price step, checks the client's order status reports and the venue, connects a new client as
-  a restarted process would, and cancels the order from it; it costs fees only. `rest-touch`
-  rests the same bid at the best bid, waits `--wait-secs` (default 120) for a maker fill, and
-  cancels what is left; what it buys is sold with `sell-back`. Both refuse, with nothing sent,
-  when the wallet has an order resting, the book is one-sided, or the free quote balance does
-  not cover the order. A run that fails after its order is sent asks for one mass cancel
-  through a new client, and its verdict names what still rests and the `drv-spot-order cancel`
-  command that removes each order.
+  a restarted process would, and cancels the order from it. No fill is intended, and a fill
+  fails the run; a bid the venue's price band refuses is rejected before it lands, and the run
+  fails with nothing resting. `rest-touch` rests the same bid at the best bid, waits
+  `--wait-secs` (default 120) for a maker fill, and cancels what is left. A fill counts as the
+  client stated it, by `OrderFilled` or by a status report of the order, and the verdict says
+  which (`fill_form`); a wallet that moved by more than the client stated is `a fill the client
+  did not report`. `sell-back` sells what `rest-touch` bought when the whole 0.02 was filled; a
+  smaller fill is under the venue's minimum and stays in the wallet (`sell_back` in the
+  verdict). Both refuse, with nothing sent, when the wallet has an order resting, the book is
+  one-sided, or the free quote balance does not cover the order. A run that fails after its
+  order is sent asks for one mass cancel through a new client, and its verdict names what
+  still rests and the `drv-spot-order cancel` command that removes each order.
 - **`generate_fill_reports` serves the newest 10,000 fills** (`FILL_REPORTS_MAX`). The client
   kept one fill report per `OrderFilled` for as long as it lived; it now drops the oldest
   past that count.

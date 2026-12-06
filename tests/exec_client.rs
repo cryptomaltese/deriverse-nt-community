@@ -5168,7 +5168,8 @@ async fn an_order_the_table_does_not_hold_becomes_an_entry_once_no_submit_is_ope
         let (reports, orders) = drained_reports(&mut rx);
         assert!(orders.is_empty(), "{orders:?}");
         let table = client.table();
-        assert_eq!(table.base[&0], (910, 5_003), "settled either way");
+        // Two reads are settled by now: the one at slot 910 and the next.
+        assert_eq!(table.base[&0], (911, 5_003), "settled either way");
         if open_submit {
             assert!(reports.is_empty(), "{reports:?}");
             assert_eq!(table.entries.len(), 1, "705 is left to the open submit");
@@ -5816,7 +5817,7 @@ async fn a_fill_of_a_held_order_read_before_its_submit_is_applied_is_not_reporte
     assert_eq!(rpc.calls(Method::GetSignaturesForAddress), 0, "no scan");
     let table = client.table();
     assert!(table.entries.is_empty() && table.canceled.is_empty());
-    assert_eq!(table.base[&0], (910, 5_010));
+    assert_eq!(table.base[&0], (911, 5_010), "two reads settled");
 }
 
 /// Spec Invariant 17: the task that reads the notifications and each
@@ -6340,4 +6341,92 @@ async fn a_fill_of_an_entry_with_no_order_is_its_report_and_no_order_filled() {
         .await
         .unwrap();
     assert!(fills.is_empty(), "{fills:?}");
+}
+
+/// Spec §1.9 Settle: a read at a slot not past `base.slot`, or with a head
+/// below `base.head`, is dropped with one `warn`, and `base` never moves
+/// back. An endpoint whose backends differ in height answers one read from
+/// behind the settled one, after the fill between them was applied and its
+/// signature was dropped from the applied set. Settled, that read would
+/// move the entry and `base` back, and the scan of the read after it would
+/// apply the fill a second time.
+#[tokio::test(start_paused = true)]
+async fn a_read_not_past_the_base_is_dropped() {
+    let primary = primary_address().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let (client, mut rx, _cache, feed) = hinted_with_an_order_on_chain(&rpc).await;
+    // A fill of 0.01 at slot 903, applied by its hint.
+    let fill = swap_logs(700, 0, 10_000_000, 56, 5_000, false);
+    landed(&rpc, "FILL", 903, fill.clone());
+    page(&rpc, &[("FILL", 903)]);
+    assert!(feed.notify("FILL", 903, fill));
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(shape(&drained_orders(&mut rx)), [("Filled", vid(700))]);
+
+    // 5 s: a read past the fill. 10 s: it is settled, and the next read
+    // comes from a backend still at slot 902, before the fill.
+    script_order_state(&rpc, &primary, 910, 5_004, &[(700, 0, 50_000_000, PX_RAW)]);
+    tokio::time::sleep(Duration::from_secs(4) + A_LITTLE).await;
+    script_order_state(&rpc, &primary, 902, 5_000, &[(700, 0, 60_000_000, PX_RAW)]);
+    tokio::time::sleep(PASS).await;
+    assert_eq!(client.table().base[&0], (910, 5_004));
+
+    // 15 s: the read from behind is dropped. 20 s and 25 s: reads past the
+    // base again, which agree.
+    script_order_state(&rpc, &primary, 920, 5_004, &[(700, 0, 50_000_000, PX_RAW)]);
+    capture_logs();
+    tokio::time::sleep(PASS).await;
+    assert_eq!(client.table().base[&0], (910, 5_004), "never back");
+    assert_eq!(client.table().entries[&(0, 700)].remaining, 50_000_000);
+    let warns: Vec<String> = captured_logs()
+        .into_iter()
+        .filter(|(level, msg)| *level == log::Level::Warn && msg.contains("order-state read"))
+        .map(|(_, msg)| msg)
+        .collect();
+    assert_eq!(warns.len(), 1, "{warns:?}");
+    assert!(warns[0].contains("902"), "{}", warns[0]);
+
+    tokio::time::sleep(2 * PASS).await;
+    let (reports, orders) = drained_reports(&mut rx);
+    assert!(
+        orders.is_empty() && reports.is_empty(),
+        "{orders:?} {reports:?}"
+    );
+    assert_eq!(rpc.transaction_calls(), ["FILL"], "read once, by its hint");
+    assert_eq!(rpc.calls(Method::GetSignaturesForAddress), 0);
+    let fills = client
+        .generate_fill_reports(fill_reports(None, None, None, None))
+        .await
+        .unwrap();
+    assert_eq!(fills.len(), 1, "one fill report for the one fill");
+    let table = client.table();
+    assert_eq!(table.entries[&(0, 700)].remaining, 50_000_000);
+    assert_eq!(table.base[&0], (921, 5_004));
+}
+
+/// Spec §1.9 Read and Settle: `base` never moves back at `connect` either.
+/// A `connect` with an empty table whose read is not past the `base` the
+/// table kept does not take that read as the table.
+#[tokio::test]
+async fn a_connect_does_not_take_a_read_not_past_the_base_as_its_table() {
+    let primary = primary_address().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    script_order_state(&rpc, &primary, 900, 5_000, &[]);
+    let (mut client, _rx, _cache) = test_client(rpc.clone());
+    client.connect().await.expect("connect");
+    assert_eq!(client.table().base[&0], (900, 5_000));
+    client.disconnect().await.unwrap();
+
+    // A backend behind the settled read answers the reconnect.
+    script_order_state(&rpc, &primary, 890, 4_990, &[(700, 0, QTY_RAW, PX_RAW)]);
+    capture_logs();
+    client.connect().await.expect("reconnect");
+    let table = client.table();
+    assert_eq!(table.base[&0], (900, 5_000));
+    assert!(table.entries.is_empty(), "{:?}", table.entries);
+    let warned = captured_logs()
+        .into_iter()
+        .filter(|(level, msg)| *level == log::Level::Warn && msg.contains("order-state read"))
+        .count();
+    assert_eq!(warned, 1);
 }

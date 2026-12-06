@@ -826,6 +826,28 @@ impl OrderTable {
             .get(&instr_id)
             .is_some_and(|(_, head)| seq_no < *head)
     }
+
+    /// `read` is not past `instr_id`'s `base` (spec §1.9 Settle): its slot
+    /// is at or before `base.slot`, or its head is below `base.head`. Such a
+    /// read is dropped: `base` never moves back.
+    #[must_use]
+    pub fn behind_base(&self, instr_id: u32, read: &OrderState) -> bool {
+        self.base
+            .get(&instr_id)
+            .is_some_and(|(slot, head)| read.slot <= *slot || read.head < *head)
+    }
+}
+
+/// The `warn` of a read that is dropped for not being past its instrument's
+/// `base` (spec §1.9 Settle).
+fn warn_behind_base(table: &OrderTable, instr_id: u32, read: &OrderState) {
+    log::warn!(
+        "deriverse: order-state read of instrument {instr_id} at slot {} (sequence head {}) is \
+         not past the settled read {:?}: dropped",
+        read.slot,
+        read.head,
+        table.base.get(&instr_id)
+    );
 }
 
 /// One taker [`Fill`] per `F` of a submit, `None` for one the mapping does
@@ -2383,16 +2405,20 @@ impl Runner {
     /// What `connect` does with its reads (spec §1.9 Read, Invariant 20):
     /// with an empty table they are the table; with any entry, each is its
     /// instrument's read to settle. A read left from the session before is
-    /// dropped either way: the one that replaces it covers its window.
+    /// dropped either way: the one that replaces it covers its window. A
+    /// read that is not past the `base` the table kept is not taken as the
+    /// table: `base` never moves back (spec §1.9 Settle).
     fn take_reads(&self, reads: Vec<(u32, OrderState)>) {
         let mut resting = self.reader.resting.lock().expect("resting lock");
         resting.reads.clear();
         let empty = resting.table.entries.is_empty();
         for (instr_id, read) in reads {
-            if empty {
-                resting.take_as_table(instr_id, &read);
-            } else {
+            if !empty {
                 resting.reads.insert(instr_id, read);
+            } else if resting.table.behind_base(instr_id, &read) {
+                warn_behind_base(&resting.table, instr_id, &read);
+            } else {
+                resting.take_as_table(instr_id, &read);
             }
         }
     }
@@ -2422,11 +2448,19 @@ impl Runner {
         }
     }
 
-    /// Settle `read` of instrument `meta` (spec §1.9 Settle): compared with
-    /// the table as of its head; when they differ, the scan, then the
-    /// comparison again, and the re-base when they still differ. `base` is
-    /// the read either way.
+    /// Settle `read` of instrument `meta` (spec §1.9 Settle). A read that is
+    /// not past `base` is dropped, one `warn`. Else it is compared with the
+    /// table as of its head; when they differ, the scan, then the comparison
+    /// again, and the re-base when they still differ; `base` is the read
+    /// either way.
     async fn settle(&self, meta: &InstrMeta, read: &OrderState) {
+        {
+            let resting = self.reader.resting.lock().expect("resting lock");
+            if resting.table.behind_base(meta.instr_id, read) {
+                warn_behind_base(&resting.table, meta.instr_id, read);
+                return;
+            }
+        }
         if self.settle_if_agreed(meta.instr_id, read) {
             return;
         }
@@ -4939,6 +4973,30 @@ mod tests {
             "an order the table lacks"
         );
         assert!(!agree(&read(9, 42, &[(701, 0, 2_000)])), "another order");
+    }
+
+    /// Spec §1.9 Settle: a read is past the base when its slot is past
+    /// `base.slot` and its head is not below `base.head`. An instrument with
+    /// no base has no read behind it.
+    #[test]
+    fn a_read_is_behind_the_base_at_its_slot_or_below_its_head() {
+        let mut t = OrderTable::default();
+        assert!(!t.behind_base(0, &read(1, 0, &[])), "no base");
+        t.base.insert(0, (910, 5_002));
+        for (slot, head, behind) in [
+            (911, 5_002, false),
+            (911, 5_003, false),
+            (910, 5_002, true),
+            (909, 5_010, true),
+            (911, 5_001, true),
+        ] {
+            assert_eq!(
+                t.behind_base(0, &read(slot, head, &[])),
+                behind,
+                "{slot} {head}"
+            );
+        }
+        assert!(!t.behind_base(1, &read(1, 0, &[])), "another instrument");
     }
 
     /// Spec §1.9 Re-base: an entry whose `remaining` as of the head differs

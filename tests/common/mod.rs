@@ -12,8 +12,9 @@
 //! (`SpotBidOrders`, `SpotAskOrders`, `SpotLines`) are served empty;
 //! `script_order_state` writes a client's resting orders into them.
 //!
-//! `get_multiple_accounts` answers from the same accounts, all at one slot
-//! (`set_multi_slots`; `SLOT_A` when none is set). `get_transaction` reads
+//! `get_multiple_accounts` answers from the same accounts, all at one slot:
+//! `SLOT_A` at first or the slot `set_multi_slot` gives, and one slot on
+//! with every reply, as a chain's reads are. `get_transaction` reads
 //! the confirm script of a signature the mock was sent, else the
 //! transaction `set_transaction` scripted under it, else `None`.
 //! `get_signatures_for_address` serves the page `set_signatures` scripted.
@@ -232,9 +233,9 @@ struct State {
     /// The signature of every `get_signature_status` call, in order.
     status_calls: Vec<String>,
     answers: Vec<(Method, u64)>,
-    /// `get_multiple_accounts`: the `context.slot` of each reply (the last
-    /// repeats), whether it fails, and the accounts each call asked.
-    multi_slots: Option<Seq<u64>>,
+    /// `get_multiple_accounts`: the `context.slot` of the next reply (`None`:
+    /// `SLOT_A`), whether it fails, and the accounts each call asked.
+    multi_slot: Option<u64>,
     multi_fails: bool,
     multi_calls: Vec<Vec<String>>,
     /// Transactions of the chain the mock was not sent, by signature.
@@ -478,10 +479,10 @@ impl ScriptedRpc {
         self.st().sent.clone()
     }
 
-    /// The `context.slot` of each `get_multiple_accounts` reply, one per
-    /// call (the last repeats).
-    pub fn set_multi_slots(&self, slots: Seq<u64>) {
-        self.st().multi_slots = Some(slots);
+    /// The `context.slot` of the next `get_multiple_accounts` reply; each
+    /// reply after it is one slot on.
+    pub fn set_multi_slot(&self, slot: u64) {
+        self.st().multi_slot = Some(slot);
     }
 
     /// `get_multiple_accounts` returns `Err` while `failing`.
@@ -660,7 +661,8 @@ impl SolanaRpc for ScriptedRpc {
         st.multi_calls.push(pubkeys.to_vec());
         st.answered(Method::GetMultipleAccounts);
         anyhow::ensure!(!st.multi_fails, "scripted getMultipleAccounts failure");
-        let slot = st.multi_slots.as_mut().map_or(SLOT_A, Seq::next);
+        let slot = st.multi_slot.unwrap_or(SLOT_A);
+        st.multi_slot = Some(slot + 1);
         let accounts = pubkeys
             .iter()
             .map(|p| st.accounts.get(p).map(|a| a.bytes.clone()))
@@ -979,8 +981,8 @@ pub type Resting = (i64, u8, i64, i64);
 /// `primary` (12.34 USDC and instrument 0's `SpotOrders` row at `temp_id`
 /// 1), that row with each side's head and count, the two orders accounts
 /// (a side's orders chained by `cl_next` in the order given) and the lines
-/// account (one line per order); `get_multiple_accounts` answers at `slot`
-/// from here on.
+/// account (one line per order); the next `get_multiple_accounts` answers
+/// at `slot`, and each one after it one slot on.
 pub fn script_order_state(
     rpc: &ScriptedRpc,
     primary: &str,
@@ -1058,7 +1060,7 @@ pub fn script_order_state(
         &[slot],
         spot_trade_account(AccountType::SpotLines, bytemuck::cast_slice(&lines)),
     );
-    rpc.set_multi_slots(Seq::of([slot]));
+    rpc.set_multi_slot(slot);
 }
 
 /// Mainnet instrument 0 with spot level-0 px `bid_raw` / `ask_raw` (spec

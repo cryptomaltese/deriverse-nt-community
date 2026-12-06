@@ -188,6 +188,7 @@ use nautilus_model::types::fixed::mantissa_exponent_to_fixed_i128;
 use nautilus_model::types::money::MoneyRaw;
 use nautilus_model::types::{AccountBalance, Currency, MarginBalance, Money, Price, Quantity};
 use solana_pubkey::Pubkey;
+use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::task::{AbortHandle, JoinHandle};
 
 use crate::common::consts::{DERIVERSE_VENUE, INSTR_SNAPSHOT_LEN, PRICE_PRECISION};
@@ -202,6 +203,7 @@ use crate::decode::logs::{decode_reports, logs_truncated, DeriverseLogEvent};
 use crate::decode::spot::{
     client_orders, order_count, spot_client_info, spot_client_info_end, RestingOrder,
 };
+use crate::rpc::ws::{DeriverseRpcSubscriptionClient, LogsNotification};
 use crate::rpc::{endpoint_text, SolanaRpc, ENDPOINT_TEXT_CHARS};
 use crate::tx::accounts::{
     resolve_directory, resolve_instrument_lut, spot_client_infos_address, spot_order_accounts,
@@ -1041,6 +1043,8 @@ pub const ACCOUNT_STATE_INTERVAL_SECS: u64 = 30;
 /// Entries of one scan: one `getSignaturesForAddress` page (spec §1.9 Scan,
 /// §4).
 pub const HISTORY_SCAN_MAX: usize = 1_000;
+/// `getTransaction` reads of a hinted signature (spec §1.9 Hint, §4).
+pub const HINT_ATTEMPTS: u32 = 3;
 
 // Reasons of every event but `OrderDenied` (spec §1.9, §2.4). Each value is
 // its name and meets the consuming strategy's reject-reason contract (spec
@@ -1682,6 +1686,27 @@ fn program_error(e: &str) -> String {
     )
 }
 
+/// What hands a transaction to Apply (spec §1.9 Fill path).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Feeder {
+    /// The spec §1.6 step-7 poll of a ledger entry.
+    Poll,
+    /// The client's log subscription.
+    Hint,
+    /// The scan of a settle.
+    Scan,
+}
+
+/// The order a tag-11 or tag-14 line names, when the line is client `c`'s:
+/// what a hint is for (spec §1.9 Hint).
+fn ours(event: &DeriverseLogEvent, c: Option<u32>) -> Option<i64> {
+    match event {
+        DeriverseLogEvent::SpotFillOrder(f) if c == Some(f.client_id.0) => Some(f.order_id),
+        DeriverseLogEvent::SpotOrderRevoke(r) if c == Some(r.client_id.0) => Some(r.order_id),
+        _ => None,
+    }
+}
+
 /// The NT side of a venue side (spec §1.4).
 fn order_side(side: u8) -> OrderSide {
     match side {
@@ -1952,7 +1977,7 @@ impl Runner {
                 logs,
                 err: None,
             } => {
-                self.apply_tx(signature, slot, &logs, ts);
+                self.apply_tx(signature, slot, &logs, Feeder::Poll, ts);
             }
         }
         {
@@ -2001,7 +2026,7 @@ impl Runner {
                 logs,
                 err: None,
             } => {
-                self.apply_tx(signature, slot, &logs, ts);
+                self.apply_tx(signature, slot, &logs, Feeder::Poll, ts);
             }
         }
         if confirmed {
@@ -2060,7 +2085,9 @@ impl Runner {
 
     /// Apply the landed transaction `signature` (spec §1.9 Apply), once, as
     /// what the ledger holds it as, and emit its events at `ts`. `None`: it
-    /// was applied before, and nothing is done.
+    /// was applied before, and nothing is done; or the hint handed it over
+    /// and a tag-11 or tag-14 line of ours in it names no entry: it stays
+    /// unapplied, for the scan (spec §1.9 Hint).
     ///
     /// A transaction of the ledger: before its events its entry is marked
     /// terminal, or, on an anomaly, logged at error, retained and recorded
@@ -2084,12 +2111,34 @@ impl Runner {
         signature: &str,
         slot: u64,
         logs: &[String],
+        feeder: Feeder,
         ts: UnixNanos,
     ) -> Option<Applied> {
         let t = &self.transport;
         let mut resting = self.reader.resting.lock().expect("resting lock");
         if resting.applied.contains_key(signature) {
             return None;
+        }
+        if feeder == Feeder::Hint {
+            // A ledger entry's transaction is its own poll's, and the scan's.
+            if self.ledger.holds_signature(signature) {
+                return None;
+            }
+            let c = resting.client;
+            let entries = &resting.table.entries;
+            let names_none = decode_reports(logs, &t.program_id)
+                .iter()
+                .filter_map(|(event, instr)| ours(event, c).map(|order_id| (*instr, order_id)))
+                .any(|(instr, order_id)| {
+                    !instr.is_some_and(|instr_id| entries.contains_key(&(instr_id, order_id)))
+                });
+            if names_none {
+                log::info!(
+                    "deriverse: hinted tx {signature} at slot {slot} holds a line of ours that \
+                     names no entry: left unapplied, for the scan"
+                );
+                return None;
+            }
         }
         let op = self
             .ledger
@@ -2416,7 +2465,8 @@ impl Runner {
             match t.rpc.get_transaction(&signature).await {
                 Ok(Some((slot, None, logs))) => {
                     let ts = self.clock.get_time_ns();
-                    self.apply_and_read(&signature, slot, &logs, ts).await;
+                    self.apply_and_read(&signature, slot, &logs, Feeder::Scan, ts)
+                        .await;
                 }
                 // A transaction is applied only with `err = null`.
                 Ok(Some((_, Some(_), _))) => {}
@@ -2432,10 +2482,71 @@ impl Runner {
         }
     }
 
+    /// A notification names a signature to read (spec §1.9 Hint): its
+    /// transaction succeeded, it holds a tag-11 or tag-14 line of the venue
+    /// program with `client_id = c`, and its signature is no ledger entry's
+    /// and is not applied yet. Its own lines yield nothing else (spec
+    /// Invariant 4).
+    fn hinted(&self, n: &LogsNotification) -> bool {
+        if n.err.is_some() {
+            return false;
+        }
+        let c = {
+            let resting = self.reader.resting.lock().expect("resting lock");
+            if resting.applied.contains_key(&n.signature) {
+                return false;
+            }
+            resting.client
+        };
+        c.is_some()
+            && !self.ledger.holds_signature(&n.signature)
+            && decode_reports(&n.logs, &self.transport.program_id)
+                .iter()
+                .any(|(event, _)| ours(event, c).is_some())
+    }
+
+    /// Read a hinted signature (spec §1.9 Hint): `getTransaction`, up to
+    /// [`HINT_ATTEMPTS`] times `signature_poll_interval_ms` apart while it
+    /// returns nothing, then Apply. A transaction not read by then is left
+    /// to the scan.
+    async fn read_hint(&self, signature: &str) {
+        let t = &self.transport;
+        let wait = Duration::from_millis(t.sender.poll_interval_ms.max(1));
+        for attempt in 0..HINT_ATTEMPTS {
+            if attempt > 0 {
+                tokio::time::sleep(wait).await;
+            }
+            match t.rpc.get_transaction(signature).await {
+                Ok(Some((slot, err, logs))) => {
+                    // A transaction is applied only with `err = null`.
+                    if err.is_none() {
+                        let ts = self.clock.get_time_ns();
+                        self.apply_and_read(signature, slot, &logs, Feeder::Hint, ts)
+                            .await;
+                    }
+                    return;
+                }
+                Ok(None) => {}
+                Err(e) => log::warn!("deriverse: hinted tx {signature}: read failed ({e:#})"),
+            }
+        }
+        log::warn!(
+            "deriverse: hinted tx {signature} not read in {HINT_ATTEMPTS} attempts: left to \
+             the scan"
+        );
+    }
+
     /// [`Self::apply_tx`] of a transaction no poll of the ledger handed
     /// over, then one spec §1.8 read when it gave an event.
-    async fn apply_and_read(&self, signature: &str, slot: u64, logs: &[String], ts: UnixNanos) {
-        let applied = self.apply_tx(signature, slot, logs, ts);
+    async fn apply_and_read(
+        &self,
+        signature: &str,
+        slot: u64,
+        logs: &[String],
+        feeder: Feeder,
+        ts: UnixNanos,
+    ) {
+        let applied = self.apply_tx(signature, slot, logs, feeder, ts);
         if applied.is_some_and(|a| !a.effects.is_empty()) {
             self.reader.read_and_emit_logged().await;
         }
@@ -2684,6 +2795,9 @@ impl TaskRegistry {
     }
 }
 
+/// A source of log notifications: one receiver per `connect`.
+type HintSource = Box<dyn Fn() -> UnboundedReceiver<LogsNotification>>;
+
 /// The Deriverse spot execution client (spec §2.4).
 pub struct DeriverseExecutionClient {
     core: ExecutionClientCore,
@@ -2695,6 +2809,12 @@ pub struct DeriverseExecutionClient {
     /// [`Self::with_rpc`]: the RPC client and signer `connect` uses instead
     /// of the configured ones.
     seam: Option<(Arc<dyn SolanaRpc>, Arc<SigningKey>)>,
+    /// [`Self::with_hints`]: what each `connect` takes its log
+    /// notifications from, instead of a websocket.
+    hint_seam: Option<HintSource>,
+    /// The session's websocket client: its log subscription (spec §1.9
+    /// Hint).
+    ws: Option<DeriverseRpcSubscriptionClient>,
     /// `Operation → TxRecord` (spec Invariant 11).
     ledger: Arc<TxLedger<Operation>>,
     /// Ledger entries a spec §1.9 retained row left on a `Confirmed`
@@ -2766,6 +2886,8 @@ impl DeriverseExecutionClient {
             tasks: TaskRegistry::default(),
             transport: None,
             seam: None,
+            hint_seam: None,
+            ws: None,
             ledger: Arc::new(TxLedger::new()),
             anomalies: Arc::default(),
             unpolled: Arc::default(),
@@ -2782,6 +2904,17 @@ impl DeriverseExecutionClient {
     #[must_use]
     pub fn with_rpc(mut self, rpc: Arc<dyn SolanaRpc>, key: SigningKey) -> Self {
         self.seam = Some((rpc, Arc::new(key)));
+        self
+    }
+
+    /// Each `connect` takes its log notifications (spec §1.9 Hint) from a
+    /// receiver `subscribe` returns, and opens no websocket.
+    #[must_use]
+    pub fn with_hints(
+        mut self,
+        subscribe: impl Fn() -> UnboundedReceiver<LogsNotification> + 'static,
+    ) -> Self {
+        self.hint_seam = Some(Box::new(subscribe));
         self
     }
 
@@ -2965,6 +3098,33 @@ impl DeriverseExecutionClient {
             loop {
                 every.tick().await;
                 reader.read_and_emit_logged().await;
+            }
+        });
+    }
+
+    /// The websocket client of this session's log subscription. `None`:
+    /// [`Self::with_hints`] gives the notifications, or [`Self::with_rpc`]
+    /// gave the RPC client and the config names no websocket. `Err` as
+    /// `DeriverseExecClientConfig::subscription_client` is.
+    fn subscription_client(&self) -> anyhow::Result<Option<DeriverseRpcSubscriptionClient>> {
+        if self.hint_seam.is_some() || (self.seam.is_some() && self.config.ws_url.is_none()) {
+            return Ok(None);
+        }
+        self.config.subscription_client().map(Some)
+    }
+
+    /// The task that reads the client's log notifications (spec §1.9 Hint):
+    /// each one that names a signature to read gets a task of its own for
+    /// the read (spec Invariant 17).
+    fn spawn_hints(&self, runner: Runner, mut hints: UnboundedReceiver<LogsNotification>) {
+        let tasks = self.tasks.clone();
+        self.tasks.spawn(async move {
+            while let Some(notification) = hints.recv().await {
+                if !runner.hinted(&notification) {
+                    continue;
+                }
+                let runner = runner.clone();
+                tasks.spawn(async move { runner.read_hint(&notification.signature).await });
             }
         });
     }
@@ -3208,10 +3368,13 @@ impl DeriverseExecutionClient {
         Ok(())
     }
 
-    /// Abort and drain the task registry, drop the transport (spec
-    /// Invariant 17). Idempotent.
+    /// Abort and drain the task registry, end the websocket client, drop
+    /// the transport (spec Invariant 17). Idempotent.
     fn teardown(&mut self) {
         self.tasks.abort_all();
+        if let Some(ws) = self.ws.take() {
+            ws.disconnect();
+        }
         self.transport = None;
         self.core.set_disconnected();
     }
@@ -3328,13 +3491,16 @@ impl ExecutionClient for DeriverseExecutionClient {
     /// The RPC client and signer, the venue directory, the spot instruments
     /// and their LUTs, one spec §1.8 account-state read, the order-state
     /// read of each instrument due (the table, when the table is empty:
-    /// spec §1.9 Read), the two intervals, then the re-poll of the retained
-    /// ledger entries (spec Invariant 17). A read that fails is `Err`, and
-    /// no task is started.
+    /// spec §1.9 Read), the log subscription on the client's own websocket,
+    /// the two intervals and the task that reads the notifications, then
+    /// the re-poll of the retained ledger entries (spec Invariant 17). A
+    /// read that fails, and a websocket the config cannot build, are `Err`,
+    /// and no task is started.
     async fn connect(&mut self) -> anyhow::Result<()> {
         if self.core.is_connected() {
             return Ok(());
         }
+        let ws = self.subscription_client()?;
         let transport = Arc::new(self.open_transport().await?);
         let reader = self.account_reader(&transport);
         reader.read_and_emit().await?;
@@ -3346,8 +3512,22 @@ impl ExecutionClient for DeriverseExecutionClient {
             .collect();
         self.read_cache(Some(&transport), &found);
         runner.take_reads(reads);
+        // The log subscription, on the client's own websocket.
+        let hints = match (&self.hint_seam, &ws) {
+            (Some(subscribe), _) => Some(subscribe()),
+            (None, Some(ws)) => {
+                let hints = ws.logs_subscribe(transport.program_id.clone());
+                ws.connect();
+                Some(hints)
+            }
+            (None, None) => None,
+        };
+        self.ws = ws;
         self.spawn_account_interval(reader);
-        self.spawn_order_state_interval(runner);
+        self.spawn_order_state_interval(runner.clone());
+        if let Some(hints) = hints {
+            self.spawn_hints(runner, hints);
+        }
         self.repoll(&transport);
         log::info!(
             "Connected Deriverse execution client {}: signer {}, {} spot instruments",

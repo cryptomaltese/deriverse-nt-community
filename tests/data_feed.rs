@@ -15,6 +15,8 @@
 //!   one that fails, are no contradiction.
 //! - A top of book Nautilus cannot represent is no quote and one ERROR
 //!   line; the task that read it reads on.
+//! - The execution client subscribes to the venue program's logs on a
+//!   websocket of its own and reads the transaction a notification names.
 
 mod common;
 
@@ -71,6 +73,8 @@ struct Peer {
     out: mpsc::UnboundedSender<Message>,
     account_subs: Vec<u64>,
     slot_subs: Vec<u64>,
+    /// Each `logsSubscribe` request's id here and its `params`.
+    logs_subs: Vec<(u64, Value)>,
 }
 
 #[derive(Default)]
@@ -138,6 +142,7 @@ impl PubsubServer {
                     out: out.clone(),
                     account_subs: Vec::new(),
                     slot_subs: Vec::new(),
+                    logs_subs: Vec::new(),
                 });
                 tokio::spawn(async move {
                     while let Some(frame) = out_rx.recv().await {
@@ -171,6 +176,9 @@ impl PubsubServer {
                         }
                         if method == "slotSubscribe" {
                             peer.slot_subs.push(sub_id);
+                        }
+                        if method == "logsSubscribe" {
+                            peer.logs_subs.push((sub_id, request["params"].clone()));
                         }
                         let reply =
                             json!({"jsonrpc": "2.0", "id": request["id"], "result": sub_id});
@@ -207,6 +215,41 @@ impl PubsubServer {
             .expect("server lock")
             .as_ref()
             .map_or(0, |p| p.account_subs.len())
+    }
+
+    /// The `params` of each `logsSubscribe` request acknowledged on the
+    /// newest open socket.
+    fn logs_subscriptions(&self) -> Vec<Value> {
+        let newest = self.state.newest.lock().expect("server lock");
+        newest.as_ref().map_or_else(Vec::new, |p| {
+            p.logs_subs
+                .iter()
+                .map(|(_, params)| params.clone())
+                .collect()
+        })
+    }
+
+    /// Push one `logsNotification` of a transaction that succeeded per log
+    /// subscription of the newest open socket.
+    fn notify_logs(&self, slot: u64, signature: &str, logs: &[String]) {
+        let newest = self.state.newest.lock().expect("server lock");
+        let peer = newest.as_ref().expect("an open socket");
+        for (sub_id, _) in &peer.logs_subs {
+            let frame = json!({
+                "jsonrpc": "2.0",
+                "method": "logsNotification",
+                "params": {
+                    "subscription": sub_id,
+                    "result": {
+                        "context": {"slot": slot},
+                        "value": {"signature": signature, "err": null, "logs": logs},
+                    },
+                },
+            });
+            peer.out
+                .send(Message::Text(frame.to_string().into()))
+                .expect("socket open");
+        }
     }
 
     /// Push one `slotNotification` per slot subscription of the newest
@@ -1080,4 +1123,103 @@ fn a_transport_built_on_a_plain_scheme_logs_one_notice() {
              encrypted or authenticated",
         ]
     );
+}
+
+/// Spec §1.9 Hint, §2.1, Invariant 17: `connect` opens the execution
+/// client's own websocket and subscribes to the logs that mention the venue
+/// program, at the config's commitment. A notification that holds a fill of
+/// ours names a signature; the client reads that transaction and applies
+/// it. The order here came from the read at `connect` and the node holds
+/// none under its venue order id, so the entry's report is sent in the
+/// event's place. `disconnect` closes the socket.
+#[tokio::test]
+async fn the_execution_client_reads_the_transaction_its_log_subscription_names() {
+    use std::str::FromStr;
+
+    use drv_models::log::{log_type, PlaceSwapOrderReport, SpotFillOrderReport};
+    use drv_models::new_types::client::ClientId as DrvClientId;
+    use nautilus_common::clients::ExecutionClient;
+    use nautilus_common::messages::{ExecutionEvent, ExecutionReport};
+    use nautilus_model::enums::OrderStatus;
+
+    use common::{program_data_lines, script_order_state, signing_key, test_client_with, Seq};
+    use deriverse_nt::config::DeriverseExecClientConfig;
+    use deriverse_nt::tx::accounts::{resolve_directory, VenueContext};
+    use deriverse_nt::tx::keys::signer_pubkey;
+
+    let server = PubsubServer::serving().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let program_id = solana_pubkey::Pubkey::from_str(PROGRAM_ID).expect("program id");
+    let dir = resolve_directory(&ScriptedRpc::mainnet(), &program_id, PROGRAM_VERSION)
+        .await
+        .expect("directory");
+    let primary = VenueContext::new(dir, signer_pubkey(&signing_key()))
+        .client_primary
+        .to_string();
+    // Our bid 700 rests for 0.06 at 76.72.
+    script_order_state(
+        &rpc,
+        &primary,
+        900,
+        5_000,
+        &[(700, 0, 60_000_000, 76_720_000_000)],
+    );
+    let config = DeriverseExecClientConfig {
+        ws_url: Some(server.url.clone()),
+        ..Default::default()
+    };
+    let (mut client, mut rx, _cache) = test_client_with(rpc.clone(), config);
+    client.connect().await.expect("connect");
+    within_passes("the log subscription", || {
+        server.logs_subscriptions().len() == 1
+    })
+    .await;
+    assert_eq!(
+        server.logs_subscriptions(),
+        [json!([{"mentions": [PROGRAM_ID]}, {"commitment": "confirmed"}])]
+    );
+    assert_eq!(server.account_subscriptions(), 0);
+
+    // Another party's swap fills 0.01 of it.
+    let head = PlaceSwapOrderReport {
+        tag: log_type::SWAP_ORDER,
+        seq_no: 5_000,
+        ..Default::default()
+    };
+    let fill = SpotFillOrderReport {
+        tag: log_type::SPOT_FILL_ORDER,
+        client_id: DrvClientId(65),
+        order_id: 700,
+        qty: 10_000_000,
+        price: 76_720_000_000,
+        seq_no: 5_001,
+        ..Default::default()
+    };
+    let logs = program_data_lines(&[bytemuck::bytes_of(&head), bytemuck::bytes_of(&fill)]);
+    rpc.set_transaction("SWAP", Seq::of([Some((905, None, logs.clone()))]));
+    server.notify_logs(905, "SWAP", &logs);
+
+    let report = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match rx.recv().await.expect("open channel") {
+                ExecutionEvent::Report(ExecutionReport::Order(report)) => return report,
+                _ => continue,
+            }
+        }
+    })
+    .await
+    .expect("the entry's report within 10 s");
+    assert_eq!(
+        (
+            report.venue_order_id.as_str(),
+            report.order_status,
+            report.filled_qty.to_string().as_str()
+        ),
+        ("0-700", OrderStatus::PartiallyFilled, "0.010000000")
+    );
+    assert_eq!(rpc.transaction_calls(), ["SWAP"]);
+
+    assert_eq!(server.open(), 1);
+    client.disconnect().await.expect("disconnect");
+    within_passes("the socket closes", || server.open() == 0).await;
 }

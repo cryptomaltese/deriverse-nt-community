@@ -160,6 +160,13 @@ impl<K: Eq + Hash + Clone> TxLedger<K> {
             .map(|(r, _)| r.clone())
     }
 
+    /// A record, terminal or not, holds `signature`.
+    #[must_use]
+    pub fn holds_signature(&self, signature: &str) -> bool {
+        let inner = self.inner.lock().expect("ledger lock");
+        inner.values().any(|(r, _)| r.signature == signature)
+    }
+
     /// Every entry not marked terminal, in no particular order.
     #[must_use]
     pub fn entries(&self) -> Vec<(K, TxRecord)> {

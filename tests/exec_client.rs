@@ -6140,3 +6140,151 @@ async fn a_mass_cancel_targets_an_entry_with_no_order() {
     assert_eq!(reports[0].order_status, OrderStatus::Canceled);
     assert!(client.table().entries.is_empty());
 }
+
+// ── Client: more of the fill path (spec §1.9) ──
+
+/// Spec §1.9 Table and Scan: for an instrument with no `base` the scan
+/// applies nothing. The table here came from a submit, on a wallet that had
+/// no orders row at `connect`: the first read that differs from it is
+/// re-based on without a signature page being asked, and gives the
+/// instrument its `base`.
+#[tokio::test(start_paused = true)]
+async fn an_instrument_with_no_base_is_re_based_without_a_scan() {
+    let primary = primary_address().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let (client, mut rx, _cache) = with_resting_order(&rpc, vec![]).await;
+    assert_eq!(client.table().base, BTreeMap::new());
+    page(&rpc, &[("SWAP", 905)]);
+    landed(
+        &rpc,
+        "SWAP",
+        905,
+        swap_logs(VID, 0, 40_000_000, 56, 5_000, false),
+    );
+    script_order_state(&rpc, &primary, 910, 5_004, &[(VID, 0, 60_000_000, PX_RAW)]);
+    tokio::time::sleep(2 * PASS + A_LITTLE).await;
+
+    assert_eq!(rpc.calls(Method::GetSignaturesForAddress), 0);
+    let (reports, orders) = drained_reports(&mut rx);
+    assert!(orders.is_empty(), "{orders:?}");
+    assert_eq!(reports.len(), 1);
+    assert_eq!(
+        report_shown(&reports[0]),
+        (
+            "0-700".to_string(),
+            Some("O-REST".to_string()),
+            OrderStatus::PartiallyFilled,
+            "0.100000000".to_string(),
+            "0.040000000".to_string()
+        )
+    );
+    assert_eq!(client.table().base[&0], (910, 5_004));
+}
+
+/// Spec Invariant 20: a `connect` with a table settles it like any read.
+/// The read taken at `connect` is settled at the first pass after it: the
+/// entry that left while the client was away goes, with one error, and the
+/// order that came becomes an entry and is reported.
+#[tokio::test(start_paused = true)]
+async fn a_connect_with_a_table_settles_it_at_the_next_pass() {
+    let primary = primary_address().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let (mut client, mut rx, _cache) = with_a_cached_order_on_chain(&rpc).await;
+    client.disconnect().await.unwrap();
+    script_order_state(&rpc, &primary, 950, 5_100, &[(705, 1, QTY_RAW, PX_RAW)]);
+    client.connect().await.expect("reconnect");
+    assert_eq!(
+        client.table().entries.keys().collect::<Vec<_>>(),
+        [&(0, 700)]
+    );
+    drain(&mut rx);
+    capture_logs();
+    tokio::time::sleep(PASS + A_LITTLE).await;
+
+    let (reports, orders) = drained_reports(&mut rx);
+    assert!(orders.is_empty(), "{orders:?}");
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].venue_order_id, vid(705).unwrap());
+    let table = client.table();
+    assert_eq!(table.entries.keys().collect::<Vec<_>>(), [&(0, 705)]);
+    assert_eq!(table.base[&0], (950, 5_100));
+    assert_eq!(errors_holding("0-700").len(), 1);
+}
+
+/// The calls a client makes in one minute, by method, from `since`.
+fn calls_since(rpc: &ScriptedRpc, since: &[(Method, u64)]) -> Vec<(Method, u64)> {
+    since
+        .iter()
+        .map(|(method, before)| (*method, rpc.calls(*method) - before))
+        .collect()
+}
+
+const COUNTED: [Method; 5] = [
+    Method::GetMultipleAccounts,
+    Method::GetAccountInfo,
+    Method::GetTransaction,
+    Method::GetSignaturesForAddress,
+    Method::GetSignatureStatus,
+];
+
+/// What a resting order costs the endpoint (spec §1.8, §1.9, §4), counted
+/// over one minute of the default config with one order resting. Nothing
+/// happening: twelve order-state reads (one `getMultipleAccounts` every 5 s)
+/// and two account-state reads (the ClientPrimary account and one orders
+/// row each, every 30 s): 16 calls. A fill every ten seconds, each named by
+/// its hint: one `getTransaction` and one account-state read more per fill,
+/// 34 calls; the reads agree with the table, so no page is asked.
+#[tokio::test(start_paused = true)]
+async fn the_calls_a_resting_order_costs_the_endpoint_in_a_minute() {
+    let primary = primary_address().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let (client, mut rx, _cache, feed) = hinted_with_an_order_on_chain(&rpc).await;
+    let mark = |rpc: &ScriptedRpc| COUNTED.map(|m| (m, rpc.calls(m)));
+
+    let before = mark(&rpc);
+    tokio::time::sleep(Duration::from_secs(60) + A_LITTLE).await;
+    assert_eq!(
+        calls_since(&rpc, &before),
+        [
+            (Method::GetMultipleAccounts, 12),
+            (Method::GetAccountInfo, 4),
+            (Method::GetTransaction, 0),
+            (Method::GetSignaturesForAddress, 0),
+            (Method::GetSignatureStatus, 0),
+        ]
+    );
+    assert!(drained_orders(&mut rx).is_empty());
+
+    // Six fills of 0.005, two seconds after every other pass.
+    let before = mark(&rpc);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    for n in 0..6_i64 {
+        let signature = format!("SWAP{n}");
+        let logs = swap_logs(700, 0, 5_000_000, 56, 5_000 + 4 * n, false);
+        let slot = 905 + 10 * u64::try_from(n).unwrap();
+        landed(&rpc, &signature, slot, logs.clone());
+        let left = 60_000_000 - 5_000_000 * (n + 1);
+        script_order_state(
+            &rpc,
+            &primary,
+            slot + 1,
+            5_004 + 4 * n,
+            &[(700, 0, left, PX_RAW)],
+        );
+        assert!(feed.notify(&signature, slot, logs));
+        tokio::time::sleep(Duration::from_secs(10)).await;
+    }
+    tokio::time::sleep(A_LITTLE).await;
+    assert_eq!(
+        calls_since(&rpc, &before),
+        [
+            (Method::GetMultipleAccounts, 12),
+            (Method::GetAccountInfo, 4 + 2 * 6),
+            (Method::GetTransaction, 6),
+            (Method::GetSignaturesForAddress, 0),
+            (Method::GetSignatureStatus, 0),
+        ]
+    );
+    assert_eq!(drained_orders(&mut rx).len(), 6, "six maker fills");
+    assert_eq!(client.table().entries[&(0, 700)].remaining, 30_000_000);
+}

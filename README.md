@@ -553,6 +553,18 @@ and carries the fill.
 The client's order status reports state its table, and `connect` reads the
 wallet's resting orders from the chain. None of this has run on mainnet yet.
 
+`drv-exec-live` has two commands for that first run. They are built and
+tested offline, and have not run on mainnet yet. `rest-cancel` rests a
+post-only bid of the minimum quantity 5% under the best bid (`--below-bps`,
+in basis points), checks the client's order status reports and the venue,
+connects a new client as a restarted process would, and cancels the order
+from it: it costs transaction fees only. `rest-touch` rests the same bid at
+the best bid, waits for a maker fill (`--wait-secs`, 120 by default) and
+cancels what is left: it uses funds, and what it buys is sold with
+`sell-back`. A run that fails after its order is sent asks for one mass
+cancel, and its verdict names every order that still rests with the
+`drv-spot-order cancel` command that removes it.
+
 An order's own fill arrives as one or more `OrderFilled` events, read
 straight out of your own confirmed transaction's logs. An IOC that matches nothing comes
 back as `OrderCanceled` with no venue order id — the venue fails the
@@ -745,7 +757,7 @@ and safe to run against mainnet at any time:
 | `drv-capture` | Saves an instrument account snapshot into `tests/fixtures/` |
 | `drv-setup` | Wallet onboarding — `keygen`, `check`, `init-deposit` (**sends transactions**) |
 | `drv-spot-order` | Attended spot order `place` / `cancel`, bypassing Nautilus; both take `--side bid\|ask`, since the venue's cancel names the side (**sends transactions**) |
-| `drv-exec-live` | Attended harness that submits a spot IOC order through the `ExecutionClient` itself — the worked reference for driving it outside a strategy (**sends transactions**) |
+| `drv-exec-live` | Attended harness that submits a spot IOC order through the `ExecutionClient` itself — the worked reference for driving it outside a strategy. Its `rest-cancel` and `rest-touch` commands rest an order and cancel it: not run on mainnet yet (**sends transactions**) |
 | `drv-node` (example) | One `LiveNode` at its default config with both clients and a strategy that sends one order on the first quote — the worked reference for running the adapter in a node (**sends transactions**) |
 
 ```sh

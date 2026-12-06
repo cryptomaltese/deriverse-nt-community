@@ -150,7 +150,7 @@ Because Deriverse has no gateway, this adapter speaks Solana directly:
 |---|---|
 | Market data | Solana RPC `accountSubscribe` on the instrument account |
 | Orders | Signed v0 Solana transactions, built and signed locally |
-| Fills | Decoded from your own transaction logs, confirmed by signature polling |
+| Fills | Decoded from transaction logs: your order's own transaction, confirmed by signature polling, and for a resting order the transaction that filled it |
 | Byte layouts | Taken from the venue's own [`drv-models`](https://github.com/deriverse/drv-smart-contract-common) crate — never re-declared here |
 
 **Status — please read before planning around this.**
@@ -160,7 +160,7 @@ Because Deriverse has no gateway, this adapter speaks Solana directly:
 | Transport substrate (`rpc/`, `decode/`, `tx/`) | **Live-proven on Solana mainnet** — golden-gated signing, live soak, live order round-trip |
 | Market-data client (`data.rs`, `factories.rs`) | **Live-proven on Solana mainnet**, wired into Nautilus |
 | Order execution **through Nautilus**, spot IOC orders | **Live-proven on Solana mainnet**. See [Execution](#execution) below |
-| Resting orders (GTC LIMIT, post-only), their cancel and mass cancel | **In progress, not run on mainnet yet.** The order is sent and rests, and a cancel is a transaction. Not yet: a fill by another trader's order is not reported to the node; the order status reports are an error while an order rests; a restarted client does not know the orders it left resting. Do not rest an order from a strategy on this version |
+| Resting orders (GTC LIMIT, post-only), their cancel and mass cancel | **Built, not run on mainnet yet.** The order is sent and rests, a cancel is a transaction, a fill by another trader's order is reported to the node, the order status reports state the client's table of resting orders, and a client that connects reads the orders the wallet has resting. None of it has touched mainnet. Do not rest an order from a strategy on this version |
 | Modify, reduce-only | **Not implemented** — denied locally, nothing sent |
 | Dropping a quote subscription (`unsubscribe_quotes`) | **Not implemented** — a subscription stays fed, and is fed again after every reconnect, until the client is reset |
 | Perpetual futures | Fixture-proven, waiting on the venue's perp launch |
@@ -172,8 +172,8 @@ GTC (Nautilus's default for MARKET), reaches Deriverse as an IOC — the
 `ExecutionClient` builds and signs a Solana transaction, sends it, and
 resolves the fill (or non-fill) from that transaction's own logs. A LIMIT
 order whose time in force is GTC is sent to rest, post-only as the venue's
-maker-only order type: the status table above says what is still missing
-around a resting order. Everything else a strategy might try — a LIMIT order
+maker-only order type: the status table above says where resting orders
+stand. Everything else a strategy might try — a LIMIT order
 with any other time in force, post-only on an order that does not rest,
 reduce-only, a MARKET order with any other time in force, `quote_quantity`,
 or an instrument that is not spot — is denied locally, before a transaction
@@ -374,7 +374,7 @@ Every field is optional and defaults to Deriverse mainnet:
 | Field | Default | What it is |
 |---|---|---|
 | `rpc_url` | `https://rpc-mainnet.deriverse.io` | Solana RPC, HTTP — snapshots and reconciliation |
-| `ws_url` | `wss://rpc-mainnet.deriverse.io` | Solana RPC, WebSocket — the `accountSubscribe` live feed |
+| `ws_url` | `wss://rpc-mainnet.deriverse.io` | Solana RPC, WebSocket — the `accountSubscribe` live feed; in the exec config, the execution client's log subscription |
 | `api_key_path` | none | A file holding your RPC provider's API key, for a keyed endpoint |
 | `program_id` | mainnet program | The Deriverse on-chain program |
 | `program_version` | mainnet version | Override **together with** `program_id` to target devnet |
@@ -434,8 +434,9 @@ key in the path or query. A keyed provider is authenticated by header: put the
 key in a file (one line) and set `api_key_path`, in both configs. The adapter
 sends it as `x-api-key` on every HTTP request and websocket handshake to an
 endpoint you set, and never to a default one. With `rpc_url` set and `ws_url`
-left out, reads and orders go to your provider with the key, and the feed runs
-on Deriverse's endpoint without it. `api_key_path` with neither URL set is an
+left out, reads and orders go to your provider with the key, and the feed and
+the execution client's log subscription run on Deriverse's endpoint without
+it. `api_key_path` with neither URL set is an
 error, and so is a key file that holds a wallet keypair. A URL that does hold a
 credential is not protected. The HTTP client names an endpoint by its origin
 alone (scheme, host, port) in a transport error and writes no URL at `trace`;
@@ -471,8 +472,12 @@ directory read at connect), and transaction history: `getTransaction` and
 `getSignatureStatuses` with `searchTransactionHistory` (the confirm and expiry
 reads). A node without history answers both with `TransactionHistoryNotAvailable`
 (Agave `rpc/src/rpc.rs`, `check_if_transaction_history_enabled`), so an order
-whose transaction passes preflight never reaches a terminal event. The default endpoint is Deriverse's
-own, and it serves all four.
+whose transaction passes preflight never reaches a terminal event. The
+execution client also asks for `logsSubscribe` (the logs that mention the
+venue program), `getMultipleAccounts` and `getSignaturesForAddress`: how it
+learns of a resting order's fill. The default endpoint is Deriverse's own, and
+it serves the first four; the client's use of the other three has not run on
+mainnet yet.
 
 ```rust
 let data_config = DeriverseDataClientConfig {
@@ -531,16 +536,18 @@ included: `OrderAccepted` under the venue order id `<instrument id>-<order
 id>`, then `OrderUpdated` if the venue placed it at another price than the
 one sent (a price off the tick; a post-only price that would have traded).
 `cancel_order`, `batch_cancel_orders` and `cancel_all_orders` each send a
-cancel transaction for an order this client rested; a cancel of anything else
+cancel transaction for an order of the client's table: one it rested, or one
+the wallet had resting when the client connected. A cancel of anything else
 is an `OrderCancelDenied`, and one the venue refuses or that expires is an
-`OrderCancelRejected`. What a strategy needs before it can rest an order is
-not there yet: a fill of the resting order by another trader is not reported;
-the client's order status reports are an error while an order of the wallet
-rests; and a restarted client does not know the orders an earlier process
-rested (cancel those with `drv-spot-order cancel`).
+`OrderCancelRejected`. A fill of the resting order by another trader is an
+`OrderFilled` with `liquidity_side = MAKER`, read from that trader's
+transaction; where the client could not read the transaction, the node gets
+an `OrderStatusReport` of the order in its place and books the fill from it.
+The client's order status reports state its table, and `connect` reads the
+wallet's resting orders from the chain. None of this has run on mainnet yet.
 
-A fill arrives as one or more `OrderFilled` events, read straight out of
-your own confirmed transaction's logs. An IOC that matches nothing comes
+An order's own fill arrives as one or more `OrderFilled` events, read
+straight out of your own confirmed transaction's logs. An IOC that matches nothing comes
 back as `OrderCanceled` with no venue order id — the venue fails the
 instruction itself with its own `NoTradeIOC` error rather than letting an
 empty order rest — and a transaction that falls off its blockhash before
@@ -756,11 +763,8 @@ kit and getting a byte-identical result is how we confirm the adapter still
 matches the venue.
 
 The design spec is [`spec/deriverse-adapter.md`](spec/deriverse-adapter.md):
-"spec §…" in the code's comments points into it. On `main` the spec is ahead
-of the code: it defines resting orders, their cancel and their fill path,
-which the code does not send or read yet
-([What the adapter does today](#what-the-adapter-does-today) says what it
-does). The spec of a release is the file at its tag. Why the expiry proof
+"spec §…" in the code's comments points into it. The spec of a release is
+the file at its tag. Why the expiry proof
 holds is in [`spec/expiry-proof.md`](spec/expiry-proof.md).
 
 ## Contributing

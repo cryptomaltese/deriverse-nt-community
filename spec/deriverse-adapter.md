@@ -481,8 +481,9 @@ line), `N` = a tag-12 line after `P` (with no `P`: any tag-12 line), `fees` =
 One line may meet the first row and the fourth (an own order matched
 against an own entry). A transaction's events come in this order: the
 submit's `OrderAccepted`; each line's in log order, a line's taker
-`OrderFilled` before its maker one; the submit's `OrderUpdated` or
-`OrderCanceled` last. The fourth and fifth rows do not read a line with
+`OrderFilled` before its maker one; then the submit's `OrderUpdated` or
+`OrderCanceled`, or the cancel's `OrderCancelRejected` of each target no
+line names. The fourth and fifth rows do not read a line with
 `seq_no <` its instrument's `base.head`.
 A cancel or a mass cancel of the ledger is the exception: each of its
 tag-13 lines, and of its tag-17 lines under a tag-16 line, whatever the
@@ -540,7 +541,7 @@ poll of each ledger entry; the hint; the scan.
     remaining`, and one `OrderStatusReport` of it is sent.
 
 Bound: a fill of an entry in a transaction at slot `f` is an `OrderFilled`,
-or inside a re-base, by the settling of the first read at a slot ≥ `f`: `2 ·
+the report in its place (Table), or inside a re-base, by the settling of the first read at a slot ≥ `f`: `2 ·
 order_state_interval_secs` after the endpoint serves `f` at `commitment`,
 plus the scan's reads, each bounded by §2.1. With the hint, and the order an
 entry when its transaction is read, it is one notification and one
@@ -879,8 +880,8 @@ the adapter authenticates the venue, not the Strategy.
    a notification names a signature to read (§1.9 Hint). With no
    notification the table settles to every order-state read all the same
    (§1.9 Settle); a notification moves a fill's event earlier, and makes it
-   an `OrderFilled` where the scan does not apply its transaction and the
-   re-base would report it.
+   an applied line (§1.9 Table) where the scan does not apply its
+   transaction and the re-base would report it.
 5. A sent transaction is `Pending` until `Confirmed` or expiry is proven
    per §1.6 step 7; no code path treats "not yet visible" as "not landed",
    and a node closes no unacknowledged order of this client
@@ -1048,7 +1049,9 @@ Out:
   re-base removes with no event (§1.9); a line of an entry with no order
   under a node that filters unclaimed external orders
   (`filter_unclaimed_external_orders`), which drops the report and creates
-  no order (§1.9 Table).
+  no order (§1.9 Table); a report sent while the node's clients connect,
+  which the node handles before the order events sent ahead of it (NT
+  `live/src/node/mod.rs:3564–3571`).
 - L2 depth beyond TOB in NT (the ladders are decoded; only `QuoteTick`
   is emitted).
 - RB-tree book reconstruction; candles; LP/launchpad/swap/Kamino surfaces;

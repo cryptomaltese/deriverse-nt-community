@@ -543,6 +543,9 @@ is an `OrderCancelDenied`, and one the venue refuses or that expires is an
 `OrderFilled` with `liquidity_side = MAKER`, read from that trader's
 transaction; where the client could not read the transaction, the node gets
 an `OrderStatusReport` of the order in its place and books the fill from it.
+That report also takes the place of `OrderCanceled` when the cancel's own
+report shows less left of the order than the client held: it is `CANCELED`
+and carries the fill.
 The client's order status reports state its table, and `connect` reads the
 wallet's resting orders from the chain. None of this has run on mainnet yet.
 
@@ -621,6 +624,11 @@ real funds, so fund it with what you are willing to have exposed.
 Other exec-config fields: `priority_fee_microlamports` and
 `compute_unit_limit` (Solana fee/compute budget),
 `signature_poll_interval_ms` (how often a sent transaction's status is polled),
+`order_state_interval_secs` (how often the wallet's resting orders are read
+from the instrument's order accounts, 5 by default and 1 at the least: it sets
+both the HTTP calls a resting order costs, one `getMultipleAccounts` per
+instrument each time, and how late a fill can reach the node when no log
+notification named it, two of these intervals),
 `market_slippage_bps` (there is no native MARKET order on Deriverse — every
 MARKET order is actually sent as an IOC limit order, priced at a bound away
 from the top of book; this field sets how far, in basis points from 0 to

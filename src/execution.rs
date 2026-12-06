@@ -58,7 +58,7 @@
 //! |---|---|---|
 //! | not connected | `OrderCancelDenied(DERIVERSE_SUBMIT_ERROR: not connected)`; nothing sent | none |
 //! | pre-send failure: a blockhash or build error, a signature equal to another entry's | `OrderCancelRejected(DERIVERSE_SUBMIT_ERROR: <e>)`; nothing sent | none |
-//! | `Confirmed{err: None}` | `OrderCanceled` per tag-13 or tag-17 line; a target with no such line, `OrderCancelRejected(DERIVERSE_PROGRAM_ERROR: no cancel report)`; truncated or null logs: nothing, error logged | terminal; retained when truncated or null |
+//! | `Confirmed{err: None}` | `OrderCanceled` per tag-13 or tag-17 line, or the entry's `CANCELED` report in its place when the line left less than the table held; a target with no such line, `OrderCancelRejected(DERIVERSE_PROGRAM_ERROR: no cancel report)`; truncated or null logs: nothing, error logged | terminal; retained when truncated or null |
 //! | `Rejected{err}` or `Confirmed{err}`, `err` = one of [`NOT_RESTING_CODES`] at index [`FIRST_VENUE_IX`] | `OrderCancelRejected(DERIVERSE_NOT_RESTING)` | terminal |
 //! | any other `Rejected{reason}` | `OrderCancelRejected(reason)` | terminal |
 //! | any other `Confirmed{err: Some(e)}` | `OrderCancelRejected(DERIVERSE_PROGRAM_ERROR: <e>)` | terminal |
@@ -97,9 +97,10 @@
 //! cancel can be applied before the submit of an order it took off the book.
 //! Its line then names no entry. With no cached open order under that venue
 //! order id either, and a submit on that instrument in the ledger that is
-//! not applied yet, the order is held (`OrderTable::canceled`) until the
-//! submit whose place report carries its id is applied: `OrderAccepted`, its
-//! fills, `OrderCanceled`, and no entry. An order is held only while such a
+//! not applied yet, the order is held (`OrderTable::canceled`), with what
+//! its line says was left of it, until the submit whose place report
+//! carries its id is applied: `OrderAccepted`, its fills, `OrderCanceled`,
+//! and no entry. An order is held only while such a
 //! submit is left on its instrument: every apply drops the others. `stop`,
 //! `disconnect`, `dispose` and `connect` keep the held orders with the
 //! table, since `connect` polls that submit again.
@@ -121,11 +122,14 @@
 //!   `order_state_interval_secs`, one [`read_order_state`] of each
 //!   directory instrument that has an entry, or a `SpotOrders` row in the
 //!   ClientPrimary account last read. A `connect` with an empty table takes
-//!   its reads as the table, `base = (s, head)`. A read that fails at
-//!   `connect` is `connect`'s `Err`; any other is logged and skipped.
+//!   its reads as the table, the orders of an instrument with an open
+//!   submit left out, `base = (s, head)`. A read that fails at `connect` is
+//!   `connect`'s `Err`; any other is logged and skipped.
 //! - Settle: a read is settled at the next read of its instrument, before
-//!   that one is taken: compared with the table as of its head ([`as_of`]:
-//!   every applied report of `seq_no ≥ head` undone). Agreeing, `base` is
+//!   that one is taken. One that is not past `base` (its slot at or before
+//!   `base.slot`, or its head below `base.head`) is dropped, one `warn`:
+//!   `base` never moves back. Else it is compared with the table as of its
+//!   head ([`as_of`]: every applied report of `seq_no ≥ head` undone). Agreeing, `base` is
 //!   the read. Else the scan, the comparison again, and the re-base when
 //!   they still differ.
 //! - Scan of `(base.slot, s]`: one `getSignaturesForAddress` page of the
@@ -138,10 +142,17 @@
 //!   `error`; an order the table lacks becomes an entry and is reported,
 //!   once its instrument has no open submit.
 //!
+//! A line that takes an entry off (tag 13, 14, 17) says what it left of the
+//! order. Less than the table held: a fill no feeder applied came before
+//! it, and the entry's `CANCELED` report, with that fill, takes the
+//! `OrderCanceled`'s place. The same for a held order, against what its
+//! own submit left.
+//!
 //! A fill reaches the node once: as the `OrderFilled` of one applied line
 //! (a transaction is applied once, and a line below its instrument's
 //! `base.head` is not read), or, where no line was applied, as the
-//! difference a status report states (spec Invariant 19).
+//! difference a status report states (spec Invariant 19): a re-base's, or
+//! the report of the line that took the entry off.
 //!
 //! # Account state (spec §1.8)
 //!
@@ -166,7 +177,8 @@
 //! order-state intervals, the task that reads the log notifications, each
 //! hint's read, a `query_account` read, a re-poll) is tracked; `stop`,
 //! `disconnect` and `dispose` abort and drain them, and end the websocket
-//! client. An aborted poll's ledger entry is retained. The next `connect`,
+//! client; from that drain until `connect` opens the registry again, a task
+//! asked for is not run. An aborted poll's ledger entry is retained. The next `connect`,
 //! after its reads, starts the intervals and the log subscription again and
 //! restarts the spec §1.6 step-7 poll of every ledger entry neither
 //! terminal nor retained on a `Confirmed` transaction, and its outcome

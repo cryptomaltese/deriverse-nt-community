@@ -6040,3 +6040,103 @@ async fn a_report_never_runs_ahead_of_the_events() {
     assert_eq!(shape(&drained_orders(&mut rx)), [("Filled", vid(700))]);
     assert_eq!(filled(&client), "0.050000000");
 }
+
+// ── Client: a cancel targets every entry (spec §1.9 Cancel, Table) ──
+
+/// Spec §1.9 Cancel: `cancel_all_orders` targets the entries of the
+/// command's instrument, of its side when it names one, whether or not an
+/// entry has a known order. With a side it is one `SpotOrderCancel` per
+/// entry: here the one ask, 701, an order the node knows nothing of. Its
+/// tag-13 line takes the entry off, and the entry's `CANCELED` report is
+/// sent in the event's place.
+#[tokio::test]
+async fn cancel_all_with_a_side_cancels_an_entry_with_no_order() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let (client, mut rx, _cache) = with_two_orders_on_chain(&rpc).await;
+    let line = SpotOrderCancelReport {
+        side: 1,
+        ..cancel_report(701)
+    };
+    rpc.set_send_scripts(vec![SendScript::confirmed(
+        TX_SLOT,
+        program_data_lines(&[bytemuck::bytes_of(&line)]),
+    )]);
+    client
+        .cancel_all_orders(cancel_all(spot, Some(OrderSide::Sell)))
+        .unwrap();
+    eventually(|| client.task_count() == IDLE_TASKS && rpc.sent().len() == 1).await;
+
+    let data: SpotOrderCancelData = bytemuck::pod_read_unaligned(&sent_venue_data(&rpc, 0));
+    assert_eq!(
+        (data.tag, data.side, data.instr_id.0, data.order_id),
+        (13, 1, 0, 701)
+    );
+    let (reports, orders) = drained_reports(&mut rx);
+    assert!(orders.is_empty(), "{orders:?}");
+    assert_eq!(reports.len(), 1);
+    assert_eq!(
+        report_shown(&reports[0]),
+        (
+            "0-701".to_string(),
+            None,
+            OrderStatus::Canceled,
+            "0.040000000".to_string(),
+            "0.000000000".to_string()
+        )
+    );
+    assert_eq!(
+        client.table().entries.keys().collect::<Vec<_>>(),
+        [&(0, 700)]
+    );
+}
+
+/// Spec §1.9 Cancel and Table: with no side, one mass cancel whose rows are
+/// read per targeted entry. An entry with no order is a target like any
+/// other: when the transaction holds no line for it, its
+/// `OrderCancelRejected` has no order to name, is not emitted, and is one
+/// `error`. An instrument whose only entry has no order is mass-cancelled
+/// all the same.
+#[tokio::test]
+async fn a_mass_cancel_targets_an_entry_with_no_order() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let (client, mut rx, _cache) = with_two_orders_on_chain(&rpc).await;
+    // The mass cancel's logs name 700 alone.
+    rpc.set_send_scripts(vec![
+        SendScript::confirmed(TX_SLOT, mass_cancel_logs(&[700])),
+        SendScript::confirmed(TX_SLOT + 1, mass_cancel_logs(&[701])),
+    ]);
+    // A blockhash per transaction: two mass cancels of one instrument are
+    // one transaction otherwise.
+    let later = bs58::encode([0x5b_u8; 32]).into_string();
+    rpc.set_blockhashes(Seq::of([
+        (blockhash(), BLOCKHASH_LVBH),
+        (later, BLOCKHASH_LVBH),
+    ]));
+    capture_logs();
+    client.cancel_all_orders(cancel_all(spot, None)).unwrap();
+    eventually(|| client.task_count() == IDLE_TASKS && rpc.sent().len() == 1).await;
+    let (reports, orders) = drained_reports(&mut rx);
+    assert_eq!(shape(&orders), [("Canceled", vid(700))]);
+    assert!(reports.is_empty(), "{reports:?}");
+    let errors = errors_holding("0-701");
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].contains("no cancel report"), "{}", errors[0]);
+    assert_eq!(
+        client.table().entries.keys().collect::<Vec<_>>(),
+        [&(0, 701)]
+    );
+
+    // The entry with no order is the only one left: a second mass cancel.
+    client.cancel_all_orders(cancel_all(spot, None)).unwrap();
+    eventually(|| client.task_count() == IDLE_TASKS && rpc.sent().len() == 2).await;
+    let data: SpotMassCancelData = bytemuck::pod_read_unaligned(&sent_venue_data(&rpc, 1));
+    assert_eq!((data.tag, data.instr_id.0), (15, 0));
+    let (reports, orders) = drained_reports(&mut rx);
+    assert!(orders.is_empty(), "{orders:?}");
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].venue_order_id, vid(701).unwrap());
+    assert_eq!(reports[0].order_status, OrderStatus::Canceled);
+    assert!(client.table().entries.is_empty());
+}

@@ -3613,27 +3613,32 @@ impl ExecutionClient for DeriverseExecutionClient {
     }
 
     /// The entries of the command's instrument, of its side when it names
-    /// one (spec §1.9 Cancel). None: nothing. With a side: one cancel per
-    /// entry. With none: one mass cancel.
+    /// one, with or without a known order (spec §1.9 Cancel). None:
+    /// nothing. With a side: one cancel per entry. With none: one mass
+    /// cancel.
     fn cancel_all_orders(&self, cmd: CancelAllOrders) -> anyhow::Result<()> {
         self.read_cache(None, &[]);
         let side = cmd.order_side.map(venue_side);
         let targets: Vec<Target> = {
             let resting = self.resting.lock().expect("resting lock");
-            let target = |(key, entry): (&OrderKey, &Entry)| {
-                let order = resting.order_of(key)?;
-                Some(Target {
-                    key: *key,
-                    side: entry.side,
-                    order: Some(order),
-                })
-            };
+            // The command's instrument, as the table keys it; while not
+            // connected, an entry is of it by its order's instrument.
+            let instr_id = self
+                .transport
+                .as_ref()
+                .and_then(|t| t.instruments.get(&cmd.instrument_id))
+                .map(|meta| meta.instr_id);
             let entries = resting.table.entries.iter();
             entries
-                .filter_map(target)
-                .filter(|t| {
-                    t.order
-                        .is_some_and(|o| o.instrument_id == cmd.instrument_id)
+                .map(|(key, entry)| Target {
+                    key: *key,
+                    side: entry.side,
+                    order: resting.order_of(key),
+                })
+                .filter(|t| match (instr_id, t.order) {
+                    (Some(instr_id), _) => t.key.0 == instr_id,
+                    (None, Some(order)) => order.instrument_id == cmd.instrument_id,
+                    (None, None) => false,
                 })
                 .filter(|t| side.is_none_or(|side| side == t.side))
                 .collect()

@@ -11,7 +11,7 @@
 mod common;
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::mem::offset_of;
 use std::rc::Rc;
 use std::str::FromStr;
@@ -60,7 +60,7 @@ use deriverse_nt::decode::instr::decode_instr_account;
 use deriverse_nt::decode::logs::{LOG_TRUNCATED, PROGRAM_DATA_PREFIX};
 use deriverse_nt::decode::spot::spot_client_info;
 use deriverse_nt::execution::{
-    venue_order_id, DeriverseExecutionClient, Entry, ACCOUNT_STATE_INTERVAL_SECS,
+    venue_order_id, DeriverseExecutionClient, Entry, OrderTable, ACCOUNT_STATE_INTERVAL_SECS,
     DERIVERSE_EXPIRED, DERIVERSE_NOT_RESTING, DERIVERSE_NO_MODIFY, DERIVERSE_NO_QUOTE,
     DERIVERSE_PROGRAM_ERROR, DERIVERSE_RESTING_ORDERS, DERIVERSE_SUBMIT_ERROR,
 };
@@ -4238,4 +4238,256 @@ async fn a_mass_cancel_line_naming_no_entry_cancels_the_cached_open_order() {
     assert!(errors[0].contains("706"), "{}", errors[0]);
     assert!(client.table().entries.is_empty());
     assert_eq!(client.in_flight(), 0, "terminal");
+}
+
+/// The logs of our mass cancel of instrument 0 that took `order_ids` off the
+/// book: its tag-16 line, then one tag-17 line each.
+fn mass_cancel_logs(order_ids: &[i64]) -> Vec<String> {
+    let head = SpotPlaceMassCancelReport {
+        tag: log_type::SPOT_PLACE_MASS_CANCEL,
+        client_id: ClientId(65),
+        seq_no: 30,
+        ..Default::default()
+    };
+    let lines: Vec<SpotMassCancelReport> = order_ids
+        .iter()
+        .map(|&order_id| SpotMassCancelReport {
+            tag: log_type::SPOT_MASS_CANCEL,
+            order_id,
+            seq_no: 31,
+            ..Default::default()
+        })
+        .collect();
+    let mut reports = vec![bytemuck::bytes_of(&head)];
+    reports.extend(lines.iter().map(bytemuck::bytes_of));
+    program_data_lines(&reports)
+}
+
+/// The error records this thread logged that name sent transaction `index`.
+fn errors_naming_sent(rpc: &ScriptedRpc, index: usize) -> Vec<String> {
+    let signature = tx_signature(&rpc.sent()[index]);
+    captured_logs()
+        .into_iter()
+        .filter(|(level, msg)| *level == log::Level::Error && msg.contains(&signature))
+        .map(|(_, msg)| msg)
+        .collect()
+}
+
+/// Spec §1.9 Apply, with two confirmations out of order: a mass cancel is
+/// applied before the submit of an order it took off the book, because each
+/// transaction is confirmed by its own poll and the submit's transaction
+/// read lags its status. The mass cancel's line names no entry then. The
+/// submit, applied after it, is `OrderAccepted` then `OrderCanceled` and
+/// makes no entry; a later cancel of the order is denied, with nothing sent.
+#[tokio::test(start_paused = true)]
+async fn a_mass_cancel_applied_before_the_submit_it_cancels_cancels_that_order_when_applied() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    // Send 1, the late order (venue order 701): confirmed at its first
+    // status read, its transaction not readable until the second read.
+    let late_raw = 2 * QTY_RAW;
+    let place = SpotPlaceOrderReport {
+        ioc: 0,
+        order_id: 701,
+        ..place_report(late_raw)
+    };
+    let new = new_order_report(late_raw);
+    let late_logs = program_data_lines(&[bytemuck::bytes_of(&place), bytemuck::bytes_of(&new)]);
+    let mut late = SendScript::confirmed(TX_SLOT + 1, Vec::new());
+    late.transaction = Seq::of([None, Some((TX_SLOT + 1, None, late_logs))]);
+    // Send 2, the mass cancel: it landed after the late order, which is
+    // among its lines.
+    let mass = SendScript::confirmed(TX_SLOT + 2, mass_cancel_logs(&[VID, 701]));
+    let (client, mut rx, cache) = with_resting_order(&rpc, vec![late, mass]).await;
+
+    // Twice `O-REST`'s quantity: identical orders sign identical transactions.
+    let order = limit(
+        "O-LATE",
+        spot,
+        OrderSide::Buy,
+        Quantity::from("0.200000000"),
+        TimeInForce::Gtc,
+        NO_FLAGS,
+    );
+    submit(&client, &cache, &order);
+    // `O-REST`'s read, then the late order's first one, which is empty.
+    eventually(|| rpc.calls(Method::GetTransaction) == 2).await;
+    client.cancel_all_orders(cancel_all(spot, None)).unwrap();
+    let events = order_events(&mut rx, 2).await;
+    assert_eq!(
+        shape(&events),
+        [("Submitted", None), ("Canceled", vid(VID))],
+        "the mass cancel is applied first"
+    );
+    assert_eq!(events[1].client_order_id(), ClientOrderId::from("O-REST"));
+
+    let events = settled(&client, &mut rx).await;
+    assert_eq!(
+        shape(&events),
+        [("Accepted", vid(701)), ("Canceled", vid(701))]
+    );
+    for e in &events {
+        assert_eq!(e.client_order_id(), order.client_order_id());
+    }
+    assert_eq!(client.table(), OrderTable::default());
+    assert_eq!(client.in_flight(), 0, "terminal");
+
+    client
+        .cancel_order(cancel(spot, "O-LATE", vid(701)))
+        .unwrap();
+    assert_eq!(
+        denials(&drained_orders(&mut rx), spot),
+        [denial(
+            "CancelDenied",
+            "O-LATE",
+            vid(701),
+            DERIVERSE_NOT_RESTING
+        )]
+    );
+    assert_eq!(rpc.sent().len(), 3, "nothing is sent for it");
+}
+
+/// An order a mass cancel's line names is held for the submit that may have
+/// placed it only when the line had no order to name, and while a submit on
+/// its instrument is not applied yet. `connect` drops what is held: no
+/// submit placed order 706.
+#[tokio::test(start_paused = true)]
+async fn an_order_a_mass_cancel_names_ahead_of_its_submit_is_held_until_connect() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let mass = SendScript::confirmed(TX_SLOT + 1, mass_cancel_logs(&[700, 701, 705, 706]));
+    let (mut client, mut rx, cache) =
+        with_two_resting_orders(&rpc, vec![pending_script(), mass]).await;
+    // Open in the cache under venue order 705, and no entry of the table.
+    cache_open(&cache, &gtc("O-EXT", spot, OrderSide::Buy), 705);
+    // Send 2: a submit on the instrument, sent and never confirmed.
+    let pending = ioc_buy("O-PEND", spot, Quantity::from("0.200000000"));
+    submit(&client, &cache, &pending);
+    eventually(|| rpc.sent().len() == 3).await;
+    capture_logs();
+    client.cancel_all_orders(cancel_all(spot, None)).unwrap();
+
+    let events = order_events(&mut rx, 4).await;
+    assert_eq!(
+        shape(&events),
+        [
+            ("Submitted", None),
+            ("Canceled", vid(700)),
+            ("Canceled", vid(701)),
+            ("Canceled", vid(705))
+        ]
+    );
+    // 705 had an order to name. 706 had none, and `O-PEND` may be the one
+    // that placed it.
+    assert_eq!(client.table().canceled, BTreeSet::from([(0, 706)]));
+    assert_eq!(errors_naming_sent(&rpc, 3), Vec::<String>::new());
+
+    client.disconnect().await.unwrap();
+    client.connect().await.expect("reconnect");
+    assert_eq!(client.table(), OrderTable::default());
+    assert_eq!(client.in_flight(), 1, "`O-PEND` is still pending");
+}
+
+/// A submit on another instrument cannot have placed the order a mass
+/// cancel's line names. With no submit on the line's own instrument waiting
+/// to be applied the order is not held, and the line is one error.
+#[tokio::test(start_paused = true)]
+async fn a_submit_pending_on_another_instrument_holds_no_order_of_a_mass_cancel() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    // Instrument 1 trades token 3 (a mint of its own, 9 dp) against USDC.
+    let tokens = [
+        (USDC_TOKEN_ID, Pubkey::from_str(USDC_MINT).expect("usdc"), 6),
+        (WSOL_TOKEN_ID, Pubkey::from_str(WSOL_MINT).expect("wsol"), 9),
+        (3, Pubkey::new_from_array([42u8; 32]), 9),
+    ]
+    .into_iter()
+    .map(|(id, mint, decimals)| {
+        let account = Pubkey::new_from_array([100 + id as u8; 32]).to_string();
+        (
+            account,
+            token_state_bytes(id, &mint, &Pubkey::default(), decimals),
+        )
+    })
+    .collect();
+    rpc.set_program_accounts(DrvAccountType::Token as u32, tokens);
+    let instr0 = instr_snapshot_with_tob(1, 2);
+    let mut instr1 = instr0.clone();
+    for (at, value) in [
+        (offset_of!(InstrAccountHeader, instr_id), 1u32),
+        (offset_of!(InstrAccountHeader, asset_token_id), 3),
+    ] {
+        instr1[at..at + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    let instr1_account = Pubkey::new_from_array([41u8; 32]).to_string();
+    rpc.set_program_accounts(
+        DrvAccountType::Instr as u32,
+        vec![(instr0_pubkey(), instr0), (instr1_account, instr1)],
+    );
+    let dir = resolve_directory(&*rpc, &program_id(), PROGRAM_VERSION)
+        .await
+        .expect("directory");
+    let other = instrument_from_meta(&dir.instruments[&1], &dir, UnixNanos::default())
+        .expect("instrument 1")
+        .0;
+
+    let mass = SendScript::confirmed(TX_SLOT + 1, mass_cancel_logs(&[VID, 706]));
+    let (client, mut rx, cache) = with_resting_order(&rpc, vec![pending_script(), mass]).await;
+    // Send 1: a submit on instrument 1, sent and never confirmed.
+    submit(&client, &cache, &ioc_buy("O-OTHER", other, qty()));
+    eventually(|| rpc.sent().len() == 2).await;
+    assert_eq!(sent_new_spot_order(&rpc.sent()[1]).instr_id.0, 1);
+    capture_logs();
+    client.cancel_all_orders(cancel_all(spot, None)).unwrap();
+
+    let events = order_events(&mut rx, 2).await;
+    assert_eq!(
+        shape(&events),
+        [("Submitted", None), ("Canceled", vid(VID))]
+    );
+    assert_eq!(client.table(), OrderTable::default());
+    let errors = errors_naming_sent(&rpc, 2);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].contains("706"), "{}", errors[0]);
+}
+
+/// An order held for a submit that did not place it goes when that submit
+/// is applied and leaves none on the instrument to be applied, whichever row
+/// the submit takes: here the anomaly row, which retains its ledger entry.
+#[tokio::test(start_paused = true)]
+async fn an_order_held_for_a_submit_that_did_not_place_it_goes_when_that_submit_is_applied() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    // Send 1, an IOC (venue order 702): confirmed at its first status read,
+    // its transaction readable at the second read, its logs cut after the
+    // place report.
+    let place = SpotPlaceOrderReport {
+        order_id: 702,
+        ..place_report(2 * QTY_RAW)
+    };
+    let mut cut = program_data_lines(&[bytemuck::bytes_of(&place)]);
+    cut.pop();
+    cut.push(LOG_TRUNCATED.to_string());
+    let mut late = SendScript::confirmed(TX_SLOT + 1, Vec::new());
+    late.transaction = Seq::of([None, Some((TX_SLOT + 1, None, cut))]);
+    // Send 2, the mass cancel: order 706 is no order of this client.
+    let mass = SendScript::confirmed(TX_SLOT + 2, mass_cancel_logs(&[VID, 706]));
+    let (client, mut rx, cache) = with_resting_order(&rpc, vec![late, mass]).await;
+    let order = ioc_buy("O-CUT", spot, Quantity::from("0.200000000"));
+    submit(&client, &cache, &order);
+    eventually(|| rpc.calls(Method::GetTransaction) == 2).await;
+    capture_logs();
+    client.cancel_all_orders(cancel_all(spot, None)).unwrap();
+    let events = order_events(&mut rx, 2).await;
+    assert_eq!(
+        shape(&events),
+        [("Submitted", None), ("Canceled", vid(VID))]
+    );
+    assert_eq!(client.table().canceled, BTreeSet::from([(0, 706)]));
+    assert_eq!(errors_naming_sent(&rpc, 2), Vec::<String>::new());
+
+    let events = settled(&client, &mut rx).await;
+    assert_eq!(shape(&events), [("Accepted", vid(702))]);
+    assert_eq!(client.in_flight(), 1, "retained on its anomaly row");
+    assert_eq!(client.table(), OrderTable::default());
 }

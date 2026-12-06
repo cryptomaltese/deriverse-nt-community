@@ -54,7 +54,7 @@ use nautilus_common::messages::ExecutionEvent;
 use nautilus_core::time::get_atomic_clock_realtime;
 use nautilus_model::identifiers::{AccountId, TraderId};
 use solana_pubkey::Pubkey;
-use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
 use deriverse_nt::common::consts::{
     INSTR_HEADER_LEN, MARKET_DEPTH, PROGRAM_ID, PROGRAM_VERSION, USDC_MINT, WSOL_MINT,
@@ -65,6 +65,7 @@ use deriverse_nt::decode::spot::SPOT_TRADE_HEADER_LEN;
 use deriverse_nt::decode::token::TOKEN_STATE_LEN;
 use deriverse_nt::execution::DeriverseExecutionClient;
 use deriverse_nt::factories::DeriverseExecutionClientFactory;
+use deriverse_nt::rpc::ws::LogsNotification;
 use deriverse_nt::rpc::{SendError, SignatureEntry, SignatureStatus, SolanaRpc, TransactionRead};
 use deriverse_nt::tx::accounts::{
     derive_drvs_authority, discriminator_memcmp_base58, instr_account_by_tag, program_token_account,
@@ -735,6 +736,76 @@ pub fn test_client_with(
         .with_rpc(rpc, signing_key());
     client.start().expect("start");
     (client, rx, cache)
+}
+
+/// What a client built with `test_client_hinted` takes its log
+/// notifications from (spec §1.9 Hint): each `connect` subscribes anew.
+#[derive(Clone, Default)]
+pub struct HintFeed(Rc<RefCell<Vec<UnboundedSender<LogsNotification>>>>);
+
+impl HintFeed {
+    fn subscribe(&self) -> UnboundedReceiver<LogsNotification> {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        self.0.borrow_mut().push(tx);
+        rx
+    }
+
+    /// The subscriptions made so far: one per `connect`.
+    #[must_use]
+    pub fn subscriptions(&self) -> usize {
+        self.0.borrow().len()
+    }
+
+    /// Whether the newest subscription is still read.
+    #[must_use]
+    pub fn open(&self) -> bool {
+        self.0.borrow().last().is_some_and(|tx| !tx.is_closed())
+    }
+
+    /// One notification on the newest subscription. `false`: nobody reads
+    /// it.
+    pub fn send(&self, notification: LogsNotification) -> bool {
+        let subscriptions = self.0.borrow();
+        let newest = subscriptions.last().expect("a subscription");
+        newest.send(notification).is_ok()
+    }
+
+    /// A transaction that succeeded: `signature` at `slot` with `logs`.
+    pub fn notify(&self, signature: &str, slot: u64, logs: Vec<String>) -> bool {
+        self.send(LogsNotification {
+            slot,
+            signature: signature.to_string(),
+            err: None,
+            logs,
+        })
+    }
+}
+
+/// [`test_client`] whose log notifications come from the `HintFeed`.
+pub fn test_client_hinted(
+    rpc: Arc<ScriptedRpc>,
+) -> (
+    DeriverseExecutionClient,
+    UnboundedReceiver<ExecutionEvent>,
+    Rc<RefCell<Cache>>,
+    HintFeed,
+) {
+    let feed = HintFeed::default();
+    let (sender, rx) = tokio::sync::mpsc::unbounded_channel();
+    replace_exec_event_sender(sender);
+    let cache = Rc::new(RefCell::new(Cache::default()));
+    let core = DeriverseExecutionClientFactory::new(account_id()).core(
+        trader_id(),
+        "DERIVERSE",
+        CacheView::new(cache.clone()),
+    );
+    let subscriber = feed.clone();
+    let mut client = DeriverseExecutionClient::new(core, DeriverseExecClientConfig::default())
+        .expect("client")
+        .with_rpc(rpc, signing_key())
+        .with_hints(move || subscriber.subscribe());
+    client.start().expect("start");
+    (client, rx, cache, feed)
 }
 
 /// Every event already in `rx`.

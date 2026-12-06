@@ -64,7 +64,7 @@ use deriverse_nt::decode::spot::spot_client_info;
 use deriverse_nt::execution::{
     venue_order_id, DeriverseExecutionClient, Entry, OrderTable, ACCOUNT_STATE_INTERVAL_SECS,
     DERIVERSE_EXPIRED, DERIVERSE_NOT_RESTING, DERIVERSE_NO_MODIFY, DERIVERSE_NO_QUOTE,
-    DERIVERSE_PROGRAM_ERROR, DERIVERSE_RESTING_ORDERS, DERIVERSE_SUBMIT_ERROR,
+    DERIVERSE_PROGRAM_ERROR, DERIVERSE_RESTING_ORDERS, DERIVERSE_SUBMIT_ERROR, HISTORY_SCAN_MAX,
 };
 use deriverse_nt::factories::DeriverseExecutionClientFactory;
 use deriverse_nt::rpc::http::definitive_reject;
@@ -79,10 +79,12 @@ use deriverse_nt::tx::send::{SubmitOutcome, TxSender, ROOTING_MARGIN_SLOTS};
 use bytemuck::Zeroable;
 use drv_models::instruction_data::{SpotMassCancelData, SpotOrderCancelData};
 use drv_models::log::{
-    log_type, SpotFeesReport, SpotFillOrderReport, SpotMassCancelReport, SpotNewOrderReport,
-    SpotOrderCancelReport, SpotPlaceMassCancelReport, SpotPlaceOrderReport,
+    log_type, PlaceSwapOrderReport, SpotFeesReport, SpotFillOrderReport, SpotMassCancelReport,
+    SpotNewOrderReport, SpotOrderCancelReport, SpotOrderRevokeReport, SpotPlaceMassCancelReport,
+    SpotPlaceOrderReport,
 };
 use drv_models::new_types::client::ClientId;
+use drv_models::new_types::instrument::InstrId;
 use drv_models::state::instrument::InstrAccountHeader;
 use drv_models::state::spots::spot_infos::SpotClientInfo;
 use drv_models::state::types::account_type::AccountType as DrvAccountType;
@@ -4969,4 +4971,556 @@ async fn an_entry_s_events_name_the_cached_order_unless_the_node_registered_one(
         };
         assert_eq!(orders[0].client_order_id(), ClientOrderId::from(named));
     }
+}
+
+// ── Client: settle, scan, re-base (spec §1.9 Fill path) ──
+
+/// The order-state interval of the default config, and a little more: what
+/// a test waits for one pass of it to be over.
+const PASS: Duration = Duration::from_millis(5_000);
+const A_LITTLE: Duration = Duration::from_millis(100);
+
+/// The logs of another party's swap on instrument 0 that fills our resting
+/// order `order_id` (on `side`, at `PX`) for `qty`, paying it `rebates`: the
+/// swap's head (`seq_no`), the fill (`seq_no + 1`), and with `revoked` the
+/// program's revoke of what is left (`seq_no + 2`); then the taker's fees.
+fn swap_logs(
+    order_id: i64,
+    side: u8,
+    qty: i64,
+    rebates: i64,
+    seq_no: i64,
+    revoked: bool,
+) -> Vec<String> {
+    let head = PlaceSwapOrderReport {
+        tag: log_type::SWAP_ORDER,
+        instr_id: InstrId(0),
+        seq_no,
+        ..Default::default()
+    };
+    let fill = SpotFillOrderReport {
+        tag: log_type::SPOT_FILL_ORDER,
+        side,
+        client_id: ClientId(65),
+        order_id,
+        qty,
+        price: PX_RAW,
+        rebates,
+        seq_no: seq_no + 1,
+        ..Default::default()
+    };
+    let revoke = SpotOrderRevokeReport {
+        tag: log_type::SPOT_ORDER_REVOKE,
+        side,
+        client_id: ClientId(65),
+        order_id,
+        seq_no: seq_no + 2,
+        ..Default::default()
+    };
+    let fees = SpotFeesReport {
+        seq_no: seq_no + 3,
+        ..fees_report(450)
+    };
+    let mut reports = vec![bytemuck::bytes_of(&head), bytemuck::bytes_of(&fill)];
+    if revoked {
+        reports.push(bytemuck::bytes_of(&revoke));
+    }
+    reports.push(bytemuck::bytes_of(&fees));
+    program_data_lines(&reports)
+}
+
+/// A transaction of the chain that the client did not send: `signature`
+/// landed at `slot` with `logs`.
+fn landed(rpc: &ScriptedRpc, signature: &str, slot: u64, logs: Vec<String>) {
+    rpc.set_transaction(signature, Seq::of([Some((slot, None, logs))]));
+}
+
+/// Instrument 0's signature page, newest first: `(signature, slot)` each,
+/// none failed.
+fn page(rpc: &ScriptedRpc, entries: &[(&str, u64)]) {
+    let entries = entries
+        .iter()
+        .map(|(signature, slot)| ((*signature).to_string(), *slot, None))
+        .collect();
+    rpc.set_signatures(&instr0_pubkey(), entries);
+}
+
+/// The error records this thread logged that hold `text`.
+fn errors_holding(text: &str) -> Vec<String> {
+    captured_logs()
+        .into_iter()
+        .filter(|(level, msg)| *level == log::Level::Error && msg.contains(text))
+        .map(|(_, msg)| msg)
+        .collect()
+}
+
+/// A connected client whose table holds bid 700 of the cached order
+/// `O-REST` (0.1 at `PX`, 0.06 remaining), with `base = (900, 5 000)`.
+async fn with_a_cached_order_on_chain(
+    rpc: &Arc<ScriptedRpc>,
+) -> (
+    DeriverseExecutionClient,
+    UnboundedReceiver<ExecutionEvent>,
+    Rc<RefCell<Cache>>,
+) {
+    let spot = spot_id().await;
+    let (client, rx, cache) = with_an_order_on_chain(rpc, |cache| {
+        cache_open(cache, &gtc("O-REST", spot, OrderSide::Buy), 700);
+    })
+    .await;
+    assert_eq!(client.table().base, BTreeMap::from([(0, (900, 5_000))]));
+    (client, rx, cache)
+}
+
+fn maker_usdc(trade_id: &str, qty: &str, px: &str, commission: &str) -> FillShown {
+    (
+        trade_id.to_string(),
+        qty.to_string(),
+        px.to_string(),
+        commission.to_string(),
+        LiquiditySide::Maker,
+        "USDC".to_string(),
+    )
+}
+
+/// Spec §1.9 Settle and Scan, with no hint: another party's swap fills part
+/// of our resting order. The next read differs from the table; it is
+/// settled one interval after it was taken, the scan of `(base.slot, s]`
+/// applies the swap, and its line is the order's one maker `OrderFilled`:
+/// trade id `{instr}-{seq_no}-M`, the rebate as a negative commission. The
+/// comparison then agrees and `base` is the read.
+#[tokio::test(start_paused = true)]
+async fn a_fill_that_no_hint_named_is_found_by_the_scan_one_interval_later() {
+    let primary = primary_address().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let (client, mut rx, _cache) = with_a_cached_order_on_chain(&rpc).await;
+    landed(
+        &rpc,
+        "SWAP",
+        905,
+        swap_logs(700, 0, 10_000_000, 56, 5_000, false),
+    );
+    page(&rpc, &[("SWAP", 905)]);
+    script_order_state(&rpc, &primary, 910, 5_003, &[(700, 0, 50_000_000, PX_RAW)]);
+
+    // The first interval takes the read. It is not settled yet.
+    tokio::time::sleep(PASS + A_LITTLE).await;
+    assert!(drained_orders(&mut rx).is_empty());
+    assert_eq!(client.table().base[&0], (900, 5_000));
+    assert_eq!(rpc.calls(Method::GetSignaturesForAddress), 0);
+
+    tokio::time::sleep(PASS).await;
+    let events = drained_orders(&mut rx);
+    assert_eq!(shape(&events), [("Filled", vid(700))]);
+    assert_eq!(
+        fills_shown(&events),
+        [maker_usdc(
+            "0-5001-M",
+            "0.010000000",
+            PX,
+            "-0.00005600 USDC"
+        )]
+    );
+    let OrderEventAny::Filled(f) = &events[0] else {
+        unreachable!()
+    };
+    assert_eq!(
+        (f.client_order_id, f.order_side),
+        (ClientOrderId::from("O-REST"), OrderSide::Buy)
+    );
+    let table = client.table();
+    assert_eq!(
+        table.entries[&(0, 700)],
+        entry(0, PX_RAW, QTY_RAW, 50_000_000)
+    );
+    assert_eq!(table.base[&0], (910, 5_003));
+    assert_eq!(rpc.calls(Method::GetSignaturesForAddress), 1);
+    assert_eq!(rpc.transaction_calls(), ["SWAP"]);
+
+    // Settled: later passes read, agree, and scan nothing.
+    tokio::time::sleep(3 * PASS).await;
+    assert!(drain(&mut rx)
+        .iter()
+        .all(|e| matches!(e, ExecutionEvent::Account(_))));
+    assert_eq!(rpc.calls(Method::GetSignaturesForAddress), 1);
+    assert_eq!(rpc.transaction_calls(), ["SWAP"]);
+}
+
+/// Spec §1.9 Apply and Scan: a transaction is applied only with `err =
+/// null`. A page entry that carries an error is not read, and a reply that
+/// carries one is not applied; neither's lines are read. The settling ends
+/// in the re-base: no `OrderFilled`, one `OrderStatusReport` of the entry.
+#[tokio::test(start_paused = true)]
+async fn a_failed_transaction_s_lines_are_not_read() {
+    let primary = primary_address().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let (client, mut rx, _cache) = with_a_cached_order_on_chain(&rpc).await;
+    let lines = swap_logs(700, 0, 10_000_000, 56, 5_000, false);
+    let err = instruction_error(2, 131);
+    rpc.set_transaction(
+        "FAILED",
+        Seq::of([Some((905, Some(err.clone()), lines.clone()))]),
+    );
+    rpc.set_transaction("LATE-ERR", Seq::of([Some((906, Some(err.clone()), lines))]));
+    rpc.set_signatures(
+        &instr0_pubkey(),
+        vec![
+            ("LATE-ERR".to_string(), 906, None),
+            ("FAILED".to_string(), 905, Some(err)),
+        ],
+    );
+    script_order_state(&rpc, &primary, 910, 5_003, &[(700, 0, 50_000_000, PX_RAW)]);
+    tokio::time::sleep(2 * PASS + A_LITTLE).await;
+
+    assert_eq!(rpc.transaction_calls(), ["LATE-ERR"]);
+    let (reports, orders) = drained_reports(&mut rx);
+    assert!(orders.is_empty(), "{orders:?}");
+    assert_eq!(reports.len(), 1);
+    assert_eq!(
+        report_shown(&reports[0]),
+        (
+            "0-700".to_string(),
+            Some("O-REST".to_string()),
+            OrderStatus::PartiallyFilled,
+            "0.100000000".to_string(),
+            "0.050000000".to_string()
+        )
+    );
+    assert_eq!(client.table().entries[&(0, 700)].remaining, 50_000_000);
+}
+
+/// Spec §1.9 Scan and Re-base: a page of `HISTORY_SCAN_MAX` entries whose
+/// oldest is past `base.slot` does not reach back to the settled read:
+/// nothing of it is read or applied, and the read is re-based on. The
+/// entry's `remaining` moves by the difference, one `OrderStatusReport`
+/// states it, and no `OrderFilled` is emitted. A page of as many entries
+/// whose oldest is at `base.slot` is scanned.
+#[tokio::test(start_paused = true)]
+async fn a_window_the_page_does_not_cover_is_re_based_not_scanned() {
+    let primary = primary_address().await;
+    for (oldest, scanned) in [(901, false), (900, true)] {
+        let rpc = Arc::new(ScriptedRpc::mainnet());
+        let (client, mut rx, _cache) = with_a_cached_order_on_chain(&rpc).await;
+        landed(
+            &rpc,
+            "SWAP",
+            905,
+            swap_logs(700, 0, 10_000_000, 56, 5_000, false),
+        );
+        // Newest first: the swap, then others' transactions back to `oldest`.
+        let mut entries = vec![("SWAP".to_string(), 905, None)];
+        entries.extend((1..HISTORY_SCAN_MAX).map(|i| (format!("OTHER{i}"), oldest, None)));
+        assert_eq!(entries.len(), HISTORY_SCAN_MAX);
+        rpc.set_signatures(&instr0_pubkey(), entries);
+        script_order_state(&rpc, &primary, 910, 5_003, &[(700, 0, 50_000_000, PX_RAW)]);
+        tokio::time::sleep(2 * PASS + A_LITTLE).await;
+
+        let (reports, orders) = drained_reports(&mut rx);
+        let table = client.table();
+        assert_eq!(
+            table.entries[&(0, 700)],
+            entry(0, PX_RAW, QTY_RAW, 50_000_000)
+        );
+        assert_eq!(table.base[&0], (910, 5_003));
+        assert_eq!(rpc.calls(Method::GetSignaturesForAddress), 1);
+        if scanned {
+            assert_eq!(shape(&orders), [("Filled", vid(700))], "oldest at {oldest}");
+            assert!(reports.is_empty(), "{reports:?}");
+            assert_eq!(rpc.transaction_calls(), ["SWAP"]);
+        } else {
+            assert!(orders.is_empty(), "oldest at {oldest}: {orders:?}");
+            assert_eq!(rpc.transaction_calls(), Vec::<String>::new());
+            assert_eq!(reports.len(), 1);
+            assert_eq!(
+                report_shown(&reports[0]),
+                (
+                    "0-700".to_string(),
+                    Some("O-REST".to_string()),
+                    OrderStatus::PartiallyFilled,
+                    "0.100000000".to_string(),
+                    "0.050000000".to_string()
+                )
+            );
+        }
+    }
+}
+
+/// Spec §1.9 Re-base: an entry the read does not hold, with no report of
+/// its leaving found by the scan, goes with no event and one `error` that
+/// names it.
+#[tokio::test(start_paused = true)]
+async fn an_entry_gone_with_no_report_gives_no_event_and_one_error() {
+    let primary = primary_address().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let (client, mut rx, _cache) = with_a_cached_order_on_chain(&rpc).await;
+    script_order_state(&rpc, &primary, 910, 5_003, &[]);
+    capture_logs();
+    tokio::time::sleep(2 * PASS + A_LITTLE).await;
+
+    let (reports, orders) = drained_reports(&mut rx);
+    assert!(
+        orders.is_empty() && reports.is_empty(),
+        "{orders:?} {reports:?}"
+    );
+    let table = client.table();
+    assert!(table.entries.is_empty());
+    assert_eq!(table.base[&0], (910, 5_003));
+    assert_eq!(
+        rpc.calls(Method::GetSignaturesForAddress),
+        1,
+        "scanned first"
+    );
+    let errors = errors_holding("0-700");
+    assert_eq!(errors.len(), 1, "{errors:?}");
+}
+
+/// Spec §1.9 Re-base: an order of the read that the table does not hold
+/// becomes an entry, `quantity = remaining`, and its `OrderStatusReport` is
+/// sent, once its instrument has no open submit. While a submit on the
+/// instrument can still be resolved by its poll, the order is left to it.
+#[tokio::test(start_paused = true)]
+async fn an_order_the_table_does_not_hold_becomes_an_entry_once_no_submit_is_open() {
+    let spot = spot_id().await;
+    let primary = primary_address().await;
+    for open_submit in [false, true] {
+        let rpc = Arc::new(ScriptedRpc::mainnet());
+        let (client, mut rx, cache) = with_a_cached_order_on_chain(&rpc).await;
+        if open_submit {
+            // Sent, never confirmed, never provably expired.
+            rpc.set_send_scripts(vec![pending_script()]);
+            submit(
+                &client,
+                &cache,
+                &ioc_buy("O-PEND", spot, Quantity::from("0.200000000")),
+            );
+            eventually(|| rpc.sent().len() == 1).await;
+            drain(&mut rx);
+        }
+        script_order_state(
+            &rpc,
+            &primary,
+            910,
+            5_003,
+            &[
+                (700, 0, 60_000_000, PX_RAW),
+                (705, 1, 40_000_000, 77_000_000_000),
+            ],
+        );
+        tokio::time::sleep(3 * PASS + A_LITTLE).await;
+
+        let (reports, orders) = drained_reports(&mut rx);
+        assert!(orders.is_empty(), "{orders:?}");
+        let table = client.table();
+        assert_eq!(table.base[&0], (910, 5_003), "settled either way");
+        if open_submit {
+            assert!(reports.is_empty(), "{reports:?}");
+            assert_eq!(table.entries.len(), 1, "705 is left to the open submit");
+        } else {
+            assert_eq!(
+                table.entries[&(0, 705)],
+                entry(1, 77_000_000_000, 40_000_000, 40_000_000)
+            );
+            assert_eq!(reports.len(), 1, "once, not at each pass");
+            assert_eq!(
+                report_shown(&reports[0]),
+                (
+                    "0-705".to_string(),
+                    None,
+                    OrderStatus::Accepted,
+                    "0.040000000".to_string(),
+                    "0.000000000".to_string()
+                )
+            );
+            assert_eq!(reports[0].order_side, Some(OrderSide::Sell));
+        }
+    }
+}
+
+/// A connected client with `base = (900, 5 000)` and an empty table, whose
+/// resting BUY `O-LATE` (venue order 700, 0.1 at `PX`, send 0) landed at
+/// slot 905 and is not applied: its status is confirmed and its transaction
+/// is readable only at the `reads`-th read of it. The submit is sent.
+async fn with_a_submit_applied_late(
+    rpc: &Arc<ScriptedRpc>,
+    reads: usize,
+) -> (
+    DeriverseExecutionClient,
+    UnboundedReceiver<ExecutionEvent>,
+    Rc<RefCell<Cache>>,
+) {
+    let spot = spot_id().await;
+    script_order_state(rpc, &primary_address().await, 900, 5_000, &[]);
+    let mut late = SendScript::confirmed(905, Vec::new());
+    let mut answers = vec![None; reads - 1];
+    answers.push(Some((905, None, resting_logs(700, 0, PX_RAW))));
+    late.transaction = Seq::of(answers);
+    rpc.set_send_scripts(vec![late]);
+    let (client, mut rx, cache) = connected(rpc.clone()).await;
+    assert_eq!(client.table().base, BTreeMap::from([(0, (900, 5_000))]));
+    submit(&client, &cache, &gtc("O-LATE", spot, OrderSide::Buy));
+    eventually(|| rpc.sent().len() == 1).await;
+    assert_eq!(shape(&drained_orders(&mut rx)), [("Submitted", None)]);
+    (client, rx, cache)
+}
+
+/// A maker fill read before the resting order's own submit is applied (spec
+/// §1.9 Apply, fourth row: a line that names no entry yields nothing). The
+/// scan reads another party's swap while the order's submit is still
+/// unapplied; the swap's line names no entry and gives no event. The submit,
+/// applied after it, makes the entry for what its own logs left. The next
+/// settle finds it differing from the read, the scan has nothing more to
+/// apply, and the re-base moves `remaining` and reports the entry: the node
+/// books the fill from that report, once, and no `OrderFilled` is emitted.
+#[tokio::test(start_paused = true)]
+async fn a_maker_fill_read_before_its_order_s_submit_is_applied_reaches_the_node_by_the_re_base() {
+    let primary = primary_address().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    // The submit's transaction is readable 12 s in: after the pass at 10 s.
+    let (client, mut rx, _cache) = with_a_submit_applied_late(&rpc, 25).await;
+    let submit_signature = tx_signature(&rpc.sent()[0]);
+    landed(
+        &rpc,
+        "SWAP",
+        906,
+        swap_logs(700, 0, 40_000_000, 56, 5_002, false),
+    );
+    page(&rpc, &[("SWAP", 906), (&submit_signature, 905)]);
+    script_order_state(&rpc, &primary, 910, 5_006, &[(700, 0, 60_000_000, PX_RAW)]);
+
+    // 5 s: the read. 10 s: it differs (the table holds nothing), the scan
+    // reads the swap, and the order is left to its open submit.
+    tokio::time::sleep(2 * PASS + A_LITTLE).await;
+    assert!(rpc.transaction_calls().contains(&"SWAP".to_string()));
+    let (reports, orders) = drained_reports(&mut rx);
+    assert!(
+        orders.is_empty() && reports.is_empty(),
+        "{orders:?} {reports:?}"
+    );
+    assert_eq!(client.table().entries, BTreeMap::new());
+    assert_eq!(client.table().base[&0], (910, 5_006));
+
+    // 12 s: the submit is applied. 15 s: the settle re-bases on the read.
+    tokio::time::sleep(PASS).await;
+    let (reports, orders) = drained_reports(&mut rx);
+    assert_eq!(shape(&orders), [("Accepted", vid(700))]);
+    assert_eq!(reports.len(), 1);
+    assert_eq!(
+        report_shown(&reports[0]),
+        (
+            "0-700".to_string(),
+            Some("O-LATE".to_string()),
+            OrderStatus::PartiallyFilled,
+            "0.100000000".to_string(),
+            "0.040000000".to_string()
+        )
+    );
+    assert_eq!(
+        client.table().entries[&(0, 700)],
+        entry(0, PX_RAW, QTY_RAW, 60_000_000)
+    );
+    // The swap is applied once: no later pass reads or reports it again.
+    tokio::time::sleep(3 * PASS).await;
+    let (reports, orders) = drained_reports(&mut rx);
+    assert!(
+        orders.is_empty() && reports.is_empty(),
+        "{orders:?} {reports:?}"
+    );
+    let swaps = rpc
+        .transaction_calls()
+        .iter()
+        .filter(|s| *s == "SWAP")
+        .count();
+    assert_eq!(swaps, 1);
+}
+
+/// A revoke read before the resting order's own submit is applied: the
+/// swap that filled the order and took the rest off is read by the scan
+/// while the submit is unapplied, and its lines name no entry. (The scan
+/// runs because the read holds an order of another origin, 705, which is
+/// left to the open submit.) The submit, applied after it, makes an entry
+/// of an order that rests no more. The next settle finds the read without
+/// it: the entry goes, with no event and one `error` (what closes the
+/// node's order is open, spec §7).
+#[tokio::test(start_paused = true)]
+async fn a_revoke_read_before_its_order_s_submit_is_applied_ends_in_the_entry_going() {
+    let primary = primary_address().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let (client, mut rx, _cache) = with_a_submit_applied_late(&rpc, 25).await;
+    let submit_signature = tx_signature(&rpc.sent()[0]);
+    landed(
+        &rpc,
+        "SWAP",
+        906,
+        swap_logs(700, 0, 99_999_990, 56, 5_002, true),
+    );
+    page(&rpc, &[("SWAP", 906), (&submit_signature, 905)]);
+    let other = (705, 1, 40_000_000, 77_000_000_000);
+    script_order_state(&rpc, &primary, 910, 5_006, &[other]);
+
+    tokio::time::sleep(2 * PASS + A_LITTLE).await;
+    assert!(rpc.transaction_calls().contains(&"SWAP".to_string()));
+    let (reports, orders) = drained_reports(&mut rx);
+    assert!(
+        orders.is_empty() && reports.is_empty(),
+        "{orders:?} {reports:?}"
+    );
+    assert_eq!(client.table().entries, BTreeMap::new());
+
+    capture_logs();
+    tokio::time::sleep(PASS).await;
+    let (reports, orders) = drained_reports(&mut rx);
+    assert_eq!(shape(&orders), [("Accepted", vid(700))]);
+    // The order of another origin is taken now that no submit is open.
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert_eq!(reports[0].venue_order_id, vid(705).unwrap());
+    assert_eq!(
+        client.table().entries.keys().collect::<Vec<_>>(),
+        [&(0, 705)],
+        "the entry of the revoked order went"
+    );
+    let errors = errors_holding("0-700");
+    assert_eq!(errors.len(), 1, "{errors:?}");
+}
+
+/// Spec §1.9 Apply: an open submit is one a poll can still resolve. A
+/// submit `connect` leaves unpolled (spec Invariant 17: its order is no
+/// more in the cache) is not one: an order of the read on its instrument
+/// is not left to it.
+#[tokio::test(start_paused = true)]
+async fn a_submit_connect_leaves_unpolled_is_no_open_submit() {
+    let spot = spot_id().await;
+    let primary = primary_address().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let (mut client, mut rx, cache) = with_a_cached_order_on_chain(&rpc).await;
+    rpc.set_send_scripts(vec![pending_script()]);
+    submit(
+        &client,
+        &cache,
+        &ioc_buy("O-PEND", spot, Quantity::from("0.200000000")),
+    );
+    eventually(|| rpc.sent().len() == 1).await;
+    client.disconnect().await.unwrap();
+    // The node's cache is gone: the pending submit's order with it.
+    cache.borrow_mut().reset();
+    capture_logs();
+    client.connect().await.expect("reconnect");
+    assert_eq!(client.in_flight(), 1, "retained, and not polled");
+    assert_eq!(errors_holding("O-PEND").len(), 1);
+    drain(&mut rx);
+
+    script_order_state(
+        &rpc,
+        &primary,
+        910,
+        5_003,
+        &[
+            (700, 0, 60_000_000, PX_RAW),
+            (705, 1, 40_000_000, 77_000_000_000),
+        ],
+    );
+    tokio::time::sleep(3 * PASS + A_LITTLE).await;
+    let (reports, _) = drained_reports(&mut rx);
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert_eq!(reports[0].venue_order_id, vid(705).unwrap());
+    assert!(client.table().entries.contains_key(&(0, 705)));
 }

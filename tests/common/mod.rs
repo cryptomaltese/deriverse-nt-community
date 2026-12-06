@@ -1,4 +1,5 @@
-//! Offline venue for the execution-client tests (`tests/exec_client.rs`):
+//! Offline venue for the execution-client tests (`tests/exec_client.rs`,
+//! `tests/node_contract.rs`, `tests/node_resting.rs`):
 //! `ScriptedRpc`, a `SolanaRpc` whose every answer is scripted, the byte
 //! builders for the accounts and logs it serves, and `test_client`, a
 //! started client over it with a per-thread event channel and log capture.
@@ -746,7 +747,8 @@ pub fn test_client_with(
 pub struct HintFeed(Rc<RefCell<Vec<UnboundedSender<LogsNotification>>>>);
 
 impl HintFeed {
-    fn subscribe(&self) -> UnboundedReceiver<LogsNotification> {
+    /// What a client's `with_hints` calls at each `connect`.
+    pub fn subscribe(&self) -> UnboundedReceiver<LogsNotification> {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         self.0.borrow_mut().push(tx);
         rx

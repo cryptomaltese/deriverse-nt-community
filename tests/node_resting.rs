@@ -1,0 +1,1567 @@
+//! Resting orders inside a `LiveNode` (spec §1.9, §2.4): what the node holds
+//! of an order of this client after the client's events and status reports,
+//! offline over `common::ScriptedRpc` and the hint channel (`with_hints`).
+//!
+//! Each test scripts the chain as it moves: the client's own transactions by
+//! their confirm scripts, another trader's by `Venue::lands`, its
+//! notification by `Venue::hints`, and the order accounts by `Venue::rests`,
+//! which every order-state read finds from then on. The node runs on the
+//! paused clock: the client's order-state interval and the node's own checks
+//! pass while a test waits.
+//!
+//! The tests named `pinned_…` state what a NautilusTrader 0.69.0 node does
+//! at the three points the spec's §7 carries open: a status report sent
+//! while the node's clients connect, a node that filters unclaimed external
+//! orders, and the node's order of an entry a re-base removes with no
+//! event. They assert what happens, not what should. Those marked KNOWN BAD
+//! end with a quantity the chain does not hold, a fill booked nowhere, or
+//! an order that stays open at the node.
+
+mod common;
+
+use std::any::Any;
+use std::cell::RefCell;
+use std::fmt;
+use std::future::Future;
+use std::rc::Rc;
+use std::str::FromStr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::Context;
+use solana_pubkey::Pubkey;
+
+use nautilus_common::actor::DataActor;
+use nautilus_common::cache::{Cache, CacheView};
+use nautilus_common::clients::ExecutionClient;
+use nautilus_common::clock::Clock;
+use nautilus_common::enums::Environment;
+use nautilus_common::factories::{ClientConfig, ExecutionClientFactory};
+use nautilus_common::msgbus::{self, TypedHandler};
+use nautilus_core::{Params, UnixNanos, UUID4};
+use nautilus_live::config::LiveExecutionEngineConfig;
+use nautilus_live::node::{LiveNode, NodeRunMode};
+use nautilus_model::accounts::AccountAny;
+use nautilus_model::enums::{LiquiditySide, OmsType, OrderSide, OrderStatus, TimeInForce};
+use nautilus_model::events::{OrderAccepted, OrderEventAny, OrderFilled, OrderSubmitted};
+use nautilus_model::identifiers::{
+    AccountId, ClientId, ClientOrderId, InstrumentId, StrategyId, TraderId, Venue as NtVenue,
+};
+use nautilus_model::orders::{LimitOrder, Order, OrderAny};
+use nautilus_model::types::{AccountBalance, MarginBalance, Price, Quantity};
+use nautilus_trading::nautilus_strategy;
+use nautilus_trading::strategy::{Strategy, StrategyConfig, StrategyCore};
+
+use deriverse_nt::common::consts::{PROGRAM_ID, PROGRAM_VERSION};
+use deriverse_nt::config::DeriverseExecClientConfig;
+use deriverse_nt::data::instrument_from_meta;
+use deriverse_nt::execution::{venue_order_id, DeriverseExecutionClient};
+use deriverse_nt::factories::DeriverseExecutionClientFactory;
+use deriverse_nt::tx::accounts::{resolve_directory, VenueContext};
+use deriverse_nt::tx::keys::signer_pubkey;
+use drv_models::log::{
+    log_type, PlaceSwapOrderReport, SpotFeesReport, SpotFillOrderReport, SpotNewOrderReport,
+    SpotOrderCancelReport, SpotOrderRevokeReport, SpotPlaceOrderReport,
+};
+use drv_models::new_types::client::ClientId as VenueClientId;
+use drv_models::new_types::instrument::InstrId;
+
+use common::{
+    account_id, program_data_lines, script_order_state, signing_key, trader_id, HintFeed, Method,
+    Resting, ScriptedRpc, SendScript, Seq,
+};
+
+/// The strategy's one order: a LIMIT GTC BUY of `QTY` at `PX`.
+const CID: &str = "O-REST";
+const STRATEGY: &str = "REST-001";
+const QTY: &str = "0.100000000";
+const QTY_RAW: i64 = 100_000_000;
+const PX: &str = "76.720000000";
+const PX_RAW: i64 = 76_720_000_000;
+/// The rebate every scripted maker fill pays, raw: 0.000056 USDC.
+const REBATE_RAW: i64 = 56;
+const REBATE: &str = "-0.00005600 USDC";
+/// Two order-state intervals of the default config and a little more: a
+/// read taken after a change is settled by then (spec §1.9 Settle).
+const TWO_PASSES: Duration = Duration::from_millis(10_500);
+
+/// A process holds one `LiveNode` at a time: a test holds this from before
+/// it builds its node until after the node is dropped.
+static ONE_NODE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+// ── The venue ──
+
+/// The scripted chain, and the client's log subscription.
+struct Venue {
+    rpc: Arc<ScriptedRpc>,
+    feed: HintFeed,
+    /// The wallet's ClientPrimary account.
+    primary: String,
+}
+
+impl Venue {
+    /// What an order-state read of instrument 0 finds from now on: the
+    /// instrument's sequence head and the wallet's resting orders, at `slot`
+    /// (each later read one slot on).
+    fn rests(&self, slot: u64, head: i64, orders: &[Resting]) {
+        script_order_state(&self.rpc, &self.primary, slot, head, orders);
+    }
+
+    /// A transaction this client did not send has landed at `slot`:
+    /// `getTransaction` serves it.
+    fn lands(&self, signature: &str, slot: u64, logs: &[String]) {
+        let read = Some((slot, None, logs.to_vec()));
+        self.rpc.set_transaction(signature, Seq::of([read]));
+    }
+
+    /// Its notification reaches the client's log subscription (spec §1.9
+    /// Hint).
+    fn hints(&self, signature: &str, slot: u64, logs: &[String]) {
+        let read = self.feed.notify(signature, slot, logs.to_vec());
+        assert!(read, "the client reads its log subscription");
+    }
+
+    /// The `getTransaction` reads of `signature` so far.
+    fn reads_of(&self, signature: &str) -> usize {
+        let calls = self.rpc.transaction_calls();
+        calls.iter().filter(|s| *s == signature).count()
+    }
+}
+
+/// The logs of our order `order_id` resting whole, `QTY_RAW` at `PX_RAW`:
+/// its place report at `seq_no` and its new-order report after it.
+fn resting_logs(order_id: i64, seq_no: i64) -> Vec<String> {
+    let place = SpotPlaceOrderReport {
+        tag: log_type::SPOT_PLACE_ORDER,
+        ioc: 0,
+        side: 0,
+        client_id: VenueClientId(65),
+        order_id,
+        qty: QTY_RAW,
+        price: PX_RAW,
+        seq_no,
+        ..Default::default()
+    };
+    let new = SpotNewOrderReport {
+        tag: log_type::SPOT_NEW_ORDER,
+        side: 0,
+        qty: QTY_RAW,
+        seq_no: seq_no + 1,
+        ..Default::default()
+    };
+    program_data_lines(&[bytemuck::bytes_of(&place), bytemuck::bytes_of(&new)])
+}
+
+/// The logs of another trader's swap on instrument 0 that fills `qty` of
+/// our bid `order_id` at `price` and pays it `REBATE_RAW`: the swap's head
+/// at `seq_no`, the fill at `seq_no + 1`, the taker's fees at `seq_no + 2`.
+fn swap_logs(order_id: i64, price: i64, qty: i64, seq_no: i64) -> Vec<String> {
+    let head = PlaceSwapOrderReport {
+        tag: log_type::SWAP_ORDER,
+        instr_id: InstrId(0),
+        seq_no,
+        ..Default::default()
+    };
+    let fill = SpotFillOrderReport {
+        tag: log_type::SPOT_FILL_ORDER,
+        side: 0,
+        client_id: VenueClientId(65),
+        order_id,
+        qty,
+        price,
+        rebates: REBATE_RAW,
+        seq_no: seq_no + 1,
+        ..Default::default()
+    };
+    let fees = SpotFeesReport {
+        tag: log_type::SPOT_FEES,
+        fees: 450,
+        seq_no: seq_no + 2,
+        ..Default::default()
+    };
+    program_data_lines(&[
+        bytemuck::bytes_of(&head),
+        bytemuck::bytes_of(&fill),
+        bytemuck::bytes_of(&fees),
+    ])
+}
+
+/// The logs of our cancel of `order_id`: its tag-13 line at `seq_no`, which
+/// says `left` was left of the order.
+fn cancel_logs(order_id: i64, left: i64, seq_no: i64) -> Vec<String> {
+    let line = SpotOrderCancelReport {
+        tag: log_type::SPOT_ORDER_CANCEL,
+        client_id: VenueClientId(65),
+        order_id,
+        qty: left,
+        seq_no,
+        ..Default::default()
+    };
+    program_data_lines(&[bytemuck::bytes_of(&line)])
+}
+
+/// The logs of a transaction of another trader in which the program
+/// revokes our bid `order_id`: a swap's head at `seq_no`, then the tag-14
+/// line, which says `left` was left of the order.
+fn revoke_logs(order_id: i64, left: i64, seq_no: i64) -> Vec<String> {
+    let head = PlaceSwapOrderReport {
+        tag: log_type::SWAP_ORDER,
+        instr_id: InstrId(0),
+        seq_no,
+        ..Default::default()
+    };
+    let line = SpotOrderRevokeReport {
+        tag: log_type::SPOT_ORDER_REVOKE,
+        side: 0,
+        client_id: VenueClientId(65),
+        order_id,
+        qty: left,
+        seq_no: seq_no + 1,
+        ..Default::default()
+    };
+    program_data_lines(&[bytemuck::bytes_of(&head), bytemuck::bytes_of(&line)])
+}
+
+// ── The node ──
+
+/// The factory's client: over the scripted RPC and the test signer, its
+/// log notifications from the feed.
+struct HintedFactory {
+    rpc: Arc<ScriptedRpc>,
+    feed: HintFeed,
+}
+
+impl fmt::Debug for HintedFactory {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("HintedFactory")
+    }
+}
+
+impl ExecutionClientFactory for HintedFactory {
+    fn create(
+        &self,
+        trader_id: TraderId,
+        name: &str,
+        config: &dyn ClientConfig,
+        cache: CacheView,
+        _clock: Rc<RefCell<dyn Clock>>,
+    ) -> anyhow::Result<Box<dyn ExecutionClient>> {
+        let cfg = config
+            .as_any()
+            .downcast_ref::<DeriverseExecClientConfig>()
+            .context("a DeriverseExecClientConfig")?
+            .clone();
+        let core = DeriverseExecutionClientFactory::new(account_id()).core(trader_id, name, cache);
+        let feed = self.feed.clone();
+        Ok(Box::new(
+            DeriverseExecutionClient::new(core, cfg)?
+                .with_rpc(self.rpc.clone(), signing_key())
+                .with_hints(move || feed.subscribe()),
+        ))
+    }
+
+    fn name(&self) -> &str {
+        "DERIVERSE"
+    }
+
+    fn config_type(&self) -> &str {
+        "DeriverseExecClientConfig"
+    }
+}
+
+/// Another venue's execution client, whose `connect` takes `connect`: what
+/// keeps a node's connect phase open while this crate's client, connected,
+/// runs its tasks.
+struct SlowPeer {
+    connect: Duration,
+    connected: bool,
+}
+
+#[async_trait::async_trait(?Send)]
+impl ExecutionClient for SlowPeer {
+    fn is_connected(&self) -> bool {
+        self.connected
+    }
+
+    fn client_id(&self) -> ClientId {
+        ClientId::from("SLOW")
+    }
+
+    fn account_id(&self) -> AccountId {
+        AccountId::from("SLOW-001")
+    }
+
+    fn venue(&self) -> NtVenue {
+        NtVenue::from("SLOW")
+    }
+
+    fn oms_type(&self) -> OmsType {
+        OmsType::Netting
+    }
+
+    fn get_account(&self) -> Option<AccountAny> {
+        None
+    }
+
+    fn generate_account_state(
+        &self,
+        _balances: Vec<AccountBalance>,
+        _margins: Vec<MarginBalance>,
+        _reported: bool,
+        _ts_event: UnixNanos,
+        _info: Option<Params>,
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    fn start(&mut self) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    fn stop(&mut self) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    async fn connect(&mut self) -> anyhow::Result<()> {
+        tokio::time::sleep(self.connect).await;
+        self.connected = true;
+        Ok(())
+    }
+
+    async fn disconnect(&mut self) -> anyhow::Result<()> {
+        self.connected = false;
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+struct SlowPeerFactory(Duration);
+
+#[derive(Debug)]
+struct SlowPeerConfig;
+
+impl ClientConfig for SlowPeerConfig {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+impl ExecutionClientFactory for SlowPeerFactory {
+    fn create(
+        &self,
+        _trader_id: TraderId,
+        _name: &str,
+        _config: &dyn ClientConfig,
+        _cache: CacheView,
+        _clock: Rc<RefCell<dyn Clock>>,
+    ) -> anyhow::Result<Box<dyn ExecutionClient>> {
+        Ok(Box::new(SlowPeer {
+            connect: self.0,
+            connected: false,
+        }))
+    }
+
+    fn name(&self) -> &str {
+        "SLOW"
+    }
+
+    fn config_type(&self) -> &str {
+        "SlowPeerConfig"
+    }
+}
+
+/// What the strategy does with its one order, `CID`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Plan {
+    /// Submits nothing.
+    Watch,
+    /// Rests it when the strategy starts.
+    Rest,
+    /// Rests it, and cancels it once it is accepted.
+    RestThenCancel,
+    /// Rests it, and cancels it at its first fill.
+    RestCancelAtFill,
+}
+
+/// What the strategy noted, in order: `started`, and at each fill of `CID`
+/// the node's order as its cache held it then.
+type Notes = Rc<RefCell<Vec<String>>>;
+
+struct Rester {
+    core: StrategyCore,
+    instrument_id: InstrumentId,
+    plan: Plan,
+    notes: Notes,
+}
+
+impl Rester {
+    fn cancel(&mut self) {
+        if let Err(e) = self.cancel_order(ClientOrderId::from(CID), None, None) {
+            self.notes.borrow_mut().push(format!("cancel: {e:#}"));
+        }
+    }
+}
+
+nautilus_strategy!(Rester, {
+    fn on_order_accepted(&mut self, event: OrderAccepted) {
+        if self.plan == Plan::RestThenCancel && event.client_order_id == ClientOrderId::from(CID) {
+            self.cancel();
+        }
+    }
+
+    fn on_order_filled(&mut self, event: &OrderFilled) {
+        if event.client_order_id != ClientOrderId::from(CID) {
+            return;
+        }
+        let held = self
+            .cache()
+            .order(&event.client_order_id)
+            .map(|o| format!("{} {}", o.status(), o.filled_qty()));
+        self.notes.borrow_mut().extend(held);
+        if self.plan == Plan::RestCancelAtFill {
+            self.cancel();
+        }
+    }
+});
+
+impl fmt::Debug for Rester {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Rester")
+            .field("plan", &self.plan)
+            .finish_non_exhaustive()
+    }
+}
+
+impl DataActor for Rester {
+    fn on_start(&mut self) -> anyhow::Result<()> {
+        self.notes.borrow_mut().push("started".to_owned());
+        if self.plan == Plan::Watch {
+            return Ok(());
+        }
+        let order = self.order().limit(
+            self.instrument_id,
+            OrderSide::Buy,
+            Quantity::from(QTY),
+            Price::from(PX),
+            Some(TimeInForce::Gtc),
+            None,
+            Some(false),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(ClientOrderId::from(CID)),
+        );
+        self.submit_order(order, None, None, None)
+    }
+}
+
+/// Every order event the node published, in order.
+type Seen = Rc<RefCell<Vec<OrderEventAny>>>;
+
+/// What a test builds its node from.
+struct Setup {
+    exec_engine: LiveExecutionEngineConfig,
+    /// The wallet's resting orders on instrument 0 when the node starts
+    /// (slot 900, sequence head 5 000).
+    on_chain: Vec<Resting>,
+    /// The confirm scripts of the client's sends, in order.
+    sends: Vec<SendScript>,
+    plan: Plan,
+    /// Another venue's client beside ours, whose `connect` takes this long.
+    slow_peer: Option<Duration>,
+    /// `CID` as a persistent cache restores it: accepted under instrument
+    /// 0's venue order id of this order id, nothing filled.
+    restored: Option<i64>,
+}
+
+impl Default for Setup {
+    fn default() -> Self {
+        Self {
+            exec_engine: LiveExecutionEngineConfig::default(),
+            on_chain: Vec::new(),
+            sends: Vec::new(),
+            plan: Plan::Watch,
+            slow_peer: None,
+            restored: None,
+        }
+    }
+}
+
+/// A node ready to run, and what a test reads it by.
+struct Staged {
+    node: LiveNode,
+    venue: Venue,
+    seen: Seen,
+    notes: Notes,
+    cache: Rc<RefCell<Cache>>,
+}
+
+/// A node around the client over a scripted venue whose wallet holds 12.34
+/// USDC and an orders row on instrument 0, with instrument 0 cached and the
+/// strategy added.
+async fn stage(setup: Setup) -> Staged {
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let dir = resolve_directory(
+        &ScriptedRpc::mainnet(),
+        &Pubkey::from_str(PROGRAM_ID).expect("program id"),
+        PROGRAM_VERSION,
+    )
+    .await
+    .expect("offline directory");
+    let ctx = VenueContext::new(dir, signer_pubkey(&signing_key()));
+    let venue = Venue {
+        rpc: rpc.clone(),
+        feed: HintFeed::default(),
+        primary: ctx.client_primary.to_string(),
+    };
+    venue.rests(900, 5_000, &setup.on_chain);
+    rpc.set_send_scripts(setup.sends);
+
+    let factory = HintedFactory {
+        rpc,
+        feed: venue.feed.clone(),
+    };
+    let mut builder = LiveNode::builder(trader_id(), Environment::Live)
+        .expect("builder")
+        .with_exec_engine_config(setup.exec_engine)
+        .add_exec_client(
+            None,
+            Box::new(factory),
+            Box::new(DeriverseExecClientConfig::default()),
+        )
+        .expect("execution client");
+    if let Some(connect) = setup.slow_peer {
+        builder = builder
+            .add_exec_client(
+                None,
+                Box::new(SlowPeerFactory(connect)),
+                Box::new(SlowPeerConfig),
+            )
+            .expect("slow peer");
+    }
+    let mut node = builder.build().expect("node");
+    let (instrument_id, instrument) =
+        instrument_from_meta(&ctx.dir.instruments[&0], &ctx.dir, UnixNanos::default())
+            .expect("spot instrument");
+    let cache = node.kernel().cache();
+    cache
+        .borrow_mut()
+        .add_instrument(instrument)
+        .expect("cache instrument");
+    if let Some(order_id) = setup.restored {
+        restore(&cache, instrument_id, order_id);
+    }
+    let notes = Notes::default();
+    node.add_strategy(Rester {
+        core: StrategyCore::new(StrategyConfig {
+            strategy_id: Some(StrategyId::from(STRATEGY)),
+            ..Default::default()
+        }),
+        instrument_id,
+        plan: setup.plan,
+        notes: notes.clone(),
+    })
+    .expect("strategy");
+
+    let seen = Seen::default();
+    let log = seen.clone();
+    msgbus::subscribe_order_events(
+        "events.order.*".into(),
+        TypedHandler::from(move |e: &OrderEventAny| log.borrow_mut().push(e.clone())),
+        None,
+    );
+    Staged {
+        node,
+        venue,
+        seen,
+        notes,
+        cache,
+    }
+}
+
+/// Put `CID` in `cache` as a persistent cache restores an order that rests:
+/// the strategy's LIMIT GTC BUY of `QTY` at `PX`, submitted and accepted
+/// under instrument 0's venue order id of `order_id`.
+fn restore(cache: &Rc<RefCell<Cache>>, instrument_id: InstrumentId, order_id: i64) {
+    let ts = UnixNanos::default();
+    let order = OrderAny::Limit(LimitOrder::new(
+        trader_id(),
+        StrategyId::from(STRATEGY),
+        instrument_id,
+        ClientOrderId::from(CID),
+        OrderSide::Buy,
+        Quantity::from(QTY),
+        Price::from(PX),
+        TimeInForce::Gtc,
+        None,
+        false,
+        false,
+        false,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        UUID4::new(),
+        ts,
+    ));
+    let mut c = cache.borrow_mut();
+    c.add_order(
+        order.clone(),
+        None,
+        Some(ClientId::from("DERIVERSE")),
+        false,
+    )
+    .expect("cache order");
+    c.update_order(&OrderEventAny::Submitted(OrderSubmitted::new(
+        trader_id(),
+        order.strategy_id(),
+        instrument_id,
+        order.client_order_id(),
+        account_id(),
+        UUID4::new(),
+        ts,
+        ts,
+    )))
+    .expect("submitted");
+    c.update_order(&OrderEventAny::Accepted(OrderAccepted::new(
+        trader_id(),
+        order.strategy_id(),
+        instrument_id,
+        order.client_order_id(),
+        venue_order_id((0, order_id)),
+        account_id(),
+        UUID4::new(),
+        ts,
+        ts,
+        false,
+    )))
+    .expect("accepted");
+}
+
+/// Run `node` while `script` plays, then stop it; the run's result.
+async fn play(node: &mut LiveNode, script: impl Future<Output = ()>) -> anyhow::Result<()> {
+    let handle = node.handle();
+    let driver = async {
+        script.await;
+        handle.stop();
+    };
+    tokio::join!(node.run_with_mode(NodeRunMode::Hosted), driver).0
+}
+
+/// Wait, 60 s of the node's clock at most, until `cond` holds; whether it
+/// did. A test asserts once its node has stopped.
+async fn until(mut cond: impl FnMut() -> bool) -> bool {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    while !cond() {
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    true
+}
+
+// ── What a test reads ──
+
+fn kind(event: &OrderEventAny) -> &'static str {
+    match event {
+        OrderEventAny::Initialized(_) => "Initialized",
+        OrderEventAny::Denied(_) => "Denied",
+        OrderEventAny::Submitted(_) => "Submitted",
+        OrderEventAny::Accepted(_) => "Accepted",
+        OrderEventAny::Rejected(_) => "Rejected",
+        OrderEventAny::Canceled(_) => "Canceled",
+        OrderEventAny::PendingCancel(_) => "PendingCancel",
+        OrderEventAny::CancelDenied(_) => "CancelDenied",
+        OrderEventAny::CancelRejected(_) => "CancelRejected",
+        OrderEventAny::Updated(_) => "Updated",
+        OrderEventAny::Filled(_) => "Filled",
+        OrderEventAny::FillVoided(_) => "FillVoided",
+        _ => "Other",
+    }
+}
+
+/// The kinds of `cid`'s events, in order.
+fn kinds(seen: &Seen, cid: &str) -> Vec<&'static str> {
+    let cid = ClientOrderId::from(cid);
+    let seen = seen.borrow();
+    let of_order = seen.iter().filter(|e| e.client_order_id() == cid);
+    of_order.map(kind).collect()
+}
+
+/// The `OrderFilled`s of `cid`, in order.
+fn fills_of(seen: &Seen, cid: &str) -> Vec<OrderFilled> {
+    let cid = ClientOrderId::from(cid);
+    let seen = seen.borrow();
+    seen.iter()
+        .filter_map(|e| match e {
+            OrderEventAny::Filled(f) if f.client_order_id == cid => Some(f.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// `(trade_id, last_qty, last_px, liquidity_side, commission,
+/// reconciliation)` of one `OrderFilled`, as displayed: `reconciliation` is
+/// set on a fill the node inferred from a status report.
+type FillShown = (String, String, String, LiquiditySide, String, bool);
+
+fn fills(seen: &Seen, cid: &str) -> Vec<FillShown> {
+    let shown = |f: &OrderFilled| {
+        (
+            f.trade_id.to_string(),
+            f.last_qty.to_string(),
+            f.last_px.to_string(),
+            f.liquidity_side,
+            f.commission.map(|c| c.to_string()).unwrap_or_default(),
+            f.reconciliation,
+        )
+    };
+    fills_of(seen, cid).iter().map(shown).collect()
+}
+
+/// A maker fill the client reported from its own line.
+fn maker(trade_id: &str, qty: &str, px: &str) -> FillShown {
+    (
+        trade_id.to_owned(),
+        qty.to_owned(),
+        px.to_owned(),
+        LiquiditySide::Maker,
+        REBATE.to_owned(),
+        false,
+    )
+}
+
+/// `(client_order_id, strategy_id, venue_order_id, status, quantity,
+/// filled_qty)` of one order of the node's cache, as displayed.
+type Held = (String, String, String, OrderStatus, String, String);
+
+fn held_as(
+    cid: &str,
+    strategy: &str,
+    order_id: i64,
+    status: OrderStatus,
+    quantity: &str,
+    filled: &str,
+) -> Held {
+    (
+        cid.to_owned(),
+        strategy.to_owned(),
+        format!("0-{order_id}"),
+        status,
+        quantity.to_owned(),
+        filled.to_owned(),
+    )
+}
+
+/// Every order the node's cache holds, by client order id.
+fn held(cache: &Rc<RefCell<Cache>>) -> Vec<Held> {
+    let cache = cache.borrow();
+    let mut orders: Vec<Held> = cache
+        .orders(None, None, None, None, None)
+        .iter()
+        .map(|o| {
+            (
+                o.client_order_id().to_string(),
+                o.strategy_id().to_string(),
+                o.venue_order_id()
+                    .map(|v| v.to_string())
+                    .unwrap_or_default(),
+                o.status(),
+                o.quantity().to_string(),
+                o.filled_qty().to_string(),
+            )
+        })
+        .collect();
+    orders.sort();
+    orders
+}
+
+/// The node's order under `cid`: `(status, filled_qty)`.
+fn order_of(cache: &Rc<RefCell<Cache>>, cid: &str) -> Option<(OrderStatus, String)> {
+    let cache = cache.borrow();
+    let order = cache.order(&ClientOrderId::from(cid))?;
+    Some((order.status(), order.filled_qty().to_string()))
+}
+
+/// The quantity of each position the node holds open.
+fn positions(cache: &Rc<RefCell<Cache>>) -> Vec<String> {
+    let cache = cache.borrow();
+    let open = cache.positions_open(None, None, None, None, None);
+    open.iter().map(|p| p.quantity.to_string()).collect()
+}
+
+fn started(notes: &Notes) -> bool {
+    notes.borrow().iter().any(|n| n == "started")
+}
+
+// ── Spec §1.9: an order this node's strategy rests ──
+
+/// Spec §1.9 Submit, Apply (the first, fourth and fifth rows), Hint: a
+/// `LIMIT` + `GTC` order rests, another trader's transaction fills part of
+/// it, and its strategy cancels what is left. The node holds the order
+/// `ACCEPTED` under its venue order id; after the fill's notification,
+/// `PARTIALLY_FILLED` with exactly the fill's quantity, by one `OrderFilled`:
+/// maker, the trade id `{instr}-{seq_no}-M`, the rebate as a negative
+/// commission; after the cancel, `CANCELED` with that quantity filled.
+#[tokio::test(start_paused = true)]
+async fn a_resting_order_is_filled_as_maker_by_its_hint_and_then_canceled() {
+    let _one_node = ONE_NODE.lock().await;
+    let setup = Setup {
+        plan: Plan::RestCancelAtFill,
+        sends: vec![
+            SendScript::confirmed(905, resting_logs(700, 5_000)),
+            SendScript::confirmed(925, cancel_logs(700, 70_000_000, 5_005)),
+        ],
+        ..Default::default()
+    };
+    let Staged {
+        mut node,
+        venue,
+        seen,
+        notes,
+        cache,
+    } = stage(setup).await;
+
+    let accepted = RefCell::new(None);
+    let ran = play(&mut node, async {
+        until(|| kinds(&seen, CID).contains(&"Accepted")).await;
+        *accepted.borrow_mut() = order_of(&cache, CID);
+        venue.rests(910, 5_002, &[(700, 0, QTY_RAW, PX_RAW)]);
+        // Another trader's swap fills 0.03 of the order.
+        let swap = swap_logs(700, PX_RAW, 30_000_000, 5_002);
+        venue.lands("SWAP", 915, &swap);
+        venue.rests(920, 5_005, &[(700, 0, 70_000_000, PX_RAW)]);
+        venue.hints("SWAP", 915, &swap);
+        // The strategy cancels at the fill; the cancel takes the order off.
+        until(|| kinds(&seen, CID).contains(&"Canceled")).await;
+        venue.rests(930, 5_006, &[]);
+        tokio::time::sleep(TWO_PASSES).await;
+    })
+    .await;
+
+    assert_eq!(
+        accepted.into_inner(),
+        Some((OrderStatus::Accepted, "0.000000000".to_owned()))
+    );
+    assert_eq!(
+        kinds(&seen, CID),
+        [
+            "Initialized",
+            "Submitted",
+            "Accepted",
+            "Filled",
+            "PendingCancel",
+            "Canceled"
+        ]
+    );
+    assert_eq!(fills(&seen, CID), [maker("0-5003-M", "0.030000000", PX)]);
+    // What the node held of the order when its strategy heard of the fill.
+    assert_eq!(*notes.borrow(), ["started", "PARTIALLY_FILLED 0.030000000"]);
+    assert_eq!(
+        held(&cache),
+        [held_as(
+            CID,
+            STRATEGY,
+            700,
+            OrderStatus::Canceled,
+            QTY,
+            "0.030000000"
+        )]
+    );
+    assert_eq!(positions(&cache), ["0.030000000"]);
+    assert_eq!(venue.reads_of("SWAP"), 1);
+    ran.expect("node run");
+    node.dispose();
+}
+
+// ── Spec §1.9 Table, §2.4: an order the node has none for ──
+
+/// What a node held of the wallet's order in the two scripts below: once
+/// the order was known to the client, and at the end.
+struct Outcome {
+    at_first: Vec<Held>,
+    at_end: Vec<Held>,
+    /// The quantity of each position open at the end.
+    positions: Vec<String>,
+    seen: Seen,
+    /// The `getTransaction` reads of the swap.
+    swap_reads: usize,
+}
+
+/// The wallet has bid 700 resting, 0.06 at `PX`, that the node's cache does
+/// not hold: `connect` takes it as an entry. Once the node has started,
+/// another trader's swap fills 0.01 of it and its notification is fed.
+async fn found_at_connect(exec_engine: LiveExecutionEngineConfig) -> Outcome {
+    let _one_node = ONE_NODE.lock().await;
+    let setup = Setup {
+        exec_engine,
+        on_chain: vec![(700, 0, 60_000_000, PX_RAW)],
+        ..Default::default()
+    };
+    let Staged {
+        mut node,
+        venue,
+        seen,
+        notes,
+        cache,
+    } = stage(setup).await;
+
+    let at_first = RefCell::new(Vec::new());
+    let ran = play(&mut node, async {
+        until(|| started(&notes)).await;
+        *at_first.borrow_mut() = held(&cache);
+        let swap = swap_logs(700, PX_RAW, 10_000_000, 5_000);
+        venue.lands("SWAP", 905, &swap);
+        venue.rests(910, 5_003, &[(700, 0, 50_000_000, PX_RAW)]);
+        venue.hints("SWAP", 905, &swap);
+        until(|| venue.reads_of("SWAP") == 1).await;
+        tokio::time::sleep(TWO_PASSES).await;
+    })
+    .await;
+    let outcome = Outcome {
+        at_first: at_first.into_inner(),
+        at_end: held(&cache),
+        positions: positions(&cache),
+        seen,
+        swap_reads: venue.reads_of("SWAP"),
+    };
+    ran.expect("node run");
+    node.dispose();
+    outcome
+}
+
+/// The wallet rests nothing at `connect`. Once the node has started, bid
+/// 705 of the wallet appears on chain, 0.04 at `ADOPTED_PX`: an order this
+/// client did not place. The settling read's re-base makes it an entry and
+/// sends its status report. Another trader's swap then fills 0.01 of it and
+/// its notification is fed.
+async fn adopted_by_a_re_base(exec_engine: LiveExecutionEngineConfig) -> Outcome {
+    let _one_node = ONE_NODE.lock().await;
+    let setup = Setup {
+        exec_engine,
+        ..Default::default()
+    };
+    let Staged {
+        mut node,
+        venue,
+        seen,
+        notes,
+        cache,
+    } = stage(setup).await;
+
+    let at_first = RefCell::new(Vec::new());
+    let ran = play(&mut node, async {
+        until(|| started(&notes)).await;
+        venue.rests(910, 5_002, &[(705, 0, 40_000_000, ADOPTED_PX_RAW)]);
+        // The read differs from the table: the scan, then the re-base and
+        // its report, which the node handles in its next turn.
+        until(|| venue.rpc.calls(Method::GetSignaturesForAddress) == 1).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        *at_first.borrow_mut() = held(&cache);
+        let swap = swap_logs(705, ADOPTED_PX_RAW, 10_000_000, 5_002);
+        venue.lands("SWAP", 915, &swap);
+        venue.rests(920, 5_005, &[(705, 0, 30_000_000, ADOPTED_PX_RAW)]);
+        venue.hints("SWAP", 915, &swap);
+        until(|| venue.reads_of("SWAP") == 1).await;
+        tokio::time::sleep(TWO_PASSES).await;
+    })
+    .await;
+    let outcome = Outcome {
+        at_first: at_first.into_inner(),
+        at_end: held(&cache),
+        positions: positions(&cache),
+        seen,
+        swap_reads: venue.reads_of("SWAP"),
+    };
+    ran.expect("node run");
+    node.dispose();
+    outcome
+}
+
+const ADOPTED_PX_RAW: i64 = 76_000_000_000;
+const ADOPTED_PX: &str = "76.000000000";
+
+/// Spec §1.9 Read and Table, §2.4 `register_external_order`: the wallet has
+/// an order resting that the node's cache does not hold. `connect` takes it
+/// as an entry, the node's startup reconciliation creates one external
+/// order from the client's status report (the venue order id as its client
+/// order id, under no strategy) and registers it with the client. A maker
+/// fill named by a notification afterwards is one `OrderFilled` of that
+/// order, from the client's own line: the quantity is counted once.
+#[tokio::test(start_paused = true)]
+async fn an_order_found_at_connect_is_one_external_order_whose_fill_is_one_order_filled() {
+    let node = found_at_connect(LiveExecutionEngineConfig::default()).await;
+    let external =
+        |status, filled| held_as("0-700", "EXTERNAL", 700, status, "0.060000000", filled);
+    assert_eq!(
+        node.at_first,
+        [external(OrderStatus::Accepted, "0.000000000")]
+    );
+    assert_eq!(
+        kinds(&node.seen, "0-700"),
+        ["Initialized", "Accepted", "Filled"]
+    );
+    assert_eq!(
+        fills(&node.seen, "0-700"),
+        [maker("0-5001-M", "0.010000000", PX)]
+    );
+    assert_eq!(
+        node.at_end,
+        [external(OrderStatus::PartiallyFilled, "0.010000000")]
+    );
+    assert_eq!(node.positions, ["0.010000000"]);
+    assert_eq!(node.swap_reads, 1);
+}
+
+/// Spec §1.9 Re-base and Table, §2.4 `register_external_order`: an order of
+/// the wallet appears on chain that this client did not place and the node
+/// holds no order for. The settling read's re-base makes it an entry and
+/// sends its status report; the node creates one external order from it, at
+/// run time, and registers it with the client. The next maker fill is one
+/// `OrderFilled` of that order: the quantity is counted once.
+#[tokio::test(start_paused = true)]
+async fn an_order_a_re_base_adopts_is_one_external_order_whose_fill_is_one_order_filled() {
+    let node = adopted_by_a_re_base(LiveExecutionEngineConfig::default()).await;
+    let external =
+        |status, filled| held_as("0-705", "EXTERNAL", 705, status, "0.040000000", filled);
+    assert_eq!(
+        node.at_first,
+        [external(OrderStatus::Accepted, "0.000000000")]
+    );
+    assert_eq!(
+        kinds(&node.seen, "0-705"),
+        ["Initialized", "Accepted", "Filled"]
+    );
+    assert_eq!(
+        fills(&node.seen, "0-705"),
+        [maker("0-5003-M", "0.010000000", ADOPTED_PX)]
+    );
+    assert_eq!(
+        node.at_end,
+        [external(OrderStatus::PartiallyFilled, "0.010000000")]
+    );
+    assert_eq!(node.positions, ["0.010000000"]);
+    assert_eq!(node.swap_reads, 1);
+}
+
+// ── Spec §1.9 Apply, the fifth row: a cancel's line says what it left ──
+
+/// Spec §1.9 Apply, the fifth row, Invariant 19: a fill of 0.01 lands that
+/// no feeder applies, then the strategy's cancel: its line leaves 0.09 where
+/// the table holds 0.1. The client sends the order's `CANCELED` status
+/// report in place of `OrderCanceled`, and the node books the fill from it:
+/// its order ends `CANCELED` with 0.01 filled, by one inferred fill. The
+/// fill's own transaction, named by a late notification, is read and
+/// changes nothing; no scan runs.
+#[tokio::test(start_paused = true)]
+async fn a_cancel_that_left_less_than_the_table_held_books_the_missed_fill_once() {
+    let _one_node = ONE_NODE.lock().await;
+    let setup = Setup {
+        plan: Plan::RestThenCancel,
+        sends: vec![
+            SendScript::confirmed(905, resting_logs(700, 5_000)),
+            SendScript::confirmed(925, cancel_logs(700, 90_000_000, 5_005)),
+        ],
+        ..Default::default()
+    };
+    let Staged {
+        mut node,
+        venue,
+        seen,
+        notes: _,
+        cache,
+    } = stage(setup).await;
+    // The fill no feeder applies: another trader's swap, landed at slot 915.
+    let fill = swap_logs(700, PX_RAW, 10_000_000, 5_002);
+    venue.lands("FILL", 915, &fill);
+
+    let canceled = |cache: &Rc<RefCell<Cache>>| {
+        order_of(cache, CID).is_some_and(|(status, _)| status == OrderStatus::Canceled)
+    };
+    let ran = play(&mut node, async {
+        until(|| canceled(&cache)).await;
+        venue.rests(930, 5_006, &[]);
+        tokio::time::sleep(TWO_PASSES).await;
+        venue.hints("FILL", 915, &fill);
+        until(|| venue.reads_of("FILL") == 1).await;
+        tokio::time::sleep(TWO_PASSES).await;
+    })
+    .await;
+
+    assert_eq!(
+        kinds(&seen, CID),
+        [
+            "Initialized",
+            "Submitted",
+            "Accepted",
+            "PendingCancel",
+            "Filled",
+            "Canceled"
+        ]
+    );
+    // One fill, inferred by the node from the report: no venue trade id, no
+    // liquidity side and no commission.
+    let booked = fills(&seen, CID);
+    assert_eq!(booked.len(), 1, "{booked:?}");
+    let (_, qty, px, liquidity, commission, inferred) = booked[0].clone();
+    assert_eq!(
+        (
+            qty.as_str(),
+            px.as_str(),
+            liquidity,
+            commission.as_str(),
+            inferred
+        ),
+        ("0.010000000", PX, LiquiditySide::NoLiquiditySide, "", true)
+    );
+    assert_eq!(
+        held(&cache),
+        [held_as(
+            CID,
+            STRATEGY,
+            700,
+            OrderStatus::Canceled,
+            QTY,
+            "0.010000000"
+        )]
+    );
+    assert_eq!(positions(&cache), ["0.010000000"]);
+    assert_eq!(venue.reads_of("FILL"), 1, "read by its hint, and left");
+    assert_eq!(venue.rpc.calls(Method::GetSignaturesForAddress), 0);
+    ran.expect("node run");
+    node.dispose();
+}
+
+// ── Spec §7: what the node does at the three points carried open ──
+
+/// The strategy cancels `CID` between two events, as its own code may at
+/// any moment.
+fn strategy_cancels() {
+    let id = StrategyId::from(STRATEGY).inner();
+    nautilus_common::actor::registry::get_actor_unchecked::<Rester>(&id).cancel();
+}
+
+/// What a node booked of `CID` in the script below.
+struct Booked {
+    held: Vec<Held>,
+    /// The quantity of each open position.
+    positions: Vec<String>,
+    /// The kinds of its order events, in order.
+    kinds: Vec<&'static str>,
+    fills: Vec<FillShown>,
+    /// `(trade_id, voided_qty)` of each fill the node voided.
+    voided: Vec<(String, String)>,
+}
+
+/// How the second fill's quantity reaches the client.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Second {
+    /// By the settling read's re-base (spec §1.9 Re-base): the order's
+    /// status report, `PARTIALLY_FILLED`, 0.03 filled in all.
+    ReBase,
+    /// By a revoke of the order, named by its notification, whose line
+    /// leaves 0.07 where the table holds 0.09 (spec §1.9 Apply, the fifth
+    /// row): the order's status report, `CANCELED`, 0.03 filled in all.
+    Revoke,
+}
+
+/// `CID` is in the node's cache as a persistent cache restores it, accepted
+/// under venue order 700, and the wallet has it resting whole. Two fills
+/// follow, once `ready` holds: one of 0.01 named by its notification (the
+/// client's `OrderFilled`), then one of 0.02 that no feeder applies, which
+/// reaches the client as `second` says, in a status report. `slow_peer`:
+/// another venue's client beside ours, whose `connect` takes this long.
+async fn two_fills_of_a_restored_order(
+    exec_engine: LiveExecutionEngineConfig,
+    slow_peer: Option<Duration>,
+    ready: impl Fn(&Venue, &Notes) -> bool,
+    second: Second,
+) -> Booked {
+    let _one_node = ONE_NODE.lock().await;
+    let setup = Setup {
+        exec_engine,
+        on_chain: vec![(700, 0, QTY_RAW, PX_RAW)],
+        restored: Some(700),
+        slow_peer,
+        ..Default::default()
+    };
+    let Staged {
+        mut node,
+        venue,
+        seen,
+        notes,
+        cache,
+    } = stage(setup).await;
+
+    let ran = play(&mut node, async {
+        until(|| ready(&venue, &notes)).await;
+        let first = swap_logs(700, PX_RAW, 10_000_000, 5_000);
+        venue.lands("FIRST", 905, &first);
+        venue.hints("FIRST", 905, &first);
+        until(|| venue.reads_of("FIRST") == 1).await;
+        // The second fill, of 0.02, is on no signature page.
+        match second {
+            Second::ReBase => {
+                venue.rests(910, 5_006, &[(700, 0, 70_000_000, PX_RAW)]);
+                until(|| venue.rpc.calls(Method::GetSignaturesForAddress) == 1).await;
+            }
+            Second::Revoke => {
+                let revoke = revoke_logs(700, 70_000_000, 5_006);
+                venue.lands("REVOKE", 907, &revoke);
+                venue.rests(910, 5_008, &[]);
+                venue.hints("REVOKE", 907, &revoke);
+                until(|| venue.reads_of("REVOKE") == 1).await;
+            }
+        }
+        until(|| started(&notes)).await;
+        tokio::time::sleep(TWO_PASSES).await;
+    })
+    .await;
+    let voided = seen
+        .borrow()
+        .iter()
+        .filter_map(|e| match e {
+            OrderEventAny::FillVoided(v) => {
+                Some((v.trade_id.to_string(), v.voided_qty.to_string()))
+            }
+            _ => None,
+        })
+        .collect();
+    let booked = Booked {
+        held: held(&cache),
+        positions: positions(&cache),
+        kinds: kinds(&seen, CID),
+        fills: fills(&seen, CID),
+        voided,
+    };
+    ran.expect("node run");
+    node.dispose();
+    booked
+}
+
+/// `CID` as the node holds it, with `filled`.
+fn restored_as(status: OrderStatus, filled: &str) -> [Held; 1] {
+    [held_as(CID, STRATEGY, 700, status, QTY, filled)]
+}
+
+/// `(last_qty, reconciliation)` of each fill.
+fn sized(fills: &[FillShown]) -> Vec<(&str, bool)> {
+    fills.iter().map(|f| (f.1.as_str(), f.5)).collect()
+}
+
+/// The control of the tests below: the two fills after the node has
+/// started. The client's `OrderFilled` and its status report reach the node
+/// in the order sent: the node books 0.01 from the event and infers the
+/// other 0.02 from the report. 0.03 filled, as on chain, whichever report
+/// carries the second fill.
+#[tokio::test(start_paused = true)]
+async fn a_report_after_an_order_filled_at_run_time_adds_what_the_event_did_not_book() {
+    for (second, status, kinds) in [
+        (
+            Second::ReBase,
+            OrderStatus::PartiallyFilled,
+            &["Filled", "Filled"][..],
+        ),
+        (
+            Second::Revoke,
+            OrderStatus::Canceled,
+            &["Filled", "Filled", "Canceled"][..],
+        ),
+    ] {
+        let config = LiveExecutionEngineConfig::default();
+        let after_start = |_: &Venue, notes: &Notes| started(notes);
+        let node = two_fills_of_a_restored_order(config, None, after_start, second).await;
+        assert_eq!(node.held, restored_as(status, "0.030000000"), "{second:?}");
+        assert_eq!(node.positions, ["0.030000000"], "{second:?}");
+        assert_eq!(node.kinds, kinds, "{second:?}");
+        assert_eq!(node.fills[0], maker("0-5001-M", "0.010000000", PX));
+        assert_eq!(
+            sized(&node.fills),
+            [("0.010000000", false), ("0.020000000", true)],
+            "{second:?}"
+        );
+        assert_eq!(node.voided, [], "{second:?}");
+    }
+}
+
+/// Another venue's client that takes 12 s to connect: ours is connected
+/// meanwhile, and the node is in its connect phase.
+const SLOW_CONNECT: Duration = Duration::from_secs(12);
+
+fn ours_connected(venue: &Venue, _: &Notes) -> bool {
+    venue.feed.subscriptions() == 1
+}
+
+/// Spec §7, the third open point (a report the node handles before order
+/// events sent ahead of it). KNOWN BAD, pinned as NautilusTrader 0.69.0
+/// does it: the same two fills while the node's clients connect. Our client
+/// sends the `OrderFilled` of the first fill, then the re-base's report.
+/// The node buffers both until every client is connected, then handles
+/// every report before any order event (`live/node/mod.rs`,
+/// `PendingEvents::drain`): it infers a fill of 0.03 from the report, then
+/// books the `OrderFilled` of 0.01 on top, 0.04 where the chain filled
+/// 0.03. Its startup reconciliation follows at once, reads 0.03 in the
+/// client's status report, and voids the client's own fill: the order ends
+/// with 0.03 filled, by the inferred fill alone. The maker fill's trade id,
+/// liquidity side and rebate are gone from the node's order.
+#[tokio::test(start_paused = true)]
+async fn pinned_a_report_sent_while_clients_connect_overtakes_the_order_filled_ahead_of_it() {
+    let config = LiveExecutionEngineConfig::default();
+    let node =
+        two_fills_of_a_restored_order(config, Some(SLOW_CONNECT), ours_connected, Second::ReBase)
+            .await;
+    assert_eq!(node.kinds, ["Filled", "Filled", "FillVoided"]);
+    assert_eq!(
+        sized(&node.fills),
+        [("0.030000000", true), ("0.010000000", false)]
+    );
+    assert_eq!(node.fills[1], maker("0-5001-M", "0.010000000", PX));
+    assert_eq!(
+        node.voided,
+        [("0-5001-M".to_owned(), "0.010000000".to_owned())]
+    );
+    assert_eq!(
+        node.held,
+        restored_as(OrderStatus::PartiallyFilled, "0.030000000")
+    );
+    assert_eq!(node.positions, ["0.030000000"]);
+}
+
+/// The same with the node's startup reconciliation off
+/// (`LiveExecutionEngineConfig.reconciliation = false`). KNOWN BAD, pinned:
+/// nothing takes the second booking back, and the node's order and position
+/// hold 0.04 where the chain filled 0.03.
+#[tokio::test(start_paused = true)]
+async fn pinned_with_reconciliation_off_that_fill_stays_counted_twice() {
+    let config = LiveExecutionEngineConfig {
+        reconciliation: false,
+        ..Default::default()
+    };
+    let node =
+        two_fills_of_a_restored_order(config, Some(SLOW_CONNECT), ours_connected, Second::ReBase)
+            .await;
+    assert_eq!(node.kinds, ["Filled", "Filled"]);
+    assert_eq!(
+        sized(&node.fills),
+        [("0.030000000", true), ("0.010000000", false)]
+    );
+    assert_eq!(node.voided, []);
+    assert_eq!(
+        node.held,
+        restored_as(OrderStatus::PartiallyFilled, "0.040000000")
+    );
+    assert_eq!(node.positions, ["0.040000000"]);
+}
+
+/// The same point where the report is one that closes the order. KNOWN
+/// BAD, pinned as NautilusTrader 0.69.0 does it at its default
+/// configuration: while the node's clients connect, our client sends the
+/// `OrderFilled` of the first fill, then the report of a revoke that left
+/// less than the table held: `CANCELED`, 0.03 filled in all. The node
+/// handles the report first: an inferred fill of 0.03, then `OrderCanceled`.
+/// It then books the `OrderFilled` of 0.01 on the closed order. Its startup
+/// reconciliation gets no status report of an order that rests no more, so
+/// nothing takes the second booking back: the node's order is `CANCELED`
+/// with 0.04 filled, and its position is 0.04, where the chain filled 0.03.
+#[tokio::test(start_paused = true)]
+async fn pinned_a_closing_report_sent_while_clients_connect_overtakes_the_order_filled_too() {
+    let config = LiveExecutionEngineConfig::default();
+    let node =
+        two_fills_of_a_restored_order(config, Some(SLOW_CONNECT), ours_connected, Second::Revoke)
+            .await;
+    assert_eq!(node.kinds, ["Filled", "Canceled", "Filled"]);
+    assert_eq!(
+        sized(&node.fills),
+        [("0.030000000", true), ("0.010000000", false)]
+    );
+    assert_eq!(node.voided, []);
+    assert_eq!(node.held, restored_as(OrderStatus::Canceled, "0.040000000"));
+    assert_eq!(node.positions, ["0.040000000"]);
+}
+
+/// Spec §7, the second open point (a node that filters unclaimed external
+/// orders). KNOWN BAD, pinned: with `filter_unclaimed_external_orders` on
+/// and no strategy claiming the instrument, the node creates no order for
+/// an order of the wallet found at `connect`, so it registers none with the
+/// client; the entry keeps no order, its fill is sent as its status report,
+/// and the node drops that report too. The node holds no order and no
+/// order event at all: the fill of 0.01 is booked nowhere.
+#[tokio::test(start_paused = true)]
+async fn pinned_a_node_filtering_unclaimed_orders_books_nothing_of_an_order_found_at_connect() {
+    let config = LiveExecutionEngineConfig {
+        filter_unclaimed_external_orders: true,
+        ..Default::default()
+    };
+    let node = found_at_connect(config).await;
+    assert_eq!(node.at_first, []);
+    assert_eq!(node.at_end, []);
+    assert_eq!(node.positions, Vec::<String>::new());
+    assert_eq!(node.seen.borrow().len(), 0, "{:?}", node.seen.borrow());
+    assert_eq!(node.swap_reads, 1, "the client read and applied the fill");
+}
+
+/// The same for an order a re-base adopts at run time: the node drops the
+/// re-base's report, and the report sent in the fill's place.
+#[tokio::test(start_paused = true)]
+async fn pinned_a_node_filtering_unclaimed_orders_books_nothing_of_an_order_a_re_base_adopts() {
+    let config = LiveExecutionEngineConfig {
+        filter_unclaimed_external_orders: true,
+        ..Default::default()
+    };
+    let node = adopted_by_a_re_base(config).await;
+    assert_eq!(node.at_first, []);
+    assert_eq!(node.at_end, []);
+    assert_eq!(node.positions, Vec::<String>::new());
+    assert_eq!(node.seen.borrow().len(), 0, "{:?}", node.seen.borrow());
+    assert_eq!(node.swap_reads, 1, "the client read and applied the fill");
+}
+
+/// What a node held of `CID` in the script below.
+struct Removed {
+    /// Two order-state intervals after the re-base dropped the entry.
+    after_re_base: Vec<Held>,
+    at_end: Vec<Held>,
+    kinds: Vec<&'static str>,
+    /// The reason of each `OrderRejected`.
+    rejected: Vec<String>,
+    /// The scans (`getSignaturesForAddress` pages) and the transactions
+    /// sent.
+    scans: u64,
+    sent: usize,
+}
+
+/// The strategy's order rests, then rests no more, and no transaction on
+/// the instrument's signature page says why: the settling read's scan finds
+/// nothing and its re-base drops the entry with no event (spec §1.9
+/// Re-base). `then`: what follows, on the node's clock.
+async fn removed_by_a_re_base<F: Future<Output = ()>>(
+    exec_engine: LiveExecutionEngineConfig,
+    then: impl FnOnce(Seen) -> F,
+) -> Removed {
+    let _one_node = ONE_NODE.lock().await;
+    let setup = Setup {
+        exec_engine,
+        plan: Plan::Rest,
+        sends: vec![SendScript::confirmed(905, resting_logs(700, 5_000))],
+        ..Default::default()
+    };
+    let Staged {
+        mut node,
+        venue,
+        seen,
+        notes: _,
+        cache,
+    } = stage(setup).await;
+
+    let after_re_base = RefCell::new(Vec::new());
+    let ran = play(&mut node, async {
+        until(|| kinds(&seen, CID).contains(&"Accepted")).await;
+        venue.rests(910, 5_004, &[]);
+        until(|| venue.rpc.calls(Method::GetSignaturesForAddress) == 1).await;
+        // More passes: the reads agree with the table, which holds nothing.
+        tokio::time::sleep(TWO_PASSES).await;
+        *after_re_base.borrow_mut() = held(&cache);
+        then(seen.clone()).await;
+    })
+    .await;
+    let rejected = seen
+        .borrow()
+        .iter()
+        .filter_map(|e| match e {
+            OrderEventAny::Rejected(r) => Some(r.reason.to_string()),
+            _ => None,
+        })
+        .collect();
+    let removed = Removed {
+        after_re_base: after_re_base.into_inner(),
+        at_end: held(&cache),
+        kinds: kinds(&seen, CID),
+        rejected,
+        scans: venue.rpc.calls(Method::GetSignaturesForAddress),
+        sent: venue.rpc.sent().len(),
+    };
+    ran.expect("node run");
+    node.dispose();
+    removed
+}
+
+/// `CID` as the node holds it with nothing filled.
+fn unfilled(status: OrderStatus) -> [Held; 1] {
+    [held_as(CID, STRATEGY, 700, status, QTY, "0.000000000")]
+}
+
+/// Spec §7, the first open point (what closes the node's order of an entry
+/// a re-base removes with no event). KNOWN BAD, pinned: at the node's
+/// default configuration nothing does. The node's order stays `ACCEPTED`
+/// with nothing filled, and the strategy's cancel of it is denied by the
+/// client, which holds no entry and sends nothing: the order is open at the
+/// node for good.
+#[tokio::test(start_paused = true)]
+async fn pinned_an_entry_a_re_base_removes_leaves_the_node_s_order_open_and_its_cancel_denied() {
+    let node = removed_by_a_re_base(LiveExecutionEngineConfig::default(), |seen| async move {
+        strategy_cancels();
+        until(|| kinds(&seen, CID).contains(&"CancelDenied")).await;
+        tokio::time::sleep(TWO_PASSES).await;
+    })
+    .await;
+    assert_eq!(node.after_re_base, unfilled(OrderStatus::Accepted));
+    assert_eq!(
+        node.kinds,
+        [
+            "Initialized",
+            "Submitted",
+            "Accepted",
+            "PendingCancel",
+            "CancelDenied"
+        ]
+    );
+    assert_eq!(node.at_end, unfilled(OrderStatus::Accepted));
+    assert_eq!((node.scans, node.sent), (1, 1), "no cancel was sent");
+}
+
+/// The same with the node's open-order check on
+/// (`open_check_interval_secs`), over two minutes. KNOWN BAD, pinned as
+/// NautilusTrader 0.69.0 does it. The check asks the client for its status
+/// reports, which state the table, and then for the order's own, which is
+/// none. In its default mode (`open_check_open_only`) the node keeps the
+/// order open: `ACCEPTED`, for good. With that mode off it takes the order
+/// for one the venue never had, after five checks and the single query:
+/// `OrderRejected(NOT_FOUND_AT_VENUE)`, and the node's order is `REJECTED`,
+/// whatever was filled of it on chain before it left the book.
+#[tokio::test(start_paused = true)]
+async fn pinned_the_node_s_open_order_check_and_an_order_whose_entry_a_re_base_removed() {
+    for (open_only, closed_as) in [(true, None), (false, Some("NOT_FOUND_AT_VENUE"))] {
+        let config = LiveExecutionEngineConfig {
+            open_check_interval_secs: Some(5.0),
+            open_check_open_only: open_only,
+            ..Default::default()
+        };
+        let wait = |_| tokio::time::sleep(Duration::from_secs(120));
+        let node = removed_by_a_re_base(config, wait).await;
+        assert_eq!(node.after_re_base, unfilled(OrderStatus::Accepted));
+        let mut kinds = vec!["Initialized", "Submitted", "Accepted"];
+        kinds.extend(closed_as.map(|_| "Rejected"));
+        assert_eq!(node.kinds, kinds, "open only: {open_only}");
+        let status = match closed_as {
+            None => OrderStatus::Accepted,
+            Some(_) => OrderStatus::Rejected,
+        };
+        assert_eq!(node.at_end, unfilled(status), "open only: {open_only}");
+        let reasons: Vec<&str> = node.rejected.iter().map(String::as_str).collect();
+        assert_eq!(reasons, closed_as.into_iter().collect::<Vec<_>>());
+        assert_eq!((node.scans, node.sent), (1, 1));
+    }
+}

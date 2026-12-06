@@ -1073,14 +1073,22 @@ Out:
   `MakerOnly` order is placed at when its own would trade; when the program
   revokes a resting order (tag 14); whether the program matches an order
   against a resting order of the same client.
-- Adapter questions carried open: what closes the node's order of an entry a
-  re-base removes with no event (§1.9); a line of an entry with no order
-  under a node that filters unclaimed external orders
-  (`filter_unclaimed_external_orders`), which drops the report and creates
-  no order (§1.9 Table); a report the node handles before order events
-  sent ahead of it: one sent while its clients connect (NT
-  `live/src/node/mod.rs:3564–3571`), and whether its periodic open-order
-  check (`open_check_interval_secs`) can ask for one so.
+- Adapter questions carried open, each with the node's outcome
+  (`tests/node_resting.rs`):
+  - what closes the node's order of an entry a re-base removes with no event
+    (§1.9): nothing. The order stays ACCEPTED and its cancel is
+    `OrderCancelDenied(DERIVERSE_NOT_RESTING)`; a node whose open-order check
+    runs with `open_check_open_only = false` rejects it
+    (`NOT_FOUND_AT_VENUE`);
+  - a line of an entry with no order under a node that filters unclaimed
+    external orders (`filter_unclaimed_external_orders`): the node drops the
+    report, creates no order and books no fill (§1.9 Table);
+  - an `OrderFilled` and a later `OrderStatusReport` of one order, both sent
+    while the node's clients connect, for an order the node's cache already
+    holds: the node handles the report first (NT
+    `live/src/node/mod.rs:3537–3575`) and books the fill twice. Its startup
+    reconciliation voids the `OrderFilled`; after a report that closed the
+    order, or with reconciliation off, the excess stays.
 - L2 depth beyond TOB in NT (the ladders are decoded; only `QuoteTick`
   is emitted).
 - RB-tree book reconstruction; candles; LP/launchpad/swap/Kamino surfaces;

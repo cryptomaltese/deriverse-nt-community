@@ -291,11 +291,9 @@ program failed), `Expired` (the only cancel-by-timeout).
 ### 1.7 Funding
 
 Continuous premium funding: the funding-rate integral accrues
-`(P_perp − P_asset) / 86 400` per second — a 24-hour funding period
-(whitepaper; engine constant visible in `perp_funding_rate` +
-`perp_funding_rate_time`). The unit of `perp_funding_rate`: Invariant 9; the
-emitted unit: §6. `PerpFundingReport` (tag 24) carries a client's settled
-funding.
+`(P_perp − P_asset) / 86 400` per second — a 24-hour funding period.
+The unit of `perp_funding_rate`: Invariant 9; the emitted unit: §6.
+`PerpFundingReport` (tag 24) carries a client's settled funding.
 
 ### 1.8 Accounts read for state
 
@@ -546,9 +544,10 @@ Bound: a fill of an entry in a transaction at slot `f` is an `OrderFilled`,
 the report in its place (Table), or inside a re-base, by the settling of the
 first read at a slot ≥ `f`: `2 · order_state_interval_secs` after the
 endpoint serves `f` at `commitment`, plus the scan's reads, each bounded by
-§2.1. With the hint, and the order an entry when its transaction is read, it
-is one notification and up to `HINT_ATTEMPTS` `getTransaction` reads,
-`signature_poll_interval_ms` apart, after that slot.
+§2.1. With the hint, and every order the client's lines of its transaction
+name an entry when it is read, it is one notification and up to
+`HINT_ATTEMPTS` `getTransaction` reads, `signature_poll_interval_ms` apart,
+after that slot.
 
 ```
 OrderFilled, taker, per F of a submit:
@@ -626,7 +625,7 @@ transaction error in a reject reason (§1.9); the name of an account data
 encoding that `decode_account_data` does not read. Body excerpt: the body of an HTTP
 reply with an error status is endpoint text cut at `BODY_EXCERPT_CHARS`.
 
-Reconnect loop: one `tokio-tungstenite` socket at a time,
+Reconnect loop: one socket at a time,
 resubscribe-on-connect. A connect (TCP, TLS and the upgrade) not answered in
 `CONNECT_TIMEOUT` is a failed connect. After a socket ends (a failed connect,
 a close, an error, or more than 30 s without a text frame on a socket that
@@ -660,7 +659,7 @@ pub fn decode_client_primary(bytes: &[u8], expected_version: u32)
 pub fn client_spot_token_balance(records: &[AssetRecord], token_id: u32)
     -> Option<i64>;                                                        // §1.8
 pub fn qty_target_from_balance(raw_balance: i64, token_decs: u32, size_step: f64)
-    -> Result<(f64, i64)>;                                                 // integer-space floor, §1.8, Invariant 14
+    -> Result<(f64, i64)>;                                                 // §1.8, Invariant 14
 pub fn spot_orders_records(records: &[AssetRecord]) -> Vec<(u32, u32)>;   // (instr_id, temp_id) of SpotOrders rows, §1.8
 pub fn spot_client_info(bytes: &[u8], expected_version: u32, instr_id: u32, temp_id: u32)
     -> Result<SpotClientInfo>;                                             // AccountType::SpotClientInfos, §1.8

@@ -497,8 +497,9 @@ the first row with `N`, `OrderCanceled` then follows its `OrderFilled`s in
 place of the entry and of `OrderUpdated`, or, the held line's `0 ≤ qty <
 N.qty`, the order's `OrderStatusReport`, CANCELED, in that
 `OrderCanceled`'s place; any other `qty ≠ N.qty`: one `error`. For the
-table as of a head (Settle) that order is an entry `{P.side, P.price,
-P.qty, N.qty}` from `N.seq_no` to the held line's `seq_no`. Every apply
+table as of a head (Settle) that row's order is an entry `{P.side, P.price,
+P.qty, N.qty}` from `N.seq_no` to the held line's `seq_no`; the anomaly
+row's is none. Every apply
 ends by dropping the held orders of each instrument with no open submit.
 
 **Fill path.** Three feeders hand transactions to Apply: the §1.6 step-7

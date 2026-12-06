@@ -345,7 +345,7 @@ impl<R: SolanaRpc + ?Sized> TxSender<R> {
                 // On-chain error travels WITH the confirmation: a landed-
                 // but-failed transaction must never read as success.
                 let err = status.err.as_ref().map(ToString::to_string);
-                if let Some((slot, logs)) = self.rpc.get_transaction(signature).await? {
+                if let Some((slot, _, logs)) = self.rpc.get_transaction(signature).await? {
                     return Ok(Some(TxOutcome::Confirmed { slot, logs, err }));
                 }
                 // getTransaction may lag status by a beat; the tx is PROVEN
@@ -364,7 +364,7 @@ impl<R: SolanaRpc + ?Sized> TxSender<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rpc::SignatureStatus;
+    use crate::rpc::{SignatureEntry, SignatureStatus, TransactionRead};
     use std::sync::atomic::{AtomicU64, Ordering};
 
     /// Mock RPC: one node. Its slot advances `slot_step` after each answer
@@ -474,11 +474,27 @@ mod tests {
         async fn send_transaction(&self, _t: &str) -> Result<String, SendError> {
             unimplemented!("not used")
         }
-        async fn get_transaction(&self, _s: &str) -> anyhow::Result<Option<(u64, Vec<String>)>> {
-            Ok(self
-                .appears
-                .as_ref()
-                .map(|(_, status)| (status.slot, vec!["Program log: landed".to_string()])))
+        async fn get_transaction(&self, _s: &str) -> anyhow::Result<Option<TransactionRead>> {
+            Ok(self.appears.as_ref().map(|(_, status)| {
+                (
+                    status.slot,
+                    status.err.clone(),
+                    vec!["Program log: landed".to_string()],
+                )
+            }))
+        }
+        async fn get_multiple_accounts(
+            &self,
+            _p: &[String],
+        ) -> anyhow::Result<(u64, Vec<Option<Vec<u8>>>)> {
+            unimplemented!("not used")
+        }
+        async fn get_signatures_for_address(
+            &self,
+            _a: &str,
+            _l: usize,
+        ) -> anyhow::Result<Vec<SignatureEntry>> {
+            unimplemented!("not used")
         }
     }
 
@@ -705,8 +721,21 @@ mod tests {
         async fn send_transaction(&self, _t: &str) -> Result<String, SendError> {
             unimplemented!("not used")
         }
-        async fn get_transaction(&self, _s: &str) -> anyhow::Result<Option<(u64, Vec<String>)>> {
-            Ok(Some((99, vec!["Program log: landed".to_string()])))
+        async fn get_transaction(&self, _s: &str) -> anyhow::Result<Option<TransactionRead>> {
+            Ok(Some((99, None, vec!["Program log: landed".to_string()])))
+        }
+        async fn get_multiple_accounts(
+            &self,
+            _p: &[String],
+        ) -> anyhow::Result<(u64, Vec<Option<Vec<u8>>>)> {
+            unimplemented!("not used")
+        }
+        async fn get_signatures_for_address(
+            &self,
+            _a: &str,
+            _l: usize,
+        ) -> anyhow::Result<Vec<SignatureEntry>> {
+            unimplemented!("not used")
         }
     }
 
@@ -818,8 +847,21 @@ mod tests {
         async fn send_transaction(&self, _t: &str) -> Result<String, SendError> {
             unimplemented!("not used")
         }
-        async fn get_transaction(&self, _s: &str) -> anyhow::Result<Option<(u64, Vec<String>)>> {
+        async fn get_transaction(&self, _s: &str) -> anyhow::Result<Option<TransactionRead>> {
             Ok(None)
+        }
+        async fn get_multiple_accounts(
+            &self,
+            _p: &[String],
+        ) -> anyhow::Result<(u64, Vec<Option<Vec<u8>>>)> {
+            unimplemented!("not used")
+        }
+        async fn get_signatures_for_address(
+            &self,
+            _a: &str,
+            _l: usize,
+        ) -> anyhow::Result<Vec<SignatureEntry>> {
+            unimplemented!("not used")
         }
     }
 
@@ -909,12 +951,25 @@ mod tests {
         async fn send_transaction(&self, _t: &str) -> Result<String, SendError> {
             unimplemented!("not used")
         }
-        async fn get_transaction(&self, _s: &str) -> anyhow::Result<Option<(u64, Vec<String>)>> {
+        async fn get_transaction(&self, _s: &str) -> anyhow::Result<Option<TransactionRead>> {
             if self.tx_calls.fetch_add(1, Ordering::SeqCst) < self.tx_lags {
                 Ok(None)
             } else {
-                Ok(Some((55, vec!["Program log: late".to_string()])))
+                Ok(Some((55, None, vec!["Program log: late".to_string()])))
             }
+        }
+        async fn get_multiple_accounts(
+            &self,
+            _p: &[String],
+        ) -> anyhow::Result<(u64, Vec<Option<Vec<u8>>>)> {
+            unimplemented!("not used")
+        }
+        async fn get_signatures_for_address(
+            &self,
+            _a: &str,
+            _l: usize,
+        ) -> anyhow::Result<Vec<SignatureEntry>> {
+            unimplemented!("not used")
         }
     }
 
@@ -1014,8 +1069,25 @@ mod tests {
         async fn send_transaction(&self, _t: &str) -> Result<String, SendError> {
             unimplemented!("not used")
         }
-        async fn get_transaction(&self, _s: &str) -> anyhow::Result<Option<(u64, Vec<String>)>> {
-            Ok(Some((42, vec!["Program log: x".to_string()])))
+        async fn get_transaction(&self, _s: &str) -> anyhow::Result<Option<TransactionRead>> {
+            Ok(Some((
+                42,
+                self.err.clone(),
+                vec!["Program log: x".to_string()],
+            )))
+        }
+        async fn get_multiple_accounts(
+            &self,
+            _p: &[String],
+        ) -> anyhow::Result<(u64, Vec<Option<Vec<u8>>>)> {
+            unimplemented!("not used")
+        }
+        async fn get_signatures_for_address(
+            &self,
+            _a: &str,
+            _l: usize,
+        ) -> anyhow::Result<Vec<SignatureEntry>> {
+            unimplemented!("not used")
         }
     }
 

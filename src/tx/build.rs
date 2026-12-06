@@ -14,7 +14,7 @@ use solana_pubkey::Pubkey;
 
 use drv_models::instruction_data::{
     DepositData, NewPerpOrderData, NewSpotOrderData, PerpMassCancelData, PerpOrderCancelData,
-    SpotOrderCancelData,
+    SpotMassCancelData, SpotOrderCancelData,
 };
 use drv_models::new_types::instrument::InstrId;
 // At the pinned tag v0.2.84 AccountType lives under
@@ -23,8 +23,8 @@ use drv_models::state::types::account_type::AccountType;
 use drv_models::state::types::CappedI64;
 
 use crate::common::consts::{
-    ADDRESS_LOOKUP_TABLE_PROGRAM, COMPUTE_BUDGET_PROGRAM, DF, SYSTEM_PROGRAM, TOKEN_2022_PROGRAM,
-    TOKEN_PROGRAM,
+    ADDRESS_LOOKUP_TABLE_PROGRAM, COMPUTE_BUDGET_PROGRAM, DF, MEMO_PROGRAM_ID, MEMO_TEXT,
+    SYSTEM_PROGRAM, TOKEN_2022_PROGRAM, TOKEN_PROGRAM,
 };
 use crate::tx::accounts::{
     associated_token_address, instr_account_by_tag, lookup_table_address, program_token_account,
@@ -164,6 +164,9 @@ pub struct TxBuilder<'a> {
     pub ctx: &'a VenueContext,
     pub compute_unit_limit: u32,
     pub compute_unit_price_microlamports: u64,
+    /// One SPL Memo instruction after the venue instructions (spec §1.6
+    /// step 1).
+    pub memo_tag: bool,
 }
 
 impl TxBuilder<'_> {
@@ -305,6 +308,38 @@ impl TxBuilder<'_> {
         accounts.push(AccountMeta::ro(Pubkey::from_str(SYSTEM_PROGRAM)?));
         if m.asset_token_id == 0 {
             accounts.push(AccountMeta::w(d.community_account));
+            accounts.push(AccountMeta::w(self.ctx.client_community));
+        }
+        Ok(Instruction {
+            program_id: d.program_id,
+            accounts,
+            data: bytemuck::bytes_of(&data).to_vec(),
+        })
+    }
+
+    /// kit spot-instructions.ts::buildSpotMassCancelInstruction: every order
+    /// of the client on the instrument, both sides.
+    pub fn spot_mass_cancel_ix(&self, instr_id: u32) -> anyhow::Result<Instruction> {
+        let m = self.instr(instr_id)?;
+        let d = &self.ctx.dir;
+        let mut data: SpotMassCancelData = bytemuck::Zeroable::zeroed();
+        data.tag = 15;
+        data.instr_id = InstrId(instr_id);
+        let drvs = m.asset_token_id == 0;
+        let mut accounts = vec![
+            AccountMeta::ro_signer(self.ctx.signer),
+            AccountMeta::ro(d.root_account),
+            AccountMeta::w(self.ctx.client_primary),
+        ];
+        accounts.extend(self.spot_ctx_metas(instr_id)?);
+        // Community: writable only for the DRVS instrument (asset id 0).
+        accounts.push(if drvs {
+            AccountMeta::w(d.community_account)
+        } else {
+            AccountMeta::ro(d.community_account)
+        });
+        accounts.push(AccountMeta::ro(Pubkey::from_str(SYSTEM_PROGRAM)?));
+        if drvs {
             accounts.push(AccountMeta::w(self.ctx.client_community));
         }
         Ok(Instruction {
@@ -463,8 +498,18 @@ impl TxBuilder<'_> {
         ])
     }
 
-    /// §1.6 steps 1–5: prepend ComputeBudget, compile v0 (+LUT compression),
-    /// ed25519-sign. Pure up to signing — the §2.3 testable seam.
+    /// The memo instruction of `memo_tag`: no account, data = [`MEMO_TEXT`].
+    fn memo_ix() -> anyhow::Result<Instruction> {
+        Ok(Instruction {
+            program_id: Pubkey::from_str(MEMO_PROGRAM_ID)?,
+            accounts: vec![],
+            data: MEMO_TEXT.as_bytes().to_vec(),
+        })
+    }
+
+    /// §1.6 steps 1–5: prepend ComputeBudget, append the memo when
+    /// `memo_tag` is set, compile v0 (+LUT compression), ed25519-sign. Pure
+    /// up to signing — the §2.3 testable seam.
     pub fn build_signed_tx(
         &self,
         venue_ixs: &[Instruction],
@@ -475,6 +520,9 @@ impl TxBuilder<'_> {
         let [cu_limit, cu_price] = self.compute_budget_ixs()?;
         let mut ixs = vec![cu_limit, cu_price];
         ixs.extend(venue_ixs.iter().cloned());
+        if self.memo_tag {
+            ixs.push(Self::memo_ix()?);
+        }
         let fee_payer = Pubkey::new_from_array(signing_key.verifying_key().to_bytes());
         anyhow::ensure!(
             fee_payer == self.ctx.signer,

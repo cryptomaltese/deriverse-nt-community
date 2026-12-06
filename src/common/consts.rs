@@ -48,6 +48,11 @@ pub const TOKEN_2022_PROGRAM: &str = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuE
 pub const ASSOCIATED_TOKEN_PROGRAM: &str = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL";
 pub const ADDRESS_LOOKUP_TABLE_PROGRAM: &str = "AddressLookupTab1e1111111111111111111111111";
 pub const COMPUTE_BUDGET_PROGRAM: &str = "ComputeBudget111111111111111111111111111111";
+/// SPL Memo v2 (spec §1.6 step 1).
+pub const MEMO_PROGRAM_ID: &str = "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr";
+/// The memo of a transaction built with `memo_tag` (spec §4): the software
+/// that built it, and nothing else.
+pub const MEMO_TEXT: &str = concat!("drv-nt/", env!("CARGO_PKG_VERSION"));
 
 // Well-known mainnet mints (the on-chain token registry carries mints +
 // decimals but NO names — common/symbol.rs maps mint → ticker).

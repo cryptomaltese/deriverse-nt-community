@@ -393,6 +393,7 @@ pub struct DeriverseExecClientConfig {
     pub compute_unit_limit: u32,         // budget includes crank CU (§4)
     pub signature_poll_interval_ms: u64, // 0 is read as 1 (§2.5)
     pub market_slippage_bps: u32,        // → price (P_mkt, §1.4); 10_000 or more is Err (§2.5)
+    pub memo_tag: bool,                  // one SPL Memo instruction per transaction (§1.6 step 1)
     pub leverage: Option<u8>,            // 1–100; None = venue max (0)
 }
 
@@ -411,6 +412,7 @@ impl Default for DeriverseExecClientConfig {
             compute_unit_limit: 400_000,
             signature_poll_interval_ms: 500,
             market_slippage_bps: 50,
+            memo_tag: false,
             leverage: None,
         }
     }
@@ -1095,6 +1097,7 @@ mod tests {
         assert_eq!(e.wire_leverage(), 0);
         assert!(e.keypair_path.is_none());
         assert_eq!(e.signature_poll_interval_ms, 500);
+        assert!(!e.memo_tag);
     }
 
     #[test]

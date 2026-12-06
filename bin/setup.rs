@@ -175,6 +175,7 @@ async fn main() -> anyhow::Result<()> {
                 ctx: &ctx,
                 compute_unit_limit: cfg.compute_unit_limit,
                 compute_unit_price_microlamports: cfg.priority_fee_microlamports,
+                memo_tag: cfg.memo_tag,
             };
             let ix = builder.deposit_ix(&DepositArgs {
                 token_id,

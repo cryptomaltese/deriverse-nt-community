@@ -132,6 +132,13 @@ impl std::fmt::Display for SendError {
 }
 impl std::error::Error for SendError {}
 
+/// A `getTransaction` reply: `(slot, err, log_messages)`, `err` the
+/// transaction's own error (`meta.err`), `None` for one that succeeded.
+pub type TransactionRead = (u64, Option<serde_json::Value>, Vec<String>);
+
+/// One `getSignaturesForAddress` entry: `(signature, slot, err)`.
+pub type SignatureEntry = (String, u64, Option<serde_json::Value>);
+
 #[async_trait::async_trait]
 pub trait SolanaRpc: Send + Sync {
     /// `getAccountInfo` with `encoding: base64+zstd` (+ optional dataSlice).
@@ -181,11 +188,26 @@ pub trait SolanaRpc: Send + Sync {
     ) -> anyhow::Result<(u64, Option<SignatureStatus>)>;
     /// `sendTransaction` (base64, skipPreflight = false).
     async fn send_transaction(&self, tx_base64: &str) -> Result<String, SendError>;
-    /// `(slot, log_messages)` of a confirmed transaction; `Ok(None)` if the
-    /// node does not (yet) know the signature. `meta.logMessages` is null when
+    /// `(slot, err, log_messages)` of a confirmed transaction, of version 0
+    /// or 1 (spec §2.1); `Ok(None)` if the node does not (yet) know the
+    /// signature. `meta.logMessages` is null when
     /// the node did not record the transaction's logs (Solana JSON-RPC
     /// `getTransaction`: `logMessages: <array|null>`); it reads as an empty
     /// list, and an executed transaction's recorded logs are never empty
     /// (each top-level instruction logs its `invoke`).
-    async fn get_transaction(&self, signature: &str) -> anyhow::Result<Option<(u64, Vec<String>)>>;
+    async fn get_transaction(&self, signature: &str) -> anyhow::Result<Option<TransactionRead>>;
+    /// `getMultipleAccounts`: `(context.slot, accounts)`, the accounts in
+    /// the order asked and all at that one slot; `None` for an account that
+    /// does not exist.
+    async fn get_multiple_accounts(
+        &self,
+        pubkeys: &[String],
+    ) -> anyhow::Result<(u64, Vec<Option<Vec<u8>>>)>;
+    /// `getSignaturesForAddress`: one page of the address's transactions,
+    /// newest first, `limit` entries at the most (spec §2.1).
+    async fn get_signatures_for_address(
+        &self,
+        address: &str,
+        limit: usize,
+    ) -> anyhow::Result<Vec<SignatureEntry>>;
 }

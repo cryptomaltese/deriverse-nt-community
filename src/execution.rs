@@ -312,9 +312,23 @@ pub struct Applied {
 /// (every tag-11 line when there is no `P`); `N` = a tag-12 line after `P`
 /// (any tag-12 line when there is no `P`); `fees` = Σ tag-15 `fees`. A fill
 /// is the submit's by its position after `P`: its `client_id` and `order_id`
-/// name the matched resting order or the pool (spec §1.5).
+/// name the matched resting order or the pool (spec §1.5). Logs holding a
+/// `Log truncated` line are truncated; no line at all is null logs.
 ///
-/// The caller applies a transaction once, by signature.
+/// | Lines | Effects |
+/// |---|---|
+/// | submit, untruncated: `P`, `F` × k ≥ 0 each convertible, and `N` iff `P.ioc = 0` and `P.qty − Σ F.qty > 0`, with `N.qty` equal to it | `Accepted`, `Filled` × k. With `N`: the entry `{P.side, P.price, P.qty, N.qty}`, and `Updated` iff `P.price ≠` the wire price. Without: `Canceled` iff `Σ F.qty < P.qty` |
+/// | submit, untruncated, with log lines: no `P`, no `F`, no `N` | `Canceled(None)` |
+/// | submit, any other logs (null, truncated, an `N` the first row does not admit or one it wants and does not find, `F` without `P`, an `F` not convertible) | `anomaly`: `Accepted` and one `Filled` per convertible `F` iff `P`; no terminal effect, no entry |
+/// | any transaction, untruncated: a tag-11 line of `c` naming an entry, on the entry's side, `F.qty ≤ remaining` | `EntryFilled`; `remaining −= F.qty`; at 0 the entry goes |
+/// | any transaction, untruncated: a tag-13 or tag-14 line of `c`, or a tag-17 line under a tag-16 line of `c`, naming an entry | `EntryCanceled`; the entry goes |
+/// | a cancel of the ledger, untruncated: each tag-13 line, and each tag-17 line under a tag-16 line | `EntryCanceled` of the order it names, an entry or not, whatever its `seq_no` |
+/// | no submit, truncated or null logs | `anomaly`; no line is read |
+/// | any transaction, untruncated: a tag-11 or tag-14 line of `c` with no instrument (spec §1.5), or a tag-11 line naming an entry that does not admit it | one text in `errors`; the other lines are read |
+///
+/// The fourth and fifth rows do not read a line whose `seq_no` is below its
+/// instrument's `base.head`. The caller applies a transaction once, by
+/// signature.
 pub fn apply(
     table: &mut OrderTable,
     c: Option<u32>,

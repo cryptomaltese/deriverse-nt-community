@@ -78,9 +78,17 @@ change: the signed bytes of the golden transactions are identical to 0.1.2's.
 ### Verified
 
 - 269 tests (`cargo test --locked`), after the format check and the lint, on Rust 1.100.0.
-- Read on 2026-12-05, as CONTRIBUTING asks: no `drv-models` tag is newer than `v0.2.84`,
+- Read on 2026-12-06, as CONTRIBUTING asks: no `drv-models` tag is newer than `v0.2.84`,
   `@deriverse/kit` is at `1.0.77`, and the on-chain program is as the venue last changed it
   at slot 475,835,000 (unchanged since 0.1.0).
+- Live on Solana mainnet on 2026-12-06, at commit `934bc92`, against that program, without a
+  fill. It is the first run of the node on the `0.69.0` crates.
+  - Through the client (`drv-exec-live`): a GTC order denied locally; an IOC that cannot
+    match, signed, sent and refused by the program (`NoTradeIOC`), canceled 63 ms after its
+    submit at no cost.
+  - Through a `LiveNode` at its default configuration (`drv-node`): a post-only order denied
+    in `on_order_denied`; an IOC that cannot match, canceled 109 ms after its submit.
+  - The wallet's balances were the same before and after.
 
 ## 0.1.2 (2026-12-04)
 

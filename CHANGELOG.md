@@ -72,6 +72,9 @@ order id: with `memo_tag` unset, the signed bytes of the golden transactions are
   The orders of an instrument on which a submit of this client is still in flight (a client
   disconnected and connected again within one process) are left out: that submit's own
   transaction makes its order known, and the next read but one takes the others.
+  While they are left out, at `connect` and at each later read, one warning names the
+  instrument and how many: the client cannot cancel them meanwhile, and a fill of one that
+  leaves the book first is not reported.
   A read that fails is `connect`'s error.
 - **The order status reports state the table.** `generate_order_status_reports` is one report
   per resting order of the command's instrument, else per resting order;

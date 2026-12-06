@@ -138,7 +138,8 @@
 //! | `cancel_order`, `batch_cancel_orders`, `cancel_all_orders` | Cancel, above | §1.9 |
 //! | `query_order` | no event; the order's §1.6 step-7 poll resolves it | §2.4, §4 |
 //! | `query_account` | a §1.8 read | §1.8 |
-//! | `generate_order_status_reports` | a §1.8 `SpotClientInfo` read of the command's instrument, else of every `SpotOrders` row inside the directory: a bid or ask count > 0 ⇒ `Err(DERIVERSE_RESTING_ORDERS)`, else `Ok(vec![])`; `generate_order_status_report` ⇒ `Ok(None)` | Inv 16 |
+//! | `register_external_order` | records the order the node registered under an entry's venue order id; no event | §1.9 Table |
+//! | `generate_order_status_reports` | one `OrderStatusReport` per entry of the command's instrument, else per entry; `generate_order_status_report`: the entry's that the command's venue order id names, else the cached order's of its client order id, else `Ok(None)`. `Err` while not connected | §1.9, Inv 16 |
 //! | `generate_fill_reports` | the session's emitted `OrderFilled`s as `FillReport`s, filtered per the command | §2.4 |
 //! | `generate_position_status_reports` | `Ok(vec![])` | §2.4 |
 //! | `generate_mass_status` | the trait's default: the three report sets above; an `Err` propagates under a context naming its set | §2.4 |
@@ -146,8 +147,11 @@
 //! | `retain_unresolved_submissions` | `true`: a node closes no unacknowledged order of this client (spec Invariant 5) | §2.4 |
 //! | `provides_bulk_position_coverage` | `false`: an absent position report is no evidence of a flat position | §2.4 |
 //!
-//! Modify, `query_order` and `generate_fill_reports` make no RPC call and
-//! build no transaction (spec §2.4).
+//! Modify, `query_order` and the report methods make no RPC call and build
+//! no transaction (spec §2.4). A report states the table, never the chain
+//! ahead of it (spec Invariant 19): the table moves, and the event of the
+//! line that moved it is put on the event channel, under one lock, and a
+//! report is built under that lock.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
@@ -200,9 +204,7 @@ use crate::decode::client::{
 };
 use crate::decode::instr::decode_instr_account;
 use crate::decode::logs::{decode_reports, logs_truncated, DeriverseLogEvent};
-use crate::decode::spot::{
-    client_orders, order_count, spot_client_info, spot_client_info_end, RestingOrder,
-};
+use crate::decode::spot::{client_orders, spot_client_info, spot_client_info_end, RestingOrder};
 use crate::rpc::ws::{DeriverseRpcSubscriptionClient, LogsNotification};
 use crate::rpc::{endpoint_text, SolanaRpc, ENDPOINT_TEXT_CHARS};
 use crate::tx::accounts::{
@@ -1071,8 +1073,6 @@ pub const DERIVERSE_NOT_RESTING: &str = "DERIVERSE_NOT_RESTING";
 pub const DERIVERSE_EXPIRED: &str = "DERIVERSE_EXPIRED";
 /// `modify_order` (spec §2.4).
 pub const DERIVERSE_NO_MODIFY: &str = "DERIVERSE_NO_MODIFY";
-/// Order-status reports: a resting order exists (spec §2.4).
-pub const DERIVERSE_RESTING_ORDERS: &str = "DERIVERSE_RESTING_ORDERS";
 
 /// `err`, a transaction error (compact JSON), is venue error `code` raised
 /// by the venue instruction, index [`FIRST_VENUE_IX`] of its transaction.
@@ -1117,15 +1117,14 @@ pub struct SpotState {
 }
 
 /// Read the spot account state (spec §1.8): the ClientPrimary account, then
-/// the `SpotClientInfo` row of each `SpotOrders` row (of `instrs` only, when
-/// given). `Ok(None)`: no ClientPrimary account, logged once at warn. A
+/// the `SpotClientInfo` row of each `SpotOrders` row. `Ok(None)`: no
+/// ClientPrimary account, logged once at warn. A
 /// `SpotOrders` row whose instrument is outside the venue directory is
 /// skipped with a warn. A row owned by another client than the header's
 /// `id` is `Err`.
 pub async fn read_spot_state(
     rpc: &dyn SolanaRpc,
     ctx: &VenueContext,
-    instrs: Option<&[u32]>,
     clock: &AtomicTime,
 ) -> anyhow::Result<Option<SpotState>> {
     let version = ctx.dir.version;
@@ -1140,9 +1139,6 @@ pub async fn read_spot_state(
     let (header, records) = decode_client_primary(&bytes, version)?;
     let mut infos = Vec::new();
     for (instr_id, temp_id) in spot_orders_records(&records) {
-        if instrs.is_some_and(|ids| !ids.contains(&instr_id)) {
-            continue;
-        }
         let Some(meta) = ctx.dir.instruments.get(&instr_id) else {
             log::warn!(
                 "deriverse: SpotOrders row of instr {instr_id} (temp_id {temp_id}) is outside \
@@ -1619,7 +1615,7 @@ impl AccountReader {
     /// read that finds the ClientPrimary account records its `id` as `c`.
     async fn read_and_emit(&self) -> anyhow::Result<()> {
         let t = &self.transport;
-        let Some(state) = read_spot_state(&*t.rpc, &t.ctx, None, self.clock).await? else {
+        let Some(state) = read_spot_state(&*t.rpc, &t.ctx, self.clock).await? else {
             return Ok(());
         };
         {
@@ -3325,47 +3321,29 @@ impl DeriverseExecutionClient {
         resting.cached = read;
     }
 
-    /// A spec §1.8 `SpotClientInfo` read of `instrument_id`'s instrument,
-    /// else of every `SpotOrders` row inside the directory. `Err`: not connected, an instrument
-    /// outside the spot instruments, an RPC or decode failure (spec
-    /// Invariant 16), or a bid or ask order count > 0
-    /// (`DERIVERSE_RESTING_ORDERS`). No ClientPrimary account: nothing rests.
-    async fn ensure_nothing_rests(
+    /// The `OrderStatusReport` of each entry `wanted` (spec §2.4): from the
+    /// table, with no RPC call. `Err` while the client is not connected
+    /// (spec Invariant 16), and for an entry whose instrument is no spot
+    /// instrument of the directory.
+    fn entry_reports(
         &self,
-        instrument_id: Option<InstrumentId>,
-    ) -> anyhow::Result<()> {
-        let transport = Arc::clone(
-            self.transport
-                .as_ref()
-                .context("deriverse: not connected: no order-status read")?,
-        );
-        let instr = instrument_id
-            .map(|id| {
-                transport
-                    .instruments
-                    .get(&id)
-                    .map(|meta| meta.instr_id)
-                    .with_context(|| format!("{id} is not a Deriverse spot instrument"))
+        wanted: impl Fn(&Transport, &OrderKey) -> bool,
+    ) -> anyhow::Result<Vec<OrderStatusReport>> {
+        let transport = self
+            .transport
+            .as_ref()
+            .context("deriverse: not connected: no order-status report")?;
+        let resting = self.resting.lock().expect("resting lock");
+        let ts = self.clock.get_time_ns();
+        let entries = resting.table.entries.iter();
+        entries
+            .filter(|(key, _)| wanted(transport, key))
+            .map(|(key, entry)| {
+                let order = resting.order_of(key).map(|o| o.client_order_id);
+                let account_id = self.core.account_id;
+                transport.entry_report(account_id, *key, entry, order, Stated::Open, ts)
             })
-            .transpose()?;
-        let Some(state) = read_spot_state(
-            &*transport.rpc,
-            &transport.ctx,
-            instr.as_ref().map(std::slice::from_ref),
-            self.clock,
-        )
-        .await?
-        else {
-            return Ok(());
-        };
-        for (instr_id, info) in &state.infos {
-            let (bids, asks) = (order_count(info.bids_entry), order_count(info.asks_entry));
-            anyhow::ensure!(
-                bids == 0 && asks == 0,
-                "{DERIVERSE_RESTING_ORDERS}: instr {instr_id} holds {bids} bid(s) and {asks} ask(s)"
-            );
-        }
-        Ok(())
+            .collect()
     }
 
     /// Abort and drain the task registry, end the websocket client, drop
@@ -3703,24 +3681,40 @@ impl ExecutionClient for DeriverseExecutionClient {
         Ok(())
     }
 
-    /// `Ok(None)` (spec §2.4).
+    /// The report of the entry the command's venue order id names, else of
+    /// the cached order's of its client order id, else `Ok(None)`; from the
+    /// table, no RPC. `Err` while not connected (spec §2.4, Invariant 16).
     async fn generate_order_status_report(
         &self,
-        _cmd: &GenerateOrderStatusReport,
+        cmd: &GenerateOrderStatusReport,
     ) -> anyhow::Result<Option<OrderStatusReport>> {
         self.read_cache(None, &[]);
-        Ok(None)
+        let rests = |id: Option<VenueOrderId>| {
+            let key = id.as_ref().and_then(order_key)?;
+            let resting = self.resting.lock().expect("resting lock");
+            resting.table.entries.contains_key(&key).then_some(key)
+        };
+        let cached = || {
+            let id = cmd.client_order_id?;
+            self.core.cache().order(&id)?.venue_order_id()
+        };
+        let named = rests(cmd.venue_order_id).or_else(|| rests(cached()));
+        let reports = self.entry_reports(|_, key| Some(*key) == named)?;
+        Ok(reports.into_iter().next())
     }
 
-    /// `Ok(vec![])` once a spec §1.8 read shows nothing rests; `Err`
-    /// otherwise (spec §2.4, Invariant 16).
+    /// One report per entry of the command's instrument, else per entry;
+    /// from the table, no RPC. `Err` while not connected (spec §2.4,
+    /// Invariant 16).
     async fn generate_order_status_reports(
         &self,
         cmd: &GenerateOrderStatusReports,
     ) -> anyhow::Result<Vec<OrderStatusReport>> {
         self.read_cache(None, &[]);
-        self.ensure_nothing_rests(cmd.instrument_id).await?;
-        Ok(Vec::new())
+        self.entry_reports(|transport, key| {
+            cmd.instrument_id
+                .is_none_or(|id| transport.ids.get(&key.0) == Some(&id))
+        })
     }
 
     /// The session's `FillReport`s (one per emitted `OrderFilled`) of the

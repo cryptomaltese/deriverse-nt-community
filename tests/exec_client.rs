@@ -4273,18 +4273,22 @@ fn errors_naming_sent(rpc: &ScriptedRpc, index: usize) -> Vec<String> {
         .collect()
 }
 
-/// Spec §1.9 Apply, with two confirmations out of order: a mass cancel is
-/// applied before the submit of an order it took off the book, because each
-/// transaction is confirmed by its own poll and the submit's transaction
-/// read lags its status. The mass cancel's line names no entry then. The
-/// submit, applied after it, is `OrderAccepted` then `OrderCanceled` and
-/// makes no entry; a later cancel of the order is denied, with nothing sent.
-#[tokio::test(start_paused = true)]
-async fn a_mass_cancel_applied_before_the_submit_it_cancels_cancels_that_order_when_applied() {
+/// A connected client over `rpc` whose mass cancel was applied before the
+/// submit of an order it took off the book: each transaction is confirmed by
+/// its own poll, and the submit's transaction read lags its status. `O-REST`
+/// (venue order `VID`, send 0) rested and is canceled. `O-LATE` (venue order
+/// 701, send 1) is submitted and confirmed; its transaction was not readable
+/// at its first read and is not applied, and its next read returns its place
+/// and new-order reports. The mass cancel (send 2) landed after it and named
+/// both orders.
+async fn with_a_mass_cancel_applied_before_a_submit(
+    rpc: &Arc<ScriptedRpc>,
+) -> (
+    DeriverseExecutionClient,
+    UnboundedReceiver<ExecutionEvent>,
+    Rc<RefCell<Cache>>,
+) {
     let spot = spot_id().await;
-    let rpc = Arc::new(ScriptedRpc::mainnet());
-    // Send 1, the late order (venue order 701): confirmed at its first
-    // status read, its transaction not readable until the second read.
     let late_raw = 2 * QTY_RAW;
     let place = SpotPlaceOrderReport {
         ioc: 0,
@@ -4295,10 +4299,8 @@ async fn a_mass_cancel_applied_before_the_submit_it_cancels_cancels_that_order_w
     let late_logs = program_data_lines(&[bytemuck::bytes_of(&place), bytemuck::bytes_of(&new)]);
     let mut late = SendScript::confirmed(TX_SLOT + 1, Vec::new());
     late.transaction = Seq::of([None, Some((TX_SLOT + 1, None, late_logs))]);
-    // Send 2, the mass cancel: it landed after the late order, which is
-    // among its lines.
     let mass = SendScript::confirmed(TX_SLOT + 2, mass_cancel_logs(&[VID, 701]));
-    let (client, mut rx, cache) = with_resting_order(&rpc, vec![late, mass]).await;
+    let (client, mut rx, cache) = with_resting_order(rpc, vec![late, mass]).await;
 
     // Twice `O-REST`'s quantity: identical orders sign identical transactions.
     let order = limit(
@@ -4320,15 +4322,33 @@ async fn a_mass_cancel_applied_before_the_submit_it_cancels_cancels_that_order_w
         "the mass cancel is applied first"
     );
     assert_eq!(events[1].client_order_id(), ClientOrderId::from("O-REST"));
+    (client, rx, cache)
+}
 
-    let events = settled(&client, &mut rx).await;
+/// `events` is `O-LATE`'s `OrderAccepted` then `OrderCanceled`, both under
+/// venue order 701.
+fn assert_late_order_accepted_then_canceled(events: &[OrderEventAny]) {
     assert_eq!(
-        shape(&events),
+        shape(events),
         [("Accepted", vid(701)), ("Canceled", vid(701))]
     );
-    for e in &events {
-        assert_eq!(e.client_order_id(), order.client_order_id());
+    for e in events {
+        assert_eq!(e.client_order_id(), ClientOrderId::from("O-LATE"));
     }
+}
+
+/// Spec §1.9 Apply, with two confirmations out of order: a mass cancel is
+/// applied before the submit of an order it took off the book, and its line
+/// names no entry then. The submit, applied after it, is `OrderAccepted`
+/// then `OrderCanceled` and makes no entry; a later cancel of the order is
+/// denied, with nothing sent.
+#[tokio::test(start_paused = true)]
+async fn a_mass_cancel_applied_before_the_submit_it_cancels_cancels_that_order_when_applied() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let (client, mut rx, _cache) = with_a_mass_cancel_applied_before_a_submit(&rpc).await;
+
+    assert_late_order_accepted_then_canceled(&settled(&client, &mut rx).await);
     assert_eq!(client.table(), OrderTable::default());
     assert_eq!(client.in_flight(), 0, "terminal");
 
@@ -4347,12 +4367,35 @@ async fn a_mass_cancel_applied_before_the_submit_it_cancels_cancels_that_order_w
     assert_eq!(rpc.sent().len(), 3, "nothing is sent for it");
 }
 
+/// The same two confirmations with the client disconnected and connected
+/// again between them. The order the mass cancel named stays held with the
+/// table, and the submit, polled again at `connect`, is `OrderAccepted` then
+/// `OrderCanceled` and makes no entry.
+#[tokio::test(start_paused = true)]
+async fn a_mass_cancel_applied_before_a_submit_cancels_its_order_across_a_reconnect() {
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let (mut client, mut rx, _cache) = with_a_mass_cancel_applied_before_a_submit(&rpc).await;
+    client.disconnect().await.unwrap();
+    assert_eq!(client.in_flight(), 1, "the submit's entry is retained");
+    // `O-REST`'s read, the late order's empty one, the mass cancel's.
+    assert_eq!(rpc.calls(Method::GetTransaction), 3);
+    assert!(
+        drained_orders(&mut rx).is_empty(),
+        "the submit is not applied"
+    );
+
+    client.connect().await.expect("reconnect");
+    assert_late_order_accepted_then_canceled(&settled(&client, &mut rx).await);
+    assert_eq!(client.table(), OrderTable::default());
+    assert_eq!(client.in_flight(), 0, "terminal");
+}
+
 /// An order a mass cancel's line names is held for the submit that may have
 /// placed it only when the line had no order to name, and while a submit on
-/// its instrument is not applied yet. `connect` drops what is held: no
-/// submit placed order 706.
+/// its instrument is not applied yet. A disconnect and a `connect` keep it:
+/// that submit is polled again.
 #[tokio::test(start_paused = true)]
-async fn an_order_a_mass_cancel_names_ahead_of_its_submit_is_held_until_connect() {
+async fn an_order_a_mass_cancel_names_ahead_of_its_submit_stays_held_across_a_reconnect() {
     let spot = spot_id().await;
     let rpc = Arc::new(ScriptedRpc::mainnet());
     let mass = SendScript::confirmed(TX_SLOT + 1, mass_cancel_logs(&[700, 701, 705, 706]));
@@ -4379,13 +4422,14 @@ async fn an_order_a_mass_cancel_names_ahead_of_its_submit_is_held_until_connect(
     );
     // 705 had an order to name. 706 had none, and `O-PEND` may be the one
     // that placed it.
-    assert_eq!(client.table().canceled, BTreeSet::from([(0, 706)]));
+    let held = BTreeSet::from([(0, 706)]);
+    assert_eq!(client.table().canceled, held);
     assert_eq!(errors_naming_sent(&rpc, 3), Vec::<String>::new());
 
     client.disconnect().await.unwrap();
     client.connect().await.expect("reconnect");
-    assert_eq!(client.table(), OrderTable::default());
     assert_eq!(client.in_flight(), 1, "`O-PEND` is still pending");
+    assert_eq!(client.table().canceled, held);
 }
 
 /// A submit on another instrument cannot have placed the order a mass

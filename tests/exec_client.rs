@@ -6,7 +6,10 @@
 //! `submit_order` / `submit_order_list` (spec §1.4, §1.9), then the cancel
 //! denials, modify, query, the reports, teardown and the reconnect re-poll
 //! (spec §2.4, Invariants 16, 17), then resting orders with their cancel and
-//! mass cancel (spec §1.9).
+//! mass cancel (spec §1.9), then the fill path (spec §1.9): the order-state
+//! read and the table at `connect`, an entry's order, settle, scan and
+//! re-base, the hint, the order-status reports, and what a resting order
+//! costs the endpoint.
 
 mod common;
 

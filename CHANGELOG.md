@@ -2,12 +2,12 @@
 
 ## Unreleased
 
-Resting orders, in progress: a `LIMIT` + `GTC` order is sent and rests, and a cancel is a
-transaction. Not there yet: a fill of a resting order by another trader's order is not
-reported, the order status reports are an error while an order rests, and a restarted client
-does not know the orders it left resting. An IOC is sent and resolved as in 0.1.3, under a new
-form of venue order id: with `memo_tag` unset, the signed bytes of the golden transactions are
-identical.
+Resting orders, built and not run on mainnet yet: a `LIMIT` + `GTC` order is sent and rests, a
+cancel is a transaction, a fill of a resting order by another trader's order is reported, the
+order status reports state the client's table of resting orders, and a client that connects
+reads the orders the wallet has resting. Not there yet: a run on mainnet, and the README's
+sections on resting orders. An IOC is sent and resolved as in 0.1.3, under a new form of venue
+order id: with `memo_tag` unset, the signed bytes of the golden transactions are identical.
 
 ### Added
 
@@ -33,6 +33,36 @@ identical.
   the venue's rebate as a negative commission.
 - **`execution::apply`** maps one landed transaction's reports to these events and moves the
   table of resting orders (`OrderTable`). It replaces `map_ioc_logs`.
+- **A fill of a resting order by another trader's transaction is reported.** The execution
+  client opens a websocket of its own and subscribes to the logs that mention the venue
+  program. A notification that holds a fill or a revoke of one of its orders names a
+  signature; the client reads that transaction (up to three reads, one poll interval apart)
+  and applies it: `OrderFilled`, maker, the trade id ending in `-M`, the rebate as a negative
+  commission; `OrderCanceled` for an order the program took off the book. A notification's
+  own lines are never applied.
+- **The order accounts are read every `order_state_interval_secs`** (new on the execution
+  config, default 5; 0 is read as 1): one `getMultipleAccounts` per instrument with a resting
+  order or an orders row. Each read is compared, one interval later, with the client's table
+  as of the read's place in the instrument's report sequence. When they differ the client
+  reads the instrument account's newest signatures (one page, 1,000 at most) and applies the
+  transactions it has not applied; when they still differ, or the page does not reach back
+  far enough, it takes the read: the order's `OrderStatusReport` states what remains, and the
+  node books the difference as one fill at the order's price, with no commission. An order
+  the read no longer holds, with no report of its leaving read, is dropped with one error
+  and no event.
+- **`connect` reads the wallet's resting orders.** With no resting order known, the orders the
+  read finds are the client's table: a restarted client can cancel them, and reports them.
+  A read that fails is `connect`'s error.
+- **The order status reports state the table.** `generate_order_status_reports` is one report
+  per resting order of the command's instrument, else per resting order;
+  `generate_order_status_report` is the one the venue order id names, else the cached order's.
+  Neither reads the endpoint, and both are an error while the client is not connected.
+- **`register_external_order`.** The client records the order a node registers under a
+  resting order's venue order id, and that order's events name it from then on. A resting
+  order with no order of the node's (one found at `connect`, or by a read) has its
+  `OrderStatusReport` sent in place of each event, until the node registers one.
+- **`DeriverseExecClientConfig::subscription_client()`**, the websocket client of `ws_url`,
+  keyed when `ws_url` is set; **`LogsNotification.err`**, the transaction's own error.
 
 - **`memo_tag` on the execution config, off by default.** With it set, every transaction the
   crate builds carries one SPL Memo instruction after the venue instruction: no account, the
@@ -52,6 +82,24 @@ identical.
 
 ### Changed
 
+- **The execution client opens a websocket**, to `ws_url` or the default endpoint, and keeps a
+  program-wide log subscription on it while connected; `drv-exec-live` and the `drv-node`
+  example do so with it. With one order resting and nothing happening it makes 16 HTTP calls
+  a minute at the defaults (12 `getMultipleAccounts`, 4 `getAccountInfo`); each fill named by
+  a notification adds one `getTransaction` and one account-state read.
+- **`endpoints()` of the execution config names the websocket.** The first line `drv-setup`,
+  `drv-spot-order` and `drv-exec-live` print, and the `run` line of `drv-exec-live`'s output
+  file, read `endpoints: rpc <host> (…), ws <host> (…)`; they read `endpoints: rpc <host>
+  (…)`. A `--ws-url` that is no `ws` or `wss` URL is now refused by these three tools.
+- **A report is read only inside an invocation of the venue program.** A `Program data: `
+  line that another program emits is no longer decoded as a report: in a sample of 598
+  mainnet transactions, five such lines read as cancels. `decode::logs::decode_reports` takes
+  the program id, `decode::logs::venue_lines` gives the venue program's lines, and
+  `drv-exec-live` and `drv-spot-order` read their own transaction through it.
+- **`cancel_all_orders` targets every resting order of the instrument**, whether or not the
+  node holds an order for it.
+- **A transaction is applied once, by its signature**, whichever of its poll, a notification
+  and a signature page brings it.
 - **The venue order id is `<instrument id>-<order id>`** (it was the order id alone), on every
   order event and fill report, an IOC's included: `0-17782742` for order 17782742 of
   instrument 0. Code that reads the id as a number must read the part after the dash.
@@ -80,13 +128,16 @@ identical.
   `IocCtx` and `TakerFill` are gone (`apply`, `Applied`, `InstrCtx` and `Fill` take their
   place); `SpotState` has one more public field (`client_id`);
   `TxBuilder::new_spot_order_ix_raw` takes the raw price before the raw quantity.
+  `DeriverseExecClientConfig` has one more public field (`order_state_interval_secs`) and
+  `LogsNotification` one (`err`); `decode_reports` and `execution::apply` take the program
+  id; `execution::read_spot_state` no longer takes an instrument filter;
+  `DERIVERSE_RESTING_ORDERS` is gone.
 - The golden fixtures are regenerated with kit `1.0.77`: every existing one is byte-identical.
 
 ### Documentation
 
-- **The spec defines resting orders ahead of the code** (`LIMIT` + `GTC`, post-only, cancel,
-  mass cancel, and how a fill of a resting order reaches the node). The README says so beside
-  its link to the spec.
+- **The spec defines resting orders** (`LIMIT` + `GTC`, post-only, cancel, mass cancel, and
+  how a fill of a resting order reaches the node).
 - **The expiry-proof bound was short by one poll interval.** It is `≤ 398 800 ms` at the
   defaults, not `398 300`: the read that records the proof's slot and the searched read past
   the margin each wait for a poll. This corrects the spec released with 0.1.3; no code

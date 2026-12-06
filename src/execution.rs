@@ -7,9 +7,9 @@
 //! [`DeriverseExecutionClient`] is the `ExecutionClient` around them;
 //! [`read_spot_state`] is one spec §1.8 read.
 //!
-//! Not here yet: a fill of a resting order by another client's transaction
-//! is not read (no hint, no order-state read, no scan: spec §1.9 Fill path),
-//! and `connect` does not build the table from the chain.
+//! [`read_order_state`] is one spec §1.8 order-state read; [`as_of`],
+//! [`agrees`] and [`rebase`] settle it against the table (spec §1.9 Fill
+//! path).
 //!
 //! # Submit (spec §1.4, §1.9)
 //!
@@ -48,9 +48,10 @@
 //! `SpotOrderCancel { side, instr_id, order_id }` of the entry, logged as
 //! `deriverse tx: cancel of <venue order id> signature=… lvbh=…`.
 //! `cancel_all_orders` targets the entries of the command's instrument, of
-//! its side when it names one: none, nothing; with a side, one cancel per
-//! entry; with none, one `SpotMassCancel { instr_id }`, whose rows are the
-//! cancel's for every targeted entry. `batch_cancel_orders` is one cancel
+//! its side when it names one, with or without a known order: none,
+//! nothing; with a side, one cancel per entry; with none, one
+//! `SpotMassCancel { instr_id }`, whose rows are the cancel's for every
+//! targeted entry. `batch_cancel_orders` is one cancel
 //! per member. Every event below carries the command's id as `causation_id`.
 //!
 //! | Outcome | NT events | Ledger |
@@ -74,9 +75,10 @@
 //! `last_valid_block_height` − 150, Solana `MAX_PROCESSING_AGE`) and an
 //! `Expired` proof (block height > that entry's `last_valid_block_height`).
 //!
-//! The table moves only by an applied report; `stop`, `disconnect` and
-//! `dispose` keep it. A transaction is applied once, by its signature, as
-//! what the ledger holds it as.
+//! The table moves only by an applied report, by a `connect` that finds
+//! it empty and by a re-base; `stop`, `disconnect` and `dispose` keep it. A
+//! transaction is applied once, by its signature, as what the ledger holds
+//! it as, whichever feeder hands it over.
 //!
 //! An entry's events name the entry's order (spec §1.9 Table): the order of
 //! the submit whose place report carried its order id; else the order the
@@ -102,6 +104,45 @@
 //! `disconnect`, `dispose` and `connect` keep the held orders with the
 //! table, since `connect` polls that submit again.
 //!
+//! # Fill path (spec §1.9)
+//!
+//! Three feeders hand a transaction to [`apply`]: the poll of each ledger
+//! entry; the hint; the scan.
+//!
+//! - Hint: the client's own websocket subscribes to the logs that mention
+//!   the venue program. A notification with `err = null` that holds a
+//!   tag-11 or tag-14 line of ours, whose signature is no ledger entry's,
+//!   names a signature: `getTransaction`, up to [`HINT_ATTEMPTS`] times
+//!   `signature_poll_interval_ms` apart while it returns nothing, then
+//!   Apply, unless such a line of the reply names no entry: the transaction
+//!   then stays unapplied, for the scan. The notification's own lines yield
+//!   nothing.
+//! - Read: at `connect`, after its account-state read, then every
+//!   `order_state_interval_secs`, one [`read_order_state`] of each
+//!   directory instrument that has an entry, or a `SpotOrders` row in the
+//!   ClientPrimary account last read. A `connect` with an empty table takes
+//!   its reads as the table, `base = (s, head)`. A read that fails at
+//!   `connect` is `connect`'s `Err`; any other is logged and skipped.
+//! - Settle: a read is settled at the next read of its instrument, before
+//!   that one is taken: compared with the table as of its head ([`as_of`]:
+//!   every applied report of `seq_no ≥ head` undone). Agreeing, `base` is
+//!   the read. Else the scan, the comparison again, and the re-base when
+//!   they still differ.
+//! - Scan of `(base.slot, s]`: one `getSignaturesForAddress` page of the
+//!   instrument account ([`HISTORY_SCAN_MAX`]). A full page whose oldest
+//!   entry is past `base.slot` is not scanned. Else each entry with `err =
+//!   null`, a slot in the window and a signature not yet applied is read
+//!   and applied, oldest first. No `base`: no scan.
+//! - Re-base ([`rebase`]): `remaining` moves by the difference and the
+//!   entry's `OrderStatusReport` is sent; an entry the read lacks goes, one
+//!   `error`; an order the table lacks becomes an entry and is reported,
+//!   once its instrument has no open submit.
+//!
+//! A fill reaches the node once: as the `OrderFilled` of one applied line
+//! (a transaction is applied once, and a line below its instrument's
+//! `base.head` is not read), or, where no line was applied, as the
+//! difference a status report states (spec Invariant 19).
+//!
 //! # Account state (spec §1.8)
 //!
 //! A read is one `get_account_info` of the ClientPrimary account, then one per
@@ -113,20 +154,23 @@
 //! the account also gives `c`, the client id [`apply`] reads lines by.
 //!
 //! A read is emitted (`reported = true`) iff its slot is ≥ the last emitted
-//! read's slot and ≥ the highest `Confirmed.slot` whose spec §1.9 events are
-//! emitted. Reads run at connect, after each own `Confirmed` outcome's spec
-//! §1.9 events, on `query_account`, and every `ACCOUNT_STATE_INTERVAL_SECS`
-//! (spec §1.8, §4).
+//! read's slot and ≥ the highest slot of a transaction whose spec §1.9
+//! events are emitted. Reads run at connect, after each own `Confirmed`
+//! outcome's spec §1.9 events, after a transaction the hint or the scan
+//! handed over that gave an event, on `query_account`, and every
+//! `ACCOUNT_STATE_INTERVAL_SECS` (spec §1.8, §4).
 //!
 //! # Tasks (spec Invariant 17)
 //!
-//! Every spawned task (an operation's send and poll, the account-state
-//! interval, a `query_account` read, a re-poll) is tracked; `stop`,
-//! `disconnect` and `dispose` abort and drain them. An aborted poll's ledger
-//! entry is retained. The next `connect`, after its spec §1.8 read, restarts
-//! the spec §1.6 step-7 poll of every ledger entry neither terminal nor
-//! retained on a `Confirmed` transaction, and its outcome resolves by the
-//! rows above.
+//! Every spawned task (an operation's send and poll, the account-state and
+//! order-state intervals, the task that reads the log notifications, each
+//! hint's read, a `query_account` read, a re-poll) is tracked; `stop`,
+//! `disconnect` and `dispose` abort and drain them, and end the websocket
+//! client. An aborted poll's ledger entry is retained. The next `connect`,
+//! after its reads, starts the intervals and the log subscription again and
+//! restarts the spec §1.6 step-7 poll of every ledger entry neither
+//! terminal nor retained on a `Confirmed` transaction, and its outcome
+//! resolves by the rows above.
 //!
 //! # Methods (spec §2.4)
 //!

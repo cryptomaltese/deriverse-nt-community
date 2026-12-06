@@ -56,7 +56,7 @@ use deriverse_nt::decode::spot::SPOT_TRADE_HEADER_LEN;
 use deriverse_nt::decode::token::TOKEN_STATE_LEN;
 use deriverse_nt::execution::DeriverseExecutionClient;
 use deriverse_nt::factories::DeriverseExecutionClientFactory;
-use deriverse_nt::rpc::{SendError, SignatureStatus, SolanaRpc};
+use deriverse_nt::rpc::{SendError, SignatureEntry, SignatureStatus, SolanaRpc, TransactionRead};
 use deriverse_nt::tx::accounts::{
     derive_drvs_authority, discriminator_memcmp_base58, program_token_account,
 };
@@ -149,8 +149,8 @@ pub fn confirmed_status(slot: u64, err: Option<serde_json::Value>) -> SignatureS
 #[derive(Clone, Debug)]
 pub struct SendScript {
     pub status: Seq<Option<SignatureStatus>>,
-    /// `get_transaction`: `(slot, logs)`.
-    pub transaction: Seq<Option<(u64, Vec<String>)>>,
+    /// `get_transaction`: `(slot, err, logs)`.
+    pub transaction: Seq<Option<TransactionRead>>,
     /// `get_epoch_info`: `(absolute_slot, block_height)`.
     pub epoch: Seq<(u64, u64)>,
     /// `get_signature_status_searched`: `(node_slot, status)`.
@@ -169,8 +169,8 @@ impl SendScript {
     #[must_use]
     pub fn confirmed_err(slot: u64, logs: Vec<String>, err: Option<serde_json::Value>) -> Self {
         Self {
-            status: Seq::of([Some(confirmed_status(slot, err))]),
-            transaction: Seq::of([Some((slot, logs))]),
+            status: Seq::of([Some(confirmed_status(slot, err.clone()))]),
+            transaction: Seq::of([Some((slot, err, logs))]),
             epoch: Seq::of([(SLOT_A, BLOCKHASH_LVBH)]),
             searched: Seq::of([(SLOT_A, None)]),
         }
@@ -564,11 +564,26 @@ impl SolanaRpc for ScriptedRpc {
         answer
     }
 
-    async fn get_transaction(&self, signature: &str) -> anyhow::Result<Option<(u64, Vec<String>)>> {
+    async fn get_transaction(&self, signature: &str) -> anyhow::Result<Option<TransactionRead>> {
         let mut st = self.st();
         let answer = st.script(signature).transaction.next();
         st.answered(Method::GetTransaction);
         Ok(answer)
+    }
+
+    async fn get_multiple_accounts(
+        &self,
+        _pubkeys: &[String],
+    ) -> anyhow::Result<(u64, Vec<Option<Vec<u8>>>)> {
+        anyhow::bail!("getMultipleAccounts is not scripted")
+    }
+
+    async fn get_signatures_for_address(
+        &self,
+        _address: &str,
+        _limit: usize,
+    ) -> anyhow::Result<Vec<SignatureEntry>> {
+        anyhow::bail!("getSignaturesForAddress is not scripted")
     }
 }
 
@@ -599,6 +614,18 @@ pub fn test_client(
     UnboundedReceiver<ExecutionEvent>,
     Rc<RefCell<Cache>>,
 ) {
+    test_client_with(rpc, DeriverseExecClientConfig::default())
+}
+
+/// [`test_client`] with `config`.
+pub fn test_client_with(
+    rpc: Arc<ScriptedRpc>,
+    config: DeriverseExecClientConfig,
+) -> (
+    DeriverseExecutionClient,
+    UnboundedReceiver<ExecutionEvent>,
+    Rc<RefCell<Cache>>,
+) {
     let (sender, rx) = tokio::sync::mpsc::unbounded_channel();
     replace_exec_event_sender(sender);
     let cache = Rc::new(RefCell::new(Cache::default()));
@@ -607,7 +634,7 @@ pub fn test_client(
         "DERIVERSE",
         CacheView::new(cache.clone()),
     );
-    let mut client = DeriverseExecutionClient::new(core, DeriverseExecClientConfig::default())
+    let mut client = DeriverseExecutionClient::new(core, config)
         .expect("client")
         .with_rpc(rpc, signing_key());
     client.start().expect("start");
@@ -817,11 +844,11 @@ pub fn sent_blockhash(tx_b64: &str) -> String {
     bs58::encode(r.take(32)).into_string()
 }
 
-/// The `NewSpotOrderData` of a sent transaction: a minimal v0 walk
-/// (signatures, 0x80, header, shortvec keys, blockhash, instructions) to
-/// the one Deriverse instruction whose 32-B data begins with tag 12.
+/// The instructions of a sent transaction, each as (program, number of
+/// accounts, data): a minimal v0 walk (signatures, 0x80, header, shortvec
+/// keys, blockhash, instructions). Every program is a static key.
 #[must_use]
-pub fn sent_new_spot_order(tx_b64: &str) -> NewSpotOrderData {
+pub fn sent_instructions(tx_b64: &str) -> Vec<(Pubkey, usize, Vec<u8>)> {
     let tx = base64::engine::general_purpose::STANDARD
         .decode(tx_b64)
         .expect("tx base64");
@@ -834,18 +861,27 @@ pub fn sent_new_spot_order(tx_b64: &str) -> NewSpotOrderData {
         .map(|_| Pubkey::new_from_array(r.take(32).try_into().expect("32")))
         .collect();
     r.take(32);
+    (0..r.shortvec())
+        .map(|_| {
+            let program = keys[usize::from(r.byte())];
+            let accounts = r.shortvec();
+            r.take(accounts);
+            let len = r.shortvec();
+            (program, accounts, r.take(len).to_vec())
+        })
+        .collect()
+}
+
+/// The `NewSpotOrderData` of a sent transaction: the one Deriverse
+/// instruction whose 32-B data begins with tag 12.
+#[must_use]
+pub fn sent_new_spot_order(tx_b64: &str) -> NewSpotOrderData {
     let program = Pubkey::from_str(PROGRAM_ID).expect("program id");
-    let mut found = Vec::new();
-    for _ in 0..r.shortvec() {
-        let program_index = usize::from(r.byte());
-        let accounts = r.shortvec();
-        r.take(accounts);
-        let len = r.shortvec();
-        let data = r.take(len);
-        if keys.get(program_index) == Some(&program) && data.len() == 32 && data[0] == 12 {
-            found.push(bytemuck::pod_read_unaligned::<NewSpotOrderData>(data));
-        }
-    }
+    let found: Vec<NewSpotOrderData> = sent_instructions(tx_b64)
+        .iter()
+        .filter(|(p, _, data)| *p == program && data.len() == 32 && data[0] == 12)
+        .map(|(_, _, data)| bytemuck::pod_read_unaligned(data))
+        .collect();
     assert_eq!(found.len(), 1, "exactly one NewSpotOrder instruction");
     found[0]
 }

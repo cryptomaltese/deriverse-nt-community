@@ -48,7 +48,8 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::task::AbortHandle;
 
 use deriverse_nt::common::consts::{
-    DERIVERSE_VENUE, INSTR_SNAPSHOT_LEN, PROGRAM_ID, PROGRAM_VERSION, USDC_MINT, WSOL_MINT,
+    DERIVERSE_VENUE, INSTR_SNAPSHOT_LEN, MEMO_PROGRAM_ID, MEMO_TEXT, PROGRAM_ID, PROGRAM_VERSION,
+    USDC_MINT, WSOL_MINT,
 };
 use deriverse_nt::config::{DeriverseDataClientConfig, DeriverseExecClientConfig};
 use deriverse_nt::data::instrument_from_meta;
@@ -83,9 +84,9 @@ use drv_models::state::types::{AssetRecord, AssetType, CappedI64};
 use common::{
     account_id, blockhash, capture_logs, captured_logs, client_primary_bytes, confirmed_status,
     drain, eventually, fixture_logs, instr0_pubkey, instr_snapshot_with_tob, program_data_lines,
-    sent_blockhash, sent_new_spot_order, signing_key, spot_client_infos_bytes, test_client,
-    token_state_bytes, trader_id, tx_signature, Method, ScriptedRpc, SendScript, Seq,
-    BLOCKHASH_LVBH, SLOT_A, TX_SLOT, USDC_TOKEN_ID, WSOL_TOKEN_ID,
+    sent_blockhash, sent_instructions, sent_new_spot_order, signing_key, spot_client_infos_bytes,
+    test_client, test_client_with, token_state_bytes, trader_id, tx_signature, Method, ScriptedRpc,
+    SendScript, Seq, BLOCKHASH_LVBH, SLOT_A, TX_SLOT, USDC_TOKEN_ID, WSOL_TOKEN_ID,
 };
 
 fn program_id() -> Pubkey {
@@ -104,6 +105,7 @@ fn builder(ctx: &VenueContext) -> TxBuilder<'_> {
         ctx,
         compute_unit_limit: 400_000,
         compute_unit_price_microlamports: 1_000,
+        memo_tag: false,
     }
 }
 
@@ -1512,6 +1514,52 @@ async fn sub_precision_qty_denied_before_any_rpc() {
     assert_nothing_sent(&rpc);
     assert_eq!(rpc.account_calls().len(), reads, "MARKET reads no book");
     assert_eq!(client.in_flight(), 0);
+}
+
+/// Spec §1.6 step 1: a client whose config sets `memo_tag` sends one SPL Memo
+/// instruction after the venue instruction, its text `MEMO_TEXT`; a client
+/// with the default config sends the two compute-budget instructions and
+/// the venue's.
+#[tokio::test]
+async fn a_client_with_memo_tag_sends_the_memo_after_its_order() {
+    let spot = spot_id().await;
+    let mut sent = Vec::new();
+    for memo_tag in [false, true] {
+        let rpc = Arc::new(ScriptedRpc::mainnet());
+        let config = DeriverseExecClientConfig {
+            memo_tag,
+            ..Default::default()
+        };
+        let (mut client, mut rx, cache) = test_client_with(rpc.clone(), config);
+        client.connect().await.expect("connect");
+        drain(&mut rx);
+        let order = limit(
+            "O-MEMO",
+            spot,
+            OrderSide::Buy,
+            qty(),
+            TimeInForce::Ioc,
+            NO_FLAGS,
+        );
+        submit(&client, &cache, &order);
+        eventually(|| !rpc.sent().is_empty()).await;
+        sent.push(sent_instructions(&rpc.sent()[0]));
+        client.stop().expect("stop");
+    }
+    let venue = Pubkey::from_str(PROGRAM_ID).unwrap();
+    let (plain, tagged) = (&sent[0], &sent[1]);
+    assert_eq!(plain.len(), 3);
+    assert_eq!(plain[2].0, venue);
+    assert_eq!(tagged.len(), 4);
+    assert_eq!(tagged[..3], plain[..]);
+    assert_eq!(
+        tagged[3],
+        (
+            Pubkey::from_str(MEMO_PROGRAM_ID).unwrap(),
+            0,
+            MEMO_TEXT.as_bytes().to_vec()
+        )
+    );
 }
 
 #[tokio::test]

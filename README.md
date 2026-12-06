@@ -234,7 +234,8 @@ It cannot:
 - **change the program.** The program id is your config's, or the mainnet
   default.
 - **add an instruction.** The instructions are built locally: two for the
-  compute budget and one for the venue.
+  compute budget and one for the venue, and one memo that names this software
+  when you set `memo_tag`.
 - **make one submit sign twice.** One `submit_order` is one signature and one
   send.
 - **break a log line or drive your terminal with a control character.** Every
@@ -601,7 +602,10 @@ Other exec-config fields: `priority_fee_microlamports` and
 MARKET order is actually sent as an IOC limit order, priced at a bound away
 from the top of book; this field sets how far, in basis points from 0 to
 9,999: at 10,000 a sell's bound would be zero, so no client is built with
-that or more), and `leverage` (1–100, or `None` for the venue maximum).
+that or more), `memo_tag` (off by default; when set, every transaction carries
+one SPL Memo instruction whose text is `drv-nt/<crate version>`: it names the
+software that built the transaction and nothing else), and `leverage` (1–100,
+or `None` for the venue maximum).
 
 The priority fee asked on every transaction is `priority_fee_microlamports` ×
 `compute_unit_limit` / 10^6 lamports, on top of the base fee, and it is charged

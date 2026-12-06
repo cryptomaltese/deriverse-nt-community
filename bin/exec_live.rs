@@ -807,7 +807,7 @@ impl Venue {
         let signature = signature?;
         for _ in 0..TX_ATTEMPTS {
             match self.rpc.get_transaction(signature).await {
-                Ok(Some((slot, logs))) => return Some(tx_reports(signature, slot, &logs)),
+                Ok(Some((slot, _, logs))) => return Some(tx_reports(signature, slot, &logs)),
                 Ok(None) => {}
                 Err(e) => log::warn!("getTransaction {signature} failed ({e:#}): retrying"),
             }

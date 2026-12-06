@@ -20,8 +20,8 @@ use serde_json::{json, Value};
 
 use crate::common::enums::Commitment;
 use crate::rpc::{
-    endpoint_text, ApiKey, SendError, SignatureStatus, SolanaRpc, API_KEY_HEADER,
-    ENDPOINT_TEXT_CHARS,
+    endpoint_text, ApiKey, SendError, SignatureEntry, SignatureStatus, SolanaRpc, TransactionRead,
+    API_KEY_HEADER, ENDPOINT_TEXT_CHARS,
 };
 
 /// The most data a Solana account holds, in bytes:
@@ -476,14 +476,14 @@ impl SolanaRpc for DeriverseRpcClient {
             .ok_or_else(|| SendError::Transport("sendTransaction: no result signature".into()))
     }
 
-    async fn get_transaction(&self, signature: &str) -> anyhow::Result<Option<(u64, Vec<String>)>> {
+    async fn get_transaction(&self, signature: &str) -> anyhow::Result<Option<TransactionRead>> {
         let result = self
             .call(
                 "getTransaction",
                 json!([signature, {
                     "encoding": "json",
                     "commitment": self.commitment.as_str(),
-                    "maxSupportedTransactionVersion": 0,
+                    "maxSupportedTransactionVersion": 1,
                 }]),
             )
             .await?;
@@ -491,6 +491,7 @@ impl SolanaRpc for DeriverseRpcClient {
             Value::Null => Ok(None),
             tx => {
                 let slot = tx["slot"].as_u64().unwrap_or_default();
+                let err = Some(&tx["meta"]["err"]).filter(|e| !e.is_null()).cloned();
                 let logs = tx["meta"]["logMessages"]
                     .as_array()
                     .map(|a| {
@@ -500,9 +501,65 @@ impl SolanaRpc for DeriverseRpcClient {
                             .collect()
                     })
                     .unwrap_or_default();
-                Ok(Some((slot, logs)))
+                Ok(Some((slot, err, logs)))
             }
         }
+    }
+
+    async fn get_multiple_accounts(
+        &self,
+        pubkeys: &[String],
+    ) -> anyhow::Result<(u64, Vec<Option<Vec<u8>>>)> {
+        let cfg = json!({"encoding": "base64+zstd", "commitment": self.commitment.as_str()});
+        let result = self
+            .call("getMultipleAccounts", json!([pubkeys, cfg]))
+            .await?;
+        let slot = result["context"]["slot"]
+            .as_u64()
+            .ok_or_else(|| anyhow::anyhow!("getMultipleAccounts: no context.slot"))?;
+        let values = result["value"]
+            .as_array()
+            .ok_or_else(|| anyhow::anyhow!("getMultipleAccounts: non-array value"))?;
+        anyhow::ensure!(
+            values.len() == pubkeys.len(),
+            "getMultipleAccounts: {} accounts answered for {} asked",
+            values.len(),
+            pubkeys.len()
+        );
+        let accounts = values
+            .iter()
+            .map(|value| match value {
+                Value::Null => Ok(None),
+                value => decode_account_data(&value["data"]).map(Some),
+            })
+            .collect::<anyhow::Result<_>>()?;
+        Ok((slot, accounts))
+    }
+
+    async fn get_signatures_for_address(
+        &self,
+        address: &str,
+        limit: usize,
+    ) -> anyhow::Result<Vec<SignatureEntry>> {
+        let cfg = json!({"limit": limit, "commitment": self.commitment.as_str()});
+        let result = self
+            .call("getSignaturesForAddress", json!([address, cfg]))
+            .await?;
+        result
+            .as_array()
+            .ok_or_else(|| anyhow::anyhow!("getSignaturesForAddress: non-array result"))?
+            .iter()
+            .map(|row| {
+                let signature = row["signature"]
+                    .as_str()
+                    .ok_or_else(|| anyhow::anyhow!("getSignaturesForAddress: missing signature"))?;
+                let slot = row["slot"]
+                    .as_u64()
+                    .ok_or_else(|| anyhow::anyhow!("getSignaturesForAddress: missing slot"))?;
+                let err = Some(&row["err"]).filter(|e| !e.is_null()).cloned();
+                Ok((endpoint_text([signature], ENDPOINT_TEXT_CHARS), slot, err))
+            })
+            .collect()
     }
 }
 
@@ -1015,13 +1072,131 @@ mod tests {
         }})
         .to_string();
         let (url, _bodies, _heads) = spawn_reply_server(vec![Reply::ok(body)]).await;
-        let (slot, logs) = plain_client(url)
+        let (slot, err, logs) = plain_client(url)
             .get_transaction("sig")
             .await
             .expect("a reply")
             .expect("a transaction");
         assert_eq!(slot, 7);
+        assert_eq!(err, None);
         assert_eq!(logs, ["Program log: ok", r"Program log: \u{1b}[2J\nforged"]);
+    }
+
+    /// Spec §2.1: `getTransaction` asks for version 1, so a reply that holds
+    /// a version-1 transaction is read like any other; a failed
+    /// transaction's own error comes with it.
+    #[tokio::test]
+    async fn a_version_1_transaction_is_asked_for_and_read_with_its_error() {
+        let on_chain = json!({"InstructionError": [2, {"Custom": 175}]});
+        let body = json!({"jsonrpc": "2.0", "id": 1, "result": {
+            "slot": 9,
+            "version": 1,
+            "meta": {"err": on_chain, "logMessages": ["Program log: failed"]},
+        }})
+        .to_string();
+        let ok = json!({"jsonrpc": "2.0", "id": 2, "result": {
+            "slot": 10,
+            "version": 1,
+            "meta": {"err": null, "logMessages": null},
+        }})
+        .to_string();
+        let (url, bodies, _heads) = spawn_reply_server(vec![Reply::ok(body), Reply::ok(ok)]).await;
+        let client = plain_client(url);
+        let failed = client.get_transaction("sig").await.expect("a reply");
+        assert_eq!(
+            failed,
+            Some((9, Some(on_chain), vec!["Program log: failed".to_string()]))
+        );
+        let landed = client.get_transaction("sig").await.expect("a reply");
+        assert_eq!(landed, Some((10, None, Vec::new())));
+        let asked: Value = serde_json::from_str(&bodies.lock().unwrap()[0]).expect("a request");
+        assert_eq!(asked["method"], "getTransaction");
+        assert_eq!(asked["params"][1]["maxSupportedTransactionVersion"], 1);
+    }
+
+    /// The order-state read (spec §1.8): the accounts of one
+    /// `getMultipleAccounts` reply, in the order asked, at its one slot. The
+    /// reply is mainnet's for instrument 0's five accounts.
+    #[tokio::test]
+    async fn multiple_accounts_are_read_in_order_at_the_reply_s_slot() {
+        let reply = include_str!("../../tests/fixtures/spot_orders_instr0.json").to_string();
+        let (url, bodies, _heads) = spawn_reply_server(vec![Reply::ok(reply)]).await;
+        let keys: Vec<String> = ["a", "b", "c", "d", "e"].map(String::from).to_vec();
+        let (slot, accounts) = plain_client(url)
+            .get_multiple_accounts(&keys)
+            .await
+            .expect("a reply");
+        assert_eq!(slot, 477_960_030);
+        let sizes: Vec<usize> = accounts
+            .iter()
+            .map(|a| a.as_ref().expect("an account").len())
+            .collect();
+        assert_eq!(sizes, [2344, 728, 1816, 1880, 2264]);
+        let asked: Value = serde_json::from_str(&bodies.lock().unwrap()[0]).expect("a request");
+        assert_eq!(asked["method"], "getMultipleAccounts");
+        assert_eq!(asked["params"][0], json!(keys));
+        assert_eq!(asked["params"][1]["commitment"], "confirmed");
+    }
+
+    /// An account that does not exist is `None` in its place; a reply with
+    /// another count of accounts than asked, or with no slot, is an error.
+    #[tokio::test]
+    async fn multiple_accounts_keep_a_missing_one_in_its_place() {
+        let reply = |value: Value, context: Value| {
+            Reply::ok(
+                json!({"jsonrpc": "2.0", "id": 1, "result": {"context": context, "value": value}})
+                    .to_string(),
+            )
+        };
+        let account = json!({"data": ["AQID", "base64"]});
+        let (url, _bodies, _heads) = spawn_reply_server(vec![
+            reply(json!([null, account]), json!({"slot": 5})),
+            reply(json!([account]), json!({"slot": 5})),
+            reply(json!([null, account]), json!({})),
+        ])
+        .await;
+        let client = plain_client(url);
+        let keys: Vec<String> = ["a", "b"].map(String::from).to_vec();
+        assert_eq!(
+            client.get_multiple_accounts(&keys).await.expect("a reply"),
+            (5, vec![None, Some(vec![1, 2, 3])])
+        );
+        let err = client.get_multiple_accounts(&keys).await.unwrap_err();
+        assert!(
+            err.to_string().contains("1 accounts answered for 2 asked"),
+            "{err}"
+        );
+        let err = client.get_multiple_accounts(&keys).await.unwrap_err();
+        assert!(err.to_string().contains("no context.slot"), "{err}");
+    }
+
+    /// One page, newest first, as the endpoint orders it; a signature is
+    /// endpoint text.
+    #[tokio::test]
+    async fn the_signatures_of_an_address_are_one_page_of_signature_slot_and_error() {
+        let on_chain = json!({"InstructionError": [2, {"Custom": 210}]});
+        let body = json!({"jsonrpc": "2.0", "id": 1, "result": [
+            {"signature": "sigB", "slot": 12, "err": null, "memo": null, "blockTime": 1},
+            {"signature": "sig\u{1b}A", "slot": 11, "err": on_chain},
+        ]})
+        .to_string();
+        let (url, bodies, _heads) = spawn_reply_server(vec![Reply::ok(body)]).await;
+        let page = plain_client(url)
+            .get_signatures_for_address("instr", 1_000)
+            .await
+            .expect("a reply");
+        assert_eq!(
+            page,
+            [
+                ("sigB".to_string(), 12, None),
+                (r"sig\u{1b}A".to_string(), 11, Some(on_chain)),
+            ]
+        );
+        let asked: Value = serde_json::from_str(&bodies.lock().unwrap()[0]).expect("a request");
+        assert_eq!(asked["method"], "getSignaturesForAddress");
+        assert_eq!(asked["params"][0], "instr");
+        assert_eq!(asked["params"][1]["limit"], 1_000);
+        assert!(asked["params"][1].get("before").is_none());
     }
 
     /// A send's `result` is the transaction's signature, and the sender

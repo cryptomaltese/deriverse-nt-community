@@ -7,7 +7,9 @@
 use deriverse_nt::common::consts::PROGRAM_VERSION;
 use deriverse_nt::decode::instr::decode_instr_account;
 use deriverse_nt::decode::logs::{decode_program_data_line, logs_truncated, DeriverseLogEvent};
-use deriverse_nt::decode::spot::{order_count, spot_client_info, SPOT_TRADE_HEADER_LEN};
+use deriverse_nt::decode::spot::{
+    client_orders, order_count, spot_client_info, RestingOrder, SPOT_TRADE_HEADER_LEN,
+};
 
 #[test]
 fn live_fixture_matches_kit_decode() {
@@ -218,4 +220,87 @@ fn m1a_crossing_iocs_decode_to_the_pinned_shape() {
     assert_eq!((rest.client_id.0, rest.price), (13, 76_720_000_000));
     assert_eq!(pool.price, 76_717_442_637);
     assert_eq!(fees.fees, 246);
+}
+
+/// The five accounts of instrument 0's order-state read, as one mainnet
+/// `getMultipleAccounts` reply returned them at slot 477,960,030 (`Instr`,
+/// `SpotClientInfos`, `SpotBidOrders`, `SpotAskOrders`, `SpotLines`).
+fn order_state_fixture() -> Vec<Vec<u8>> {
+    use base64::Engine;
+    let reply: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/spot_orders_instr0.json")).unwrap();
+    reply["result"]["value"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|account| {
+            base64::engine::general_purpose::STANDARD
+                .decode(account["data"][0].as_str().unwrap())
+                .unwrap()
+        })
+        .collect()
+}
+
+/// The walk of spec §1.8 on mainnet bytes. Client 13 (row 0) rests 16 bids
+/// and 16 asks, client 97 (row 1) 8 bids. Checked against what the walk does
+/// not read: the instrument's ladder (the best bid and ask of the book are
+/// client 13's last entries), the row's `in_orders_asset_tokens` (the sum
+/// of its asks), and the entries outside every client's list, two of which
+/// carry client 13's own id.
+#[test]
+fn a_client_s_resting_orders_are_walked_from_mainnet_order_accounts() {
+    let accounts = order_state_fixture();
+    let [instr, infos, bids, asks, lines] = accounts.as_slice() else {
+        panic!("five accounts");
+    };
+    let o = |order_id, side, remaining, price| RestingOrder {
+        order_id,
+        side,
+        remaining,
+        price,
+    };
+
+    let row = spot_client_info(infos, PROGRAM_VERSION, 0, 0).expect("row 0");
+    assert_eq!(row.client.0, 13);
+    let orders = client_orders(&row, 13, bids, asks, lines, PROGRAM_VERSION, 0).expect("walk");
+    let (bid_side, ask_side): (Vec<&RestingOrder>, Vec<&RestingOrder>) =
+        orders.iter().partition(|r| r.side == 0);
+    assert_eq!((bid_side.len(), ask_side.len()), (16, 16));
+    assert_eq!(orders[0], o(163_155_654, 0, 20_486_040_700, 55_890_000_000));
+    assert_eq!(orders[15], o(163_155_639, 0, 1_331_268_200, 56_120_000_000));
+    assert_eq!(
+        orders[16],
+        o(163_155_670, 1, 20_486_040_700, 56_360_000_000)
+    );
+    assert_eq!(orders[31], o(163_155_655, 1, 944_958_500, 56_130_000_000));
+
+    // The ladder of the same slot: the top of each side is this client's.
+    let snap = decode_instr_account(instr, 0, PROGRAM_VERSION).expect("instr");
+    let (bid, ask) = (snap.spot_bids.top().unwrap(), snap.spot_asks.top().unwrap());
+    assert_eq!((bid.px, bid.qty), (orders[15].price, orders[15].remaining));
+    assert_eq!((ask.px, ask.qty), (orders[31].price, orders[31].remaining));
+    // The row's own count of the asset it holds in orders.
+    assert_eq!(
+        ask_side.iter().map(|r| r.remaining).sum::<i64>(),
+        row.in_orders_asset_tokens.value
+    );
+    // Ask entries 16 and 23 hold old orders under this client's id.
+    for stale in [163_151_618, 163_151_552] {
+        assert!(orders.iter().all(|r| r.order_id != stale), "{stale}");
+    }
+
+    let row = spot_client_info(infos, PROGRAM_VERSION, 0, 1).expect("row 1");
+    assert_eq!(row.client.0, 97);
+    let orders = client_orders(&row, 97, bids, asks, lines, PROGRAM_VERSION, 0).expect("walk");
+    assert_eq!(orders.len(), 8);
+    assert!(orders.iter().all(|r| r.side == 0));
+    assert_eq!(orders[0], o(163_155_679, 0, 2_146_000_000, 54_560_000_000));
+    assert_eq!(orders[7], o(163_155_672, 0, 2_088_000_000, 56_080_000_000));
+    // Bid entries 25 to 27 hold old orders under this client's id.
+    for stale in [162_874_505, 162_874_506, 150_701_454] {
+        assert!(orders.iter().all(|r| r.order_id != stale), "{stale}");
+    }
+
+    // A row read for another client's id is refused at its first entry.
+    assert!(client_orders(&row, 13, bids, asks, lines, PROGRAM_VERSION, 0).is_err());
 }

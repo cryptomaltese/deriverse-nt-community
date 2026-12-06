@@ -10,8 +10,9 @@ use base64::Engine;
 use drv_models::log::{
     log_type, PerpChangeLeverageReport, PerpFeesReport, PerpFillOrderReport, PerpFundingReport,
     PerpMassCancelReport, PerpNewOrderReport, PerpOrderCancelReport, PerpOrderRevokeReport,
-    PerpPlaceOrderReport, SpotFeesReport, SpotFillOrderReport, SpotNewOrderReport,
-    SpotOrderCancelReport, SpotPlaceOrderReport,
+    PerpPlaceOrderReport, PlaceSwapOrderReport, SpotFeesReport, SpotFillOrderReport,
+    SpotMassCancelReport, SpotNewOrderReport, SpotOrderCancelReport, SpotOrderRevokeReport,
+    SpotPlaceMassCancelReport, SpotPlaceOrderReport,
 };
 
 /// Prefix of a program-data log line.
@@ -24,20 +25,24 @@ pub const LOG_TRUNCATED: &str = "Log truncated";
 /// Tag union over the §1.5 report structs.
 #[derive(Clone, Copy)]
 pub enum DeriverseLogEvent {
-    SpotPlaceOrder(SpotPlaceOrderReport),         // tag 10
-    SpotFillOrder(SpotFillOrderReport),           // tag 11
-    SpotNewOrder(SpotNewOrderReport),             // tag 12
-    SpotOrderCancel(SpotOrderCancelReport),       // tag 13
-    SpotFees(SpotFeesReport),                     // tag 15
-    PerpPlaceOrder(PerpPlaceOrderReport),         // tag 18
-    PerpFillOrder(PerpFillOrderReport),           // tag 19
-    PerpNewOrder(PerpNewOrderReport),             // tag 20
-    PerpOrderCancel(PerpOrderCancelReport),       // tag 21
-    PerpOrderRevoke(PerpOrderRevokeReport),       // tag 22
-    PerpFees(PerpFeesReport),                     // tag 23
-    PerpFunding(PerpFundingReport),               // tag 24
-    PerpMassCancel(PerpMassCancelReport),         // tag 26
-    PerpChangeLeverage(PerpChangeLeverageReport), // tag 28
+    SpotPlaceOrder(SpotPlaceOrderReport),           // tag 10
+    SpotFillOrder(SpotFillOrderReport),             // tag 11
+    SpotNewOrder(SpotNewOrderReport),               // tag 12
+    SpotOrderCancel(SpotOrderCancelReport),         // tag 13
+    SpotOrderRevoke(SpotOrderRevokeReport),         // tag 14
+    SpotFees(SpotFeesReport),                       // tag 15
+    SpotPlaceMassCancel(SpotPlaceMassCancelReport), // tag 16
+    SpotMassCancel(SpotMassCancelReport),           // tag 17
+    PerpPlaceOrder(PerpPlaceOrderReport),           // tag 18
+    PerpFillOrder(PerpFillOrderReport),             // tag 19
+    PerpNewOrder(PerpNewOrderReport),               // tag 20
+    PerpOrderCancel(PerpOrderCancelReport),         // tag 21
+    PerpOrderRevoke(PerpOrderRevokeReport),         // tag 22
+    PerpFees(PerpFeesReport),                       // tag 23
+    PerpFunding(PerpFundingReport),                 // tag 24
+    PerpMassCancel(PerpMassCancelReport),           // tag 26
+    PerpChangeLeverage(PerpChangeLeverageReport),   // tag 28
+    SwapOrder(PlaceSwapOrderReport),                // tag 31
 }
 
 fn cast<T: bytemuck::Pod>(payload: &[u8]) -> Option<T> {
@@ -65,7 +70,12 @@ pub fn decode_program_data_line(line: &str) -> Option<DeriverseLogEvent> {
         log_type::SPOT_FILL_ORDER => cast(&payload).map(DeriverseLogEvent::SpotFillOrder),
         log_type::SPOT_NEW_ORDER => cast(&payload).map(DeriverseLogEvent::SpotNewOrder),
         log_type::SPOT_ORDER_CANCEL => cast(&payload).map(DeriverseLogEvent::SpotOrderCancel),
+        log_type::SPOT_ORDER_REVOKE => cast(&payload).map(DeriverseLogEvent::SpotOrderRevoke),
         log_type::SPOT_FEES => cast(&payload).map(DeriverseLogEvent::SpotFees),
+        log_type::SPOT_PLACE_MASS_CANCEL => {
+            cast(&payload).map(DeriverseLogEvent::SpotPlaceMassCancel)
+        }
+        log_type::SPOT_MASS_CANCEL => cast(&payload).map(DeriverseLogEvent::SpotMassCancel),
         log_type::PERP_PLACE_ORDER => cast(&payload).map(DeriverseLogEvent::PerpPlaceOrder),
         log_type::PERP_FILL_ORDER => cast(&payload).map(DeriverseLogEvent::PerpFillOrder),
         log_type::PERP_NEW_ORDER => cast(&payload).map(DeriverseLogEvent::PerpNewOrder),
@@ -75,8 +85,43 @@ pub fn decode_program_data_line(line: &str) -> Option<DeriverseLogEvent> {
         log_type::PERP_FUNDING => cast(&payload).map(DeriverseLogEvent::PerpFunding),
         log_type::PERP_MASS_CANCEL => cast(&payload).map(DeriverseLogEvent::PerpMassCancel),
         log_type::PERP_CHANGE_LEVERAGE => cast(&payload).map(DeriverseLogEvent::PerpChangeLeverage),
+        log_type::SWAP_ORDER => cast(&payload).map(DeriverseLogEvent::SwapOrder),
         _ => None,
     }
+}
+
+/// A transaction's reports in log order, each with its instrument (spec
+/// §1.5): a spot report that carries `instr_id` (tags 10, 13, 16, 31) has its
+/// own; one that carries none (tags 11, 12, 14, 15, 17) has that of the
+/// nearest such report before it, and `None` with none before it. A perp
+/// report has `None` and gives none to the lines after it.
+#[must_use]
+pub fn decode_reports(logs: &[String]) -> Vec<(DeriverseLogEvent, Option<u32>)> {
+    let mut heading = None;
+    logs.iter()
+        .filter_map(|line| decode_program_data_line(line))
+        .map(|event| {
+            let own = match &event {
+                DeriverseLogEvent::SpotPlaceOrder(r) => Some(r.instr_id.0),
+                DeriverseLogEvent::SpotOrderCancel(r) => Some(r.instr_id.0),
+                DeriverseLogEvent::SpotPlaceMassCancel(r) => Some(r.instr_id.0),
+                DeriverseLogEvent::SwapOrder(r) => Some(r.instr_id.0),
+                _ => None,
+            };
+            if own.is_some() {
+                heading = own;
+            }
+            let instr = match &event {
+                DeriverseLogEvent::SpotFillOrder(_)
+                | DeriverseLogEvent::SpotNewOrder(_)
+                | DeriverseLogEvent::SpotOrderRevoke(_)
+                | DeriverseLogEvent::SpotFees(_)
+                | DeriverseLogEvent::SpotMassCancel(_) => heading,
+                _ => own,
+            };
+            (event, instr)
+        })
+        .collect()
 }
 
 /// `true` iff a line equals [`LOG_TRUNCATED`] (spec §1.9).
@@ -88,6 +133,8 @@ pub fn logs_truncated(logs: &[String]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use drv_models::new_types::client::ClientId;
+    use drv_models::new_types::instrument::InstrId;
 
     fn line_for<T: bytemuck::Pod>(report: &T) -> String {
         format!(
@@ -171,6 +218,151 @@ mod tests {
             panic!("expected SpotFees");
         };
         assert_eq!((d.fees, d.ref_payment), (246, 3));
+    }
+
+    #[test]
+    fn revoke_mass_cancel_and_swap_round_trip() {
+        let revoke = SpotOrderRevokeReport {
+            tag: log_type::SPOT_ORDER_REVOKE,
+            side: 1,
+            client_id: ClientId(13),
+            order_id: 44,
+            qty: 5,
+            seq_no: 80,
+            ..Default::default()
+        };
+        assert!(matches!(
+            decode_program_data_line(&line_for(&revoke)),
+            Some(DeriverseLogEvent::SpotOrderRevoke(d))
+                if d.order_id == 44 && d.client_id.0 == 13 && d.side == 1 && d.seq_no == 80
+        ));
+        let head = SpotPlaceMassCancelReport {
+            tag: log_type::SPOT_PLACE_MASS_CANCEL,
+            client_id: ClientId(13),
+            instr_id: InstrId(2),
+            seq_no: 81,
+            ..Default::default()
+        };
+        assert!(matches!(
+            decode_program_data_line(&line_for(&head)),
+            Some(DeriverseLogEvent::SpotPlaceMassCancel(d))
+                if d.client_id.0 == 13 && d.instr_id.0 == 2 && d.seq_no == 81
+        ));
+        let one = SpotMassCancelReport {
+            tag: log_type::SPOT_MASS_CANCEL,
+            order_id: 45,
+            qty: 7,
+            seq_no: 82,
+            ..Default::default()
+        };
+        assert!(matches!(
+            decode_program_data_line(&line_for(&one)),
+            Some(DeriverseLogEvent::SpotMassCancel(d)) if d.order_id == 45 && d.qty == 7
+        ));
+        let swap = PlaceSwapOrderReport {
+            tag: log_type::SWAP_ORDER,
+            instr_id: InstrId(3),
+            seq_no: 83,
+            ..Default::default()
+        };
+        assert!(matches!(
+            decode_program_data_line(&line_for(&swap)),
+            Some(DeriverseLogEvent::SwapOrder(d)) if d.instr_id.0 == 3 && d.seq_no == 83
+        ));
+    }
+
+    fn place(instr: u32) -> String {
+        line_for(&SpotPlaceOrderReport {
+            tag: log_type::SPOT_PLACE_ORDER,
+            instr_id: InstrId(instr),
+            ..Default::default()
+        })
+    }
+
+    fn fill() -> String {
+        line_for(&SpotFillOrderReport {
+            tag: log_type::SPOT_FILL_ORDER,
+            ..Default::default()
+        })
+    }
+
+    fn instruments(logs: &[String]) -> Vec<Option<u32>> {
+        decode_reports(logs).into_iter().map(|(_, i)| i).collect()
+    }
+
+    /// Spec §1.5: a report without `instr_id` belongs to the instrument of
+    /// the nearest report before it that carries one.
+    #[test]
+    fn a_report_without_an_instrument_takes_the_one_of_the_report_that_heads_it() {
+        let logs = vec![
+            "Program log: Instruction: NewSpotOrder".to_string(),
+            place(0),
+            fill(),
+            line_for(&SpotNewOrderReport {
+                tag: log_type::SPOT_NEW_ORDER,
+                ..Default::default()
+            }),
+            line_for(&SpotFeesReport {
+                tag: log_type::SPOT_FEES,
+                ..Default::default()
+            }),
+            line_for(&SpotOrderCancelReport {
+                tag: log_type::SPOT_ORDER_CANCEL,
+                instr_id: InstrId(3),
+                ..Default::default()
+            }),
+            line_for(&SpotOrderRevokeReport {
+                tag: log_type::SPOT_ORDER_REVOKE,
+                ..Default::default()
+            }),
+            line_for(&SpotPlaceMassCancelReport {
+                tag: log_type::SPOT_PLACE_MASS_CANCEL,
+                instr_id: InstrId(5),
+                ..Default::default()
+            }),
+            line_for(&SpotMassCancelReport {
+                tag: log_type::SPOT_MASS_CANCEL,
+                ..Default::default()
+            }),
+            "Program log: between two reports".to_string(),
+            line_for(&SpotMassCancelReport {
+                tag: log_type::SPOT_MASS_CANCEL,
+                ..Default::default()
+            }),
+            line_for(&PlaceSwapOrderReport {
+                tag: log_type::SWAP_ORDER,
+                instr_id: InstrId(7),
+                ..Default::default()
+            }),
+            fill(),
+        ];
+        assert_eq!(
+            instruments(&logs),
+            [0, 0, 0, 0, 3, 3, 5, 5, 5, 7, 7].map(Some).to_vec()
+        );
+    }
+
+    #[test]
+    fn a_report_with_no_instrument_before_it_has_none() {
+        assert_eq!(
+            instruments(&[fill(), place(2), fill()]),
+            [None, Some(2), Some(2)]
+        );
+    }
+
+    /// A perp report carries an `instr_id` and is not one of the four tags
+    /// §1.5 names: it has no instrument here and gives none.
+    #[test]
+    fn a_perp_report_neither_has_nor_gives_an_instrument() {
+        let perp = line_for(&PerpPlaceOrderReport {
+            tag: log_type::PERP_PLACE_ORDER,
+            instr_id: InstrId(9),
+            ..Default::default()
+        });
+        assert_eq!(
+            instruments(&[place(1), perp, fill()]),
+            [Some(1), None, Some(1)]
+        );
     }
 
     #[test]

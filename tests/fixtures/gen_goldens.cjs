@@ -113,6 +113,8 @@ async function main() {
   const newSpotMixedIx = await spot.buildNewSpotOrderInstruction(ctx, newSpotMixedArgs, instr);
   const cancelArgs = { side: 0, instrId: 0, orderId: 987654321012345 };
   const cancelIx = await spot.buildSpotOrderCancelInstruction(ctx, cancelArgs, instr);
+  const massCancelArgs = { instrId: 0 };
+  const massCancelIx = await spot.buildSpotMassCancelInstruction(ctx, massCancelArgs, instr);
   const rpcGetSlot = async () => BigInt(LUT_SLOT + 1); // builder does slot-1
   const depExistsArgs = { tokenId: 2, amount: 10, customId: 0 };
   const depExistsIx = await instrs.buildDepositInstruction(ctx, depExistsArgs, true, rpcGetSlot);
@@ -169,7 +171,7 @@ async function main() {
 
   const out = {
     kit_version: kitPkg.version,
-    drv_models_tag: 'v0.2.74',
+    drv_models_tag: 'v0.2.84',
     program_id: PROGRAM_ID,
     version: VERSION,
     signer_seed_byte: 7,
@@ -201,6 +203,7 @@ async function main() {
       new_spot_order_ioc: { args: newSpotIocArgs, ...dumpIx(newSpotIocIx) },
       new_spot_order_mixed: { args: newSpotMixedArgs, ...dumpIx(newSpotMixedIx) },
       spot_order_cancel: { args: cancelArgs, ...dumpIx(cancelIx) },
+      spot_mass_cancel: { args: massCancelArgs, ...dumpIx(massCancelIx) },
       deposit_exists: { args: depExistsArgs, ...dumpIx(depExistsIx) },
       deposit_first: { args: depExistsArgs, ...dumpIx(depFirstIx) },
       new_perp_order: { data_hex: hex(newPerpIx.data) },
@@ -210,6 +213,7 @@ async function main() {
     signed_txs: {
       new_spot_order: await signedGolden(newSpotIx, true),
       spot_order_cancel: await signedGolden(cancelIx, true),
+      spot_mass_cancel: await signedGolden(massCancelIx, true),
       deposit_first: await signedGolden(depFirstIx, false),
     },
   };

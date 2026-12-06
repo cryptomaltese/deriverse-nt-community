@@ -1,5 +1,50 @@
 # Changelog
 
+## Unreleased
+
+Building blocks for resting orders, with no caller yet, and one new switch. Which orders are
+sent and what the node is told is as in 0.1.3: with `memo_tag` unset, the signed bytes of the
+golden transactions are identical.
+
+### Added
+
+- **`memo_tag` on the execution config, off by default.** With it set, every transaction the
+  crate builds carries one SPL Memo instruction after the venue instruction: no account, the
+  text `drv-nt/<crate version>`. It names the software that built the transaction and nothing
+  else.
+- **The `SpotMassCancel` instruction** (`TxBuilder::spot_mass_cancel_ix`), byte-identical to
+  the kit's, as an instruction and as a signed transaction.
+- **A client's resting orders read from the instrument's order accounts**
+  (`decode::spot::client_orders`): the walk from the client's row along its own list, checked
+  against a mainnet read of instrument 0 (the book's best bid and ask, the row's own total,
+  and the stale entries the walk must not read).
+- **Four more reports decoded** (a revoke, the two of a mass cancel, a swap's head), and
+  `decode::logs::decode_reports`, which gives each report of a transaction the instrument it
+  belongs to.
+- **Two RPC reads:** `getMultipleAccounts` (the accounts in the order asked, at the reply's
+  one slot) and one page of `getSignaturesForAddress`.
+
+### Changed
+
+- **`getTransaction` asks for transaction version 1** (it asked for 0), so the endpoint
+  answers for a version-1 transaction instead of refusing it (`-32015`). The crate's own
+  transactions are version 0 and are read as before. `SolanaRpc::get_transaction` now returns
+  the transaction's own error beside its slot and logs.
+- **For code that builds on this crate's types:** `SolanaRpc` has two more required methods
+  and a new return type for `get_transaction`; `TxBuilder` and `DeriverseExecClientConfig`
+  each have one more public field (`memo_tag`).
+- The golden fixtures are regenerated with kit `1.0.77`: every existing one is byte-identical.
+
+### Documentation
+
+- **The spec defines resting orders ahead of the code** (`LIMIT` + `GTC`, post-only, cancel,
+  mass cancel, and how a fill of a resting order reaches the node). The README says so beside
+  its link to the spec.
+- **The expiry-proof bound was short by one poll interval.** It is `≤ 398 800 ms` at the
+  defaults, not `398 300`: the read that records the proof's slot and the searched read past
+  the margin each wait for a poll. This corrects the spec released with 0.1.3; no code
+  changes, and `drv-exec-live`'s 420 s wait is longer than both.
+
 ## 0.1.3 (2026-12-06)
 
 The crate moves to NautilusTrader's Rust crates `0.69.0` (`2.0.0rc10`) and Rust 1.100.0, and

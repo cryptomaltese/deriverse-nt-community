@@ -7,6 +7,7 @@ use base64::Engine as _;
 use ed25519_dalek::SigningKey;
 use solana_pubkey::Pubkey;
 
+use deriverse_nt::common::consts::{MEMO_PROGRAM_ID, MEMO_TEXT};
 use deriverse_nt::common::symbol::ticker_for_mint;
 use deriverse_nt::tx::accounts::{InstrMeta, VenueContext, VenueDirectory, VenueToken};
 use deriverse_nt::tx::build::{
@@ -137,6 +138,7 @@ fn signed_new_spot_order_matches_kit() {
         ctx: &ctx,
         compute_unit_limit: g["compute_unit_limit"].as_u64().unwrap() as u32,
         compute_unit_price_microlamports: g["compute_unit_price_microlamports"].as_u64().unwrap(),
+        memo_tag: false,
     };
     let ix = b
         .new_spot_order_ix(&NewSpotOrderArgs {
@@ -168,6 +170,7 @@ fn signed_spot_order_cancel_matches_kit() {
         ctx: &ctx,
         compute_unit_limit: g["compute_unit_limit"].as_u64().unwrap() as u32,
         compute_unit_price_microlamports: g["compute_unit_price_microlamports"].as_u64().unwrap(),
+        memo_tag: false,
     };
     let ix = b
         .spot_order_cancel_ix(&SpotOrderCancelArgs {
@@ -188,6 +191,121 @@ fn signed_spot_order_cancel_matches_kit() {
 }
 
 #[test]
+fn signed_spot_mass_cancel_matches_kit() {
+    let g = goldens();
+    let ctx = fixture_ctx(&g);
+    let b = TxBuilder {
+        ctx: &ctx,
+        compute_unit_limit: g["compute_unit_limit"].as_u64().unwrap() as u32,
+        compute_unit_price_microlamports: g["compute_unit_price_microlamports"].as_u64().unwrap(),
+        memo_tag: false,
+    };
+    let ix = b.spot_mass_cancel_ix(0).unwrap();
+    let tx = b
+        .build_signed_tx(
+            &[ix],
+            &dummy_key(&g),
+            g["blockhash"].as_str().unwrap(),
+            &[fixture_lut(&g)],
+        )
+        .unwrap();
+    assert_signed_matches(&tx, &g["signed_txs"]["spot_mass_cancel"]);
+}
+
+/// A compact-u16 of a v0 message at `at`, which moves past it.
+fn shortvec(message: &[u8], at: &mut usize) -> usize {
+    let (mut value, mut shift) = (0usize, 0);
+    loop {
+        let byte = message[*at];
+        *at += 1;
+        value |= usize::from(byte & 0x7f) << shift;
+        if byte & 0x80 == 0 {
+            return value;
+        }
+        shift += 7;
+    }
+}
+
+/// The instructions of a v0 message whose programs are static keys: each
+/// as (program, number of accounts, data).
+fn instructions(message: &[u8]) -> Vec<(Pubkey, usize, Vec<u8>)> {
+    assert_eq!(message[0], 0x80, "v0 message prefix");
+    let mut at = 4; // the prefix and the three header bytes
+    let keys: Vec<Pubkey> = (0..shortvec(message, &mut at))
+        .map(|_| {
+            at += 32;
+            Pubkey::new_from_array(message[at - 32..at].try_into().unwrap())
+        })
+        .collect();
+    at += 32; // the blockhash
+    (0..shortvec(message, &mut at))
+        .map(|_| {
+            let program = keys[usize::from(message[at])];
+            at += 1;
+            let accounts = shortvec(message, &mut at);
+            at += accounts;
+            let len = shortvec(message, &mut at);
+            at += len;
+            (program, accounts, message[at - len..at].to_vec())
+        })
+        .collect()
+}
+
+/// Spec §1.6 step 1: with `memo_tag`, one SPL Memo instruction follows the
+/// venue instruction: no account, data = `MEMO_TEXT`. The instructions
+/// before it are those of the transaction built without it, which is the
+/// kit's (`signed_new_spot_order_matches_kit`).
+#[test]
+fn a_transaction_with_memo_tag_carries_the_memo_after_the_venue_instruction() {
+    let g = goldens();
+    let ctx = fixture_ctx(&g);
+    let build = |memo_tag| {
+        let b = TxBuilder {
+            ctx: &ctx,
+            compute_unit_limit: g["compute_unit_limit"].as_u64().unwrap() as u32,
+            compute_unit_price_microlamports: g["compute_unit_price_microlamports"]
+                .as_u64()
+                .unwrap(),
+            memo_tag,
+        };
+        let ix = b
+            .new_spot_order_ix(&NewSpotOrderArgs {
+                instr_id: 0,
+                side: 0,
+                ioc: 0,
+                order_type: 0,
+                price: 152.25,
+                qty: 0.033,
+                edge_price: 0.0,
+            })
+            .unwrap();
+        b.build_signed_tx(
+            &[ix],
+            &dummy_key(&g),
+            g["blockhash"].as_str().unwrap(),
+            &[fixture_lut(&g)],
+        )
+        .unwrap()
+    };
+    let plain = build(false);
+    assert_signed_matches(&plain, &g["signed_txs"]["new_spot_order"]);
+    let plain = instructions(&plain.message);
+    let tagged = instructions(&build(true).message);
+    assert_eq!(plain.len(), 3);
+    assert_eq!(tagged.len(), 4);
+    assert_eq!(tagged[..3], plain[..]);
+    assert_eq!(
+        tagged[3],
+        (
+            Pubkey::from_str(MEMO_PROGRAM_ID).unwrap(),
+            0,
+            MEMO_TEXT.as_bytes().to_vec()
+        )
+    );
+    assert_eq!(MEMO_TEXT, concat!("drv-nt/", env!("CARGO_PKG_VERSION")));
+}
+
+#[test]
 fn signed_first_deposit_matches_kit_no_lut() {
     let g = goldens();
     let ctx = fixture_ctx(&g);
@@ -195,6 +313,7 @@ fn signed_first_deposit_matches_kit_no_lut() {
         ctx: &ctx,
         compute_unit_limit: g["compute_unit_limit"].as_u64().unwrap() as u32,
         compute_unit_price_microlamports: g["compute_unit_price_microlamports"].as_u64().unwrap(),
+        memo_tag: false,
     };
     let lut_slot = g["pda"]["lut_slot"].as_u64().unwrap() as u32;
     let ix = b

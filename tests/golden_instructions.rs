@@ -72,6 +72,7 @@ fn builder(ctx: &VenueContext) -> TxBuilder<'_> {
         ctx,
         compute_unit_limit: 400_000,
         compute_unit_price_microlamports: 1_000,
+        memo_tag: false,
     }
 }
 
@@ -164,6 +165,14 @@ fn spot_order_cancel_matches_kit() {
         })
         .unwrap();
     assert_ix_matches(&ix, &g["instructions"]["spot_order_cancel"]);
+}
+
+#[test]
+fn spot_mass_cancel_matches_kit() {
+    let g = goldens();
+    let ctx = fixture_ctx(&g);
+    let ix = builder(&ctx).spot_mass_cancel_ix(0).unwrap();
+    assert_ix_matches(&ix, &g["instructions"]["spot_mass_cancel"]);
 }
 
 #[test]

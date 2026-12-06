@@ -595,6 +595,7 @@ struct Submitter {
     clock: &'static AtomicTime,
     compute_unit_limit: u32,
     priority_fee_microlamports: u64,
+    memo_tag: bool,
     market_slippage_bps: u32,
 }
 
@@ -727,6 +728,7 @@ impl Submitter {
             ctx: &t.ctx,
             compute_unit_limit: self.compute_unit_limit,
             compute_unit_price_microlamports: self.priority_fee_microlamports,
+            memo_tag: self.memo_tag,
         };
         let ix = builder.new_spot_order_ix_raw(
             &NewSpotOrderArgs {
@@ -1155,6 +1157,7 @@ impl DeriverseExecutionClient {
             clock: self.clock,
             compute_unit_limit: self.config.compute_unit_limit,
             priority_fee_microlamports: self.config.priority_fee_microlamports,
+            memo_tag: self.config.memo_tag,
             market_slippage_bps: self.config.market_slippage_bps,
         }
     }

@@ -150,6 +150,7 @@ async fn main() -> anyhow::Result<()> {
         ctx: &ctx,
         compute_unit_limit: cfg.compute_unit_limit,
         compute_unit_price_microlamports: cfg.priority_fee_microlamports,
+        memo_tag: cfg.memo_tag,
     };
     let luts = vec![resolve_instrument_lut(rpc.as_ref(), &meta).await?];
 

@@ -10,6 +10,7 @@
 mod common;
 
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::mem::offset_of;
 use std::rc::Rc;
 use std::str::FromStr;
@@ -32,14 +33,14 @@ use nautilus_common::messages::execution::{
 use nautilus_common::messages::ExecutionEvent;
 use nautilus_core::{UnixNanos, UUID4};
 use nautilus_model::enums::{
-    AccountType, LiquiditySide, OmsType, OrderSide, TimeInForce, TriggerType,
+    AccountType, AssetClass, LiquiditySide, OmsType, OrderSide, TimeInForce, TriggerType,
 };
 use nautilus_model::events::{AccountState, OrderAccepted, OrderEventAny, OrderSubmitted};
 use nautilus_model::identifiers::{
     ClientId as NtClientId, ClientOrderId, InstrumentId, OrderListId, StrategyId, Symbol,
     VenueOrderId,
 };
-use nautilus_model::instruments::{CryptoPerpetual, InstrumentAny};
+use nautilus_model::instruments::{CryptoPerpetual, InstrumentAny, PerpetualContract};
 use nautilus_model::orders::{
     LimitOrder, MarketOrder, Order, OrderAny, OrderList, StopMarketOrder,
 };
@@ -58,8 +59,9 @@ use deriverse_nt::decode::instr::decode_instr_account;
 use deriverse_nt::decode::logs::{LOG_TRUNCATED, PROGRAM_DATA_PREFIX};
 use deriverse_nt::decode::spot::spot_client_info;
 use deriverse_nt::execution::{
-    DeriverseExecutionClient, ACCOUNT_STATE_INTERVAL_SECS, DERIVERSE_NOTHING_RESTS,
-    DERIVERSE_NO_QUOTE, DERIVERSE_PROGRAM_ERROR, DERIVERSE_RESTING_ORDERS, DERIVERSE_SUBMIT_ERROR,
+    venue_order_id, DeriverseExecutionClient, Entry, ACCOUNT_STATE_INTERVAL_SECS,
+    DERIVERSE_EXPIRED, DERIVERSE_NOT_RESTING, DERIVERSE_NO_MODIFY, DERIVERSE_NO_QUOTE,
+    DERIVERSE_PROGRAM_ERROR, DERIVERSE_RESTING_ORDERS, DERIVERSE_SUBMIT_ERROR,
 };
 use deriverse_nt::factories::DeriverseExecutionClientFactory;
 use deriverse_nt::rpc::http::definitive_reject;
@@ -72,8 +74,10 @@ use deriverse_nt::tx::keys::signer_pubkey;
 use deriverse_nt::tx::send::{SubmitOutcome, TxSender, ROOTING_MARGIN_SLOTS};
 
 use bytemuck::Zeroable;
+use drv_models::instruction_data::{SpotMassCancelData, SpotOrderCancelData};
 use drv_models::log::{
-    log_type, SpotFeesReport, SpotFillOrderReport, SpotNewOrderReport, SpotPlaceOrderReport,
+    log_type, SpotFeesReport, SpotFillOrderReport, SpotMassCancelReport, SpotNewOrderReport,
+    SpotOrderCancelReport, SpotPlaceMassCancelReport, SpotPlaceOrderReport,
 };
 use drv_models::new_types::client::ClientId;
 use drv_models::state::instrument::InstrAccountHeader;
@@ -122,6 +126,7 @@ fn spot_ioc_tx(ctx: &VenueContext, side: u8, qty_raw: i64) -> VersionedTransacti
                 qty: 0.0,
                 edge_price: 0.0,
             },
+            76_720_000_000,
             qty_raw,
         )
         .expect("spot order ix");
@@ -328,6 +333,7 @@ async fn sent_tx_decodes_back_to_new_spot_order_data() {
                 qty: 0.064_514_173,
                 edge_price: 0.0,
             },
+            76_720_000_000,
             64_514_173,
         )
         .unwrap();
@@ -1331,10 +1337,6 @@ async fn every_local_refusal_is_denied_never_submitted_nothing_sent() {
     // The reason is an `OrderDeniedReason` code, then its detail.
     let rows = [
         (
-            limit("O-GTC", spot, buy, qty(), TimeInForce::Gtc, NO_FLAGS),
-            "UNSUPPORTED_TIME_IN_FORCE: GTC",
-        ),
-        (
             limit("O-FOK", spot, buy, qty(), TimeInForce::Fok, NO_FLAGS),
             "UNSUPPORTED_TIME_IN_FORCE: FOK",
         ),
@@ -1385,7 +1387,7 @@ async fn every_local_refusal_is_denied_never_submitted_nothing_sent() {
         ),
         (
             limit("O-PERP", perp, buy, qty(), ioc, NO_FLAGS),
-            "VALIDATION_FAILED: perpetual instruments are not tradable",
+            "VALIDATION_FAILED: not a spot instrument",
         ),
         (
             limit("O-UNKNOWN", unknown, buy, qty(), ioc, NO_FLAGS),
@@ -2080,8 +2082,9 @@ async fn other_instruction_or_code_is_not_no_trade_ioc() {
 /// `P.order_id` of the synthetic place report.
 const VID: i64 = 700;
 
+/// Instrument 0's venue order id of `order_id` (spec §1.9).
 fn vid(order_id: i64) -> Option<VenueOrderId> {
-    Some(VenueOrderId::new(order_id.to_string()))
+    Some(venue_order_id((0, order_id)))
 }
 
 fn place_report(qty_raw: i64) -> SpotPlaceOrderReport {
@@ -2140,6 +2143,9 @@ fn shape(events: &[OrderEventAny]) -> Vec<(&'static str, Option<VenueOrderId>)> 
                 OrderEventAny::Filled(_) => "Filled",
                 OrderEventAny::Canceled(_) => "Canceled",
                 OrderEventAny::Rejected(_) => "Rejected",
+                OrderEventAny::Updated(_) => "Updated",
+                OrderEventAny::CancelRejected(_) => "CancelRejected",
+                OrderEventAny::CancelDenied(_) => "CancelDenied",
                 _ => "other",
             };
             (kind, e.venue_order_id())
@@ -2675,8 +2681,9 @@ fn drained_orders(rx: &mut UnboundedReceiver<ExecutionEvent>) -> Vec<OrderEventA
         .collect()
 }
 
-/// Cache `order` as accepted (open) under venue order id `venue_order_id`.
-fn cache_open(cache: &Rc<RefCell<Cache>>, order: &OrderAny, venue_order_id: i64) {
+/// Cache `order` as accepted (open) under instrument 0's venue order id of
+/// `order_id`.
+fn cache_open(cache: &Rc<RefCell<Cache>>, order: &OrderAny, order_id: i64) {
     let ts = UnixNanos::default();
     let mut c = cache.borrow_mut();
     c.add_order(order.clone(), None, Some(exec_client_id()), false)
@@ -2697,7 +2704,7 @@ fn cache_open(cache: &Rc<RefCell<Cache>>, order: &OrderAny, venue_order_id: i64)
         order.strategy_id(),
         order.instrument_id(),
         order.client_order_id(),
-        VenueOrderId::new(venue_order_id.to_string()),
+        venue_order_id((0, order_id)),
         account_id(),
         UUID4::new(),
         ts,
@@ -2738,12 +2745,17 @@ fn denials(events: &[OrderEventAny], instrument_id: InstrumentId) -> Vec<Denial>
         .collect()
 }
 
-fn nothing_rests(kind: &'static str, cid: &str, venue_order_id: Option<VenueOrderId>) -> Denial {
+fn denial(
+    kind: &'static str,
+    cid: &str,
+    venue_order_id: Option<VenueOrderId>,
+    reason: &str,
+) -> Denial {
     (
         kind,
         ClientOrderId::from(cid),
         venue_order_id,
-        DERIVERSE_NOTHING_RESTS.to_string(),
+        reason.to_string(),
     )
 }
 
@@ -2878,28 +2890,33 @@ async fn modify_is_modify_denied_no_rpc() {
     assert_eq!(
         denials(&drained_orders(&mut rx), spot),
         [
-            nothing_rests("ModifyDenied", "O-MOD", vid(701)),
-            nothing_rests("ModifyDenied", "O-GONE", None),
+            denial("ModifyDenied", "O-MOD", vid(701), DERIVERSE_NO_MODIFY),
+            denial("ModifyDenied", "O-GONE", None, DERIVERSE_NO_MODIFY),
         ]
     );
     assert_eq!(rpc.total_calls(), calls, "no RPC");
 }
 
+/// A cancel whose venue order id names no entry of the table is denied
+/// locally (spec §1.9 Cancel, Invariant 6). The id is the command's, else the
+/// cached order's.
 #[tokio::test]
-async fn cancel_and_batch_cancel_deny_per_order_no_rpc() {
+async fn a_cancel_naming_no_entry_is_denied_per_order_no_rpc() {
     let spot = spot_id().await;
     let rpc = Arc::new(ScriptedRpc::mainnet());
     let (client, mut rx, cache) = connected(rpc.clone()).await;
     cache_open(&cache, &ioc_buy("O-C1", spot, qty()), 711);
     let calls = rpc.total_calls();
-    client.cancel_order(cancel(spot, "O-C1", vid(711))).unwrap();
+    client.cancel_order(cancel(spot, "O-C1", None)).unwrap();
+    // An id that is none of this venue's.
+    let foreign = Some(VenueOrderId::new("712"));
     client
         .batch_cancel_orders(BatchCancelOrders::new(
             trader_id(),
             Some(exec_client_id()),
             strategy_id(),
             spot,
-            vec![cancel(spot, "O-C2", vid(712)), cancel(spot, "O-C3", None)],
+            vec![cancel(spot, "O-C2", foreign), cancel(spot, "O-C3", None)],
             UUID4::new(),
             UnixNanos::default(),
             None,
@@ -2909,12 +2926,13 @@ async fn cancel_and_batch_cancel_deny_per_order_no_rpc() {
     assert_eq!(
         denials(&drained_orders(&mut rx), spot),
         [
-            nothing_rests("CancelDenied", "O-C1", vid(711)),
-            nothing_rests("CancelDenied", "O-C2", vid(712)),
-            nothing_rests("CancelDenied", "O-C3", None),
+            denial("CancelDenied", "O-C1", vid(711), DERIVERSE_NOT_RESTING),
+            denial("CancelDenied", "O-C2", foreign, DERIVERSE_NOT_RESTING),
+            denial("CancelDenied", "O-C3", None, DERIVERSE_NOT_RESTING),
         ]
     );
     assert_eq!(rpc.total_calls(), calls, "no RPC");
+    assert_eq!((client.in_flight(), client.task_count()), (0, 1));
 }
 
 /// The command each cancel or modify denial answers.
@@ -2965,12 +2983,10 @@ async fn a_denial_names_the_command_it_refuses() {
         None,
         None,
     );
-    let all = cancel_all(spot, None);
     let (cached, gone) = (modify("O-N1"), modify("O-GONE"));
     let expected = [
         single.command_id,
         member.command_id,
-        all.command_id,
         cached.command_id,
         gone.command_id,
     ]
@@ -2978,65 +2994,34 @@ async fn a_denial_names_the_command_it_refuses() {
 
     client.cancel_order(single).unwrap();
     client.batch_cancel_orders(batch).unwrap();
-    client.cancel_all_orders(all).unwrap();
     client.modify_order(cached).unwrap();
     client.modify_order(gone).unwrap();
     assert_eq!(causes(&drained_orders(&mut rx)), expected);
 }
 
+/// `cancel_all_orders` targets the table's entries: with none on the
+/// command's instrument and side it emits nothing and sends nothing, whatever
+/// the cache holds open (spec §1.9 Cancel).
 #[tokio::test]
-async fn cancel_all_denies_each_open_order_no_rpc() {
+async fn cancel_all_with_no_entry_does_nothing() {
     let spot = spot_id().await;
     let rpc = Arc::new(ScriptedRpc::mainnet());
     let (client, mut rx, cache) = connected(rpc.clone()).await;
     cache_open(&cache, &ioc_buy("O-BUY", spot, qty()), 721);
-    let sell = limit(
-        "O-SELL",
-        spot,
-        OrderSide::Sell,
-        qty(),
-        TimeInForce::Ioc,
-        NO_FLAGS,
-    );
-    cache_open(&cache, &sell, 722);
     cache_open(&cache, &ioc_buy("O-PERP", perp_id(), qty()), 723);
-    // Cached but not open.
-    cache
-        .borrow_mut()
-        .add_order(
-            ioc_buy("O-INIT", spot, qty()),
-            None,
-            Some(exec_client_id()),
-            false,
-        )
-        .expect("cache order");
     let calls = rpc.total_calls();
-
-    client
-        .cancel_all_orders(cancel_all(spot, Some(OrderSide::Buy)))
-        .unwrap();
-    assert_eq!(
-        denials(&drained_orders(&mut rx), spot),
-        [nothing_rests("CancelDenied", "O-BUY", vid(721))]
-    );
-
-    client.cancel_all_orders(cancel_all(spot, None)).unwrap();
-    let mut both = denials(&drained_orders(&mut rx), spot);
-    both.sort_by_key(|r| r.1.to_string());
-    assert_eq!(
-        both,
-        [
-            nothing_rests("CancelDenied", "O-BUY", vid(721)),
-            nothing_rests("CancelDenied", "O-SELL", vid(722)),
-        ]
-    );
-
-    // None open on that instrument and side: no event.
-    client
-        .cancel_all_orders(cancel_all(perp_id(), Some(OrderSide::Sell)))
-        .unwrap();
+    for (instrument, side) in [
+        (spot, Some(OrderSide::Buy)),
+        (spot, None),
+        (perp_id(), Some(OrderSide::Sell)),
+    ] {
+        client
+            .cancel_all_orders(cancel_all(instrument, side))
+            .unwrap();
+    }
     assert!(drained_orders(&mut rx).is_empty());
     assert_eq!(rpc.total_calls(), calls, "no RPC");
+    assert_eq!((client.in_flight(), client.task_count()), (0, 1));
 }
 
 #[tokio::test]
@@ -3477,4 +3462,688 @@ async fn reconnect_skips_anomaly_entries() {
         "no status call for the anomaly entry"
     );
     assert_eq!(client.in_flight(), 1, "the anomaly entry stays retained");
+}
+
+// ── Client: resting orders, their cancel and mass cancel (spec §1.4, §1.9) ──
+
+/// `PX` and `qty()`, raw.
+const PX_RAW: i64 = 76_720_000_000;
+const QTY_RAW: i64 = 100_000_000;
+
+/// The logs of an order with `ioc = 0` that rests whole: `P` (`order_id`,
+/// `side`, `QTY_RAW` at `price`) and `N`.
+fn resting_logs(order_id: i64, side: u8, price: i64) -> Vec<String> {
+    let place = SpotPlaceOrderReport {
+        ioc: 0,
+        side,
+        order_id,
+        price,
+        ..place_report(QTY_RAW)
+    };
+    let new = SpotNewOrderReport {
+        side,
+        ..new_order_report(QTY_RAW)
+    };
+    program_data_lines(&[bytemuck::bytes_of(&place), bytemuck::bytes_of(&new)])
+}
+
+fn gtc(id: &str, spot: InstrumentId, side: OrderSide) -> OrderAny {
+    limit(id, spot, side, qty(), TimeInForce::Gtc, NO_FLAGS)
+}
+
+/// Submit `order`, and apply its events to the cache as a node does: the
+/// cached order then carries its venue order id. The events.
+async fn submit_cached(
+    client: &DeriverseExecutionClient,
+    rx: &mut UnboundedReceiver<ExecutionEvent>,
+    cache: &Rc<RefCell<Cache>>,
+    order: &OrderAny,
+) -> Vec<OrderEventAny> {
+    submit(client, cache, order);
+    let events = settled(client, rx).await;
+    for e in &events {
+        cache.borrow_mut().update_order(e).expect("cache event");
+    }
+    events
+}
+
+/// A connected client over `rpc` with one resting BUY, `O-REST` (venue order
+/// `VID`, `qty()` at `PX`), cached as a node caches it. Send 0 was its
+/// transaction; `scripts` answer the sends after it.
+async fn with_resting_order(
+    rpc: &Arc<ScriptedRpc>,
+    scripts: Vec<SendScript>,
+) -> (
+    DeriverseExecutionClient,
+    UnboundedReceiver<ExecutionEvent>,
+    Rc<RefCell<Cache>>,
+) {
+    let spot = spot_id().await;
+    let mut all = vec![SendScript::confirmed(TX_SLOT, resting_logs(VID, 0, PX_RAW))];
+    all.extend(scripts);
+    rpc.set_send_scripts(all);
+    let (client, mut rx, cache) = connected(rpc.clone()).await;
+    let order = gtc("O-REST", spot, OrderSide::Buy);
+    let events = submit_cached(&client, &mut rx, &cache, &order).await;
+    assert_eq!(
+        shape(&events),
+        [("Submitted", None), ("Accepted", vid(VID))]
+    );
+    (client, rx, cache)
+}
+
+/// The entry `with_resting_order` leaves.
+fn the_resting_entry() -> BTreeMap<(u32, i64), Entry> {
+    let entry = Entry {
+        side: 0,
+        price: PX_RAW,
+        quantity: QTY_RAW,
+        remaining: QTY_RAW,
+    };
+    BTreeMap::from([((0, VID), entry)])
+}
+
+/// Tag 13: our cancel of `order_id` on instrument 0.
+fn cancel_report(order_id: i64) -> SpotOrderCancelReport {
+    SpotOrderCancelReport {
+        tag: log_type::SPOT_ORDER_CANCEL,
+        client_id: ClientId(65),
+        order_id,
+        seq_no: 20,
+        ..Default::default()
+    }
+}
+
+/// `events` is exactly one `OrderCancelRejected`, of `cid` under instrument
+/// 0's venue order id of `order_id`; its reason and the command it answers.
+fn cancel_rejected(events: &[OrderEventAny], cid: &str, order_id: i64) -> (String, Option<UUID4>) {
+    let [OrderEventAny::CancelRejected(r)] = events else {
+        panic!("expected one CancelRejected and nothing else, got {events:?}");
+    };
+    assert_eq!(
+        (r.strategy_id, r.client_order_id, r.venue_order_id),
+        (strategy_id(), ClientOrderId::from(cid), vid(order_id))
+    );
+    (r.reason.to_string(), r.causation_id)
+}
+
+/// The data of the venue instruction of sent transaction `index`: the one
+/// after its two compute-budget instructions.
+fn sent_venue_data(rpc: &ScriptedRpc, index: usize) -> Vec<u8> {
+    let ixs = sent_instructions(&rpc.sent()[index]);
+    assert_eq!(ixs.len(), 3, "two compute-budget instructions, one venue's");
+    assert_eq!(ixs[2].0, program_id());
+    ixs[2].2.clone()
+}
+
+/// Spec §1.9 Submit and Apply: a `LIMIT` + `GTC` order goes out with
+/// `ioc = 0`; what is left of it rests: `OrderAccepted`, an entry, and no
+/// terminal event.
+#[tokio::test]
+async fn a_gtc_limit_order_rests_accepted_with_an_entry_and_no_terminal_event() {
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    // `with_resting_order` asserts the events: Submitted, Accepted.
+    let (client, _rx, _cache) = with_resting_order(&rpc, vec![]).await;
+    let d = the_sent_order(&rpc).await;
+    assert_eq!((d.tag, d.ioc, d.order_type, d.side), (12, 0, 0, 0));
+    assert_eq!(
+        (d.price, d.amount.value, d.edge_price),
+        (PX_RAW, QTY_RAW, 0)
+    );
+    assert_eq!(client.table().entries, the_resting_entry());
+    assert_eq!(client.in_flight(), 0, "the submit's entry is terminal");
+}
+
+/// Spec §1.4: post-only goes out as the venue's `MakerOnly` (`order_type =
+/// 3`). At a price that would trade the venue places the order at another
+/// price, the one its place report carries: the node is told with
+/// `OrderUpdated`, and the entry holds that price.
+#[tokio::test]
+async fn a_repriced_post_only_order_is_updated_to_the_price_it_rests_at() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let placed = 76_710_000_000;
+    rpc.set_send_scripts(vec![SendScript::confirmed(
+        TX_SLOT,
+        resting_logs(VID, 0, placed),
+    )]);
+    let (client, mut rx, cache) = connected(rpc.clone()).await;
+    let flags = Flags {
+        post_only: true,
+        ..NO_FLAGS
+    };
+    let order = limit(
+        "O-POST",
+        spot,
+        OrderSide::Buy,
+        qty(),
+        TimeInForce::Gtc,
+        flags,
+    );
+    submit(&client, &cache, &order);
+    let events = settled(&client, &mut rx).await;
+    assert_eq!(
+        shape(&events),
+        [
+            ("Submitted", None),
+            ("Accepted", vid(VID)),
+            ("Updated", vid(VID))
+        ]
+    );
+    let OrderEventAny::Updated(u) = &events[2] else {
+        unreachable!()
+    };
+    assert_eq!(
+        (u.client_order_id, u.price, u.quantity),
+        (
+            order.client_order_id(),
+            Some(Price::from("76.710000000")),
+            qty()
+        )
+    );
+    let d = the_sent_order(&rpc).await;
+    assert_eq!((d.ioc, d.order_type, d.price), (0, 3, PX_RAW));
+    assert_eq!(client.table().entries[&(0, VID)].price, placed);
+}
+
+/// Spec §1.9 Cancel: one transaction carrying `SpotOrderCancel { side,
+/// instr_id, order_id }` of the entry; applied, its tag-13 line is the
+/// order's `OrderCanceled`, and the entry goes. The venue order id is read
+/// from the cached order when the command carries none.
+#[tokio::test]
+async fn a_cancel_that_confirms_cancels_the_order_and_its_entry_goes() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let report = program_data_lines(&[bytemuck::bytes_of(&cancel_report(VID))]);
+    let scripts = vec![SendScript::confirmed(TX_SLOT + 1, report)];
+    let (client, mut rx, _cache) = with_resting_order(&rpc, scripts).await;
+    client.cancel_order(cancel(spot, "O-REST", None)).unwrap();
+
+    let events = settled(&client, &mut rx).await;
+    assert_eq!(shape(&events), [("Canceled", vid(VID))]);
+    assert_eq!(events[0].client_order_id(), ClientOrderId::from("O-REST"));
+    assert_eq!(rpc.sent().len(), 2);
+    let data: SpotOrderCancelData = bytemuck::pod_read_unaligned(&sent_venue_data(&rpc, 1));
+    assert_eq!(
+        (data.tag, data.side, data.instr_id.0, data.order_id),
+        (13, 0, 0, VID)
+    );
+    assert!(client.table().entries.is_empty());
+    assert_eq!(client.in_flight(), 0, "terminal");
+}
+
+/// Spec §1.9 Cancel: venue errors 175 (the order does not rest on that side)
+/// and 212 (the client has no orders row for the instrument), raised by the
+/// venue instruction at preflight or on chain, are
+/// `OrderCancelRejected(DERIVERSE_NOT_RESTING)` under the command's id. The
+/// table moves only by an applied report (Invariant 20).
+#[tokio::test]
+async fn venue_errors_175_and_212_reject_a_cancel_as_not_resting() {
+    let spot = spot_id().await;
+    for (code, preflight) in [(175, true), (212, true), (175, false), (212, false)] {
+        let rpc = Arc::new(ScriptedRpc::mainnet());
+        let err = instruction_error(2, code);
+        let landed = SendScript::confirmed_err(TX_SLOT + 1, vec![], Some(err.clone()));
+        let (client, mut rx, _cache) = with_resting_order(&rpc, vec![landed]).await;
+        if preflight {
+            rpc.push_send(Err(SendError::Definitive {
+                reason: format!("custom program error: {code:#x}"),
+                err: Some(err),
+            }));
+        }
+        let command = cancel(spot, "O-REST", vid(VID));
+        let command_id = command.command_id;
+        client.cancel_order(command).unwrap();
+
+        let events = settled(&client, &mut rx).await;
+        assert_eq!(
+            cancel_rejected(&events, "O-REST", VID),
+            (DERIVERSE_NOT_RESTING.to_string(), Some(command_id)),
+            "{code} preflight {preflight}"
+        );
+        assert_eq!(rpc.calls(Method::SendTransaction), 2);
+        assert_eq!(client.table().entries, the_resting_entry());
+        assert_eq!(client.in_flight(), 0, "terminal");
+    }
+}
+
+/// Any other error keeps its row: the endpoint's reason at preflight,
+/// `DERIVERSE_PROGRAM_ERROR: <e>` on chain; and error 175 from another
+/// instruction than the venue's is not `DERIVERSE_NOT_RESTING`.
+#[tokio::test]
+async fn any_other_error_rejects_a_cancel_with_its_reason() {
+    let spot = spot_id().await;
+    let verbatim = "Transaction simulation failed: custom program error: 0x84";
+    let on_chain = instruction_error(1, 175);
+    let rows = [
+        (
+            Some(SendError::Definitive {
+                reason: verbatim.to_string(),
+                err: Some(instruction_error(2, 132)),
+            }),
+            verbatim.to_string(),
+        ),
+        (None, format!("{DERIVERSE_PROGRAM_ERROR}: {on_chain}")),
+    ];
+    for (send, reason) in rows {
+        let rpc = Arc::new(ScriptedRpc::mainnet());
+        let landed = SendScript::confirmed_err(TX_SLOT + 1, vec![], Some(on_chain.clone()));
+        let (client, mut rx, _cache) = with_resting_order(&rpc, vec![landed]).await;
+        if let Some(e) = send {
+            rpc.push_send(Err(e));
+        }
+        client
+            .cancel_order(cancel(spot, "O-REST", vid(VID)))
+            .unwrap();
+        let events = settled(&client, &mut rx).await;
+        assert_eq!(cancel_rejected(&events, "O-REST", VID).0, reason);
+        assert_eq!(client.table().entries, the_resting_entry());
+        assert_eq!(client.in_flight(), 0, "terminal");
+    }
+}
+
+/// Spec §1.9 Cancel: a cancel whose transaction expires is
+/// `OrderCancelRejected(DERIVERSE_EXPIRED)`; the order still rests, and the
+/// ledger entry is pruned.
+#[tokio::test(start_paused = true)]
+async fn an_expired_cancel_leaves_the_order_open() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let (client, mut rx, _cache) = with_resting_order(&rpc, vec![SendScript::expires()]).await;
+    let command = cancel(spot, "O-REST", vid(VID));
+    let command_id = command.command_id;
+    client.cancel_order(command).unwrap();
+
+    let events = settled(&client, &mut rx).await;
+    assert_eq!(
+        cancel_rejected(&events, "O-REST", VID),
+        (DERIVERSE_EXPIRED.to_string(), Some(command_id))
+    );
+    assert_eq!(rpc.calls(Method::SendTransaction), 2);
+    assert_eq!(client.table().entries, the_resting_entry());
+    assert_eq!(client.in_flight(), 0, "pruned");
+}
+
+/// Spec §1.9 Cancel, the pre-send row: a blockhash error is
+/// `OrderCancelRejected(DERIVERSE_SUBMIT_ERROR: <e>)`, with nothing sent and
+/// no ledger entry.
+#[tokio::test]
+async fn a_cancel_that_cannot_be_signed_is_rejected_and_nothing_is_sent() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let (client, mut rx, _cache) = with_resting_order(&rpc, vec![]).await;
+    rpc.fail_blockhash();
+    client
+        .cancel_order(cancel(spot, "O-REST", vid(VID)))
+        .unwrap();
+    let events = settled(&client, &mut rx).await;
+    let (reason, _) = cancel_rejected(&events, "O-REST", VID);
+    assert!(
+        reason.starts_with(&format!("{DERIVERSE_SUBMIT_ERROR}: ")),
+        "{reason}"
+    );
+    assert!(
+        reason.contains("scripted getLatestBlockhash failure"),
+        "{reason}"
+    );
+    assert_eq!(rpc.calls(Method::SendTransaction), 1, "the order's only");
+    assert_eq!(client.in_flight(), 0);
+    assert_eq!(client.table().entries, the_resting_entry());
+}
+
+/// Spec §1.9 Cancel, the `Confirmed{err: None}` row. Untruncated logs with
+/// no tag-13 line: `OrderCancelRejected(DERIVERSE_PROGRAM_ERROR: no cancel
+/// report)`, terminal. Truncated or null logs: no event, one error logged,
+/// and the ledger entry is retained.
+#[tokio::test]
+async fn a_confirmed_cancel_without_its_report_is_rejected_or_retained() {
+    let spot = spot_id().await;
+    let mut cut = program_data_lines(&[bytemuck::bytes_of(&cancel_report(VID))]);
+    cut.pop();
+    cut.push(LOG_TRUNCATED.to_string());
+    let rows = [
+        (program_data_lines(&[]), true),
+        (cut, false),
+        (Vec::new(), false),
+    ];
+    for (logs, rejected) in rows {
+        let rpc = Arc::new(ScriptedRpc::mainnet());
+        let scripts = vec![SendScript::confirmed(TX_SLOT + 1, logs)];
+        let (client, mut rx, _cache) = with_resting_order(&rpc, scripts).await;
+        capture_logs();
+        client
+            .cancel_order(cancel(spot, "O-REST", vid(VID)))
+            .unwrap();
+        let events = settled(&client, &mut rx).await;
+        let signature = tx_signature(&rpc.sent()[1]);
+        let errors = captured_logs()
+            .into_iter()
+            .filter(|(level, msg)| *level == log::Level::Error && msg.contains(&signature))
+            .count();
+        if rejected {
+            assert_eq!(
+                cancel_rejected(&events, "O-REST", VID).0,
+                format!("{DERIVERSE_PROGRAM_ERROR}: no cancel report")
+            );
+            assert_eq!((client.in_flight(), errors), (0, 0), "terminal");
+        } else {
+            assert!(events.is_empty(), "{events:?}");
+            assert_eq!((client.in_flight(), errors), (1, 1), "retained");
+        }
+        assert_eq!(client.table().entries, the_resting_entry());
+    }
+}
+
+/// `stop`, `disconnect` and `dispose` keep the table (Invariant 20). A
+/// cancel of an entry while the client is not connected is refused with no
+/// RPC call.
+#[tokio::test]
+async fn a_cancel_while_disconnected_is_denied_and_the_table_is_kept() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let (mut client, mut rx, _cache) = with_resting_order(&rpc, vec![]).await;
+    client.disconnect().await.unwrap();
+    assert_eq!(client.table().entries, the_resting_entry());
+    let calls = rpc.total_calls();
+    client
+        .cancel_order(cancel(spot, "O-REST", vid(VID)))
+        .unwrap();
+    client.cancel_all_orders(cancel_all(spot, None)).unwrap();
+    let not_connected = format!("{DERIVERSE_SUBMIT_ERROR}: not connected");
+    assert_eq!(
+        denials(&drained_orders(&mut rx), spot),
+        [
+            denial("CancelDenied", "O-REST", vid(VID), &not_connected),
+            denial("CancelDenied", "O-REST", vid(VID), &not_connected),
+        ]
+    );
+    assert_eq!(rpc.total_calls(), calls, "no RPC");
+    assert_eq!(client.in_flight(), 0);
+}
+
+/// Two resting orders over `rpc`: BUY `O-BUY` (venue order 700) and SELL
+/// `O-SELL` (701), cached as a node caches them. Sends 0 and 1 were theirs;
+/// `scripts` answer the sends after them.
+async fn with_two_resting_orders(
+    rpc: &Arc<ScriptedRpc>,
+    scripts: Vec<SendScript>,
+) -> (
+    DeriverseExecutionClient,
+    UnboundedReceiver<ExecutionEvent>,
+    Rc<RefCell<Cache>>,
+) {
+    let spot = spot_id().await;
+    let mut all = vec![
+        SendScript::confirmed(TX_SLOT, resting_logs(700, 0, PX_RAW)),
+        SendScript::confirmed(TX_SLOT, resting_logs(701, 1, PX_RAW)),
+    ];
+    all.extend(scripts);
+    rpc.set_send_scripts(all);
+    let (client, mut rx, cache) = connected(rpc.clone()).await;
+    for (id, side, order_id) in [
+        ("O-BUY", OrderSide::Buy, 700),
+        ("O-SELL", OrderSide::Sell, 701),
+    ] {
+        let events = submit_cached(&client, &mut rx, &cache, &gtc(id, spot, side)).await;
+        assert_eq!(
+            shape(&events),
+            [("Submitted", None), ("Accepted", vid(order_id))]
+        );
+    }
+    assert_eq!(client.table().entries.len(), 2);
+    (client, rx, cache)
+}
+
+/// Spec §1.9 Cancel: `cancel_all_orders` with no side is one transaction
+/// carrying `SpotMassCancel { instr_id }`; applied, each tag-17 line under
+/// its tag-16 line is the `OrderCanceled` of the entry it names.
+#[tokio::test]
+async fn a_mass_cancel_cancels_each_entry_of_the_instrument() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let head = SpotPlaceMassCancelReport {
+        tag: log_type::SPOT_PLACE_MASS_CANCEL,
+        client_id: ClientId(65),
+        seq_no: 30,
+        ..Default::default()
+    };
+    let one = |order_id: i64, seq_no: i64| SpotMassCancelReport {
+        tag: log_type::SPOT_MASS_CANCEL,
+        order_id,
+        seq_no,
+        ..Default::default()
+    };
+    let logs = program_data_lines(&[
+        bytemuck::bytes_of(&head),
+        bytemuck::bytes_of(&one(700, 31)),
+        bytemuck::bytes_of(&one(701, 32)),
+    ]);
+    let scripts = vec![SendScript::confirmed(TX_SLOT + 1, logs)];
+    let (client, mut rx, _cache) = with_two_resting_orders(&rpc, scripts).await;
+    client.cancel_all_orders(cancel_all(spot, None)).unwrap();
+
+    let events = settled(&client, &mut rx).await;
+    assert_eq!(
+        shape(&events),
+        [("Canceled", vid(700)), ("Canceled", vid(701))]
+    );
+    let cids: Vec<_> = events.iter().map(OrderEventAny::client_order_id).collect();
+    assert_eq!(
+        cids,
+        [ClientOrderId::from("O-BUY"), ClientOrderId::from("O-SELL")]
+    );
+    assert_eq!(rpc.sent().len(), 3, "one transaction for both orders");
+    let data: SpotMassCancelData = bytemuck::pod_read_unaligned(&sent_venue_data(&rpc, 2));
+    assert_eq!((data.tag, data.instr_id.0), (15, 0));
+    assert!(client.table().entries.is_empty());
+    assert_eq!(client.in_flight(), 0, "terminal");
+}
+
+/// A mass cancel's rows are the cancel's with every targeted entry in the
+/// order's place: rejected, each entry gets the `OrderCancelRejected`, under
+/// the command's id.
+#[tokio::test]
+async fn a_rejected_mass_cancel_rejects_the_cancel_of_each_entry() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let (client, mut rx, _cache) = with_two_resting_orders(&rpc, vec![]).await;
+    rpc.push_send(Err(SendError::Definitive {
+        reason: "custom program error: 0xd4".to_string(),
+        err: Some(instruction_error(2, 212)),
+    }));
+    let command = cancel_all(spot, None);
+    let command_id = command.command_id;
+    client.cancel_all_orders(command).unwrap();
+
+    let events = settled(&client, &mut rx).await;
+    assert_eq!(events.len(), 2, "{events:?}");
+    for (event, (cid, order_id)) in events.chunks(1).zip([("O-BUY", 700), ("O-SELL", 701)]) {
+        assert_eq!(
+            cancel_rejected(event, cid, order_id),
+            (DERIVERSE_NOT_RESTING.to_string(), Some(command_id))
+        );
+    }
+    assert_eq!(client.table().entries.len(), 2);
+    assert_eq!(client.in_flight(), 0, "terminal");
+}
+
+/// Spec §1.9 Cancel: `cancel_all_orders` with a side is one `cancel_order`
+/// per entry of that side: one `SpotOrderCancel` transaction each.
+#[tokio::test]
+async fn cancel_all_with_a_side_cancels_each_entry_of_that_side() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let report = program_data_lines(&[bytemuck::bytes_of(&cancel_report(701))]);
+    let scripts = vec![SendScript::confirmed(TX_SLOT + 1, report)];
+    let (client, mut rx, _cache) = with_two_resting_orders(&rpc, scripts).await;
+    client
+        .cancel_all_orders(cancel_all(spot, Some(OrderSide::Sell)))
+        .unwrap();
+
+    let events = settled(&client, &mut rx).await;
+    assert_eq!(shape(&events), [("Canceled", vid(701))]);
+    assert_eq!(events[0].client_order_id(), ClientOrderId::from("O-SELL"));
+    assert_eq!(rpc.sent().len(), 3);
+    let data: SpotOrderCancelData = bytemuck::pod_read_unaligned(&sent_venue_data(&rpc, 2));
+    assert_eq!(
+        (data.tag, data.side, data.instr_id.0, data.order_id),
+        (13, 1, 0, 701)
+    );
+    let left: Vec<_> = client.table().entries.into_keys().collect();
+    assert_eq!(left, [(0, 700)]);
+}
+
+/// Spec §1.9 Apply: one line may be a taker fill of the submit's order and a
+/// maker fill of an entry: our own IOC matched our own resting order. The
+/// maker fill names the entry's order, its trade id ends in `-M`, and the
+/// rebate is a negative commission.
+#[tokio::test]
+async fn an_own_order_matched_against_an_own_resting_order_fills_both() {
+    let primary = venue_ctx().await.client_primary.to_string();
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    // The ClientPrimary account: `c` = 65, the client of the reports below.
+    rpc.set_account(
+        &primary,
+        &[100],
+        client_primary_bytes(&[token_row(USDC_TOKEN_ID, 12_340_000)]),
+    );
+    let place = SpotPlaceOrderReport {
+        order_id: 702,
+        ..place_report(QTY_RAW)
+    };
+    let fill = SpotFillOrderReport {
+        client_id: ClientId(65),
+        order_id: 701,
+        rebates: 30,
+        ..fill_report(QTY_RAW, 11)
+    };
+    let logs = program_data_lines(&[
+        bytemuck::bytes_of(&place),
+        bytemuck::bytes_of(&fill),
+        bytemuck::bytes_of(&fees_report(300)),
+    ]);
+    rpc.set_send_scripts(vec![
+        SendScript::confirmed(TX_SLOT, resting_logs(701, 1, PX_RAW)),
+        SendScript::confirmed(TX_SLOT + 1, logs),
+    ]);
+    let (client, mut rx, cache) = connected(rpc.clone()).await;
+    submit_cached(
+        &client,
+        &mut rx,
+        &cache,
+        &gtc("O-ASK", spot, OrderSide::Sell),
+    )
+    .await;
+    submit(&client, &cache, &ioc_buy("O-BUY", spot, qty()));
+
+    let events = settled(&client, &mut rx).await;
+    assert_eq!(
+        shape(&events),
+        [
+            ("Submitted", None),
+            ("Accepted", vid(702)),
+            ("Filled", vid(702)),
+            ("Filled", vid(701))
+        ]
+    );
+    let maker = (
+        "0-11-M".to_string(),
+        "0.100000000".to_string(),
+        "76.720000000".to_string(),
+        "-0.00003000 USDC".to_string(),
+        LiquiditySide::Maker,
+        "USDC".to_string(),
+    );
+    assert_eq!(
+        fills_shown(&events),
+        [
+            taker_usdc("0-11", "0.100000000", "76.720000000", "0.00030000 USDC"),
+            maker
+        ]
+    );
+    let OrderEventAny::Filled(f) = &events[3] else {
+        unreachable!()
+    };
+    assert_eq!(
+        (f.client_order_id, f.order_side),
+        (ClientOrderId::from("O-ASK"), OrderSide::Sell)
+    );
+    assert!(client.table().entries.is_empty(), "the entry is filled");
+    let reports = client
+        .generate_fill_reports(fill_reports(None, None, None, None))
+        .await
+        .unwrap();
+    let sides: Vec<_> = reports
+        .iter()
+        .map(|r| (r.venue_order_id, r.order_side, r.liquidity_side))
+        .collect();
+    assert_eq!(
+        sides,
+        [
+            (vid(702).unwrap(), OrderSide::Buy, LiquiditySide::Taker),
+            (vid(701).unwrap(), OrderSide::Sell, LiquiditySide::Maker),
+        ]
+    );
+}
+
+/// The wire price is the order's `Price` in raw `DF` units by integer
+/// arithmetic (spec §1.4): 2^53 + 1, which no `f64` holds, is sent exact.
+#[tokio::test]
+async fn a_limit_price_above_2_pow_53_raw_is_sent_exact() {
+    let raw: i64 = (1 << 53) + 1;
+    assert_eq!(raw, 9_007_199_254_740_993);
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let (client, _rx, cache) = connected(rpc.clone()).await;
+    let order = limit_at(
+        "O-BIG",
+        spot,
+        OrderSide::Buy,
+        qty(),
+        Price::from("9007199.254740993"),
+        TimeInForce::Ioc,
+        NO_FLAGS,
+    );
+    submit(&client, &cache, &order);
+    assert_eq!(the_sent_order(&rpc).await.price, raw);
+}
+
+/// Spec §1.4: the cache holding the order's instrument as anything but a
+/// `CurrencyPair` is a DENIED row, whatever the directory holds under that
+/// id.
+#[tokio::test]
+async fn an_instrument_cached_as_anything_but_a_currency_pair_is_denied() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let (client, mut rx, cache) = connected(rpc.clone()).await;
+    // A perpetual contract under the directory's spot id.
+    let perp = PerpetualContract::builder()
+        .instrument_id(spot)
+        .raw_symbol(Symbol::from("WSOL-USDC"))
+        .underlying(Symbol::from("WSOL").inner())
+        .asset_class(AssetClass::Cryptocurrency)
+        .quote_currency(Currency::USDC())
+        .settlement_currency(Currency::USDC())
+        .is_inverse(false)
+        .price_precision(9)
+        .size_precision(9)
+        .price_increment(Price::from("0.000000001"))
+        .size_increment(Quantity::from("0.000000001"))
+        .ts_event(UnixNanos::default())
+        .ts_init(UnixNanos::default())
+        .build()
+        .expect("perpetual contract");
+    cache
+        .borrow_mut()
+        .add_instrument(InstrumentAny::PerpetualContract(perp))
+        .expect("cache instrument");
+    let order = ioc_buy("O-NOT-SPOT", spot, qty());
+    submit(&client, &cache, &order);
+    assert_eq!(
+        denied_reason(&order_events(&mut rx, 1).await, order.client_order_id()),
+        "VALIDATION_FAILED: not a spot instrument"
+    );
+    assert_nothing_sent(&rpc);
+    assert_eq!(client.in_flight(), 0);
 }

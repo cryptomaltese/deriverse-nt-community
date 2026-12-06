@@ -6,6 +6,10 @@
 //! confirmation's fills apply (Invariant 5). With the position check on, the
 //! node leaves a filled order's position alone. A denied order is closed: the
 //! node keeps nothing in flight for it.
+//!
+//! Those nodes are built around a factory of this file, which asks nothing of
+//! the node's `submission_recovery_policy`. The crate's own factory asks for
+//! `RetainUnresolved`: the last test builds a node with it under each policy.
 
 mod common;
 
@@ -105,7 +109,7 @@ impl ExecutionClientFactory for ScriptedFactory {
     }
 }
 
-/// Submits one LIMIT BUY when it starts: IOC, or GTC and post-only.
+/// Submits one LIMIT IOC BUY when it starts, post-only or not.
 struct OneIoc {
     core: StrategyCore,
     instrument_id: InstrumentId,
@@ -127,11 +131,7 @@ impl DataActor for OneIoc {
             OrderSide::Buy,
             Quantity::from(QTY),
             Price::from(PX),
-            Some(if self.post_only {
-                TimeInForce::Gtc
-            } else {
-                TimeInForce::Ioc
-            }),
+            Some(TimeInForce::Ioc),
             None,
             Some(self.post_only),
             None,
@@ -370,5 +370,45 @@ async fn a_denied_order_is_closed_and_nothing_stays_in_flight() {
         .map(|o| o.status());
     assert_eq!(status, Some(OrderStatus::Denied));
     ran.expect("node run");
+    node.dispose();
+}
+
+/// The crate's factory tells the node that an order of this client must be
+/// kept after a command times out
+/// (`requires_order_retention_on_command_timeout`, spec §2.4). A node whose
+/// `submission_recovery_policy` is `ResolveLocally` does not build with it;
+/// one at `RetainUnresolved`, the node's default, does.
+#[tokio::test]
+async fn a_node_builds_with_the_factory_at_retain_unresolved_only() {
+    let _one_node = ONE_NODE.lock().await;
+    let build = |policy: SubmissionRecoveryPolicy| {
+        let config = LiveExecutionEngineConfig {
+            submission_recovery_policy: policy,
+            ..Default::default()
+        };
+        LiveNode::builder(trader_id(), Environment::Live)
+            .expect("builder")
+            .with_exec_engine_config(config)
+            .add_exec_client(
+                None,
+                Box::new(DeriverseExecutionClientFactory::new(account_id())),
+                Box::new(DeriverseExecClientConfig::default()),
+            )
+            .expect("execution client")
+            .build()
+    };
+    let refused = build(SubmissionRecoveryPolicy::ResolveLocally)
+        .expect_err("ResolveLocally: the factory's requirement is not met");
+    assert!(
+        refused
+            .to_string()
+            .contains("requires submission_recovery_policy=RetainUnresolved"),
+        "{refused:#}"
+    );
+    assert_eq!(
+        LiveExecutionEngineConfig::default().submission_recovery_policy,
+        SubmissionRecoveryPolicy::RetainUnresolved
+    );
+    let mut node = build(SubmissionRecoveryPolicy::RetainUnresolved).expect("RetainUnresolved");
     node.dispose();
 }

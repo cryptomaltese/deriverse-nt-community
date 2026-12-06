@@ -41,7 +41,7 @@ use deriverse_nt::decode::logs::{decode_program_data_line, DeriverseLogEvent};
 use deriverse_nt::rpc::SolanaRpc;
 use deriverse_nt::tx::accounts::{resolve_directory, resolve_instrument_lut, VenueContext};
 use deriverse_nt::tx::build::{
-    snap_qty_to_step_raw, NewSpotOrderArgs, SpotOrderCancelArgs, TxBuilder,
+    price_to_raw, snap_qty_to_step_raw, NewSpotOrderArgs, SpotOrderCancelArgs, TxBuilder,
 };
 use deriverse_nt::tx::keys::{load_signing_key, signer_pubkey};
 use deriverse_nt::tx::send::{SubmitOutcome, TxLedger, TxRecord, TxSender};
@@ -275,7 +275,10 @@ async fn main() -> anyhow::Result<()> {
             let ix = match qty_raw_override {
                 // Wire-exact: the balance-derived integer, never the
                 // display float (round-trip overshoot ⇒ oversell ⇒ 132).
-                Some(raw) => builder.new_spot_order_ix_raw(&order_args, raw)?,
+                Some(raw) => {
+                    let price_raw = price_to_raw(order_args.price);
+                    builder.new_spot_order_ix_raw(&order_args, price_raw, raw)?
+                }
                 None => builder.new_spot_order_ix(&order_args)?,
             };
             let (blockhash, lvbh) = rpc.get_latest_blockhash().await?;

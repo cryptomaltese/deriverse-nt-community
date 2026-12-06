@@ -241,17 +241,19 @@ impl TxBuilder<'_> {
     pub fn new_spot_order_ix(&self, a: &NewSpotOrderArgs) -> anyhow::Result<Instruction> {
         let m = self.instr(a.instr_id)?;
         let qty_raw = qty_to_raw(a.qty, m.asset_decs);
-        self.new_spot_order_ix_raw(a, qty_raw)
+        self.new_spot_order_ix_raw(a, price_to_raw(a.price), qty_raw)
     }
 
-    /// Wire-exact qty entry point: `qty_raw` is written verbatim as the
-    /// order amount; `a.qty` is display-only here. Qty-targeted closes use
-    /// this path — the display-float round-trip (÷10^decs then ×10^decs +
-    /// round) rounds UP 1–2 raw units for amounts ≥ ~2^51, which oversells
-    /// a balance-derived close (the venue rejects, never clamps).
+    /// Wire-exact entry point: `price_raw` and `qty_raw` are written
+    /// verbatim as the order's price and amount; `a.price` and `a.qty` are
+    /// not read. A display float holds neither exactly past 2^53 raw units:
+    /// the round trip (÷10^decs then ×10^decs + round) rounds a quantity UP
+    /// 1–2 raw units for amounts ≥ ~2^51, which oversells a balance-derived
+    /// close (the venue rejects, never clamps).
     pub fn new_spot_order_ix_raw(
         &self,
         a: &NewSpotOrderArgs,
+        price_raw: i64,
         qty_raw: i64,
     ) -> anyhow::Result<Instruction> {
         let m = self.instr(a.instr_id)?;
@@ -262,7 +264,7 @@ impl TxBuilder<'_> {
             order_type: a.order_type,
             side: a.side,
             instr_id: InstrId(a.instr_id),
-            price: price_to_raw(a.price),
+            price: price_raw,
             amount: CappedI64 { value: qty_raw },
             edge_price: price_to_raw(a.edge_price),
         };

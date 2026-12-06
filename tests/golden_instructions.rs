@@ -308,9 +308,16 @@ fn raw_qty_entry_encodes_wire_exact_where_float_path_overshoots() {
         qty: qty_raw as f64 / 1e9, // display value (fixture instr 0: 9 decs)
         edge_price: 0.0,
     };
-    let ix = builder(&ctx).new_spot_order_ix_raw(&args, qty_raw).unwrap();
+    let price_raw = 9_007_199_254_740_993_i64; // 2^53 + 1: no f64 holds it
+    let ix = builder(&ctx)
+        .new_spot_order_ix_raw(&args, price_raw, qty_raw)
+        .unwrap();
     let data: NewSpotOrderData = bytemuck::pod_read_unaligned(&ix.data);
-    assert_eq!(data.amount.value, qty_raw, "raw path must encode verbatim");
+    assert_eq!(
+        (data.price, data.amount.value),
+        (price_raw, qty_raw),
+        "raw path must encode verbatim"
+    );
     let ix_float = builder(&ctx).new_spot_order_ix(&args).unwrap();
     let data_float: NewSpotOrderData = bytemuck::pod_read_unaligned(&ix_float.data);
     assert_eq!(

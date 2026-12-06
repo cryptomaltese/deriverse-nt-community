@@ -125,4 +125,10 @@ impl ExecutionClientFactory for DeriverseExecutionClientFactory {
     fn config_type(&self) -> &str {
         "DeriverseExecClientConfig"
     }
+
+    /// `true`: a node whose `submission_recovery_policy` is not
+    /// `RetainUnresolved` does not build with this client (spec §2.4).
+    fn requires_order_retention_on_command_timeout(&self) -> bool {
+        true
+    }
 }

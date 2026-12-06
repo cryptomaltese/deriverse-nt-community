@@ -68,8 +68,7 @@ k = 0 spot_bids, 1 spot_asks, 2 perp_bids, 3 perp_asks
 ```
 
 Reference decode: `kit/src/engine/index.ts` (~lines 815–860). The header+ladder
-region is the first `INSTR_SNAPSHOT_LEN` bytes; the rest of the account
-(RB-tree book internals) is not decoded.
+region is the whole account, `INSTR_SNAPSHOT_LEN` bytes.
 
 Scaling (kit `constants.ts`): prices divide by `DF`;
 quantities divide by `10^asset_token_decs_count`; crncy amounts by
@@ -336,8 +335,8 @@ funding.
   (`state/types.rs:377`, 40 B) at `24 + 40·line` of `SpotLines`. An entry
   whose `orig_client_id ≠` the header `id`, an entry or a line past its
   account's end, or `NULL_ORDER` (`0xFFFF`) before the count is reached: the
-  read is `Err` (Invariant 7). Entries outside the walk hold stale orders
-  and are not read.
+  read is `Err` (Invariant 7). Entries outside the walk are not
+  read.
 - Spot `AccountState`, per token `t` of the directory's spot instruments,
   raw `10^-decs(t)` units, `[t = asset_i]` / `[t = crncy_i]` selecting the
   `SpotClientInfo` side of instrument `i`:
@@ -353,8 +352,7 @@ funding.
   One `AccountBalance` per token, in ascending token id: two tokens whose
   tickers resolve to one currency code are two balances of that currency in
   the one `AccountState`, and the read logs a `warn` naming both.
-  An active transaction with instrument `i` moves `A_{t,i}` into `R_t`; an
-  order on `i` spends `R_t + A_{t,i}` (kit `types/responses.ts:73–76`). A read = one `get_account_info` of ClientPrimary, then one
+  A read = one `get_account_info` of ClientPrimary, then one
   `SpotClientInfo` read per `SpotOrders` row inside the directory (a row
   outside it is skipped, one `warn`); its slot = the least
   `context.slot` over its calls, an answer that carries none counting as 0. A read
@@ -369,7 +367,7 @@ funding.
   task. Any other read that fails is logged at `error`.
 
 Instrument provider: `getProgramAccounts` filtered to
-`AccountType::Instr = 7` discriminator → decode headers → one
+the `Instr` discriminator (§1.3) → decode headers → one
 `CurrencyPair` per `Instr` account, whatever its `mask`; the token registry (`state/token.rs` / kit
 `TokenStateModel`) resolves `asset_token_id` / `crncy_token_id` to mint +
 decimals — it carries no ticker names. An `Instr` account over a token the
@@ -399,7 +397,8 @@ logs, never the NT order.
 
 **Table.** The client holds its resting orders, `(instr_id, order_id) →
 { side, price, quantity, remaining }` in raw units, and per instrument `base
-= (slot, head)`, the last settled order-state read (§1.8). An entry's
+= (slot, head)`, the last settled order-state read (§1.8); for an instrument
+with none the scan applies nothing and no line is below its head. An entry's
 order, whose `ClientOrderId` its events carry, is the first of: the order
 of the submit whose `P` carried the entry's `order_id`, whichever made the
 entry, Apply's first row or a re-base for a submit retained on the anomaly
@@ -410,11 +409,10 @@ the node's thread only, at `connect` and in each command and report method
 (§2.4); a task takes the last read. A line that names an entry with no
 order moves the table like any other (Invariant 20); in place of its event
 the entry's `OrderStatusReport` (below) is sent, as the line leaves the
-entry. The node books its fill as it does a re-base's and, holding no order
-under that `VenueOrderId`, creates one and registers it (NT
-`execution/src/engine/mod.rs:1084–1112, 1472–1525`; a node that filters
-unclaimed external orders: §7). Any other event for an entry with no order
-is not emitted, one `error`.
+entry. The node books its fill as it does a re-base's (a node that holds
+no order under that `VenueOrderId`: §2.4 `register_external_order`; one that
+filters unclaimed external orders: §7). Any other event for an entry with no
+order is not emitted, one `error`.
 
 **Submit.** Each submit transaction carries exactly one `NewSpotOrder`. A
 `SubmitOrder` whose order is absent from the cache or closed is logged and
@@ -491,13 +489,15 @@ line's `seq_no`, whatever `client_id` it or its tag-16 line carries and
 whether or not `c` is known, is the `OrderCanceled` of the entry it names,
 else of the order the cache held open under that `VenueOrderId` at the last
 cache read (Table). A line
-that names neither gives no event and one `error`, unless the ledger holds a
-submit entry on that instrument, neither terminal nor retained on the
-anomaly row: its `(instr_id, order_id)` is then a held order, one `warn`. A
+that names neither gives no event and one `error`, unless its
+instrument has an open submit, a submit entry of the ledger that a poll can
+still resolve: neither terminal, nor retained on the anomaly row, nor left
+unpolled at `connect` (Invariant 17). Its `(instr_id, order_id)` is then a
+held order, one `warn`. A
 submit whose `P` names a held order takes it out, on the anomaly row too; on
 the first row with `N`, `OrderCanceled` then follows its `OrderFilled`s in
 place of the entry and of `OrderUpdated`. Every apply ends by dropping the
-held orders of each instrument the ledger holds no such submit entry on.
+held orders of each instrument with no open submit.
 
 **Fill path.** Three feeders hand transactions to Apply: the §1.6 step-7
 poll of each ledger entry; the hint; the scan.
@@ -529,23 +529,26 @@ poll of each ledger entry; the hint; the scan.
   scanned: nothing is applied. Else each entry with `err = null`, a slot in
   the window and a signature not yet applied: `getTransaction`, then Apply,
   oldest first; one that cannot be read is skipped, logged at `error`.
-- Re-base on `R`, then `base = (s, head)`:
+- Re-base on `R` against the table as of `head`, then `base = (s, head)`;
+  an entry a report of `seq_no ≥ head` made or removed stays as that report
+  left it:
   - an entry whose `remaining` as of `head` differs from `R`'s: `remaining`
     moves by the difference, and one `OrderStatusReport` of the entry
     (below) is sent: the node books a lower `remaining` as one fill at the
     order's price, with no commission;
   - an entry `R` does not hold: it goes, with no event and one `error` that
     names it (the node's order: open, §7);
-  - an order of `R` the table does not hold, once the ledger holds no
-    `Pending` submit on its instrument: it becomes an entry, `quantity =
+  - an order of `R` the table as of `head` does not hold, once its
+    instrument has no open submit (Apply): it becomes an entry, `quantity =
     remaining`, and one `OrderStatusReport` of it is sent.
 
 Bound: a fill of an entry in a transaction at slot `f` is an `OrderFilled`,
-the report in its place (Table), or inside a re-base, by the settling of the first read at a slot ≥ `f`: `2 ·
-order_state_interval_secs` after the endpoint serves `f` at `commitment`,
-plus the scan's reads, each bounded by §2.1. With the hint, and the order an
-entry when its transaction is read, it is one notification and one
-`getTransaction` after that slot.
+the report in its place (Table), or inside a re-base, by the settling of the
+first read at a slot ≥ `f`: `2 · order_state_interval_secs` after the
+endpoint serves `f` at `commitment`, plus the scan's reads, each bounded by
+§2.1. With the hint, and the order an entry when its transaction is read, it
+is one notification and up to `HINT_ATTEMPTS` `getTransaction` reads,
+`signature_poll_interval_ms` apart, after that slot.
 
 ```
 OrderFilled, taker, per F of a submit:
@@ -586,7 +589,7 @@ pub struct DeriverseRpcSubscriptionClient   // JSON-RPC over WS
 //   -> stream of (slot, bytes)         [base64+zstd; full account per notification]
 // logs_subscribe(program_id)          [mentions: [program_id]]
 //   -> stream of (slot, signature, err, logs)
-// slot_subscribe() -> stream of slot         [liveness heartbeat]
+// slot_subscribe() -> stream of slot
 ```
 
 `Commitment` = enum `processed | confirmed | finalized`; adapter default
@@ -854,7 +857,7 @@ the adapter authenticates the venue, not the Strategy.
      `last_slot` (Invariant 3) since the socket last delivered it a
      notification, in this session (`connect` sets it to 0).
 
-   Nothing else moves the flag.
+   Nothing else moves the flag but `reset` (Invariant 18).
 3. The WS is a latency hint, never truth. The REST reads
    (`get_account_info`, `data_slice = (0, INSTR_SNAPSHOT_LEN)`) are a
    subscription's first and the interval's:
@@ -903,8 +906,8 @@ the adapter authenticates the venue, not the Strategy.
    mismatch fails loud, never a partial parse.
 8. All venue ids (`order_id`, `client_id`, `seq_no`) are integer types end
    to end; none pass through `f64`.
-9. Funding: no `FundingRateUpdate` is emitted until `perp_funding_rate`
-   units are verified against a live perp book.
+9. Funding: no `FundingRateUpdate` is emitted; the unit of
+   `perp_funding_rate` is unverified.
 10. The keypair path and the API key path are config; the key bytes and the
     API key's value never serialize into any URL, error or debug output, nor
     into a log record this crate writes, unless the endpoint sends the API
@@ -1042,9 +1045,7 @@ Out:
   reference (mid vs EMA) and its perp applicability; the price a spot
   `MakerOnly` order is placed at when its own would trade; when the program
   revokes a resting order (tag 14); whether the program matches an order
-  against a resting order of the same client (the venue's user guide says
-  such an order is rejected; it says the same of a `MakerOnly` order that
-  would trade, which the program places, §1.4).
+  against a resting order of the same client.
 - Adapter questions carried open: what closes the node's order of an entry a
   re-base removes with no event (§1.9); a line of an entry with no order
   under a node that filters unclaimed external orders

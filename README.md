@@ -192,7 +192,8 @@ UTC), was exercised by real (not simulated) transactions in the mainnet run
 described under [Execution](#execution) below. On 2026-12-02 that program had
 not changed, and release 0.1.1 was run against it without a fill. On
 2026-12-04 it still had not changed, and release 0.1.2 was run against it the
-same way.
+same way. On 2026-12-06 it still had not changed, and release 0.1.3 was run
+against it the same way.
 
 The account, log and instruction layouts are `drv-models` `v0.2.84`
 (2026-11-25), read against `v0.2.74` on 2026-12-04: no struct, account type,
@@ -540,7 +541,8 @@ and a MARKET sell that closed the position back out. Then through a Nautilus
 filled. The transactions are listed in [CHANGELOG.md](CHANGELOG.md). Release
 0.1.1 repeated the steps that move no funds on 2026-12-02 at commit `9da3325`,
 through the client and through a `LiveNode`: the denials, and the IOC that
-cannot match. Release 0.1.2 repeated them on 2026-12-04 at commit `8265b7b`.
+cannot match. Release 0.1.2 repeated them on 2026-12-04 at commit `8265b7b`. Release 0.1.3
+repeated them on 2026-12-06 at commit `934bc92`, on the `0.69.0` crates.
 
 #### 4. Set up your wallet
 

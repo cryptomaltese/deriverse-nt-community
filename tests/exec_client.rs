@@ -4148,3 +4148,94 @@ async fn an_instrument_cached_as_anything_but_a_currency_pair_is_denied() {
     assert_nothing_sent(&rpc);
     assert_eq!(client.in_flight(), 0);
 }
+
+/// Spec Invariant 17: a cancel's retained ledger entry is re-polled at the
+/// next `connect`, and its outcome resolves by the cancel's rows.
+#[tokio::test(start_paused = true)]
+async fn reconnect_repolls_a_pending_cancel_to_its_row() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    // Pending at the first status read; confirmed with its report at the next.
+    let report = program_data_lines(&[bytemuck::bytes_of(&cancel_report(VID))]);
+    let mut script = SendScript::confirmed(TX_SLOT + 1, report);
+    script.status = Seq::of([None, Some(confirmed_status(TX_SLOT + 1, None))]);
+    let (mut client, mut rx, _cache) = with_resting_order(&rpc, vec![script]).await;
+    client
+        .cancel_order(cancel(spot, "O-REST", vid(VID)))
+        .unwrap();
+    eventually(|| rpc.sent().len() == 2 && rpc.status_calls(&tx_signature(&rpc.sent()[1])) == 1)
+        .await;
+    client.disconnect().await.unwrap();
+    assert_eq!(client.in_flight(), 1, "retained across the teardown");
+    assert!(drained_orders(&mut rx).is_empty(), "pending: no event");
+
+    client.connect().await.expect("reconnect");
+    assert_eq!(
+        shape(&settled(&client, &mut rx).await),
+        [("Canceled", vid(VID))]
+    );
+    assert!(client.table().entries.is_empty());
+    assert_eq!(client.in_flight(), 0, "terminal");
+    assert_eq!(
+        rpc.calls(Method::SendTransaction),
+        2,
+        "re-polled, never re-sent"
+    );
+}
+
+/// Spec §1.9 Apply: a line of a mass cancel of the ledger that names no
+/// entry is the `OrderCanceled` of the order the cache holds open under that
+/// venue order id. With no such order there is no event, and one error.
+#[tokio::test]
+async fn a_mass_cancel_line_naming_no_entry_cancels_the_cached_open_order() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let head = SpotPlaceMassCancelReport {
+        tag: log_type::SPOT_PLACE_MASS_CANCEL,
+        client_id: ClientId(65),
+        seq_no: 30,
+        ..Default::default()
+    };
+    let lines: Vec<SpotMassCancelReport> = [700, 701, 705, 706]
+        .into_iter()
+        .map(|order_id| SpotMassCancelReport {
+            tag: log_type::SPOT_MASS_CANCEL,
+            order_id,
+            seq_no: 31,
+            ..Default::default()
+        })
+        .collect();
+    let mut reports = vec![bytemuck::bytes_of(&head)];
+    reports.extend(lines.iter().map(bytemuck::bytes_of));
+    let scripts = vec![SendScript::confirmed(
+        TX_SLOT + 1,
+        program_data_lines(&reports),
+    )];
+    let (client, mut rx, cache) = with_two_resting_orders(&rpc, scripts).await;
+    // Open in the cache under venue order 705, and no entry of the table;
+    // nothing is known of 706.
+    cache_open(&cache, &gtc("O-EXT", spot, OrderSide::Buy), 705);
+    capture_logs();
+    client.cancel_all_orders(cancel_all(spot, None)).unwrap();
+
+    let events = settled(&client, &mut rx).await;
+    assert_eq!(
+        shape(&events),
+        [
+            ("Canceled", vid(700)),
+            ("Canceled", vid(701)),
+            ("Canceled", vid(705))
+        ]
+    );
+    assert_eq!(events[2].client_order_id(), ClientOrderId::from("O-EXT"));
+    let signature = tx_signature(&rpc.sent()[2]);
+    let errors: Vec<String> = captured_logs()
+        .into_iter()
+        .filter(|(level, msg)| *level == log::Level::Error && msg.contains(&signature))
+        .map(|(_, msg)| msg)
+        .collect();
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].contains("706"), "{}", errors[0]);
+    assert!(client.table().entries.is_empty());
+    assert_eq!(client.in_flight(), 0, "terminal");
+}

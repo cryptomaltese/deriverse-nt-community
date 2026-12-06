@@ -485,8 +485,10 @@ A cancel or a mass cancel of the ledger is the exception: each of its
 tag-13 lines, and of its tag-17 lines under a tag-16 line, whatever the
 line's `seq_no`, whatever `client_id` it or its tag-16 line carries and
 whether or not `c` is known, is the fifth row's of the entry it names, else
-the `OrderCanceled` of the order the cache held open under that
-`VenueOrderId` at the last cache read (Table). A line
+the cancel of the order the cache held open under that `VenueOrderId` at the
+last cache read (Table): that order's `OrderStatusReport` (below),
+CANCELED, the node booking the fills it has not; a `qty` outside `[0,` that
+order's quantity`]`: one `error` and `OrderCanceled`. A line
 that names neither gives no event and one `error`, unless its
 instrument has an open submit, a submit entry of the ledger that a poll can
 still resolve: neither terminal, nor retained on the anomaly row, nor left
@@ -582,6 +584,10 @@ OrderStatusReport of an entry:
 OrderStatusReport of a held order (Apply):
                     as an entry's, with side, price, quantity = P's, CANCELED,
                     filled_qty = P.qty − the held line's qty
+OrderStatusReport of a cached order that is no entry (Apply):
+                    venue_order_id, client_order_id, side, quantity = the cached
+                    order's; LIMIT, GTC, no price; CANCELED,
+                    filled_qty = quantity − the line's qty
 ```
 
 `TradeId` ≤ 36 chars (NT `model/src/identifiers/trade_id.rs:67`).
@@ -952,7 +958,8 @@ the adapter authenticates the venue, not the Strategy.
 17. Every task the execution client spawns (each ledger entry's
     confirm/expire poll, unbounded at the transport layer; each hint's read;
     the account-state and order-state intervals) is tracked; `stop`, `disconnect` and `dispose` abort and drain them
-    idempotently. An aborted poll's ledger entry is retained (Invariant 11).
+    idempotently, and a task spawned after that, before the next `connect`,
+    does not run. An aborted poll's ledger entry is retained (Invariant 11).
     The next `connect` restarts the §1.6 step-7 poll of every retained entry
     but three kinds, which stay as they are: one that a §1.9 retained row
     left on a `Confirmed` transaction; a submit entry whose order is not in

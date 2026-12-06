@@ -10,7 +10,7 @@
 //! |---|---|---|
 //! | `ioc-nomatch` | LIMIT IOC BUY `QTY` at best bid × 0.95 | `Submitted`, `Canceled`, or `Submitted`, `Accepted`, `Canceled`; nothing filled |
 //! | `ioc-fill` | LIMIT IOC BUY `QTY` at best ask × 1.01 | `Submitted`, `Accepted`, `Filled` × k ≥ 1; the cached order `FILLED` for `QTY` |
-//! | `post-only` | LIMIT GTC BUY `QTY`, post-only, at best bid × 0.95 | `Denied(UNSUPPORTED_POST_ONLY)` alone, in `on_order_denied`; nothing sent |
+//! | `post-only` | LIMIT IOC BUY `QTY`, post-only, at best bid × 0.95 | `Denied(UNSUPPORTED_POST_ONLY)` alone, in `on_order_denied`; nothing sent |
 //!
 //! Each step is recorded in the strategy callback of its name. The run
 //! prints `drv-node <command>: <steps>`, whatever the node's end, then `PASS`
@@ -139,7 +139,8 @@ impl DataActor for OneOrder {
         let (px, tif, post_only) = match self.rung {
             Rung::IocNomatch => (quote.bid_price.as_f64() * 0.95, TimeInForce::Ioc, false),
             Rung::IocFill => (quote.ask_price.as_f64() * 1.01, TimeInForce::Ioc, false),
-            Rung::PostOnly => (quote.bid_price.as_f64() * 0.95, TimeInForce::Gtc, true),
+            // Post-only rests only as LIMIT + GTC: on an IOC it is denied.
+            Rung::PostOnly => (quote.bid_price.as_f64() * 0.95, TimeInForce::Ioc, true),
         };
         if QTY * px > MAX_NOTIONAL_USD {
             let mut run = self.run.borrow_mut();

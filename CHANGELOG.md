@@ -2,11 +2,33 @@
 
 ## Unreleased
 
-Building blocks for resting orders, with no caller yet, and one new switch. Which orders are
-sent and what the node is told is as in 0.1.3: with `memo_tag` unset, the signed bytes of the
-golden transactions are identical.
+Resting orders, in progress: a `LIMIT` + `GTC` order is sent and rests, and a cancel is a
+transaction. Not there yet: a fill of a resting order by another trader's order is not
+reported, the order status reports are an error while an order rests, and a restarted client
+does not know the orders it left resting. An IOC is sent and resolved as in 0.1.3, under a new
+form of venue order id: with `memo_tag` unset, the signed bytes of the golden transactions are
+identical.
 
 ### Added
+
+- **A `LIMIT` + `GTC` order rests.** It is sent with `ioc = 0`, post-only as the venue's
+  `MakerOnly` order type; post-only on any other order is still denied. Its transaction gives
+  `OrderAccepted`, an `OrderFilled` for each fill it took on the way in, and no terminal event
+  for what rests. When the venue placed it at another price than the one sent (a price off
+  the tick, a post-only price that would have traded), `OrderUpdated` carries that price.
+- **`cancel_order`, `batch_cancel_orders` and `cancel_all_orders` send transactions.** A
+  cancel of an order this client rested is one `SpotOrderCancel`: `OrderCanceled` once its
+  transaction reports it. `cancel_all_orders` with no side is one `SpotMassCancel` for the
+  instrument; with a side, one cancel per order of that side. A cancel that names nothing
+  this client rested is `OrderCancelDenied(DERIVERSE_NOT_RESTING)`, with nothing sent. One
+  the venue refuses because the order no longer rests (its errors 175 and 212) is
+  `OrderCancelRejected(DERIVERSE_NOT_RESTING)`; one whose transaction expires is
+  `OrderCancelRejected(DERIVERSE_EXPIRED)`, and the order still rests.
+- **A fill of a resting order inside this client's own transaction** (its own order matched
+  against it) is an `OrderFilled` of the resting order: maker, the trade id ending in `-M`,
+  the venue's rebate as a negative commission.
+- **`execution::apply`** maps one landed transaction's reports to these events and moves the
+  table of resting orders (`OrderTable`). It replaces `map_ioc_logs`.
 
 - **`memo_tag` on the execution config, off by default.** With it set, every transaction the
   crate builds carries one SPL Memo instruction after the venue instruction: no account, the
@@ -26,13 +48,34 @@ golden transactions are identical.
 
 ### Changed
 
+- **The venue order id is `<instrument id>-<order id>`** (it was the order id alone), on every
+  order event and fill report, an IOC's included: `0-17782742` for order 17782742 of
+  instrument 0. Code that reads the id as a number must read the part after the dash.
+- **A node must leave `submission_recovery_policy` at `RetainUnresolved`**, its default: the
+  execution factory now tells the node so (`requires_order_retention_on_command_timeout`),
+  and a node configured `ResolveLocally` does not build with this client.
+- **Reasons a strategy may match on.** `modify_order` is refused with `DERIVERSE_NO_MODIFY`
+  and a cancel of nothing resting with `DERIVERSE_NOT_RESTING`; both were
+  `DERIVERSE_NOTHING_RESTS`, which is gone. `cancel_all_orders` with nothing resting emits
+  nothing (it emitted one denial per open order of the cache). An order on an instrument the
+  node's cache holds as anything but a currency pair is denied as `VALIDATION_FAILED: not a
+  spot instrument` (the check read one perpetual type only, and said `perpetual instruments
+  are not tradable`).
+- **A LIMIT order's price reaches the wire by integer arithmetic.** It went through a float,
+  which holds no odd raw price above 2^53 (a price of about 9,007,199 at nine decimals).
+- **Two operator commands whose local-denial step would now rest an order.**
+  `drv-exec-live ioc-nomatch` submits a LIMIT FOK for that step (it was a LIMIT GTC), and the
+  `drv-node post-only` example submits its post-only order as an IOC (it was GTC).
 - **`getTransaction` asks for transaction version 1** (it asked for 0), so the endpoint
   answers for a version-1 transaction instead of refusing it (`-32015`). The crate's own
   transactions are version 0 and are read as before. `SolanaRpc::get_transaction` now returns
   the transaction's own error beside its slot and logs.
 - **For code that builds on this crate's types:** `SolanaRpc` has two more required methods
   and a new return type for `get_transaction`; `TxBuilder` and `DeriverseExecClientConfig`
-  each have one more public field (`memo_tag`).
+  each have one more public field (`memo_tag`). `execution::map_ioc_logs`, `IocOutcome`,
+  `IocCtx` and `TakerFill` are gone (`apply`, `Applied`, `InstrCtx` and `Fill` take their
+  place); `SpotState` has one more public field (`client_id`);
+  `TxBuilder::new_spot_order_ix_raw` takes the raw price before the raw quantity.
 - The golden fixtures are regenerated with kit `1.0.77`: every existing one is byte-identical.
 
 ### Documentation

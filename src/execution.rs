@@ -141,7 +141,9 @@ use crate::decode::client::{
     client_spot_token_balance, decode_client_primary, spot_orders_records,
 };
 use crate::decode::instr::decode_instr_account;
-use crate::decode::logs::{decode_program_data_line, logs_truncated, DeriverseLogEvent};
+use crate::decode::logs::{
+    decode_program_data_line, decode_reports, logs_truncated, DeriverseLogEvent,
+};
 use crate::decode::spot::{order_count, spot_client_info, spot_client_info_end};
 use crate::rpc::{endpoint_text, SolanaRpc, ENDPOINT_TEXT_CHARS};
 use crate::tx::accounts::{
@@ -314,6 +316,454 @@ fn taker_fills(
 fn money(mantissa: i128, decs: u32, currency: Currency) -> anyhow::Result<Money> {
     let raw = mantissa_exponent_to_fixed_i128(mantissa, neg_exponent(decs)?, currency.precision)?;
     Ok(Money::from_raw_checked(MoneyRaw::try_from(raw)?, currency)?)
+}
+
+// ── Apply (spec §1.9) ──────────────────────────────────────────────────────
+
+/// `(instr_id, order_id)`: a venue order.
+pub type OrderKey = (u32, i64);
+
+/// `VenueOrderId` = `{instr_id}-{order_id}` (spec §1.9).
+#[must_use]
+pub fn venue_order_id((instr_id, order_id): OrderKey) -> VenueOrderId {
+    VenueOrderId::new(format!("{instr_id}-{order_id}"))
+}
+
+/// The order a `VenueOrderId` of this venue names; `None` for any other
+/// text.
+#[must_use]
+pub fn order_key(id: &VenueOrderId) -> Option<OrderKey> {
+    let (instr_id, order_id) = id.as_str().split_once('-')?;
+    Some((instr_id.parse().ok()?, order_id.parse().ok()?))
+}
+
+/// The instrument facts [`apply`] scales a report by.
+#[derive(Clone, Copy, Debug)]
+pub struct InstrCtx {
+    pub asset_decs: u32,
+    pub crncy_decs: u32,
+    /// The instrument's `size_precision`.
+    pub size_precision: u8,
+    /// The instrument's quote currency: the commission's.
+    pub quote: Currency,
+}
+
+/// One resting order of the client (spec §1.9 Table), in raw units.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Entry {
+    pub side: u8,
+    pub price: i64,
+    pub quantity: i64,
+    pub remaining: i64,
+}
+
+/// The client's resting orders, and per instrument `base = (slot, head)`,
+/// the last settled order-state read (spec §1.9 Table). [`apply`] moves
+/// `entries` and reads `base`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OrderTable {
+    pub entries: BTreeMap<OrderKey, Entry>,
+    pub base: BTreeMap<u32, (u64, i64)>,
+}
+
+/// What the ledger holds an applied transaction as (spec §1.9 Apply).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role {
+    /// The submit of an order. `wire_price`: the LIMIT price sent, raw;
+    /// `None` for a MARKET order, which is sent with `ioc = 1`.
+    Submit { wire_price: Option<i64> },
+    /// A cancel or a mass cancel.
+    Cancel,
+    /// No entry of the ledger.
+    Other,
+}
+
+/// One `OrderFilled` (spec §1.9): `qty = F.qty / 10^asset_decs`, `px =
+/// F.price / DF`. Taker: `trade_id = "{instr_id}-{F.seq_no}"`, `commission =
+/// fees / 10^crncy_decs` on the submit's last fill and 0 on the others.
+/// Maker: `trade_id = "{instr_id}-{F.seq_no}-M"`, `commission = −F.rebates /
+/// 10^crncy_decs`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Fill {
+    pub trade_id: TradeId,
+    pub qty: Quantity,
+    pub px: Price,
+    pub commission: Money,
+}
+
+/// One NT event of an applied transaction (spec §1.9), in emission order.
+/// The first four are the submit's own order's; the last two an entry's.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Effect {
+    /// `OrderAccepted(P.order_id)`.
+    Accepted(OrderKey),
+    /// `OrderFilled`, taker.
+    Filled(OrderKey, Fill),
+    /// `OrderUpdated(price = P.price)`: the order rests at another price
+    /// than the one sent.
+    Updated {
+        key: OrderKey,
+        quantity: Quantity,
+        price: Price,
+    },
+    /// `OrderCanceled`, with P's venue order id or none.
+    Canceled(Option<OrderKey>),
+    /// `OrderFilled`, maker, of the entry.
+    EntryFilled(OrderKey, Fill),
+    /// `OrderCanceled` of the entry; in a cancel or a mass cancel of the
+    /// ledger, of the order its line names, an entry or not.
+    EntryCanceled(OrderKey),
+}
+
+/// What applying a transaction gave (spec §1.9 Apply).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Applied {
+    pub effects: Vec<Effect>,
+    /// A submit's anomaly row, or truncated or null logs of any other
+    /// transaction: why. One `error` record; a ledger entry is retained.
+    pub anomaly: Option<String>,
+    /// One per line that yields nothing (spec §1.9 Apply, last row): one
+    /// `error` record each.
+    pub errors: Vec<String>,
+}
+
+/// Apply one landed transaction with `err = null` (spec §1.9 Apply): `logs`
+/// as `getTransaction` returned them, `role` what the ledger holds it as,
+/// `c` the ClientPrimary id (`None`: not read yet, so no line is ours by its
+/// `client_id`), `ctxs` the directory's instruments by `instr_id`.
+///
+/// A submit: `P` = the first tag-10 line; `F` = the tag-11 lines after `P`
+/// (every tag-11 line when there is no `P`); `N` = a tag-12 line after `P`
+/// (any tag-12 line when there is no `P`); `fees` = Σ tag-15 `fees`. A fill
+/// is the submit's by its position after `P`: its `client_id` and `order_id`
+/// name the matched resting order or the pool (spec §1.5).
+///
+/// The caller applies a transaction once, by signature.
+pub fn apply(
+    table: &mut OrderTable,
+    c: Option<u32>,
+    role: Role,
+    logs: &[String],
+    ctxs: &HashMap<u32, InstrCtx>,
+) -> Applied {
+    let mut out = Applied::default();
+    let unread = if logs.is_empty() {
+        Some("no log messages (meta.logMessages null)")
+    } else if logs_truncated(logs) {
+        Some("logs truncated")
+    } else {
+        None
+    };
+    let submit = matches!(role, Role::Submit { .. });
+    if !submit && unread.is_some() {
+        out.anomaly = unread.map(str::to_owned);
+        return out;
+    }
+    let reports = decode_reports(logs);
+
+    // The submit's own lines, and whether they are its first row's.
+    let mut anomalies: Vec<String> = unread.map(str::to_owned).into_iter().collect();
+    let place_at = reports
+        .iter()
+        .position(|(e, _)| submit && matches!(e, DeriverseLogEvent::SpotPlaceOrder(_)));
+    let place = place_at.and_then(|i| match reports[i].0 {
+        DeriverseLogEvent::SpotPlaceOrder(p) => Some(p),
+        _ => None,
+    });
+    let own = if submit {
+        &reports[place_at.map_or(0, |i| i + 1)..]
+    } else {
+        &[]
+    };
+    let fill_lines: Vec<SpotFillOrderReport> = own
+        .iter()
+        .filter_map(|(e, _)| match e {
+            DeriverseLogEvent::SpotFillOrder(f) => Some(*f),
+            _ => None,
+        })
+        .collect();
+    let new = own.iter().find_map(|(e, _)| match e {
+        DeriverseLogEvent::SpotNewOrder(n) => Some(*n),
+        _ => None,
+    });
+    let fees: i128 = reports
+        .iter()
+        .map(|(e, _)| match e {
+            DeriverseLogEvent::SpotFees(f) => i128::from(f.fees),
+            _ => 0,
+        })
+        .sum();
+    let filled: i128 = fill_lines.iter().map(|f| i128::from(f.qty)).sum();
+    let left = place.map_or(0, |p| i128::from(p.qty) - filled);
+    // `N.qty` of an `N` the first row admits.
+    let rests = match (place, new) {
+        (Some(p), Some(n)) if p.ioc == 0 && left > 0 && i128::from(n.qty) == left => Some(n.qty),
+        (_, Some(n)) => {
+            anomalies.push(format!(
+                "SpotNewOrder after the place for {}: the order admits one only with ioc = 0 \
+                 and that quantity left",
+                n.qty
+            ));
+            None
+        }
+        (Some(p), None) if p.ioc == 0 && left > 0 => {
+            anomalies.push(format!(
+                "no SpotNewOrder for the {left} left of an order with ioc = 0"
+            ));
+            None
+        }
+        _ => None,
+    };
+    if place.is_none() && !fill_lines.is_empty() {
+        anomalies.push(format!(
+            "{} SpotFillOrder line(s) without a SpotPlaceOrder",
+            fill_lines.len()
+        ));
+    }
+    let own_key = place.map(|p| (p.instr_id.0, p.order_id));
+    let mut taker = own_key
+        .map(|(instr_id, _)| own_fills(&fill_lines, fees, instr_id, ctxs, &mut anomalies))
+        .unwrap_or_default()
+        .into_iter();
+
+    out.effects.extend(own_key.map(Effect::Accepted));
+    // The fourth to seventh rows read an untruncated transaction.
+    let read = unread.is_none();
+    let of_ledger = role == Role::Cancel;
+    // The tag-16 line the lines below it are under: its client and instrument.
+    let mut mass = None;
+    for (i, (event, instr)) in reports.iter().enumerate() {
+        match event {
+            DeriverseLogEvent::SpotPlaceOrder(_) | DeriverseLogEvent::SwapOrder(_) => mass = None,
+            DeriverseLogEvent::SpotFillOrder(f) => {
+                if let (Some(key), true) = (own_key, place_at.is_some_and(|at| i > at)) {
+                    if let Some(Some(fill)) = taker.next() {
+                        out.effects.push(Effect::Filled(key, fill));
+                    }
+                }
+                if read && c == Some(f.client_id.0) {
+                    maker_fill(table, f, *instr, ctxs, &mut out);
+                }
+            }
+            DeriverseLogEvent::SpotOrderCancel(r) => {
+                mass = None;
+                if read {
+                    let (key, ours) = ((r.instr_id.0, r.order_id), c == Some(r.client_id.0));
+                    cancel_line(table, key, r.seq_no, of_ledger, ours, &mut out.effects);
+                }
+            }
+            DeriverseLogEvent::SpotOrderRevoke(r) if read && c == Some(r.client_id.0) => {
+                match instr {
+                    Some(instr_id) => {
+                        let key = (*instr_id, r.order_id);
+                        cancel_line(table, key, r.seq_no, false, true, &mut out.effects);
+                    }
+                    None => out.errors.push(format!(
+                        "SpotOrderRevoke of our order {} (seq_no {}) has no instrument",
+                        r.order_id, r.seq_no
+                    )),
+                }
+            }
+            DeriverseLogEvent::SpotPlaceMassCancel(h) => {
+                mass = Some((h.client_id.0, h.instr_id.0));
+            }
+            DeriverseLogEvent::SpotMassCancel(r) if read => {
+                if let Some((client, instr_id)) = mass {
+                    let (key, ours) = ((instr_id, r.order_id), c == Some(client));
+                    cancel_line(table, key, r.seq_no, of_ledger, ours, &mut out.effects);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let Role::Submit { wire_price } = role else {
+        return out;
+    };
+    if !anomalies.is_empty() {
+        out.anomaly = Some(anomalies.join("; "));
+        return out;
+    }
+    match (place, rests) {
+        (Some(p), Some(remaining)) => {
+            let key = (p.instr_id.0, p.order_id);
+            let entry = Entry {
+                side: p.side,
+                price: p.price,
+                quantity: p.qty,
+                remaining,
+            };
+            table.entries.insert(key, entry);
+            if wire_price != Some(p.price) {
+                let update = ctxs
+                    .get(&key.0)
+                    .with_context(|| format!("instrument {} not in the venue directory", key.0))
+                    .and_then(|ctx| {
+                        let price = price_from_raw(p.price, PRICE_PRECISION)?;
+                        Ok((quantity(p.qty, ctx)?, price))
+                    });
+                match update {
+                    Ok((quantity, price)) => out.effects.push(Effect::Updated {
+                        key,
+                        quantity,
+                        price,
+                    }),
+                    Err(e) => out.errors.push(format!(
+                        "order {} rests at raw price {}, not the {wire_price:?} sent: no \
+                         OrderUpdated: {e:#}",
+                        venue_order_id(key),
+                        p.price
+                    )),
+                }
+            }
+        }
+        (Some(p), None) if filled < i128::from(p.qty) => {
+            out.effects.push(Effect::Canceled(own_key));
+        }
+        (Some(_), None) => {}
+        (None, _) => out.effects.push(Effect::Canceled(None)),
+    }
+    out
+}
+
+impl OrderTable {
+    /// `seq_no` is below `instr_id`'s `base.head`: the settled read already
+    /// holds its report (spec §1.9 Apply).
+    fn below_head(&self, instr_id: u32, seq_no: i64) -> bool {
+        self.base
+            .get(&instr_id)
+            .is_some_and(|(_, head)| seq_no < *head)
+    }
+}
+
+/// One taker [`Fill`] per `F` of a submit, `None` for one the mapping does
+/// not convert (its reason goes to `anomalies`); `fees` on the last one it
+/// converts.
+fn own_fills(
+    lines: &[SpotFillOrderReport],
+    fees: i128,
+    instr_id: u32,
+    ctxs: &HashMap<u32, InstrCtx>,
+    anomalies: &mut Vec<String>,
+) -> Vec<Option<Fill>> {
+    let mut fills: Vec<Option<Fill>> = lines
+        .iter()
+        .map(|f| {
+            fill(f, instr_id, "", 0, ctxs)
+                .map_err(|e| anomalies.push(format!("unmappable SpotFillOrder: {e:#}")))
+                .ok()
+        })
+        .collect();
+    let last = fills.iter_mut().rev().flatten().next();
+    if let (Some(last), Some(ctx)) = (last, ctxs.get(&instr_id)) {
+        match money(fees, ctx.crncy_decs, ctx.quote) {
+            Ok(commission) => last.commission = commission,
+            Err(e) => anomalies.push(format!("unmappable SpotFees total {fees}: {e:#}")),
+        }
+    }
+    fills
+}
+
+/// One tag-11 line as a [`Fill`]: `trade_id =
+/// "{instr_id}-{F.seq_no}{suffix}"`, `commission = commission_raw /
+/// 10^crncy_decs`.
+fn fill(
+    f: &SpotFillOrderReport,
+    instr_id: u32,
+    suffix: &str,
+    commission_raw: i128,
+    ctxs: &HashMap<u32, InstrCtx>,
+) -> anyhow::Result<Fill> {
+    let ctx = ctxs
+        .get(&instr_id)
+        .with_context(|| format!("instrument {instr_id} not in the venue directory"))?;
+    Ok(Fill {
+        trade_id: TradeId::new(format!("{instr_id}-{}{suffix}", f.seq_no)),
+        qty: quantity(f.qty, ctx)?,
+        px: price_from_raw(f.price, PRICE_PRECISION)?,
+        commission: money(commission_raw, ctx.crncy_decs, ctx.quote)?,
+    })
+}
+
+/// A raw asset amount as a `Quantity` of the instrument.
+fn quantity(raw: i64, ctx: &InstrCtx) -> anyhow::Result<Quantity> {
+    let mantissa = u64::try_from(raw).with_context(|| format!("qty {raw}"))?;
+    Ok(Quantity::from_mantissa_exponent_checked(
+        mantissa,
+        neg_exponent(ctx.asset_decs)?,
+        ctx.size_precision,
+    )?)
+}
+
+/// A tag-11 line of ours (spec §1.9 Apply, the fourth and seventh rows): the
+/// maker fill of the entry it names, when the entry admits it.
+fn maker_fill(
+    table: &mut OrderTable,
+    f: &SpotFillOrderReport,
+    instr: Option<u32>,
+    ctxs: &HashMap<u32, InstrCtx>,
+    out: &mut Applied,
+) {
+    let Some(instr_id) = instr else {
+        out.errors.push(format!(
+            "SpotFillOrder of our order {} (seq_no {}) has no instrument",
+            f.order_id, f.seq_no
+        ));
+        return;
+    };
+    let key = (instr_id, f.order_id);
+    if table.below_head(instr_id, f.seq_no) {
+        return;
+    }
+    let Some(entry) = table.entries.get_mut(&key) else {
+        return;
+    };
+    let admitted = if f.side == entry.side && f.qty <= entry.remaining {
+        fill(f, instr_id, "-M", -i128::from(f.rebates), ctxs)
+    } else {
+        Err(anyhow::anyhow!(
+            "the entry is on side {} with {} remaining",
+            entry.side,
+            entry.remaining
+        ))
+    };
+    match admitted {
+        Ok(fill) => {
+            entry.remaining -= f.qty;
+            if entry.remaining == 0 {
+                table.entries.remove(&key);
+            }
+            out.effects.push(Effect::EntryFilled(key, fill));
+        }
+        Err(e) => out.errors.push(format!(
+            "SpotFillOrder (side {}, qty {}, seq_no {}) of {} is not applied: {e:#}",
+            f.side,
+            f.qty,
+            f.seq_no,
+            venue_order_id(key)
+        )),
+    }
+}
+
+/// A line that takes `key` off the book (spec §1.9 Apply, the fifth row).
+/// `of_ledger`: a tag-13 or tag-17 line of a cancel or a mass cancel of the
+/// ledger, read whatever its `seq_no` and whether or not `key` is an entry.
+/// Any other line is read iff it is ours, at or past its instrument's base
+/// head, and names an entry.
+fn cancel_line(
+    table: &mut OrderTable,
+    key: OrderKey,
+    seq_no: i64,
+    of_ledger: bool,
+    ours: bool,
+    effects: &mut Vec<Effect>,
+) {
+    if of_ledger {
+        table.entries.remove(&key);
+    } else if !ours || table.below_head(key.0, seq_no) || table.entries.remove(&key).is_none() {
+        return;
+    }
+    effects.push(Effect::EntryCanceled(key));
 }
 
 /// Spot `AccountState` balances (spec §1.8), one per token `t` of the
@@ -1619,8 +2069,12 @@ mod tests {
 
     use base64::Engine;
     use bytemuck::Zeroable;
-    use drv_models::log::{log_type, SpotFeesReport, SpotNewOrderReport, SpotPlaceOrderReport};
+    use drv_models::log::{
+        log_type, SpotFeesReport, SpotMassCancelReport, SpotNewOrderReport, SpotOrderCancelReport,
+        SpotOrderRevokeReport, SpotPlaceMassCancelReport, SpotPlaceOrderReport,
+    };
     use drv_models::new_types::client::ClientId;
+    use drv_models::new_types::instrument::InstrId;
     use drv_models::state::types::{AssetType, CappedI64};
     use solana_pubkey::Pubkey;
 
@@ -1632,6 +2086,12 @@ mod tests {
     const INVOKE: &str = "Program DRVSpZ2YUYYKgZP8XtLhAGtT1zYSCKzeHfb4DgRnrgqD invoke [1]";
     const SUCCESS: &str = "Program DRVSpZ2YUYYKgZP8XtLhAGtT1zYSCKzeHfb4DgRnrgqD success";
 
+    /// The tests' own client: `c`.
+    const C: u32 = 65;
+    /// The price of every synthetic place, and the wire price [`submit`]
+    /// sent.
+    const PRICE: i64 = 77_500_000_000;
+
     fn line<T: bytemuck::Pod>(report: &T) -> String {
         format!(
             "{PROGRAM_DATA_PREFIX}{}",
@@ -1639,20 +2099,32 @@ mod tests {
         )
     }
 
-    fn place(order_id: i64, qty: i64, seq_no: i64) -> String {
+    /// A BUY of `client` on instrument 0 at `PRICE`.
+    fn place_by(client: u32, ioc: u8, order_id: i64, qty: i64, seq_no: i64) -> String {
         line(&SpotPlaceOrderReport {
             tag: log_type::SPOT_PLACE_ORDER,
-            ioc: 1,
+            ioc,
             side: 0,
-            client_id: ClientId(65),
+            client_id: ClientId(client),
             order_id,
             qty,
-            price: 77_500_000_000,
+            price: PRICE,
             seq_no,
             ..Default::default()
         })
     }
 
+    /// An IOC of ours.
+    fn place(order_id: i64, qty: i64, seq_no: i64) -> String {
+        place_by(C, 1, order_id, qty, seq_no)
+    }
+
+    /// An order of ours with `ioc = 0`.
+    fn place_gtc(order_id: i64, qty: i64, seq_no: i64) -> String {
+        place_by(C, 0, order_id, qty, seq_no)
+    }
+
+    /// A fill of resting ask `order_id` of `client`.
     fn fill(client: u32, order_id: i64, qty: i64, price: i64, seq_no: i64) -> String {
         line(&SpotFillOrderReport {
             tag: log_type::SPOT_FILL_ORDER,
@@ -1661,6 +2133,21 @@ mod tests {
             order_id,
             qty,
             price,
+            seq_no,
+            ..Default::default()
+        })
+    }
+
+    /// A fill of our resting order `order_id` on `side`, at 76.
+    fn fill_of_ours(side: u8, order_id: i64, qty: i64, rebates: i64, seq_no: i64) -> String {
+        line(&SpotFillOrderReport {
+            tag: log_type::SPOT_FILL_ORDER,
+            side,
+            client_id: ClientId(C),
+            order_id,
+            qty,
+            price: 76_000_000_000,
+            rebates,
             seq_no,
             ..Default::default()
         })
@@ -1685,11 +2172,63 @@ mod tests {
         })
     }
 
+    /// Tag 13: `client`'s cancel of `order_id` on instrument 0.
+    fn cancel(client: u32, order_id: i64, seq_no: i64) -> String {
+        line(&SpotOrderCancelReport {
+            tag: log_type::SPOT_ORDER_CANCEL,
+            client_id: ClientId(client),
+            instr_id: InstrId(0),
+            order_id,
+            seq_no,
+            ..Default::default()
+        })
+    }
+
+    /// Tag 14: the program took `client`'s `order_id` off the book.
+    fn revoke(client: u32, order_id: i64, seq_no: i64) -> String {
+        line(&SpotOrderRevokeReport {
+            tag: log_type::SPOT_ORDER_REVOKE,
+            client_id: ClientId(client),
+            order_id,
+            seq_no,
+            ..Default::default()
+        })
+    }
+
+    /// Tag 16: the head of `client`'s mass cancel on instrument 0.
+    fn mass_head(client: u32, seq_no: i64) -> String {
+        line(&SpotPlaceMassCancelReport {
+            tag: log_type::SPOT_PLACE_MASS_CANCEL,
+            client_id: ClientId(client),
+            instr_id: InstrId(0),
+            seq_no,
+            ..Default::default()
+        })
+    }
+
+    /// Tag 17: one order a mass cancel took off.
+    fn mass_cancel(order_id: i64, seq_no: i64) -> String {
+        line(&SpotMassCancelReport {
+            tag: log_type::SPOT_MASS_CANCEL,
+            order_id,
+            seq_no,
+            ..Default::default()
+        })
+    }
+
     /// The program's invoke/success frame around `program_data`.
     fn logs(program_data: &[String]) -> Vec<String> {
         let mut v = vec![INVOKE.to_string()];
         v.extend_from_slice(program_data);
         v.push(SUCCESS.to_string());
+        v
+    }
+
+    /// `logs` cut by the runtime after `program_data`.
+    fn truncated(program_data: &[String]) -> Vec<String> {
+        let mut v = vec![INVOKE.to_string()];
+        v.extend_from_slice(program_data);
+        v.push(LOG_TRUNCATED.to_string());
         v
     }
 
@@ -1704,48 +2243,115 @@ mod tests {
     }
 
     /// Mainnet instr 0: WSOL (9 dp) / USDC (6 dp, NT built-in at 8).
-    fn meta() -> InstrMeta {
-        InstrMeta {
-            instr_id: 0,
-            account: Pubkey::new_from_array([0u8; 32]),
-            asset_token_id: 2,
-            crncy_token_id: 1,
+    fn ctx() -> InstrCtx {
+        InstrCtx {
             asset_decs: 9,
             crncy_decs: 6,
-            maps_address: Pubkey::new_from_array([0u8; 32]),
-            lut_address: Pubkey::new_from_array([0u8; 32]),
-        }
-    }
-
-    fn ctx() -> IocCtx {
-        IocCtx {
             size_precision: 9,
             quote: Currency::USDC(),
         }
     }
 
-    fn vid(order_id: i64) -> Option<VenueOrderId> {
-        Some(VenueOrderId::new(order_id.to_string()))
+    fn ctxs() -> HashMap<u32, InstrCtx> {
+        HashMap::from([(0, ctx())])
     }
 
-    /// `(trade_id, qty, px, commission)` as displayed: pins value and precision.
-    fn shown(fills: &[TakerFill]) -> Vec<(String, String, String, String)> {
-        fills
+    /// A table holding `entries` of instrument 0, each `(order_id, side,
+    /// remaining)` at 76, and no base.
+    fn table(entries: &[(i64, u8, i64)]) -> OrderTable {
+        OrderTable {
+            entries: entries
+                .iter()
+                .map(|&(order_id, side, remaining)| {
+                    let entry = Entry {
+                        side,
+                        price: 76_000_000_000,
+                        quantity: remaining,
+                        remaining,
+                    };
+                    ((0, order_id), entry)
+                })
+                .collect(),
+            base: BTreeMap::new(),
+        }
+    }
+
+    fn order_ids(table: &OrderTable) -> Vec<i64> {
+        table.entries.keys().map(|k| k.1).collect()
+    }
+
+    /// `logs` applied as our submit sent at `PRICE`, on an empty table.
+    fn submit(logs: &[String]) -> Applied {
+        submit_on(&mut OrderTable::default(), logs)
+    }
+
+    fn submit_on(table: &mut OrderTable, logs: &[String]) -> Applied {
+        let role = Role::Submit {
+            wire_price: Some(PRICE),
+        };
+        apply(table, Some(C), role, logs, &ctxs())
+    }
+
+    /// `logs` applied as a transaction the ledger does not hold.
+    fn other(table: &mut OrderTable, logs: &[String]) -> Applied {
+        apply(table, Some(C), Role::Other, logs, &ctxs())
+    }
+
+    /// Each effect as text: its kind, its venue order id, then a fill's
+    /// `trade_id qty px commission` or an update's `qty px`, as displayed
+    /// (pins value and precision).
+    fn shown(out: &Applied) -> Vec<String> {
+        let fill = |f: &Fill| format!("{} {} {} {}", f.trade_id, f.qty, f.px, f.commission);
+        out.effects
             .iter()
-            .map(|f| {
-                (
-                    f.trade_id.to_string(),
-                    f.qty.to_string(),
-                    f.px.to_string(),
-                    f.commission.to_string(),
-                )
+            .map(|e| match e {
+                Effect::Accepted(k) => format!("Accepted {}", venue_order_id(*k)),
+                Effect::Filled(k, f) => format!("Filled {} {}", venue_order_id(*k), fill(f)),
+                Effect::Updated {
+                    key,
+                    quantity,
+                    price,
+                } => format!("Updated {} {quantity} {price}", venue_order_id(*key)),
+                Effect::Canceled(Some(k)) => format!("Canceled {}", venue_order_id(*k)),
+                Effect::Canceled(None) => "Canceled".to_string(),
+                Effect::EntryFilled(k, f) => {
+                    format!("EntryFilled {} {}", venue_order_id(*k), fill(f))
+                }
+                Effect::EntryCanceled(k) => format!("EntryCanceled {}", venue_order_id(*k)),
             })
             .collect()
     }
 
-    fn row(a: &str, b: &str, c: &str, d: &str) -> (String, String, String, String) {
-        (a.to_string(), b.to_string(), c.to_string(), d.to_string())
+    /// The kind of each effect.
+    fn kinds(out: &Applied) -> Vec<String> {
+        shown(out)
+            .iter()
+            .map(|s| s.split(' ').next().unwrap_or_default().to_string())
+            .collect()
     }
+
+    fn fills(out: &Applied) -> Vec<&Fill> {
+        out.effects
+            .iter()
+            .filter_map(|e| match e {
+                Effect::Filled(_, f) | Effect::EntryFilled(_, f) => Some(f),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_venue_order_id_is_instr_dash_order_and_reads_back() {
+        let id = venue_order_id((0, 17_782_742));
+        assert_eq!(id.as_str(), "0-17782742");
+        assert_eq!(order_key(&id), Some((0, 17_782_742)));
+        assert_eq!(order_key(&VenueOrderId::new("3--5")), Some((3, -5)));
+        for other in ["17782742", "0-", "-7", "a-7", "0-7x", "4294967296-7"] {
+            assert_eq!(order_key(&VenueOrderId::new(other)), None, "{other}");
+        }
+    }
+
+    // ── A submit of the ledger (spec §1.9 Apply, rows 1 to 3) ──────────
 
     #[test]
     fn m1a_crossing_ioc_fixture_maps_to_two_taker_fills() {
@@ -1753,262 +2359,308 @@ mod tests {
             env!("CARGO_MANIFEST_DIR"),
             "/tests/fixtures/tx_2m7vZAmp.json"
         )));
-        let IocOutcome::Done {
-            venue_order_id,
-            fills,
-            canceled,
-        } = map_ioc_logs(&logs, &meta(), &ctx())
-        else {
-            panic!("expected Done");
-        };
+        let out = submit(&logs);
         // P: order_id 17_782_742, qty 64_514_173 = 60_904_329 + 3_609_844.
-        assert_eq!(venue_order_id, vid(17_782_742));
-        assert!(!canceled);
         assert_eq!(
-            shown(&fills),
-            vec![
-                row(
-                    "0-54698712",
-                    "0.060904329",
-                    "76.720000000",
-                    "0.00000000 USDC"
-                ),
-                row(
-                    "0-54698713",
-                    "0.003609844",
-                    "76.717442637",
-                    "0.00024600 USDC"
-                ),
+            shown(&out),
+            [
+                "Accepted 0-17782742",
+                "Filled 0-17782742 0-54698712 0.060904329 76.720000000 0.00000000 USDC",
+                "Filled 0-17782742 0-54698713 0.003609844 76.717442637 0.00024600 USDC",
             ]
         );
+        assert_eq!((out.anomaly, out.errors), (None, vec![]));
     }
 
     #[test]
     fn fill_lines_naming_resting_orders_and_pool_are_ours_by_position() {
         // A tag-11 line before the place is not ours; after it, a resting
         // order's (client 13) and the pool's (client 0, order 0) both are.
-        let out = map_ioc_logs(
-            &logs(&[
-                fill(13, 5, 1_000, 76_000_000_000, 9),
-                place(700, 3_000, 10),
-                fill(13, 690, 2_000, 76_720_000_000, 11),
-                fill(0, 0, 1_000, 76_717_442_637, 12),
-            ]),
-            &meta(),
-            &ctx(),
-        );
-        let IocOutcome::Done {
-            venue_order_id,
-            fills,
-            canceled,
-        } = out
-        else {
-            panic!("expected Done, got {out:?}");
-        };
-        assert_eq!(venue_order_id, vid(700));
-        assert!(!canceled);
-        let ids: Vec<_> = fills.iter().map(|f| f.trade_id.to_string()).collect();
+        let out = submit(&logs(&[
+            fill(13, 5, 1_000, 76_000_000_000, 9),
+            place(700, 3_000, 10),
+            fill(13, 690, 2_000, 76_720_000_000, 11),
+            fill(0, 0, 1_000, 76_717_442_637, 12),
+        ]));
+        assert_eq!(out.anomaly, None);
+        assert_eq!(kinds(&out), ["Accepted", "Filled", "Filled"]);
+        let ids: Vec<_> = fills(&out).iter().map(|f| f.trade_id.to_string()).collect();
         assert_eq!(ids, ["0-11", "0-12"]);
     }
 
     #[test]
     fn fees_total_rides_the_last_fill_earlier_fills_zero() {
-        let out = map_ioc_logs(
-            &logs(&[
-                place(700, 3_000, 10),
-                fill(13, 690, 1_000, 76_000_000_000, 11),
-                fill(14, 691, 1_000, 76_000_000_000, 12),
-                fill(0, 0, 1_000, 76_000_000_000, 13),
-                fees(100, 14),
-                fees(23, 15),
-            ]),
-            &meta(),
-            &ctx(),
-        );
-        let IocOutcome::Done { fills, .. } = out else {
-            panic!("expected Done, got {out:?}");
-        };
-        let commissions: Vec<_> = fills.iter().map(|f| f.commission.to_string()).collect();
+        let out = submit(&logs(&[
+            place(700, 3_000, 10),
+            fill(13, 690, 1_000, 76_000_000_000, 11),
+            fill(14, 691, 1_000, 76_000_000_000, 12),
+            fill(0, 0, 1_000, 76_000_000_000, 13),
+            fees(100, 14),
+            fees(23, 15),
+        ]));
+        assert_eq!(out.anomaly, None);
+        let commissions: Vec<_> = fills(&out)
+            .iter()
+            .map(|f| f.commission.to_string())
+            .collect();
         assert_eq!(
             commissions,
             ["0.00000000 USDC", "0.00000000 USDC", "0.00012300 USDC"]
         );
-        assert!(fills
+        assert!(fills(&out)
             .iter()
             .all(|f| f.commission.currency == Currency::USDC()));
     }
 
     #[test]
     fn trade_id_is_instr_dash_seq_no_within_36_chars() {
-        let out = map_ioc_logs(
-            &logs(&[place(1, 10, 1), fill(13, 2, 10, 1, 297_448_402)]),
-            &meta(),
-            &ctx(),
-        );
-        let IocOutcome::Done { fills, .. } = out else {
-            panic!("expected Done, got {out:?}");
-        };
-        assert_eq!(fills[0].trade_id.to_string(), "0-297448402");
+        let out = submit(&logs(&[place(1, 10, 1), fill(13, 2, 10, 1, 297_448_402)]));
+        assert_eq!(fills(&out)[0].trade_id.to_string(), "0-297448402");
 
-        let widest = InstrMeta {
-            instr_id: u32::MAX,
-            ..meta()
-        };
+        // The widest: instrument `u32::MAX`, a maker's `-M`.
+        let widest = HashMap::from([(u32::MAX, ctx())]);
         for seq_no in [i64::MAX, i64::MIN] {
-            let out = map_ioc_logs(
-                &logs(&[place(1, 10, 1), fill(13, 2, 10, 1, seq_no)]),
-                &widest,
-                &ctx(),
-            );
-            let IocOutcome::Done { fills, .. } = out else {
-                panic!("expected Done, got {out:?}");
+            let mut table = OrderTable::default();
+            let entry = Entry {
+                side: 1,
+                price: 1,
+                quantity: 10,
+                remaining: 10,
             };
-            let id = fills[0].trade_id.to_string();
-            assert_eq!(id, format!("{}-{seq_no}", u32::MAX));
+            table.entries.insert((u32::MAX, 2), entry);
+            let head = line(&SpotPlaceOrderReport {
+                tag: log_type::SPOT_PLACE_ORDER,
+                client_id: ClientId(13),
+                instr_id: InstrId(u32::MAX),
+                ..Default::default()
+            });
+            let lines = logs(&[head, fill_of_ours(1, 2, 10, 0, seq_no)]);
+            let out = apply(&mut table, Some(C), Role::Other, &lines, &widest);
+            let id = fills(&out)[0].trade_id.to_string();
+            assert_eq!(id, format!("{}-{seq_no}-M", u32::MAX));
             assert!(id.len() <= 36, "{id} is {} chars", id.len());
         }
     }
 
     #[test]
     fn partial_fill_is_remainder_canceled() {
-        let out = map_ioc_logs(
-            &logs(&[
-                place(700, 3_000, 10),
-                fill(13, 690, 2_999, 76_000_000_000, 11),
-                fees(5, 12),
-            ]),
-            &meta(),
-            &ctx(),
-        );
-        let IocOutcome::Done {
-            venue_order_id,
-            fills,
-            canceled,
-        } = out
-        else {
-            panic!("expected Done, got {out:?}");
-        };
-        assert_eq!(venue_order_id, vid(700));
-        assert_eq!(fills.len(), 1);
-        assert!(canceled, "Σ F.qty 2_999 < P.qty 3_000");
+        let out = submit(&logs(&[
+            place(700, 3_000, 10),
+            fill(13, 690, 2_999, 76_000_000_000, 11),
+            fees(5, 12),
+        ]));
+        assert_eq!(out.anomaly, None);
+        // Σ F.qty 2_999 < P.qty 3_000.
+        assert_eq!(kinds(&out), ["Accepted", "Filled", "Canceled"]);
+        assert_eq!(shown(&out)[2], "Canceled 0-700");
     }
 
     #[test]
     fn place_only_is_accepted_then_canceled() {
-        let out = map_ioc_logs(&logs(&[place(700, 3_000, 10)]), &meta(), &ctx());
-        assert_eq!(
-            out,
-            IocOutcome::Done {
-                venue_order_id: vid(700),
-                fills: vec![],
-                canceled: true,
-            }
-        );
+        let out = submit(&logs(&[place(700, 3_000, 10)]));
+        assert_eq!(shown(&out), ["Accepted 0-700", "Canceled 0-700"]);
+        assert_eq!(out.anomaly, None);
     }
 
     #[test]
     fn no_place_no_fill_is_canceled_without_venue_id() {
-        let out = map_ioc_logs(&logs(&[]), &meta(), &ctx());
-        assert_eq!(
-            out,
-            IocOutcome::Done {
-                venue_order_id: None,
-                fills: vec![],
-                canceled: true,
-            }
+        let out = submit(&logs(&[]));
+        assert_eq!(shown(&out), ["Canceled"]);
+        assert_eq!(out.anomaly, None);
+    }
+
+    #[test]
+    fn an_order_with_something_left_rests_as_an_entry() {
+        let mut table = OrderTable::default();
+        let out = submit_on(
+            &mut table,
+            &logs(&[place_gtc(700, 3_000, 10), new_order(3_000, 11)]),
         );
+        // Accepted, no terminal event; the wire price is P's: no update.
+        assert_eq!(shown(&out), ["Accepted 0-700"]);
+        assert_eq!((out.anomaly, out.errors), (None, vec![]));
+        let entry = Entry {
+            side: 0,
+            price: PRICE,
+            quantity: 3_000,
+            remaining: 3_000,
+        };
+        assert_eq!(table.entries, BTreeMap::from([((0, 700), entry)]));
+    }
+
+    #[test]
+    fn an_order_partly_filled_rests_for_what_is_left() {
+        let mut table = OrderTable::default();
+        let out = submit_on(
+            &mut table,
+            &logs(&[
+                place_gtc(700, 3_000, 10),
+                fill(13, 690, 1_000, 76_000_000_000, 11),
+                new_order(2_000, 12),
+                fees(5, 13),
+            ]),
+        );
+        assert_eq!(
+            shown(&out),
+            [
+                "Accepted 0-700",
+                "Filled 0-700 0-11 0.000001000 76.000000000 0.00000500 USDC"
+            ]
+        );
+        assert_eq!(out.anomaly, None);
+        let entry = table.entries[&(0, 700)];
+        assert_eq!((entry.quantity, entry.remaining), (3_000, 2_000));
+    }
+
+    #[test]
+    fn an_order_with_ioc_0_filled_whole_neither_rests_nor_cancels() {
+        let mut table = OrderTable::default();
+        let out = submit_on(
+            &mut table,
+            &logs(&[
+                place_gtc(700, 3_000, 10),
+                fill(13, 690, 3_000, 76_000_000_000, 11),
+            ]),
+        );
+        assert_eq!(kinds(&out), ["Accepted", "Filled"]);
+        assert_eq!(out.anomaly, None);
+        assert!(table.entries.is_empty());
+    }
+
+    /// The venue places the order at another price than the one sent (a
+    /// price off the step, a post-only price that would trade): the entry
+    /// holds P's price, and the order is updated to it.
+    #[test]
+    fn an_order_that_rests_at_another_price_is_updated_to_it() {
+        let mut table = OrderTable::default();
+        let role = Role::Submit {
+            wire_price: Some(PRICE + 10_000_000),
+        };
+        let lines = logs(&[
+            place_gtc(700, 3_000, 10),
+            fill(13, 690, 1_000, 76_000_000_000, 11),
+            new_order(2_000, 12),
+        ]);
+        let out = apply(&mut table, Some(C), role, &lines, &ctxs());
+        assert_eq!(
+            shown(&out),
+            [
+                "Accepted 0-700",
+                "Filled 0-700 0-11 0.000001000 76.000000000 0.00000000 USDC",
+                "Updated 0-700 0.000003000 77.500000000",
+            ]
+        );
+        assert_eq!(table.entries[&(0, 700)].price, PRICE);
+
+        // An IOC at another price leaves nothing to update.
+        let out = apply(
+            &mut OrderTable::default(),
+            Some(C),
+            role,
+            &logs(&[place(701, 3_000, 10)]),
+            &ctxs(),
+        );
+        assert_eq!(kinds(&out), ["Accepted", "Canceled"]);
     }
 
     #[test]
     fn new_line_after_place_is_anomaly() {
-        let out = map_ioc_logs(
-            &logs(&[
-                place(700, 3_000, 10),
-                fill(13, 690, 1_000, 76_000_000_000, 11),
-                new_order(2_000, 12),
-            ]),
-            &meta(),
-            &ctx(),
-        );
-        let IocOutcome::Anomaly {
-            venue_order_id,
-            fills,
-            reason,
-        } = out
-        else {
-            panic!("expected Anomaly, got {out:?}");
-        };
-        assert_eq!(venue_order_id, vid(700));
-        assert_eq!(fills.len(), 1);
+        let out = submit(&logs(&[
+            place(700, 3_000, 10),
+            fill(13, 690, 1_000, 76_000_000_000, 11),
+            new_order(2_000, 12),
+        ]));
+        // `ioc = 1`: nothing of it rests.
+        assert_eq!(kinds(&out), ["Accepted", "Filled"]);
+        let reason = out.anomaly.expect("an anomaly");
         assert!(reason.contains("SpotNewOrder"), "{reason}");
+    }
+
+    /// The first row admits `N` iff `ioc = 0` and something is left, with
+    /// `N.qty` equal to it. Any other shape is the anomaly row: accepted
+    /// iff `P`, no entry, no terminal event.
+    #[test]
+    fn a_new_line_the_order_does_not_admit_and_a_missing_one_are_anomalies() {
+        let rows = [
+            // N.qty is not what is left.
+            (
+                vec![place_gtc(700, 3_000, 10), new_order(2_999, 11)],
+                vec!["Accepted"],
+            ),
+            // Nothing is left.
+            (
+                vec![
+                    place_gtc(700, 3_000, 10),
+                    fill(13, 690, 3_000, 76_000_000_000, 11),
+                    new_order(1, 12),
+                ],
+                vec!["Accepted", "Filled"],
+            ),
+            // Something is left of an order with `ioc = 0`, and no N.
+            (vec![place_gtc(700, 3_000, 10)], vec!["Accepted"]),
+            // No P.
+            (vec![new_order(3_000, 11)], vec![]),
+        ];
+        for (lines, expected) in rows {
+            let mut table = OrderTable::default();
+            let out = submit_on(&mut table, &logs(&lines));
+            assert_eq!(kinds(&out), expected);
+            let reason = out.anomaly.expect("an anomaly");
+            assert!(reason.contains("SpotNewOrder"), "{reason}");
+            assert!(table.entries.is_empty(), "{reason}");
+        }
     }
 
     #[test]
     fn fill_without_place_is_anomaly_with_no_fills() {
-        let out = map_ioc_logs(
-            &logs(&[fill(13, 690, 1_000, 76_000_000_000, 11), fees(5, 12)]),
-            &meta(),
-            &ctx(),
-        );
-        let IocOutcome::Anomaly {
-            venue_order_id,
-            fills,
-            reason,
-        } = out
-        else {
-            panic!("expected Anomaly, got {out:?}");
-        };
-        assert_eq!(venue_order_id, None);
-        assert!(fills.is_empty());
+        let out = submit(&logs(&[
+            fill(13, 690, 1_000, 76_000_000_000, 11),
+            fees(5, 12),
+        ]));
+        assert_eq!(shown(&out), Vec::<String>::new());
+        let reason = out.anomaly.expect("an anomaly");
         assert!(reason.contains("without a SpotPlaceOrder"), "{reason}");
     }
 
     #[test]
     fn truncated_logs_are_anomaly() {
-        let mut lines = vec![
-            INVOKE.to_string(),
-            place(700, 3_000, 10),
-            fill(13, 690, 3_000, 76_000_000_000, 11),
-        ];
-        lines.push(LOG_TRUNCATED.to_string());
-        let out = map_ioc_logs(&lines, &meta(), &ctx());
-        let IocOutcome::Anomaly {
-            venue_order_id,
-            fills,
-            reason,
-        } = out
-        else {
-            panic!("expected Anomaly, got {out:?}");
-        };
-        assert_eq!(venue_order_id, vid(700));
-        assert_eq!(fills.len(), 1);
+        // The fill names an entry of ours: a truncated transaction moves
+        // no entry.
+        let mut entries = table(&[(690, 1, 3_000)]);
+        let before = entries.clone();
+        let out = submit_on(
+            &mut entries,
+            &truncated(&[place(700, 3_000, 10), fill_of_ours(1, 690, 3_000, 0, 11)]),
+        );
+        assert_eq!(kinds(&out), ["Accepted", "Filled"]);
+        let reason = out.anomaly.expect("an anomaly");
         assert!(reason.contains("truncated"), "{reason}");
+        assert_eq!(entries, before);
+    }
+
+    #[test]
+    fn no_log_lines_are_an_anomaly() {
+        let out = submit(&[]);
+        assert_eq!(shown(&out), Vec::<String>::new());
+        let reason = out.anomaly.expect("an anomaly");
+        assert!(reason.contains("no log messages"), "{reason}");
     }
 
     #[test]
     fn quantities_prices_commission_are_exact() {
-        let out = map_ioc_logs(
-            &logs(&[
-                place(700, 8_768_376, 10),
-                fill(13, 690, 8_768_376, 106_847_151_627, 11),
-                fees(47, 12),
-            ]),
-            &meta(),
-            &ctx(),
-        );
-        let IocOutcome::Done { fills, .. } = out else {
-            panic!("expected Done, got {out:?}");
-        };
+        let out = submit(&logs(&[
+            place(700, 8_768_376, 10),
+            fill(13, 690, 8_768_376, 106_847_151_627, 11),
+            fees(47, 12),
+        ]));
         assert_eq!(
-            shown(&fills),
-            vec![row(
-                "0-11",
-                "0.008768376",
-                "106.847151627",
-                "0.00004700 USDC"
-            )]
+            shown(&out),
+            [
+                "Accepted 0-700",
+                "Filled 0-700 0-11 0.008768376 106.847151627 0.00004700 USDC"
+            ]
         );
-        let f = &fills[0];
+        let f = fills(&out)[0];
         assert_eq!(f.qty, Quantity::from("0.008768376"));
         assert_eq!(f.px, Price::from("106.847151627"));
         assert_eq!(
@@ -2019,26 +2671,280 @@ mod tests {
 
     /// `i64::MIN` is the raw value Nautilus reads as its price error mark,
     /// and its checked constructor takes it: the fill was mapped, at a price
-    /// that is none.
+    /// that is none. The fills the mapping converts are emitted, the fees
+    /// on the last of them.
     #[test]
     fn a_fill_at_the_raw_price_nautilus_reads_as_its_error_mark_is_an_anomaly() {
-        let out = map_ioc_logs(
-            &logs(&[
-                place(700, 8_768_376, 10),
-                fill(13, 690, 8_768_376, i64::MIN, 11),
-                fees(47, 12),
-            ]),
-            &meta(),
-            &ctx(),
+        let out = submit(&logs(&[
+            place(700, 8_768_376, 10),
+            fill(13, 690, 8_000_000, 106_847_151_627, 11),
+            fill(13, 691, 768_376, i64::MIN, 12),
+            fees(47, 13),
+        ]));
+        assert_eq!(
+            shown(&out),
+            [
+                "Accepted 0-700",
+                "Filled 0-700 0-11 0.008000000 106.847151627 0.00004700 USDC"
+            ]
         );
-        let IocOutcome::Anomaly { fills, reason, .. } = out else {
-            panic!("expected Anomaly, got {out:?}");
-        };
-        assert!(fills.is_empty());
+        let reason = out.anomaly.expect("an anomaly");
         assert!(reason.starts_with("unmappable SpotFillOrder"), "{reason}");
     }
 
+    // ── Any transaction (spec §1.9 Apply, rows 4 to 7) ─────────────────
+
+    #[test]
+    fn a_fill_naming_an_entry_is_a_maker_fill_and_the_entry_goes_at_zero() {
+        let mut entries = table(&[(690, 1, 3_000)]);
+        // Another client's order matches our resting ask 690.
+        let out = other(
+            &mut entries,
+            &logs(&[
+                place_by(13, 1, 900, 1_000, 10),
+                fill_of_ours(1, 690, 1_000, 7, 11),
+                fees(3, 12),
+            ]),
+        );
+        // The rebate is a negative commission; the taker's fees are not ours.
+        assert_eq!(
+            shown(&out),
+            ["EntryFilled 0-690 0-11-M 0.000001000 76.000000000 -0.00000700 USDC"]
+        );
+        assert_eq!((out.anomaly, out.errors), (None, vec![]));
+        let entry = entries.entries[&(0, 690)];
+        assert_eq!((entry.quantity, entry.remaining), (3_000, 2_000));
+
+        let out = other(
+            &mut entries,
+            &logs(&[
+                place_by(13, 1, 901, 2_000, 13),
+                fill_of_ours(1, 690, 2_000, 0, 14),
+            ]),
+        );
+        assert_eq!(kinds(&out), ["EntryFilled"]);
+        assert!(entries.entries.is_empty());
+    }
+
+    /// One line meets the first row and the fourth: our order matched
+    /// against our own entry.
+    #[test]
+    fn an_own_order_matched_against_an_own_entry_fills_both() {
+        let mut entries = table(&[(690, 1, 3_000)]);
+        let out = submit_on(
+            &mut entries,
+            &logs(&[
+                place(700, 3_000, 10),
+                fill_of_ours(1, 690, 3_000, 2, 11),
+                fees(9, 12),
+            ]),
+        );
+        assert_eq!(
+            shown(&out),
+            [
+                "Accepted 0-700",
+                "Filled 0-700 0-11 0.000003000 76.000000000 0.00000900 USDC",
+                "EntryFilled 0-690 0-11-M 0.000003000 76.000000000 -0.00000200 USDC",
+            ]
+        );
+        assert_eq!((out.anomaly, out.errors), (None, vec![]));
+        assert!(entries.entries.is_empty());
+    }
+
+    #[test]
+    fn a_fill_of_another_client_or_of_no_entry_moves_nothing() {
+        let mut entries = table(&[(690, 1, 3_000)]);
+        let before = entries.clone();
+        let lines = logs(&[
+            place_by(13, 1, 900, 2_000, 10),
+            // Client 14's order 690, and an order of ours the table does
+            // not hold.
+            fill(14, 690, 1_000, 76_000_000_000, 11),
+            fill_of_ours(1, 555, 1_000, 0, 12),
+        ]);
+        assert_eq!(other(&mut entries, &lines), Applied::default());
+        // `c` not read yet: no line is ours.
+        let ours = logs(&[
+            place_by(13, 1, 900, 1_000, 10),
+            fill_of_ours(1, 690, 1_000, 0, 11),
+        ]);
+        let out = apply(&mut entries, None, Role::Other, &ours, &ctxs());
+        assert_eq!(out, Applied::default());
+        assert_eq!(entries, before);
+    }
+
+    #[test]
+    fn a_fill_an_entry_does_not_admit_is_one_error_and_the_other_lines_are_read() {
+        let mut entries = table(&[(690, 1, 1_000), (691, 0, 1_000), (692, 0, 1_000)]);
+        let out = other(
+            &mut entries,
+            &logs(&[
+                place_by(13, 1, 900, 5_000, 10),
+                // More than remains.
+                fill_of_ours(1, 690, 1_001, 0, 11),
+                // The other side.
+                fill_of_ours(1, 691, 1_000, 0, 12),
+                fill_of_ours(0, 692, 400, 0, 13),
+            ]),
+        );
+        assert_eq!(kinds(&out), ["EntryFilled"]);
+        assert_eq!(out.errors.len(), 2, "{:?}", out.errors);
+        assert_eq!(out.anomaly, None);
+        let remaining: Vec<i64> = entries.entries.values().map(|e| e.remaining).collect();
+        assert_eq!(remaining, [1_000, 1_000, 600]);
+    }
+
+    #[test]
+    fn a_line_of_ours_with_no_instrument_is_one_error() {
+        let mut entries = table(&[(690, 1, 1_000), (691, 0, 1_000)]);
+        let before = entries.clone();
+        // No report before them carries an instrument (spec §1.5).
+        let out = other(
+            &mut entries,
+            &logs(&[
+                fill_of_ours(1, 690, 1_000, 0, 11),
+                revoke(C, 691, 12),
+                // Another client's: not ours to report.
+                fill(13, 5, 1_000, 76_000_000_000, 13),
+                revoke(13, 6, 14),
+            ]),
+        );
+        assert_eq!(out.effects, vec![]);
+        assert_eq!(out.errors.len(), 2, "{:?}", out.errors);
+        assert_eq!(entries, before);
+    }
+
+    #[test]
+    fn a_cancel_a_revoke_and_a_mass_cancel_of_ours_take_their_entries_off() {
+        let mut entries = table(&[
+            (690, 0, 1),
+            (691, 0, 1),
+            (692, 1, 1),
+            (693, 1, 1),
+            (694, 1, 1),
+        ]);
+        let out = other(
+            &mut entries,
+            &logs(&[
+                cancel(C, 690, 20),
+                // Another client's cancel, and one of ours naming no entry.
+                cancel(13, 691, 21),
+                cancel(C, 555, 22),
+                // A revoke under the cancel's instrument.
+                revoke(C, 692, 23),
+                revoke(13, 691, 24),
+                mass_head(C, 25),
+                mass_cancel(693, 26),
+                // Under another client's head.
+                mass_head(13, 27),
+                mass_cancel(691, 28),
+                // Under no mass cancel's head.
+                place_by(13, 1, 900, 1, 29),
+                mass_cancel(694, 30),
+            ]),
+        );
+        assert_eq!(
+            shown(&out),
+            [
+                "EntryCanceled 0-690",
+                "EntryCanceled 0-692",
+                "EntryCanceled 0-693"
+            ]
+        );
+        assert_eq!((out.anomaly, out.errors), (None, vec![]));
+        assert_eq!(order_ids(&entries), [691, 694]);
+    }
+
+    /// The fourth and fifth rows do not read a line below its instrument's
+    /// `base.head`: the settled read already holds it.
+    #[test]
+    fn lines_below_the_base_head_are_not_read() {
+        let mut entries = table(&[(690, 1, 3_000), (691, 0, 1_000), (692, 0, 1_000)]);
+        entries.base.insert(0, (500, 100));
+        let before = entries.clone();
+        let out = other(
+            &mut entries,
+            &logs(&[
+                place_by(13, 1, 900, 1_000, 97),
+                fill_of_ours(1, 690, 1_000, 0, 98),
+                cancel(C, 691, 99),
+            ]),
+        );
+        assert_eq!(out, Applied::default());
+        assert_eq!(entries, before);
+
+        let out = other(
+            &mut entries,
+            &logs(&[
+                place_by(13, 1, 901, 1_000, 99),
+                fill_of_ours(1, 690, 1_000, 0, 100),
+                cancel(C, 691, 101),
+            ]),
+        );
+        assert_eq!(kinds(&out), ["EntryFilled", "EntryCanceled"]);
+
+        // A cancel of the ledger: its line is read whatever its seq_no.
+        let out = apply(
+            &mut entries,
+            Some(C),
+            Role::Cancel,
+            &logs(&[cancel(C, 692, 5)]),
+            &ctxs(),
+        );
+        assert_eq!(shown(&out), ["EntryCanceled 0-692"]);
+        assert_eq!(order_ids(&entries), [690]);
+    }
+
+    /// A cancel or a mass cancel of the ledger: each tag-13 or tag-17 line
+    /// names the order it cancels, an entry or not (the caller holds the
+    /// cache's order for the second). `c` is not needed for it.
+    #[test]
+    fn a_cancel_of_the_ledger_cancels_each_order_its_lines_name() {
+        let mut entries = table(&[(700, 0, 1)]);
+        let single = logs(&[cancel(C, 701, 20)]);
+        assert_eq!(other(&mut entries, &single), Applied::default());
+        let out = apply(&mut entries, None, Role::Cancel, &single, &ctxs());
+        assert_eq!(shown(&out), ["EntryCanceled 0-701"]);
+        assert_eq!(order_ids(&entries), [700]);
+
+        let mass = logs(&[mass_head(C, 21), mass_cancel(700, 22), mass_cancel(702, 23)]);
+        let out = apply(&mut entries, None, Role::Cancel, &mass, &ctxs());
+        assert_eq!(shown(&out), ["EntryCanceled 0-700", "EntryCanceled 0-702"]);
+        assert_eq!((out.anomaly, out.errors), (None, vec![]));
+        assert!(entries.entries.is_empty());
+    }
+
+    /// Truncated or null logs of a transaction that is no submit: no line
+    /// is read.
+    #[test]
+    fn truncated_or_null_logs_of_no_submit_read_no_line() {
+        for role in [Role::Other, Role::Cancel] {
+            let mut entries = table(&[(690, 0, 1)]);
+            let before = entries.clone();
+            let out = apply(
+                &mut entries,
+                Some(C),
+                role,
+                &truncated(&[cancel(C, 690, 20)]),
+                &ctxs(),
+            );
+            assert_eq!(out.effects, vec![], "{role:?}");
+            let reason = out.anomaly.expect("an anomaly");
+            assert!(reason.contains("truncated"), "{reason}");
+
+            let out = apply(&mut entries, Some(C), role, &[], &ctxs());
+            assert_eq!(out.effects, vec![], "{role:?}");
+            let reason = out.anomaly.expect("an anomaly");
+            assert!(reason.contains("no log messages"), "{reason}");
+            assert_eq!(entries, before);
+        }
+    }
+
     // ── spot_balances ──────────────────────────────────────────────────
+
+    fn row(a: &str, b: &str, c: &str, d: &str) -> (String, String, String, String) {
+        (a.to_string(), b.to_string(), c.to_string(), d.to_string())
+    }
 
     /// Mainnet shape: instr 0 = asset token 2 (WSOL, 9 dp) / crncy token 1
     /// (USDC, 6 dp).

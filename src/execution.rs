@@ -1700,7 +1700,9 @@ impl fmt::Debug for DeriverseExecutionClient {
 impl DeriverseExecutionClient {
     /// A client around `core`; no I/O. `Err` at a `market_slippage_bps` of
     /// 10 000 or more: a MARKET sell's bound would be zero or below (spec
-    /// §1.4 `P_mkt`).
+    /// §1.4 `P_mkt`); and at an `order_state_interval_secs` past the clock's
+    /// range: the order-state interval's first tick is at `now` plus it
+    /// (spec §2.5).
     pub fn new(
         core: ExecutionClientCore,
         config: DeriverseExecClientConfig,
@@ -1710,6 +1712,13 @@ impl DeriverseExecutionClient {
             "DeriverseExecClientConfig.market_slippage_bps is {}: at 10000 or more a MARKET \
              sell's bound is zero or below",
             config.market_slippage_bps
+        );
+        anyhow::ensure!(
+            tokio::time::Instant::now()
+                .checked_add(Duration::from_secs(config.order_state_interval_secs))
+                .is_some(),
+            "DeriverseExecClientConfig.order_state_interval_secs is {}: past the clock's range",
+            config.order_state_interval_secs
         );
         let clock = get_atomic_clock_realtime();
         let emitter = ExecutionEventEmitter::new(

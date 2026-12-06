@@ -393,6 +393,7 @@ pub struct DeriverseExecClientConfig {
     pub compute_unit_limit: u32,         // budget includes crank CU (§4)
     pub signature_poll_interval_ms: u64, // 0 is read as 1 (§2.5)
     pub market_slippage_bps: u32,        // → price (P_mkt, §1.4); 10_000 or more is Err (§2.5)
+    pub order_state_interval_secs: u64,  // §1.9 Read; 0 is read as 1; past the clock's range is Err
     pub memo_tag: bool,                  // one SPL Memo instruction per transaction (§1.6 step 1)
     pub leverage: Option<u8>,            // 1–100; None = venue max (0)
 }
@@ -412,6 +413,7 @@ impl Default for DeriverseExecClientConfig {
             compute_unit_limit: 400_000,
             signature_poll_interval_ms: 500,
             market_slippage_bps: 50,
+            order_state_interval_secs: 5,
             memo_tag: false,
             leverage: None,
         }
@@ -436,13 +438,23 @@ impl DeriverseExecClientConfig {
         )
     }
 
+    fn ws_key_path(&self) -> anyhow::Result<Option<&PathBuf>> {
+        endpoint_key_path(
+            self.ws_url.as_ref(),
+            self.rpc_url.as_ref(),
+            self.api_key_path.as_ref(),
+        )
+    }
+
     /// Where this config points, for an operator to read: `rpc <host> (api
-    /// key)`. `Err` as `rpc_client` is for the key.
+    /// key), ws <host> (no api key)`. `Err` as the client builders are.
     pub fn endpoints(&self) -> anyhow::Result<String> {
         let rpc = endpoint_host("rpc_url", &self.effective_rpc_url(), HTTP_SCHEMES)?;
+        let ws = endpoint_host("ws_url", &self.effective_ws_url(), WS_SCHEMES)?;
         Ok(format!(
-            "rpc {}",
+            "rpc {}, ws {}",
             describe_endpoint(&rpc, self.rpc_key_path()?.is_some()),
+            describe_endpoint(&ws, self.ws_key_path()?.is_some()),
         ))
     }
 
@@ -465,6 +477,18 @@ impl DeriverseExecClientConfig {
             self.commitment,
             self.http_timeout_secs,
             load_api_key(self.rpc_key_path()?)?,
+        )
+    }
+
+    /// The websocket client of this config's endpoint, for the client's
+    /// log subscription (spec §1.9 Hint), authenticated by the key of
+    /// `api_key_path` when `ws_url` is set. `Err` when `ws_url` is not an
+    /// absolute `ws` or `wss` URL.
+    pub fn subscription_client(&self) -> anyhow::Result<DeriverseRpcSubscriptionClient> {
+        DeriverseRpcSubscriptionClient::new(
+            self.effective_ws_url(),
+            self.commitment,
+            load_api_key(self.ws_key_path()?)?,
         )
     }
 
@@ -878,6 +902,17 @@ mod tests {
             exec.rpc_client().is_ok(),
             "the default HTTP endpoint read the key"
         );
+        assert!(exec.subscription_client().is_err(), "named: keyed");
+        let exec_reads_at_provider = DeriverseExecClientConfig {
+            rpc_url: Some("https://rpc.example".to_string()),
+            api_key_path: unreadable_key(),
+            ..Default::default()
+        };
+        assert!(exec_reads_at_provider.rpc_client().is_err(), "named: keyed");
+        assert!(
+            exec_reads_at_provider.subscription_client().is_ok(),
+            "the default websocket endpoint read the key"
+        );
     }
 
     /// A key and no endpoint named: nothing to send it to but a default.
@@ -897,6 +932,7 @@ mod tests {
             data.rpc_client().map(|_| ()).expect_err("data rpc"),
             data.subscription_client().map(|_| ()).expect_err("data ws"),
             exec.rpc_client().map(|_| ()).expect_err("exec rpc"),
+            exec.subscription_client().map(|_| ()).expect_err("exec ws"),
         ] {
             let err = err.to_string();
             assert!(err.contains("api_key_path"), "{err}");
@@ -928,9 +964,17 @@ mod tests {
             api_key_path: unreadable_key(),
             ..Default::default()
         };
+        // The execution client subscribes to the program's logs (spec §1.9
+        // Hint): its config names the websocket as the data config does.
+        assert_eq!(
+            DeriverseExecClientConfig::default()
+                .endpoints()
+                .expect("exec default"),
+            default.endpoints().expect("default")
+        );
         assert_eq!(
             exec.endpoints().expect("exec"),
-            "rpc rpc.example:8899 (api key)"
+            "rpc rpc.example:8899 (api key), ws rpc-mainnet.deriverse.io (no api key)"
         );
         let feed_only = DeriverseExecClientConfig {
             ws_url: Some("wss://rpc.example".to_string()),
@@ -939,7 +983,7 @@ mod tests {
         };
         assert_eq!(
             feed_only.endpoints().expect("exec, feed only"),
-            "rpc rpc-mainnet.deriverse.io (no api key)"
+            "rpc rpc-mainnet.deriverse.io (no api key), ws rpc.example (api key)"
         );
         let nowhere = DeriverseDataClientConfig {
             api_key_path: unreadable_key(),
@@ -973,6 +1017,10 @@ mod tests {
                 rpc_url: Some(value.to_string()),
                 ..Default::default()
             };
+            let exec_feed = DeriverseExecClientConfig {
+                ws_url: Some(value.to_string()),
+                ..Default::default()
+            };
             for (field, refused) in [
                 ("rpc_url", reads.endpoints().map(|_| ())),
                 ("rpc_url", reads.rpc_client().map(|_| ())),
@@ -980,6 +1028,8 @@ mod tests {
                 ("ws_url", feed.subscription_client().map(|_| ())),
                 ("rpc_url", exec.endpoints().map(|_| ())),
                 ("rpc_url", exec.rpc_client().map(|_| ())),
+                ("ws_url", exec_feed.endpoints().map(|_| ())),
+                ("ws_url", exec_feed.subscription_client().map(|_| ())),
             ] {
                 let err = refused
                     .expect_err("a transport on a value that is not a URL")
@@ -1097,6 +1147,7 @@ mod tests {
         assert_eq!(e.wire_leverage(), 0);
         assert!(e.keypair_path.is_none());
         assert_eq!(e.signature_poll_interval_ms, 500);
+        assert_eq!(e.order_state_interval_secs, 5);
         assert!(!e.memo_tag);
     }
 

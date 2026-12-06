@@ -2399,11 +2399,18 @@ async fn rest_touch(
     // client stated, or the cancel was refused because a fill took the
     // order first. Without its notification the client finds a fill by its
     // own read, within `fill_bound` (spec §1.9 Bound): as an `OrderFilled`
-    // by the scan, else as a status report. A refused cancel has no
-    // transaction to wait for.
+    // by the scan, else as a status report. A cancel refused at preflight
+    // has no transaction; one that landed with the venue's error has, and
+    // its slot is not read: the reads below are then floored at the
+    // submit's slot.
     let pair = venue.pair();
     let refused = |s: &Step| matches!(s, Step::CancelRejected(_) | Step::CancelDenied(_));
     let cancel_tx = if seen.steps.iter().any(refused) {
+        log::warn!(
+            "the cancel was refused: the venue is read at the submit's slot or later, and an \
+             endpoint answering from behind the fill shows the order resting and fails the \
+             run [log:refused-cancel-floor]"
+        );
         None
     } else {
         venue.tx(run.cancel_signatures.first()).await

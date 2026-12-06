@@ -96,6 +96,16 @@ order id: with `memo_tag` unset, the signed bytes of the golden transactions are
   one-sided, or the free quote balance does not cover the order. A run that fails after its
   order is sent asks for one mass cancel through a new client, and its verdict names what
   still rests and the `drv-spot-order cancel` command that removes each order.
+- **Tests of resting orders inside a `LiveNode`** (`tests/node_resting.rs`): an order that
+  rests, is filled as maker and is cancelled; an order found at `connect`, and one a read
+  adopts, each one external order of the node with its fill counted once; a cancel that
+  carries a missed fill. They also pin three gaps as the node has them: an order whose entry
+  is dropped with no event stays `ACCEPTED` and its cancel is denied; a node that filters
+  unclaimed external orders books nothing for an order it does not hold; and an `OrderFilled`
+  with a later status report of an order the node's cache already holds, both sent while the
+  node's clients connect, are handled in the other order and the fill is counted twice, which
+  the startup reconciliation voids except after a report that closed the order or with
+  reconciliation off.
 - **`generate_fill_reports` serves the newest 10,000 fills** (`FILL_REPORTS_MAX`). The client
   kept one fill report per `OrderFilled` for as long as it lived; it now drops the oldest
   past that count.

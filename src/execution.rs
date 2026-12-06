@@ -333,12 +333,198 @@ impl Effect {
     }
 }
 
+/// How an applied report moved an entry (spec §1.9 Settle).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Moved {
+    /// It made the entry.
+    Made,
+    /// It took this much off the entry's `remaining`.
+    Fill(i64),
+    /// The entry went; it was this.
+    Gone(Entry),
+}
+
+/// One movement of the table by an applied report, under the report's
+/// `seq_no`: what [`as_of`] undoes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Move {
+    pub seq_no: i64,
+    pub key: OrderKey,
+    pub moved: Moved,
+}
+
+/// Instrument `instr_id`'s entries as of `head` (spec §1.9 Settle): the
+/// table with every applied report of `seq_no ≥ head` undone. `journal`
+/// holds the table's movements in the order they were applied.
+#[must_use]
+pub fn as_of(
+    table: &OrderTable,
+    journal: &[Move],
+    instr_id: u32,
+    head: i64,
+) -> BTreeMap<OrderKey, Entry> {
+    let mut entries: BTreeMap<OrderKey, Entry> = table
+        .entries
+        .range((instr_id, i64::MIN)..=(instr_id, i64::MAX))
+        .map(|(k, e)| (*k, *e))
+        .collect();
+    let past = journal
+        .iter()
+        .rev()
+        .filter(|m| m.key.0 == instr_id && m.seq_no >= head);
+    for m in past {
+        match m.moved {
+            Moved::Made => {
+                entries.remove(&m.key);
+            }
+            Moved::Fill(qty) => {
+                if let Some(entry) = entries.get_mut(&m.key) {
+                    entry.remaining += qty;
+                }
+            }
+            Moved::Gone(entry) => {
+                entries.insert(m.key, entry);
+            }
+        }
+    }
+    entries
+}
+
+/// A read agrees with the table as of its head (spec §1.9 Settle): the same
+/// orders, each with the same `remaining`.
+#[must_use]
+pub fn agrees(as_of: &BTreeMap<OrderKey, Entry>, instr_id: u32, read: &OrderState) -> bool {
+    as_of.len() == read.orders.len()
+        && read.orders.iter().all(|o| {
+            as_of
+                .get(&(instr_id, o.order_id))
+                .is_some_and(|e| e.remaining == o.remaining)
+        })
+}
+
+/// What a re-base did (spec §1.9 Re-base).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Rebased {
+    /// The entries whose `OrderStatusReport` is sent: one whose `remaining`
+    /// moved, and one made of an order of the read.
+    pub reported: Vec<OrderKey>,
+    /// The orders of the read that became entries: among `reported`.
+    pub made: Vec<OrderKey>,
+    /// The entries the read does not hold: gone, with no event and one
+    /// `error` each.
+    pub gone: Vec<(OrderKey, Entry)>,
+    /// What the read and the table cannot both hold: one `error` each.
+    pub errors: Vec<String>,
+}
+
+/// Re-base instrument `instr_id` on `read` against the table as of the
+/// read's head (spec §1.9 Re-base), then `base = (s, head)`. An entry a
+/// report of `seq_no ≥ head` made or removed stays as that report left it.
+///
+/// - An entry whose `remaining` as of `head` differs from the read's: its
+///   `remaining` moves by the difference.
+/// - An entry the read does not hold goes.
+/// - An order of the read that the table as of `head` does not hold becomes
+///   an entry, `quantity = quantity_of(key, remaining)`, unless
+///   `open_submit`: a submit on the instrument is still to be applied, and
+///   may be the one that placed it.
+///
+/// The journal keeps the movements of `seq_no ≥ head`, which the next
+/// settle may undo.
+pub fn rebase(
+    table: &mut OrderTable,
+    journal: &mut Vec<Move>,
+    instr_id: u32,
+    read: &OrderState,
+    open_submit: bool,
+    quantity_of: impl Fn(&OrderKey, i64) -> i64,
+) -> Rebased {
+    let mut out = Rebased::default();
+    let held = as_of(table, journal, instr_id, read.head);
+    let past = |m: &Move| m.key.0 == instr_id && m.seq_no >= read.head;
+    for o in &read.orders {
+        let key = (instr_id, o.order_id);
+        match held.get(&key) {
+            Some(was) if was.remaining != o.remaining => {
+                let by = o.remaining - was.remaining;
+                match table.entries.get_mut(&key) {
+                    Some(entry) if entry.remaining + by > 0 => {
+                        entry.remaining += by;
+                        entry.quantity = entry.quantity.max(entry.remaining);
+                        out.reported.push(key);
+                    }
+                    Some(entry) => {
+                        out.errors.push(format!(
+                            "{} held {} as of sequence head {} and the read holds {}: with \
+                             the reports applied since, {} remains of it; left as it is",
+                            venue_order_id(key),
+                            was.remaining,
+                            read.head,
+                            o.remaining,
+                            entry.remaining
+                        ));
+                        continue;
+                    }
+                    // A report past the head took it off: it stays off.
+                    None => {}
+                }
+                // What a later settle undoes holds the entry as moved here.
+                for m in journal.iter_mut().filter(|m| past(m) && m.key == key) {
+                    if let Moved::Gone(entry) = &mut m.moved {
+                        entry.remaining += by;
+                    }
+                }
+            }
+            Some(_) => {}
+            None => {
+                let untouched = !table.entries.contains_key(&key)
+                    && !journal.iter().any(|m| past(m) && m.key == key);
+                if untouched && !open_submit {
+                    let entry = Entry {
+                        side: o.side,
+                        price: o.price,
+                        quantity: quantity_of(&key, o.remaining).max(o.remaining),
+                        remaining: o.remaining,
+                    };
+                    table.entries.insert(key, entry);
+                    out.made.push(key);
+                    out.reported.push(key);
+                }
+            }
+        }
+    }
+    for key in held.keys() {
+        if read.orders.iter().any(|o| o.order_id == key.1) {
+            continue;
+        }
+        if let Some(entry) = table.entries.remove(key) {
+            out.gone.push((*key, entry));
+        }
+    }
+    settle_to(table, journal, instr_id, read);
+    out
+}
+
+/// `base = (s, head)` of a read that is settled (spec §1.9 Settle); the
+/// journal drops the instrument's movements below `head`.
+pub fn settle_to(
+    table: &mut OrderTable,
+    journal: &mut Vec<Move>,
+    instr_id: u32,
+    read: &OrderState,
+) {
+    table.base.insert(instr_id, (read.slot, read.head));
+    journal.retain(|m| m.key.0 != instr_id || m.seq_no >= read.head);
+}
+
 /// What applying a transaction gave (spec §1.9 Apply).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Applied {
     pub effects: Vec<Effect>,
     /// A submit's `P`: the order it names, and `P.qty`.
     pub placed: Option<(OrderKey, i64)>,
+    /// How the table moved, in order.
+    pub moves: Vec<Move>,
     /// A submit's anomaly row, or truncated or null logs of any other
     /// transaction: why. One `error` record; a ledger entry is retained.
     pub anomaly: Option<String>,
@@ -439,9 +625,9 @@ pub fn apply(
         .sum();
     let filled: i128 = fill_lines.iter().map(|f| i128::from(f.qty)).sum();
     let left = place.map_or(0, |p| i128::from(p.qty) - filled);
-    // `N.qty` of an `N` the first row admits.
+    // An `N` the first row admits.
     let rests = match (place, new) {
-        (Some(p), Some(n)) if p.ioc == 0 && left > 0 && i128::from(n.qty) == left => Some(n.qty),
+        (Some(p), Some(n)) if p.ioc == 0 && left > 0 && i128::from(n.qty) == left => Some(n),
         (_, Some(n)) => {
             anomalies.push(format!(
                 "SpotNewOrder after the place for {}: the order admits one only with ioc = 0 \
@@ -494,14 +680,14 @@ pub fn apply(
                 mass = None;
                 if read {
                     let (key, ours) = ((r.instr_id.0, r.order_id), c == Some(r.client_id.0));
-                    cancel_line(table, key, r.seq_no, of_ledger, ours, &mut out.effects);
+                    cancel_line(table, key, r.seq_no, of_ledger, ours, &mut out);
                 }
             }
             DeriverseLogEvent::SpotOrderRevoke(r) if read && c == Some(r.client_id.0) => {
                 match instr {
                     Some(instr_id) => {
                         let key = (*instr_id, r.order_id);
-                        cancel_line(table, key, r.seq_no, false, true, &mut out.effects);
+                        cancel_line(table, key, r.seq_no, false, true, &mut out);
                     }
                     None => out.errors.push(format!(
                         "SpotOrderRevoke of our order {} (seq_no {}) has no instrument",
@@ -515,7 +701,7 @@ pub fn apply(
             DeriverseLogEvent::SpotMassCancel(r) if read => {
                 if let Some((client, instr_id)) = mass {
                     let (key, ours) = ((instr_id, r.order_id), c == Some(client));
-                    cancel_line(table, key, r.seq_no, of_ledger, ours, &mut out.effects);
+                    cancel_line(table, key, r.seq_no, of_ledger, ours, &mut out);
                 }
             }
             _ => {}
@@ -533,15 +719,25 @@ pub fn apply(
     }
     match (place, rests) {
         (Some(_), Some(_)) if canceled => out.effects.push(Effect::Canceled(own_key)),
-        (Some(p), Some(remaining)) => {
+        (Some(p), Some(n)) => {
             let key = (p.instr_id.0, p.order_id);
             let entry = Entry {
                 side: p.side,
                 price: p.price,
                 quantity: p.qty,
-                remaining,
+                remaining: n.qty,
             };
-            table.entries.insert(key, entry);
+            let mut moved = |moved| {
+                out.moves.push(Move {
+                    seq_no: n.seq_no,
+                    key,
+                    moved,
+                });
+            };
+            if let Some(old) = table.entries.insert(key, entry) {
+                moved(Moved::Gone(old));
+            }
+            moved(Moved::Made);
             if wire_price != Some(p.price) {
                 let update = ctxs
                     .get(&key.0)
@@ -679,8 +875,17 @@ fn maker_fill(
         Ok(fill) => {
             entry.remaining -= f.qty;
             let left = *entry;
+            let mut moved = |moved| {
+                out.moves.push(Move {
+                    seq_no: f.seq_no,
+                    key,
+                    moved,
+                });
+            };
+            moved(Moved::Fill(f.qty));
             if left.remaining == 0 {
                 table.entries.remove(&key);
+                moved(Moved::Gone(left));
             }
             out.effects.push(Effect::EntryFilled(key, fill, left));
         }
@@ -706,7 +911,7 @@ fn cancel_line(
     seq_no: i64,
     of_ledger: bool,
     ours: bool,
-    effects: &mut Vec<Effect>,
+    out: &mut Applied,
 ) {
     let entry = if of_ledger {
         let entry = table.entries.remove(&key);
@@ -722,7 +927,14 @@ fn cancel_line(
         };
         Some(entry)
     };
-    effects.push(Effect::EntryCanceled(key, entry));
+    if let Some(entry) = entry {
+        out.moves.push(Move {
+            seq_no,
+            key,
+            moved: Moved::Gone(entry),
+        });
+    }
+    out.effects.push(Effect::EntryCanceled(key, entry));
 }
 
 /// Spot `AccountState` balances (spec §1.8), one per token `t` of the
@@ -826,6 +1038,9 @@ pub fn market_price_raw(
 
 /// Seconds between periodic spec §1.8 account-state reads (spec §4).
 pub const ACCOUNT_STATE_INTERVAL_SECS: u64 = 30;
+/// Entries of one scan: one `getSignaturesForAddress` page (spec §1.9 Scan,
+/// §4).
+pub const HISTORY_SCAN_MAX: usize = 1_000;
 
 // Reasons of every event but `OrderDenied` (spec §1.9, §2.4). Each value is
 // its name and meets the consuming strategy's reject-reason contract (spec
@@ -1246,6 +1461,9 @@ struct Resting {
     /// The order-state read of an instrument that is not settled yet: the
     /// last one taken (spec §1.9 Settle).
     reads: BTreeMap<u32, OrderState>,
+    /// The table's movements by applied reports, in the order applied:
+    /// those a settle may still undo ([`as_of`]).
+    journal: Vec<Move>,
 }
 
 impl Resting {
@@ -1265,18 +1483,31 @@ impl Resting {
     /// else the cached order's of its venue order id at the last cache
     /// read, each when at least `remaining`; else `remaining`.
     fn quantity_of(&self, key: &OrderKey, remaining: i64) -> i64 {
-        let placed = self.placed.get(key).map(|p| p.quantity);
-        let cached = self.cached.get(key).and_then(|c| c.quantity);
-        placed
-            .into_iter()
-            .chain(cached)
-            .find(|q| *q >= remaining)
-            .unwrap_or(remaining)
+        quantity_of(&self.placed, &self.cached, key, remaining)
+    }
+
+    /// The applied signatures no feeder can hand over again are dropped: a
+    /// scan reads past its instrument's `base.slot` only, and a line at or
+    /// before that slot is below `base.head`. None is dropped while an
+    /// instrument with an entry has no `base`.
+    fn prune_applied(&mut self) {
+        let table = &self.table;
+        let instruments = table
+            .entries
+            .keys()
+            .map(|k| k.0)
+            .chain(table.base.keys().copied());
+        let floor = instruments
+            .map(|i| table.base.get(&i).map_or(0, |(slot, _)| *slot))
+            .min()
+            .unwrap_or(0);
+        self.applied.retain(|_, slot| *slot > floor);
     }
 
     /// The read at a `connect` that found the table empty is the table
     /// (spec §1.9 Read): each order of `R` an entry, `base = (s, head)`.
     fn take_as_table(&mut self, instr_id: u32, read: &OrderState) {
+        self.journal.retain(|m| m.key.0 != instr_id);
         for o in &read.orders {
             let key = (instr_id, o.order_id);
             let entry = Entry {
@@ -1289,6 +1520,22 @@ impl Resting {
         }
         self.table.base.insert(instr_id, (read.slot, read.head));
     }
+}
+
+/// [`Resting::quantity_of`], over the two sources it reads.
+fn quantity_of(
+    placed: &BTreeMap<OrderKey, Placed>,
+    cached: &HashMap<OrderKey, CachedOrder>,
+    key: &OrderKey,
+    remaining: i64,
+) -> i64 {
+    let placed = placed.get(key).map(|p| p.quantity);
+    let cached = cached.get(key).and_then(|c| c.quantity);
+    placed
+        .into_iter()
+        .chain(cached)
+        .find(|q| *q >= remaining)
+        .unwrap_or(remaining)
 }
 
 /// How an entry's `OrderStatusReport` states it (spec §1.9).
@@ -1409,6 +1656,7 @@ struct Runner {
     transport: Arc<Transport>,
     ledger: Arc<TxLedger<Operation>>,
     anomalies: Arc<Mutex<HashSet<Operation>>>,
+    unpolled: Arc<Mutex<HashSet<Operation>>>,
     fills: Arc<Mutex<Vec<FillReport>>>,
     /// The spec §1.8 read after an applied transaction's events; its
     /// `resting` is the table [`apply`] moves.
@@ -1791,19 +2039,22 @@ impl Runner {
         }
     }
 
-    /// The ledger holds a submit on instrument `instr_id` that is not applied
-    /// yet: an entry neither terminal nor retained on its anomaly. `submits`
-    /// gives each submit's instrument.
-    fn submit_unapplied(
+    /// Instrument `instr_id` has an open submit (spec §1.9 Apply): a submit
+    /// entry of the ledger that a poll can still resolve, neither terminal,
+    /// nor retained on the anomaly row, nor left unpolled at `connect` (spec
+    /// Invariant 17). `submits` gives each submit's instrument.
+    fn open_submit(
         &self,
         submits: &HashMap<ClientOrderId, (u32, OrderAny)>,
         instr_id: u32,
     ) -> bool {
         let entries = self.ledger.entries();
         let anomalies = self.anomalies.lock().expect("anomalies lock");
+        let unpolled = self.unpolled.lock().expect("unpolled lock");
         entries.iter().any(|(op, _)| {
             matches!(op, Operation::Submit(id) if submits.get(id).is_some_and(|s| s.0 == instr_id))
                 && !anomalies.contains(op)
+                && !unpolled.contains(op)
         })
     }
 
@@ -1823,11 +2074,11 @@ impl Runner {
     /// venue order id at the last cache read; with none, it is not emitted
     /// and logged at error.
     ///
-    /// The exception is such a line while [`Self::submit_unapplied`] holds
-    /// for its instrument: that submit may have placed the order. It stays
-    /// in the table's `canceled` for the submit's own apply, and is logged
-    /// at warn. Every apply drops from `canceled` the orders of an
-    /// instrument no such submit is left on.
+    /// The exception is such a line while its instrument has an open submit
+    /// ([`Self::open_submit`]): that submit may have placed the order. It
+    /// stays in the table's `canceled` for the submit's own apply, and is
+    /// logged at warn. Every apply drops from `canceled` the orders of an
+    /// instrument with no open submit.
     fn apply_tx(
         &self,
         signature: &str,
@@ -1878,6 +2129,7 @@ impl Runner {
         let c = resting.client;
         let applied = apply(&mut resting.table, c, role, logs, &t.program_id, &t.ctxs);
         resting.applied.insert(signature.to_owned(), slot);
+        resting.journal.extend(applied.moves.iter().copied());
         match (&op, &applied.anomaly) {
             (Some(op), Some(reason)) => {
                 log::error!("{at}: {reason}; no terminal event, ledger entry retained");
@@ -1915,7 +2167,7 @@ impl Runner {
             ..
         } = &mut *resting;
         table.canceled.retain(|key| {
-            !cached.get(key).is_some_and(|c| c.open) && self.submit_unapplied(submits, key.0)
+            !cached.get(key).is_some_and(|c| c.open) && self.open_submit(submits, key.0)
         });
         if !applied.effects.is_empty() {
             self.note_slot(slot);
@@ -2056,12 +2308,19 @@ impl Runner {
         }
     }
 
-    /// One pass of the order-state interval (spec §1.9 Read): a read of
-    /// each instrument due. A read that fails is logged at error and
-    /// skipped.
+    /// One pass of the order-state interval (spec §1.9 Read, Settle): for
+    /// each instrument due, its last read is settled, then a read is taken.
+    /// A read that fails is logged at error and skipped.
     async fn order_state_pass(&self) {
         for meta in self.instruments_to_read() {
             let instr_id = meta.instr_id;
+            let last = {
+                let mut resting = self.reader.resting.lock().expect("resting lock");
+                resting.reads.remove(&instr_id)
+            };
+            if let Some(read) = last {
+                self.settle(&meta, &read).await;
+            }
             match self.read_order_state(&meta).await {
                 Ok(read) => {
                     let mut resting = self.reader.resting.lock().expect("resting lock");
@@ -2072,6 +2331,170 @@ impl Runner {
                 ),
             }
         }
+    }
+
+    /// Settle `read` of instrument `meta` (spec §1.9 Settle): compared with
+    /// the table as of its head; when they differ, the scan, then the
+    /// comparison again, and the re-base when they still differ. `base` is
+    /// the read either way.
+    async fn settle(&self, meta: &InstrMeta, read: &OrderState) {
+        if self.settle_if_agreed(meta.instr_id, read) {
+            return;
+        }
+        self.scan(meta, read).await;
+        self.settle_or_rebase(meta.instr_id, read);
+    }
+
+    /// `true`, with `base` the read, when `read` agrees with the table as
+    /// of its head.
+    fn settle_if_agreed(&self, instr_id: u32, read: &OrderState) -> bool {
+        let mut resting = self.reader.resting.lock().expect("resting lock");
+        let Resting { table, journal, .. } = &mut *resting;
+        if !agrees(&as_of(table, journal, instr_id, read.head), instr_id, read) {
+            return false;
+        }
+        settle_to(table, journal, instr_id, read);
+        resting.prune_applied();
+        true
+    }
+
+    /// The scan of `(base.slot, s]` (spec §1.9 Scan): one
+    /// `getSignaturesForAddress` page of the instrument account, its newest
+    /// [`HISTORY_SCAN_MAX`] entries. A full page whose oldest entry is past
+    /// `base.slot` is not scanned. Else each entry with `err = null`, a slot
+    /// in the window and a signature not yet applied is read and applied,
+    /// oldest first; one that cannot be read is skipped, logged at error. An
+    /// instrument with no `base` is not scanned.
+    async fn scan(&self, meta: &InstrMeta, read: &OrderState) {
+        let t = &self.transport;
+        let instr_id = meta.instr_id;
+        let base = {
+            let resting = self.reader.resting.lock().expect("resting lock");
+            resting.table.base.get(&instr_id).copied()
+        };
+        let Some((base_slot, _)) = base else {
+            return;
+        };
+        let address = meta.account.to_string();
+        let page = match t
+            .rpc
+            .get_signatures_for_address(&address, HISTORY_SCAN_MAX)
+            .await
+        {
+            Ok(page) => page,
+            Err(e) => {
+                log::error!(
+                    "deriverse: scan of instrument {instr_id} ({base_slot}, {}]: no signature \
+                     page: {e:#}",
+                    read.slot
+                );
+                return;
+            }
+        };
+        let oldest = page.last().map(|(_, slot, _)| *slot);
+        if page.len() >= HISTORY_SCAN_MAX && oldest.is_some_and(|slot| slot > base_slot) {
+            log::warn!(
+                "deriverse: scan of instrument {instr_id} ({base_slot}, {}]: the page's {} \
+                 entries reach back to slot {oldest:?} only: not scanned",
+                read.slot,
+                page.len()
+            );
+            return;
+        }
+        let window = page
+            .into_iter()
+            .rev()
+            .filter(|(_, slot, err)| err.is_none() && *slot > base_slot && *slot <= read.slot);
+        for (signature, _, _) in window {
+            let applied = {
+                let resting = self.reader.resting.lock().expect("resting lock");
+                resting.applied.contains_key(&signature)
+            };
+            if applied {
+                continue;
+            }
+            match t.rpc.get_transaction(&signature).await {
+                Ok(Some((slot, None, logs))) => {
+                    let ts = self.clock.get_time_ns();
+                    self.apply_and_read(&signature, slot, &logs, ts).await;
+                }
+                // A transaction is applied only with `err = null`.
+                Ok(Some((_, Some(_), _))) => {}
+                Ok(None) => log::error!(
+                    "deriverse: scan of instrument {instr_id}: tx {signature} cannot be read: \
+                     skipped"
+                ),
+                Err(e) => log::error!(
+                    "deriverse: scan of instrument {instr_id}: tx {signature} cannot be read \
+                     ({e:#}): skipped"
+                ),
+            }
+        }
+    }
+
+    /// [`Self::apply_tx`] of a transaction no poll of the ledger handed
+    /// over, then one spec §1.8 read when it gave an event.
+    async fn apply_and_read(&self, signature: &str, slot: u64, logs: &[String], ts: UnixNanos) {
+        let applied = self.apply_tx(signature, slot, logs, ts);
+        if applied.is_some_and(|a| !a.effects.is_empty()) {
+            self.reader.read_and_emit_logged().await;
+        }
+    }
+
+    /// The comparison after the scan (spec §1.9 Settle); when `read` still
+    /// differs from the table as of its head, the re-base on it ([`rebase`]):
+    /// one `OrderStatusReport` per entry it moved or made, one `error` per
+    /// entry it dropped. `base` is the read either way.
+    fn settle_or_rebase(&self, instr_id: u32, read: &OrderState) {
+        let mut resting = self.reader.resting.lock().expect("resting lock");
+        let open = self.open_submit(&resting.submits, instr_id);
+        let Resting {
+            table,
+            journal,
+            placed,
+            registered,
+            cached,
+            ..
+        } = &mut *resting;
+        if agrees(&as_of(table, journal, instr_id, read.head), instr_id, read) {
+            settle_to(table, journal, instr_id, read);
+            resting.prune_applied();
+            return;
+        }
+        let at = format!(
+            "deriverse: re-base of instrument {instr_id} on the read at slot {} (sequence head \
+             {})",
+            read.slot, read.head
+        );
+        let rebased = rebase(table, journal, instr_id, read, open, |key, remaining| {
+            quantity_of(placed, cached, key, remaining)
+        });
+        for e in &rebased.errors {
+            log::error!("{at}: {e}");
+        }
+        for (key, entry) in &rebased.gone {
+            log::error!(
+                "{at}: {} ({entry:?}) rests no more and no report of its leaving was read: \
+                 the entry goes with no event",
+                venue_order_id(*key)
+            );
+        }
+        // A submit retained on its anomaly whose order became an entry: its
+        // order follows the entry from here on.
+        for key in &rebased.made {
+            if let Some(p) = placed.get_mut(key) {
+                p.anomaly = false;
+            }
+        }
+        placed.retain(|key, p| p.anomaly || table.entries.contains_key(key));
+        registered.retain(|key, _| table.entries.contains_key(key));
+        let ts = self.clock.get_time_ns();
+        for key in &rebased.reported {
+            if let Some(entry) = resting.table.entries.get(key) {
+                self.send_entry_report(*key, entry, resting.order_of(key), Stated::Open, ts);
+            }
+        }
+        resting.prune_applied();
     }
 
     /// One taker `OrderFilled` of a submit's order and its `FillReport`.
@@ -2277,6 +2700,9 @@ pub struct DeriverseExecutionClient {
     /// Ledger entries a spec §1.9 retained row left on a `Confirmed`
     /// transaction.
     anomalies: Arc<Mutex<HashSet<Operation>>>,
+    /// Submit entries the last `connect` left unpolled (spec Invariant 17):
+    /// no poll can resolve them, so none is an open submit (spec §1.9).
+    unpolled: Arc<Mutex<HashSet<Operation>>>,
     /// The resting orders (spec §1.9 Table). `stop`, `disconnect` and
     /// `dispose` keep them (spec Invariant 20).
     resting: Arc<Mutex<Resting>>,
@@ -2342,6 +2768,7 @@ impl DeriverseExecutionClient {
             seam: None,
             ledger: Arc::new(TxLedger::new()),
             anomalies: Arc::default(),
+            unpolled: Arc::default(),
             resting: Arc::default(),
             fills: Arc::default(),
             emit_gate: Arc::default(),
@@ -2517,6 +2944,7 @@ impl DeriverseExecutionClient {
             transport,
             ledger: Arc::clone(&self.ledger),
             anomalies: Arc::clone(&self.anomalies),
+            unpolled: Arc::clone(&self.unpolled),
             fills: Arc::clone(&self.fills),
             emitter: self.emitter.clone(),
             clock: self.clock,
@@ -2559,10 +2987,12 @@ impl DeriverseExecutionClient {
     /// Restart the spec §1.6 step-7 poll of every ledger entry neither
     /// terminal nor in `anomalies` (spec Invariant 17). A submit whose order
     /// is not cached, or whose instrument is not a spot instrument of
-    /// `transport`, is logged and retained. A cached in-flight Deriverse
-    /// order with no ledger entry is logged.
+    /// `transport`, is logged, retained and recorded in `unpolled`: no poll
+    /// resolves it, so it is no open submit (spec §1.9 Apply). A cached
+    /// in-flight Deriverse order with no ledger entry is logged.
     fn repoll(&self, transport: &Arc<Transport>) {
         let anomalies = self.anomalies.lock().expect("anomalies lock").clone();
+        let mut unpolled = HashSet::new();
         for (op, record) in self.ledger.entries() {
             if anomalies.contains(&op) {
                 continue;
@@ -2585,6 +3015,7 @@ impl DeriverseExecutionClient {
                     "deriverse: re-poll: {cid} (tx {signature}) is not in the cache: \
                      ledger entry retained"
                 );
+                unpolled.insert(Operation::Submit(cid));
                 continue;
             };
             if order.is_closed() {
@@ -2600,6 +3031,7 @@ impl DeriverseExecutionClient {
                      instrument: ledger entry retained",
                     order.instrument_id()
                 );
+                unpolled.insert(Operation::Submit(cid));
                 continue;
             }
             log::info!("deriverse: re-polling {cid}: signature={signature} lvbh={lvbh}");
@@ -2607,6 +3039,7 @@ impl DeriverseExecutionClient {
                 runner.poll_submit(&order, &signature, lvbh).await;
             });
         }
+        *self.unpolled.lock().expect("unpolled lock") = unpolled;
         let inflight =
             self.core
                 .cache()
@@ -4104,6 +4537,227 @@ mod tests {
         );
         assert_eq!(shown(&out), ["EntryCanceled 0-692"]);
         assert_eq!(order_ids(&entries), [690]);
+    }
+
+    // ── Settle and re-base (spec §1.9 Fill path) ────────────────────────
+
+    /// A read of instrument 0 at `slot` with sequence head `head`: `orders`
+    /// as `(order_id, side, remaining)`, each at 76.
+    fn read(slot: u64, head: i64, orders: &[(i64, u8, i64)]) -> OrderState {
+        OrderState {
+            slot,
+            head,
+            orders: orders
+                .iter()
+                .map(|&(order_id, side, remaining)| RestingOrder {
+                    order_id,
+                    side,
+                    remaining,
+                    price: 76_000_000_000,
+                })
+                .collect(),
+            rows: Some(vec![0]),
+        }
+    }
+
+    /// `(order_id, remaining)` of each entry.
+    fn remaining(entries: &BTreeMap<OrderKey, Entry>) -> Vec<(i64, i64)> {
+        entries.iter().map(|(k, e)| (k.1, e.remaining)).collect()
+    }
+
+    /// A table and its journal after: our order 700 rests for 3 000 (its
+    /// `N` at `seq_no` 11); a fill of 1 000 of it (21); a fill of the 500 of
+    /// ask 690, which goes (31); our cancel of bid 691 (41).
+    fn moved_table() -> (OrderTable, Vec<Move>) {
+        let mut t = table(&[(690, 1, 500), (691, 0, 800)]);
+        let mut journal = Vec::new();
+        let out = submit_on(
+            &mut t,
+            &logs(&[place_gtc(700, 3_000, 10), new_order(3_000, 11)]),
+        );
+        journal.extend(out.moves);
+        for lines in [
+            [
+                place_by(13, 1, 900, 1_000, 20),
+                fill_of_ours(0, 700, 1_000, 0, 21),
+            ],
+            [
+                place_by(13, 1, 901, 500, 30),
+                fill_of_ours(1, 690, 500, 0, 31),
+            ],
+            [place_by(13, 1, 902, 1, 40), cancel(C, 691, 41)],
+        ] {
+            journal.extend(other(&mut t, &logs(&lines)).moves);
+        }
+        assert_eq!(remaining(&t.entries), [(700, 2_000)]);
+        (t, journal)
+    }
+
+    /// Spec §1.9 Settle: the table as of a head is the table with every
+    /// applied report of `seq_no ≥ head` undone, whatever it did: made an
+    /// entry, filled one, or took one off.
+    #[test]
+    fn the_table_as_of_a_head_undoes_every_report_at_or_past_it() {
+        let (t, journal) = moved_table();
+        let at = |head| remaining(&as_of(&t, &journal, 0, head));
+        assert_eq!(at(42), [(700, 2_000)], "nothing to undo");
+        assert_eq!(at(41), [(691, 800), (700, 2_000)], "the cancel");
+        assert_eq!(at(32), [(691, 800), (700, 2_000)]);
+        assert_eq!(
+            at(31),
+            [(690, 500), (691, 800), (700, 2_000)],
+            "the last fill"
+        );
+        assert_eq!(at(21), [(690, 500), (691, 800), (700, 3_000)], "the fill");
+        assert_eq!(at(12), [(690, 500), (691, 800), (700, 3_000)]);
+        assert_eq!(
+            at(11),
+            [(690, 500), (691, 800)],
+            "the order did not rest yet"
+        );
+        // An entry undone is whole: its side, price and quantity.
+        assert_eq!(
+            as_of(&t, &journal, 0, 31)[&(0, 690)],
+            table(&[(690, 1, 500)]).entries[&(0, 690)]
+        );
+        // Another instrument's view holds none of it.
+        assert!(as_of(&t, &journal, 1, 0).is_empty());
+        // The table itself is not moved.
+        assert_eq!(remaining(&t.entries), [(700, 2_000)]);
+    }
+
+    /// Spec §1.9 Settle: a read agrees with the table as of its head when
+    /// both hold the same orders with the same `remaining`.
+    #[test]
+    fn a_read_agrees_with_the_table_as_of_its_head_or_does_not() {
+        let (t, journal) = moved_table();
+        let agree = |r: &OrderState| agrees(&as_of(&t, &journal, 0, r.head), 0, r);
+        assert!(agree(&read(9, 42, &[(700, 0, 2_000)])));
+        assert!(agree(&read(
+            9,
+            31,
+            &[(700, 0, 2_000), (690, 1, 500), (691, 0, 800)]
+        )));
+        assert!(!agree(&read(9, 42, &[(700, 0, 1_999)])), "remaining");
+        assert!(!agree(&read(9, 42, &[])), "an entry the read lacks");
+        assert!(
+            !agree(&read(9, 42, &[(700, 0, 2_000), (701, 0, 5)])),
+            "an order the table lacks"
+        );
+        assert!(!agree(&read(9, 42, &[(701, 0, 2_000)])), "another order");
+    }
+
+    /// Spec §1.9 Re-base: an entry whose `remaining` as of the head differs
+    /// from the read's moves by the difference and is reported; a report
+    /// applied past the head is kept on top of it.
+    #[test]
+    fn a_re_base_moves_an_entry_by_the_difference_as_of_the_head() {
+        // As of head 21 the table holds 3 000 of 700, the read 2 400: 600
+        // went that no applied report took. The fill at 21 is past the head.
+        let (mut t, mut journal) = moved_table();
+        let r = read(77, 21, &[(700, 0, 2_400), (690, 1, 500), (691, 0, 800)]);
+        let out = rebase(&mut t, &mut journal, 0, &r, false, |_, q| q);
+        assert_eq!(out.reported, [(0, 700)]);
+        assert_eq!((out.made, out.gone, out.errors), (vec![], vec![], vec![]));
+        assert_eq!(remaining(&t.entries), [(700, 1_400)]);
+        assert_eq!(t.entries[&(0, 700)].quantity, 3_000);
+        assert_eq!(t.base[&0], (77, 21));
+        // The journal keeps what the next settle may undo, moved alike.
+        assert_eq!(
+            remaining(&as_of(&t, &journal, 0, 31)),
+            [(690, 500), (691, 800), (700, 1_400)]
+        );
+        assert_eq!(
+            remaining(&as_of(&t, &journal, 0, 21)),
+            [(690, 500), (691, 800), (700, 2_400)]
+        );
+        assert!(journal.iter().all(|m| m.seq_no >= 21));
+    }
+
+    /// Spec §1.9 Re-base: an entry the read does not hold goes; an order of
+    /// the read the table does not hold becomes an entry, of the quantity
+    /// given for it, and is reported.
+    #[test]
+    fn a_re_base_drops_what_the_read_lacks_and_takes_what_the_table_lacks() {
+        let (mut t, mut journal) = moved_table();
+        let r = read(77, 42, &[(705, 1, 40)]);
+        let out = rebase(&mut t, &mut journal, 0, &r, false, |key, q| {
+            assert_eq!((*key, q), ((0, 705), 40));
+            100
+        });
+        assert_eq!(
+            (out.reported.clone(), out.made),
+            (vec![(0, 705)], vec![(0, 705)])
+        );
+        assert_eq!(
+            out.gone
+                .iter()
+                .map(|(k, e)| (k.1, e.remaining))
+                .collect::<Vec<_>>(),
+            [(700, 2_000)]
+        );
+        let made = Entry {
+            side: 1,
+            price: 76_000_000_000,
+            quantity: 100,
+            remaining: 40,
+        };
+        assert_eq!(t.entries, BTreeMap::from([((0, 705), made)]));
+        assert_eq!(t.base[&0], (77, 42));
+        assert!(journal.is_empty());
+    }
+
+    /// Spec §1.9 Re-base: while a submit on the instrument is open, an order
+    /// of the read that the table does not hold is left for that submit's
+    /// own apply.
+    #[test]
+    fn a_re_base_makes_no_entry_while_a_submit_on_the_instrument_is_open() {
+        let (mut t, mut journal) = moved_table();
+        let r = read(77, 42, &[(700, 0, 2_000), (705, 1, 40)]);
+        let out = rebase(&mut t, &mut journal, 0, &r, true, |_, q| q);
+        assert_eq!(out, Rebased::default());
+        assert_eq!(remaining(&t.entries), [(700, 2_000)]);
+        assert_eq!(t.base[&0], (77, 42), "the read is settled all the same");
+        let out = rebase(&mut t, &mut journal, 0, &r, false, |_, q| q);
+        assert_eq!(out.made, [(0, 705)]);
+    }
+
+    /// Spec §1.9 Re-base: an entry a report of `seq_no ≥ head` made or
+    /// removed stays as that report left it.
+    #[test]
+    fn a_re_base_leaves_what_a_report_past_the_head_made_or_removed() {
+        // Head 11: the read is from before order 700 rested (its `N` is
+        // report 11), and before 690 and 691 went (31, 41). It holds 690 for
+        // less than the table did.
+        let (mut t, mut journal) = moved_table();
+        let r = read(77, 11, &[(690, 1, 300), (691, 0, 800)]);
+        let out = rebase(&mut t, &mut journal, 0, &r, false, |_, q| q);
+        assert_eq!(out, Rebased::default());
+        assert_eq!(
+            remaining(&t.entries),
+            [(700, 2_000)],
+            "700 stays, 690 and 691 stay gone"
+        );
+        assert_eq!(t.base[&0], (77, 11));
+        // As of that head again, 690 holds what the read said of it.
+        assert_eq!(
+            remaining(&as_of(&t, &journal, 0, 11)),
+            [(690, 300), (691, 800)]
+        );
+    }
+
+    /// A read and a table that cannot both be right: `remaining` would fall
+    /// to nothing or below. The entry is left as it is, with one error.
+    #[test]
+    fn a_re_base_that_would_leave_nothing_of_an_entry_is_an_error() {
+        // As of head 21: 3 000 of 700; the read says 900, so 2 100 went. The
+        // fill of 1 000 past the head leaves 2 000, and 2 000 − 2 100 < 0.
+        let (mut t, mut journal) = moved_table();
+        let r = read(77, 21, &[(700, 0, 900), (690, 1, 500), (691, 0, 800)]);
+        let out = rebase(&mut t, &mut journal, 0, &r, false, |_, q| q);
+        assert_eq!((out.reported, out.errors.len()), (vec![], 1));
+        assert!(out.errors[0].contains("0-700"), "{}", out.errors[0]);
+        assert_eq!(remaining(&t.entries), [(700, 2_000)]);
     }
 
     /// A cancel or a mass cancel of the ledger: each tag-13 or tag-17 line

@@ -69,9 +69,19 @@ const BINS: &[Bin] = &[
             "--rpc-url",
             "{rpc}",
         ],
-        joined: &["--keypair={key}", "--out={dir}/run.jsonl", "--qty=0.05"],
+        joined: &[
+            "--keypair={key}",
+            "--out={dir}/run.jsonl",
+            "--qty=0.05",
+            "--below-bps=500",
+            "--wait-secs=60",
+        ],
         switches: &[],
-        bad: &[("--qty", "NaN", "--qty needs a finite number")],
+        bad: &[
+            ("--qty", "NaN", "--qty needs a finite number"),
+            ("--below-bps", "half", "--below-bps needs a whole number"),
+            ("--wait-secs", "soon", "--wait-secs needs a whole number"),
+        ],
     },
     Bin {
         exe: env!("CARGO_BIN_EXE_drv-probe"),

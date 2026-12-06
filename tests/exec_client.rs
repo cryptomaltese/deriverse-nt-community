@@ -1868,7 +1868,7 @@ async fn identical_order_admitted_again_once_a_height_read_passes_the_terminal_l
     );
     // Send 1's expiry proof reads block height BLOCKHASH_LVBH + 1, past the
     // lvbh of every send here (one scripted blockhash).
-    rpc.set_send_scripts(vec![done.clone(), SendScript::expires(), done]);
+    rpc.set_send_scripts(vec![done, SendScript::expires()]);
     let (client, mut rx, cache) = connected(rpc.clone()).await;
     let done_shape = [
         ("Submitted", None),
@@ -1888,8 +1888,18 @@ async fn identical_order_admitted_again_once_a_height_read_passes_the_terminal_l
         [("Submitted", None), ("Canceled", None)]
     );
 
+    // The same bytes again: the ledger no longer refuses them, and the
+    // endpoint does, as a node does for a blockhash past its last valid
+    // height. (A signature lands once, and is applied once.)
+    rpc.push_send(Err(SendError::Definitive {
+        reason: "Blockhash not found".to_string(),
+        err: None,
+    }));
     submit(&client, &cache, &ioc_buy("O-AGAIN", spot, qty()));
-    assert_eq!(shape(&settled(&client, &mut rx).await), done_shape);
+    assert_eq!(
+        shape(&settled(&client, &mut rx).await),
+        [("Submitted", None), ("Rejected", None)]
+    );
     let sent = rpc.sent();
     assert_eq!(sent.len(), 3);
     assert_eq!(sent[2], sent[0], "O-DONE's signed bytes, sent again");

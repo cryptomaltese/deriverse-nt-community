@@ -32,11 +32,13 @@ pub struct AccountNotification {
     pub bytes: Vec<u8>,
 }
 
-/// One `logsNotification`.
+/// One `logsNotification`. `err` is the transaction's own error, `None`
+/// for one that succeeded (`value.err` null).
 #[derive(Clone, Debug)]
 pub struct LogsNotification {
     pub slot: u64,
     pub signature: String,
+    pub err: Option<Value>,
     pub logs: Vec<String>,
 }
 
@@ -480,6 +482,7 @@ fn handle_text(text: &str, registry: &Arc<Mutex<Registry>>) {
             let _ = tx.send(LogsNotification {
                 slot,
                 signature: text(value["signature"].as_str().unwrap_or_default()),
+                err: Some(&value["err"]).filter(|e| !e.is_null()).cloned(),
                 logs: value["logs"]
                     .as_array()
                     .map(|a| a.iter().filter_map(Value::as_str).map(text).collect())
@@ -697,6 +700,36 @@ mod tests {
             (n.signature.as_str(), n.logs.as_slice()),
             (r"sig\u{1b}[31m", [r"one\ntwo".to_string()].as_slice())
         );
+        assert_eq!(n.err, None, "no `err` member");
+    }
+
+    /// Spec §2.1: a notification carries the transaction's `err`; the hint
+    /// reads `err = null` (spec §1.9).
+    #[test]
+    fn a_logs_notification_carries_the_transaction_error() {
+        let client = DeriverseRpcSubscriptionClient::new(
+            "wss://unused.invalid".to_string(),
+            Commitment::Confirmed,
+            None,
+        )
+        .expect("client");
+        let mut rx = client.logs_subscribe("Program".to_string());
+        client.registry.lock().unwrap().pending.insert(1, 0);
+        handle_text(r#"{"id":1,"result":3}"#, &client.registry);
+        for (err, want) in [
+            ("null", None),
+            (
+                r#"{"InstructionError":[2,{"Custom":210}]}"#,
+                Some(json!({"InstructionError": [2, {"Custom": 210}]})),
+            ),
+        ] {
+            let frame = format!(
+                r#"{{"method":"logsNotification","params":{{"subscription":3,"result":{{"context":{{"slot":7}},"value":{{"signature":"sig","err":{err},"logs":["a"]}}}}}}}}"#
+            );
+            handle_text(&frame, &client.registry);
+            let n = rx.try_recv().expect("routed");
+            assert_eq!((n.slot, n.signature.as_str(), n.err), (7, "sig", want));
+        }
     }
 
     /// The peer upgrades and then reads nothing, and the client holds more

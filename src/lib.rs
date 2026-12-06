@@ -6,9 +6,9 @@
 //! comments is `spec/deriverse-adapter.md`.
 //!
 //! The transport substrate (`rpc/`, `decode/`, `tx/`) and the data client,
-//! live-validated on mainnet spot; `execution`, the spot execution client,
-//! IOC-only (spec §1.4, §1.8, §1.9, §2.4). No perp execution and no Python
-//! layer (spec §7).
+//! live-validated on mainnet spot; `execution`, the spot execution client:
+//! IOC orders, and resting LIMIT orders with their cancel (spec §1.4, §1.8,
+//! §1.9, §2.4). No perp execution and no Python layer (spec §7).
 
 pub mod common;
 pub mod config;

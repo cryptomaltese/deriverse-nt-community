@@ -159,8 +159,9 @@ Because Deriverse has no gateway, this adapter speaks Solana directly:
 |---|---|
 | Transport substrate (`rpc/`, `decode/`, `tx/`) | **Live-proven on Solana mainnet** — golden-gated signing, live soak, live order round-trip |
 | Market-data client (`data.rs`, `factories.rs`) | **Live-proven on Solana mainnet**, wired into Nautilus |
-| Order execution **through Nautilus**, spot | **Live-proven on Solana mainnet** — IOC-only. See [Execution](#execution) below |
-| Order execution, resting orders (GTC LIMIT, post-only, reduce-only, modify, cancel) | **Not implemented** — denied locally, nothing sent |
+| Order execution **through Nautilus**, spot IOC orders | **Live-proven on Solana mainnet**. See [Execution](#execution) below |
+| Resting orders (GTC LIMIT, post-only), their cancel and mass cancel | **In progress, not run on mainnet yet.** The order is sent and rests, and a cancel is a transaction. Not yet: a fill by another trader's order is not reported to the node; the order status reports are an error while an order rests; a restarted client does not know the orders it left resting. Do not rest an order from a strategy on this version |
+| Modify, reduce-only | **Not implemented** — denied locally, nothing sent |
 | Dropping a quote subscription (`unsubscribe_quotes`) | **Not implemented** — a subscription stays fed, and is fed again after every reconnect, until the client is reset |
 | Perpetual futures | Fixture-proven, waiting on the venue's perp launch |
 | Python bindings | Not started |
@@ -169,13 +170,16 @@ What `submit_order(...)` does today: for a spot instrument, a LIMIT order
 whose time in force is IOC, or a MARKET order whose time in force is IOC or
 GTC (Nautilus's default for MARKET), reaches Deriverse as an IOC — the
 `ExecutionClient` builds and signs a Solana transaction, sends it, and
-resolves the fill (or non-fill) from that transaction's own logs. Everything
-else a strategy might try — a LIMIT order with any other time in force,
-post-only, reduce-only, a MARKET order with any other time in force, `quote_quantity`,
-or a perpetual instrument — is denied locally, before a transaction is ever
-built: one `OrderDenied`, with no `OrderSubmitted` before it. The reason
-opens with Nautilus's own denial code (`UNSUPPORTED_POST_ONLY`,
-`UNSUPPORTED_REDUCE_ONLY`, `UNSUPPORTED_TIME_IN_FORCE: GTC`, …), so
+resolves the fill (or non-fill) from that transaction's own logs. A LIMIT
+order whose time in force is GTC is sent to rest, post-only as the venue's
+maker-only order type: the status table above says what is still missing
+around a resting order. Everything else a strategy might try — a LIMIT order
+with any other time in force, post-only on an order that does not rest,
+reduce-only, a MARKET order with any other time in force, `quote_quantity`,
+or an instrument that is not spot — is denied locally, before a transaction
+is ever built: one `OrderDenied`, with no `OrderSubmitted` before it. The
+reason opens with Nautilus's own denial code (`UNSUPPORTED_POST_ONLY`,
+`UNSUPPORTED_REDUCE_ONLY`, `UNSUPPORTED_TIME_IN_FORCE: FOK`, …), so
 `on_order_denied` handles it as it handles any other venue's. The
 [`execution` module's doc comment](src/execution.rs) is the exact mapping:
 every outcome, its Nautilus events, and what gets logged.
@@ -511,17 +515,29 @@ still land.
 
 Placing orders needs a funded Solana wallet and an activated Deriverse account.
 
-As the status table above says, this is spot, IOC-only: a LIMIT IOC order,
-or a MARKET order with time in force IOC or GTC, submitted through
-`submit_order(...)` in a strategy, reaches the venue as an IOC. The
-`ExecutionClient` registers a Nautilus **Cash** account — no margin or
-leverage accounting on the Nautilus side, matching spot. A LIMIT order with
-any other time in force, post-only, reduce-only, and the resting-order
-lifecycle (modify, cancel, maker fills) are not implemented —
-a strategy that tries one gets a local `OrderDenied`,
-`OrderModifyDenied` or `OrderCancelDenied`, with nothing sent to the
-venue. The same wallet is also used directly by the `drv-spot-order` binary
-and this crate's own transaction layer, with no Nautilus node involved.
+As the status table above says, this is spot: a LIMIT IOC order, or a MARKET
+order with time in force IOC or GTC, submitted through `submit_order(...)` in
+a strategy, reaches the venue as an IOC. The `ExecutionClient` registers a
+Nautilus **Cash** account — no margin or leverage accounting on the Nautilus
+side, matching spot. A LIMIT order with any other time in force but GTC,
+post-only on an order that does not rest, reduce-only and `modify_order` are
+not implemented — a strategy that tries one gets a local `OrderDenied` or
+`OrderModifyDenied`, with nothing sent to the venue. The same wallet is also
+used directly by the `drv-spot-order` binary and this crate's own transaction
+layer, with no Nautilus node involved.
+
+Resting orders are in progress. A LIMIT GTC order is sent to rest, post-only
+included: `OrderAccepted` under the venue order id `<instrument id>-<order
+id>`, then `OrderUpdated` if the venue placed it at another price than the
+one sent (a price off the tick; a post-only price that would have traded).
+`cancel_order`, `batch_cancel_orders` and `cancel_all_orders` each send a
+cancel transaction for an order this client rested; a cancel of anything else
+is an `OrderCancelDenied`, and one the venue refuses or that expires is an
+`OrderCancelRejected`. What a strategy needs before it can rest an order is
+not there yet: a fill of the resting order by another trader is not reported;
+the client's order status reports are an error while an order of the wallet
+rests; and a restarted client does not know the orders an earlier process
+rested (cancel those with `drv-spot-order cancel`).
 
 A fill arrives as one or more `OrderFilled` events, read straight out of
 your own confirmed transaction's logs. An IOC that matches nothing comes
@@ -626,11 +642,12 @@ still finds no transaction. That is a few minutes at mainnet slot times.
 
 Your node's `LiveExecutionEngineConfig` has its own in-flight check
 (`inflight_check_threshold_ms × inflight_check_retries`, about half a minute
-by default), far shorter than that proof. It needs no sizing: the client
-tells the node to keep an unacknowledged order until the venue has answered
-for it (`retain_unresolved_submissions`), under either
-`submission_recovery_policy`. `RetainUnresolved`, the node's default from
-`0.69.0`, keeps every client's. When the check runs out, the node
+by default), far shorter than that proof. It needs no sizing, and it needs
+the node's `submission_recovery_policy` left at `RetainUnresolved`, its
+default from `0.69.0`, under which the node keeps an unacknowledged order
+until the venue has answered for it. The factory says so to the node
+(`requires_order_retention_on_command_timeout`): a node configured
+`ResolveLocally` does not build with this client. When the check runs out, the node
 logs `Submission recovery exhausted` once and leaves the order in flight;
 the confirmation or the expiry proof then closes it. Two things follow. A
 node you stop while an order is still unresolved says so: `run()` returns
@@ -687,7 +704,7 @@ book deltas or snapshots, bars, and instrument discovery. Subscribing to those
 will not produce data. Positions are not corrected against the venue: the
 node's position is what your fills through this node built, and a holding
 bought, sold or moved outside it does not show. Order submission through Nautilus is covered in
-[Execution](#execution) above — spot, IOC-only; this example only implements
+[Execution](#execution) above; this example only implements
 `DataActor`, so it has no `submit_order` to call. `examples/node.rs` is a
 complete strategy that submits one order inside a node; `drv-exec-live`, in
 this crate's `bin/`, submits one through the `ExecutionClient` outside of a

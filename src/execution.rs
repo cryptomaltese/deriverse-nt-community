@@ -1,52 +1,82 @@
-//! Spot execution, IOC-only (spec §2.4): the pure mapping from
-//! own-transaction logs, venue account state and the instrument book to NT
-//! values. [`map_ioc_logs`] maps a confirmed transaction's logs (spec §1.9),
-//! [`spot_balances`] the spot account state (spec §1.8), [`market_price_raw`]
-//! the MARKET bound (spec §1.4 `P_mkt`). [`DeriverseExecutionClient`] is the
-//! `ExecutionClient` around them; [`read_spot_state`] is one spec §1.8 read.
+//! Spot execution (spec §2.4): IOC orders and resting LIMIT orders, their
+//! cancel and mass cancel. The pure mapping from transaction logs, venue
+//! account state and the instrument book to NT values: [`apply`] turns one
+//! landed transaction's reports into events and moves the [`OrderTable`]
+//! (spec §1.9), [`spot_balances`] maps the spot account state (spec §1.8),
+//! [`market_price_raw`] is the MARKET bound (spec §1.4 `P_mkt`).
+//! [`DeriverseExecutionClient`] is the `ExecutionClient` around them;
+//! [`read_spot_state`] is one spec §1.8 read.
 //!
-//! # Outcomes (spec §1.9)
+//! Not here yet: a fill of a resting order by another client's transaction
+//! is not read (no hint, no order-state read, no scan: spec §1.9 Fill path),
+//! and `connect` does not build the table from the chain.
 //!
-//! A submit emits a spec §1.4 DENIED row's `OrderDenied` and nothing else, or
-//! `OrderSubmitted` and then one row below. Every event of one outcome, and
-//! every spec §1.8 `AccountState`, carries one `ts_event`: the wall-clock
-//! time at which the response resolving it arrived (for a pre-send failure,
-//! the failure's time).
+//! # Submit (spec §1.4, §1.9)
 //!
-//! | Outcome | NT events | Ledger (Inv 11) | Spec |
-//! |---|---|---|---|
-//! | pre-send failure: MARKET with no two-sided book; blockhash or build error (a transaction identical to a ledger entry's included) | `OrderRejected(DERIVERSE_NO_QUOTE)` / `OrderRejected(DERIVERSE_SUBMIT_ERROR: <e>)`; nothing sent | none | §1.9, §1.4 `P_mkt` |
-//! | `Rejected{err}` or `Confirmed{err}`, `err` = [`NO_TRADE_IOC`] at index [`FIRST_VENUE_IX`] (`{"InstructionError":[2,{"Custom":210}]}`); ahead of the rows below | `OrderCanceled`, no venue order id | terminal | §1.9 |
-//! | `Rejected{reason}` | `OrderRejected(reason)`, the endpoint's text (spec §2.1) | terminal | §1.9, §1.6 |
-//! | `Expired` | `OrderCanceled`, no venue order id | pruned | §1.9, §1.6 step 7 |
-//! | `Confirmed{err: Some(e)}` | `OrderRejected(DERIVERSE_PROGRAM_ERROR: <e>)` | terminal | §1.9 |
-//! | `Confirmed{err: None}` ⇒ [`IocOutcome::Done`] with a venue order id | `OrderAccepted`, `OrderFilled` × k, then `OrderCanceled` iff `canceled` | terminal | §1.9 |
-//! | `Confirmed{err: None}` ⇒ [`IocOutcome::Done`] without one | `OrderCanceled`, no venue order id | terminal | §1.9 |
-//! | `Confirmed{err: None}` ⇒ [`IocOutcome::Anomaly`] | `OrderAccepted` + `OrderFilled` × k iff a venue order id; no terminal event; error logged | retained | §1.9 |
-//! | transport failure | none until a row above | retained | §1.9, §1.6, Inv 5 |
+//! The DENIED rows are checked synchronously, before `OrderSubmitted`, in
+//! this order: not connected; an instrument the cache holds as anything but
+//! a `CurrencyPair`; an instrument outside the venue directory; `post_only`
+//! on anything but (LIMIT, GTC); `reduce_only`; `quote_quantity`; a pair
+//! other than (LIMIT, IOC | GTC), (MARKET, IOC | GTC); a wire quantity ≤ 0
+//! (Invariant 13). Each reason is an `OrderDeniedReason`, rendered. An
+//! admitted order's task prices it (LIMIT: the order's `Price` in raw units;
+//! MARKET: `P_mkt` over a fresh book read), signs one `NewSpotOrder`
+//! (`edge_price = 0`; (LIMIT, GTC): `ioc = 0`, and `order_type = 3` when
+//! post-only; any other order: `ioc = 1`, `order_type = 0`), inserts its
+//! ledger entry, logs `deriverse tx: client_order_id=… signature=… lvbh=…`,
+//! then sends and confirms it (spec §1.6).
 //!
-//! A terminal entry is not re-polled, and refuses an identical transaction,
-//! until a block-height read passes its `last_valid_block_height`; it is
-//! pruned then. The reads: a later submit's blockhash (block height = its
+//! Every event of one outcome, and every spec §1.8 `AccountState`, carries
+//! one `ts_event`: the wall-clock time at which the response resolving it
+//! arrived (for a pre-send failure, the failure's time).
+//!
+//! | Outcome | NT events | Ledger (Inv 11) |
+//! |---|---|---|
+//! | pre-send failure: MARKET with no two-sided book; a book read, blockhash or build error (a transaction identical to a ledger entry's included) | `OrderRejected(DERIVERSE_NO_QUOTE)` / `OrderRejected(DERIVERSE_SUBMIT_ERROR: <e>)`; nothing sent | none |
+//! | `Rejected{err}` or `Confirmed{err}`, `err` = [`NO_TRADE_IOC`] at index [`FIRST_VENUE_IX`] (`{"InstructionError":[2,{"Custom":210}]}`); ahead of the rows below | `OrderCanceled`, no venue order id | terminal |
+//! | `Rejected{reason}` | `OrderRejected(reason)`, the endpoint's text (spec §2.1) | terminal |
+//! | `Expired` | `OrderCanceled`, no venue order id | pruned |
+//! | `Confirmed{err: Some(e)}` | `OrderRejected(DERIVERSE_PROGRAM_ERROR: <e>)` | terminal |
+//! | `Confirmed{err: None}` | the events [`apply`] gives for `Role::Submit` | terminal; retained on its anomaly |
+//! | transport failure | none until a row above | retained |
+//!
+//! # Cancel (spec §1.9)
+//!
+//! `cancel_order` reads the command's venue order id, else the cached
+//! order's. None, or one that names no entry of the table:
+//! `OrderCancelDenied(DERIVERSE_NOT_RESTING)`, nothing sent. Else one
+//! `SpotOrderCancel { side, instr_id, order_id }` of the entry, logged as
+//! `deriverse tx: cancel of <venue order id> signature=… lvbh=…`.
+//! `cancel_all_orders` targets the entries of the command's instrument, of
+//! its side when it names one: none, nothing; with a side, one cancel per
+//! entry; with none, one `SpotMassCancel { instr_id }`, whose rows are the
+//! cancel's for every targeted entry. `batch_cancel_orders` is one cancel
+//! per member. Every event below carries the command's id as `causation_id`.
+//!
+//! | Outcome | NT events | Ledger |
+//! |---|---|---|
+//! | not connected | `OrderCancelDenied(DERIVERSE_SUBMIT_ERROR: not connected)`; nothing sent | none |
+//! | pre-send failure: a blockhash or build error, a signature equal to another entry's | `OrderCancelRejected(DERIVERSE_SUBMIT_ERROR: <e>)`; nothing sent | none |
+//! | `Confirmed{err: None}` | `OrderCanceled` per tag-13 or tag-17 line; a target with no such line, `OrderCancelRejected(DERIVERSE_PROGRAM_ERROR: no cancel report)`; truncated or null logs: nothing, error logged | terminal; retained when truncated or null |
+//! | `Rejected{err}` or `Confirmed{err}`, `err` = one of [`NOT_RESTING_CODES`] at index [`FIRST_VENUE_IX`] | `OrderCancelRejected(DERIVERSE_NOT_RESTING)` | terminal |
+//! | any other `Rejected{reason}` | `OrderCancelRejected(reason)` | terminal |
+//! | any other `Confirmed{err: Some(e)}` | `OrderCancelRejected(DERIVERSE_PROGRAM_ERROR: <e>)` | terminal |
+//! | `Expired` | `OrderCancelRejected(DERIVERSE_EXPIRED)` | pruned |
+//! | transport failure | none until a row above | retained |
+//!
+//! # Ledger and table (spec Invariants 11, 20)
+//!
+//! One ledger entry per operation: a submit by its client order id, a
+//! cancel and a mass cancel by their command and targets. A terminal entry
+//! is not re-polled, and refuses an identical transaction, until a
+//! block-height read passes its `last_valid_block_height`; it is pruned
+//! then. The reads: a later operation's blockhash (block height = its
 //! `last_valid_block_height` − 150, Solana `MAX_PROCESSING_AGE`) and an
 //! `Expired` proof (block height > that entry's `last_valid_block_height`).
 //!
-//! `OrderFilled` per fill: [`TakerFill`], `side = P.side = 1 − F.side`,
-//! `liquidity_side = Taker` (spec §1.9).
-//!
-//! # Submit (spec §1.4)
-//!
-//! The DENIED rows are checked synchronously, before `OrderSubmitted`, in
-//! this order: not connected; a cached perp instrument; an instrument
-//! outside the venue directory; `post_only`; `reduce_only`;
-//! `quote_quantity`; a pair other than (LIMIT, IOC), (MARKET, IOC | GTC);
-//! a wire quantity ≤ 0 (Invariant 13). Each reason is an
-//! `OrderDeniedReason`, rendered. An admitted order's task prices it
-//! (LIMIT: the order price; MARKET: `P_mkt` over a fresh book read), signs
-//! one `NewSpotOrder` (`ioc = 1`, `order_type = 0`, `edge_price = 0`),
-//! inserts its ledger entry, logs `deriverse tx: client_order_id=…
-//! signature=… lvbh=…`, then sends and confirms it (spec §1.6). After a
-//! `Confirmed` outcome's events, the same task runs one spec §1.8 read.
+//! The table moves only by an applied report; `stop`, `disconnect` and
+//! `dispose` keep it. Beside each entry the client holds the order whose
+//! submit made it: an entry's events name that order.
 //!
 //! # Account state (spec §1.8)
 //!
@@ -55,7 +85,8 @@
 //! account at `data_slice = (0, 24 + 64·(temp_id + 1))`. Its slot is the least
 //! `context.slot` of its calls, an answer that carries none counting as 0. An
 //! absent ClientPrimary emits no `AccountState` and logs once at `warn`,
-//! naming the account. The balances are [`spot_balances`].
+//! naming the account. The balances are [`spot_balances`]. A read that finds
+//! the account also gives `c`, the client id [`apply`] reads lines by.
 //!
 //! A read is emitted (`reported = true`) iff its slot is ≥ the last emitted
 //! read's slot and ≥ the highest `Confirmed.slot` whose spec §1.9 events are
@@ -65,13 +96,13 @@
 //!
 //! # Tasks (spec Invariant 17)
 //!
-//! Every spawned task (an admitted order's send and poll, the account-state
+//! Every spawned task (an operation's send and poll, the account-state
 //! interval, a `query_account` read, a re-poll) is tracked; `stop`,
 //! `disconnect` and `dispose` abort and drain them. An aborted poll's ledger
 //! entry is retained. The next `connect`, after its spec §1.8 read, restarts
 //! the spec §1.6 step-7 poll of every ledger entry neither terminal nor
-//! recorded as a spec §1.9 anomaly, and its outcome resolves by the rows
-//! above.
+//! retained on a `Confirmed` transaction, and its outcome resolves by the
+//! rows above.
 //!
 //! # Methods (spec §2.4)
 //!
@@ -79,11 +110,11 @@
 //! |---|---|---|
 //! | `submit_order` | §1.4 mapping, §1.9 events | §1.4, §1.9 |
 //! | `submit_order_list` | `OrderDenied(UNSUPPORTED_ORDER_LIST: …)` per order, no `OrderSubmitted` | §1.4 |
-//! | `modify_order` | `OrderModifyDenied(DERIVERSE_NOTHING_RESTS)` | §2.4 |
-//! | `cancel_order`, `batch_cancel_orders`, `cancel_all_orders` | one `OrderCancelDenied(DERIVERSE_NOTHING_RESTS)` per targeted order (`cancel_all_orders`: the open cached orders of its instrument and side) | §2.4 |
+//! | `modify_order` | `OrderModifyDenied(DERIVERSE_NO_MODIFY)` | §2.4 |
+//! | `cancel_order`, `batch_cancel_orders`, `cancel_all_orders` | Cancel, above | §1.9 |
 //! | `query_order` | no event; the order's §1.6 step-7 poll resolves it | §2.4, §4 |
 //! | `query_account` | a §1.8 read | §1.8 |
-//! | `generate_order_status_reports` | a §1.8 `SpotClientInfo` read of the command's instrument, else of every `SpotOrders` row inside the directory: a bid or ask count > 0 ⇒ `Err(DERIVERSE_RESTING_ORDERS)`, else `Ok(vec![])`; `generate_order_status_report` ⇒ `Ok(None)` | §2.4, Inv 16 |
+//! | `generate_order_status_reports` | a §1.8 `SpotClientInfo` read of the command's instrument, else of every `SpotOrders` row inside the directory: a bid or ask count > 0 ⇒ `Err(DERIVERSE_RESTING_ORDERS)`, else `Ok(vec![])`; `generate_order_status_report` ⇒ `Ok(None)` | Inv 16 |
 //! | `generate_fill_reports` | the session's emitted `OrderFilled`s as `FillReport`s, filtered per the command | §2.4 |
 //! | `generate_position_status_reports` | `Ok(vec![])` | §2.4 |
 //! | `generate_mass_status` | the trait's default: the three report sets above; an `Err` propagates under a context naming its set | §2.4 |
@@ -91,8 +122,8 @@
 //! | `retain_unresolved_submissions` | `true`: a node closes no unacknowledged order of this client (spec Invariant 5) | §2.4 |
 //! | `provides_bulk_position_coverage` | `false`: an absent position report is no evidence of a flat position | §2.4 |
 //!
-//! Cancel, modify, `query_order` and `generate_fill_reports` make no RPC call
-//! and build no transaction (spec §2.4).
+//! Modify, `query_order` and `generate_fill_reports` make no RPC call and
+//! build no transaction (spec §2.4).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
@@ -1534,7 +1565,7 @@ impl TaskRegistry {
     }
 }
 
-/// The Deriverse spot execution client, IOC-only (spec §2.4).
+/// The Deriverse spot execution client (spec §2.4).
 pub struct DeriverseExecutionClient {
     core: ExecutionClientCore,
     emitter: ExecutionEventEmitter,

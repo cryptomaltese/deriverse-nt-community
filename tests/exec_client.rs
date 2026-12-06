@@ -3,9 +3,10 @@
 //! offline directory discovery, the per-send confirm scripts that drive
 //! `TxSender`, and the sent-transaction decoder. The client tests follow:
 //! factory, connect, the spec §1.8 account state, the task registry,
-//! `submit_order` / `submit_order_list` (spec §1.4, §1.9), then cancel,
-//! modify, query, the reports, teardown and the reconnect re-poll (spec §2.4,
-//! Invariants 16, 17).
+//! `submit_order` / `submit_order_list` (spec §1.4, §1.9), then the cancel
+//! denials, modify, query, the reports, teardown and the reconnect re-poll
+//! (spec §2.4, Invariants 16, 17), then resting orders with their cancel and
+//! mass cancel (spec §1.9).
 
 mod common;
 

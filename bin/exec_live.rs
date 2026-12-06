@@ -8,7 +8,7 @@
 //! | Command | Order |
 //! |---|---|
 //! | `gate0` | none: the venue state record |
-//! | `ioc-nomatch` | LIMIT GTC BUY `LIVE_QTY` (denied locally, nothing sent), then LIMIT IOC BUY `LIVE_QTY` at best bid × 0.95 |
+//! | `ioc-nomatch` | LIMIT FOK BUY `LIVE_QTY` (denied locally, nothing sent), then LIMIT IOC BUY `LIVE_QTY` at best bid × 0.95 |
 //! | `ioc-fill` | LIMIT IOC BUY `LIVE_QTY` at best ask × 1.01 |
 //! | `sell-back` | MARKET SELL `--qty q`, `0.02 ≤ q ≤ 0.03` (`--qty` only here) |
 //!
@@ -24,7 +24,7 @@
 //! Guards before the order: pre-state counts 0/0, a two-sided book,
 //! `qty × reference price ≤ MAX_NOTIONAL_USD` (reference: the limit price, or
 //! the best bid for the MARKET SELL). `ioc-nomatch` sends its IOC only after
-//! the GTC check passed. The orders go through `DeriverseExecutionClient`
+//! the FOK check passed. The orders go through `DeriverseExecutionClient`
 //! (keypair loaded from `DeriverseExecClientConfig.keypair_path`); events are
 //! awaited until the order's terminal event or `TERMINAL_WAIT`, then, for
 //! `ioc-fill`, until an `AccountState` follows it or `SETTLE_WAIT`.
@@ -86,10 +86,10 @@ const NOMATCH_PX_FACTOR: f64 = 0.95;
 const FILL_PX_FACTOR: f64 = 1.01;
 /// Longer than the spec §4 bound of 398 800 ms.
 const TERMINAL_WAIT: Duration = Duration::from_secs(420);
-/// The GTC check: its event is emitted synchronously by `submit_order`.
-const GTC_WAIT: Duration = Duration::from_secs(2);
-/// The GTC check's `OrderDenied` reason (spec §1.4).
-const GTC_DENIED: &str = "UNSUPPORTED_TIME_IN_FORCE: GTC";
+/// The FOK check: its event is emitted synchronously by `submit_order`.
+const FOK_WAIT: Duration = Duration::from_secs(2);
+/// The FOK check's `OrderDenied` reason (spec §1.4).
+const FOK_DENIED: &str = "UNSUPPORTED_TIME_IN_FORCE: FOK";
 /// After the terminal event: an `AccountState` (the order task's spec §1.8
 /// read, else the interval read). Two interval periods: the next interval
 /// read starts within one, and its reads finish inside the second.
@@ -501,34 +501,34 @@ fn verdict_gate0(s: &State, pair: Pair) -> Verdict {
     v
 }
 
-/// The LIMIT GTC local denial: exactly `[Denied(GTC_DENIED)]`, so no
+/// The LIMIT FOK local denial: exactly `[Denied(FOK_DENIED)]`, so no
 /// `Submitted`, and no `deriverse tx:` line.
-fn verdict_gtc(gtc: &Run) -> Verdict {
+fn verdict_fok(fok: &Run) -> Verdict {
     let mut v = Verdict::default();
-    let want = [Step::Denied(GTC_DENIED.to_owned())];
-    v.check(gtc.steps == want, || {
-        format!("GTC events {:?}, expected {want:?}", gtc.steps)
+    let want = [Step::Denied(FOK_DENIED.to_owned())];
+    v.check(fok.steps == want, || {
+        format!("FOK events {:?}, expected {want:?}", fok.steps)
     });
-    v.check(gtc.signatures.is_empty(), || {
-        format!("GTC sent {:?}, expected nothing sent", gtc.signatures)
+    v.check(fok.signatures.is_empty(), || {
+        format!("FOK sent {:?}, expected nothing sent", fok.signatures)
     });
     v
 }
 
-/// A: the GTC check; the IOC is `[Submitted, Accepted(vid), Canceled(vid)]`
+/// A: the FOK check; the IOC is `[Submitted, Accepted(vid), Canceled(vid)]`
 /// or `[Submitted, Canceled(None)]` (fact `no_match_form`) with one
 /// signature; post counts 0/0, WSOL and USDC totals unchanged, SOL down ≤
 /// `NOMATCH_MAX_LAMPORTS`. Fact `tx_read`: whether this harness read the
 /// IOC's transaction (a NoTradeIOC preflight reject has none to read).
 fn verdict_ioc_nomatch(
-    gtc: &Run,
+    fok: &Run,
     ioc: &Run,
     tx: Option<&TxReports>,
     pre: &State,
     post: &State,
     pair: Pair,
 ) -> Verdict {
-    let mut v = verdict_gtc(gtc);
+    let mut v = verdict_fok(fok);
     one_signature(&mut v, ioc);
     v.fact("tx_read", tx.is_some());
     match ioc.steps.as_slice() {
@@ -609,8 +609,8 @@ fn fills_match(
     v.check(
         tx.place
             .as_ref()
-            .is_some_and(|p| p.order_id.to_string() == vid),
-        || format!("place report {:?}, expected order id {vid}", tx.place),
+            .is_some_and(|p| format!("{INSTR}-{}", p.order_id) == vid),
+        || format!("place report {:?}, expected venue order id {vid}", tx.place),
     );
     v.check(fills.len() == tx.fills.len(), || {
         format!("{} OrderFilled, {} FILL lines", fills.len(), tx.fills.len())
@@ -1169,17 +1169,17 @@ async fn run() -> anyhow::Result<bool> {
     );
 
     let mut live = Live::connect(&cfg, &venue, &mut out).await?;
-    let gtc = if args.cmd == Cmd::IocNomatch {
-        let order = live.limit_buy(qty, reference, TimeInForce::Gtc);
+    let fok = if args.cmd == Cmd::IocNomatch {
+        let order = live.limit_buy(qty, reference, TimeInForce::Fok);
         let cid = live.submit(&order)?;
-        let gtc = live.follow(&mut out, cid, GTC_WAIT, false).await?;
-        let check = verdict_gtc(&gtc);
+        let fok = live.follow(&mut out, cid, FOK_WAIT, false).await?;
+        let check = verdict_fok(&fok);
         if !check.pass() {
-            log::error!("the GTC check failed: no IOC is sent");
+            log::error!("the FOK check failed: no IOC is sent");
             live.client.stop()?;
             return out.verdict(&check);
         }
-        Some(gtc)
+        Some(fok)
     } else {
         None
     };
@@ -1209,9 +1209,9 @@ async fn run() -> anyhow::Result<bool> {
             t.slot
         );
     }
-    let verdict = match (args.cmd, gtc) {
-        (Cmd::IocNomatch, Some(gtc)) => {
-            verdict_ioc_nomatch(&gtc, &run, tx.as_ref(), &pre, &post, pair)
+    let verdict = match (args.cmd, fok) {
+        (Cmd::IocNomatch, Some(fok)) => {
+            verdict_ioc_nomatch(&fok, &run, tx.as_ref(), &pre, &post, pair)
         }
         (Cmd::IocFill, _) => verdict_ioc_fill(&run, tx.as_ref(), &pre, &post, pair, order_qty),
         (Cmd::SellBack, _) => verdict_sell_back(&run, tx.as_ref(), (&pre, &post), pair, order_qty),
@@ -1245,7 +1245,7 @@ mod tests {
         asset: WSOL,
         crncy: USDC,
     };
-    const VID: &str = "700";
+    const VID: &str = "0-700";
     const SOL: u64 = 50_000_000;
     const QTY: i64 = 20_000_000;
 
@@ -1349,8 +1349,8 @@ mod tests {
         }
     }
 
-    fn gtc_ok() -> Run {
-        run(vec![Step::Denied(GTC_DENIED.to_owned())], 0, None)
+    fn fok_ok() -> Run {
+        run(vec![Step::Denied(FOK_DENIED.to_owned())], 0, None)
     }
 
     /// A passing `ioc-nomatch`: (IOC run, pre, post).
@@ -1431,45 +1431,45 @@ mod tests {
     fn verdict_ioc_nomatch_accepts_both_no_match_shapes() {
         let (accepted, pre, post) = nomatch_case();
         let landed = tx(&[], 0);
-        let v = verdict_ioc_nomatch(&gtc_ok(), &accepted, Some(&landed), &pre, &post, PAIR);
+        let v = verdict_ioc_nomatch(&fok_ok(), &accepted, Some(&landed), &pre, &post, PAIR);
         assert!(v.pass(), "{:?}", v.failures);
         assert_eq!(v.facts["no_match_form"], "accepted_canceled");
         assert_eq!(v.facts["sol_spent_lamports"], 5_400);
 
         let bare = run(vec![Step::Submitted, Step::Canceled(None)], 1, None);
-        let v = verdict_ioc_nomatch(&gtc_ok(), &bare, Some(&landed), &pre, &post, PAIR);
+        let v = verdict_ioc_nomatch(&fok_ok(), &bare, Some(&landed), &pre, &post, PAIR);
         assert!(v.pass(), "{:?}", v.failures);
         assert_eq!(v.facts["no_match_form"], "canceled_without_venue_id");
 
         // A no-trade IOC rejected at preflight has the bare shape and no
         // transaction: it passes and records that nothing landed.
-        let v = verdict_ioc_nomatch(&gtc_ok(), &bare, None, &pre, &post, PAIR);
+        let v = verdict_ioc_nomatch(&fok_ok(), &bare, None, &pre, &post, PAIR);
         assert!(v.pass(), "{:?}", v.failures);
         assert_eq!(v.facts["tx_read"], false);
         assert_eq!(v.facts["no_match_form"], "canceled_without_venue_id");
 
-        let mut gtc_sent = gtc_ok();
-        gtc_sent.signatures.push("gtc".to_owned());
-        let mut gtc_accepted = gtc_ok();
-        gtc_accepted.steps = vec![Step::Submitted, Step::Accepted(VID.to_owned())];
+        let mut fok_sent = fok_ok();
+        fok_sent.signatures.push("fok".to_owned());
+        let mut fok_accepted = fok_ok();
+        fok_accepted.steps = vec![Step::Submitted, Step::Accepted(VID.to_owned())];
         // The rejected family, and a denial after `Submitted`.
-        let mut gtc_rejected = gtc_ok();
-        gtc_rejected.steps = vec![Step::Submitted, rejected(GTC_DENIED)];
-        let mut gtc_submitted = gtc_ok();
-        gtc_submitted.steps.insert(0, Step::Submitted);
-        let mut gtc_other_reason = gtc_ok();
-        gtc_other_reason.steps = vec![Step::Denied("UNSUPPORTED_ORDER_TYPE: LIMIT".to_owned())];
-        for gtc in [
-            &gtc_sent,
-            &gtc_accepted,
-            &gtc_rejected,
-            &gtc_submitted,
-            &gtc_other_reason,
+        let mut fok_rejected = fok_ok();
+        fok_rejected.steps = vec![Step::Submitted, rejected(FOK_DENIED)];
+        let mut fok_submitted = fok_ok();
+        fok_submitted.steps.insert(0, Step::Submitted);
+        let mut fok_other_reason = fok_ok();
+        fok_other_reason.steps = vec![Step::Denied("UNSUPPORTED_ORDER_TYPE: LIMIT".to_owned())];
+        for fok in [
+            &fok_sent,
+            &fok_accepted,
+            &fok_rejected,
+            &fok_submitted,
+            &fok_other_reason,
         ] {
-            assert!(!verdict_gtc(gtc).pass(), "{gtc:?}");
-            assert!(!verdict_ioc_nomatch(gtc, &accepted, Some(&landed), &pre, &post, PAIR).pass());
+            assert!(!verdict_fok(fok).pass(), "{fok:?}");
+            assert!(!verdict_ioc_nomatch(fok, &accepted, Some(&landed), &pre, &post, PAIR).pass());
         }
-        assert!(verdict_gtc(&gtc_ok()).pass());
+        assert!(verdict_fok(&fok_ok()).pass());
 
         let filled = run(
             vec![
@@ -1485,7 +1485,7 @@ mod tests {
             vec![
                 Step::Submitted,
                 Step::Accepted(VID.to_owned()),
-                Step::Canceled(Some("701".to_owned())),
+                Step::Canceled(Some("0-701".to_owned())),
             ],
             1,
             None,
@@ -1493,7 +1493,7 @@ mod tests {
         let two_sigs = run(accepted.steps.clone(), 2, None);
         let no_sig = run(bare.steps.clone(), 0, None);
         for ioc in [&filled, &other_vid, &two_sigs, &no_sig] {
-            let v = verdict_ioc_nomatch(&gtc_ok(), ioc, Some(&landed), &pre, &post, PAIR);
+            let v = verdict_ioc_nomatch(&fok_ok(), ioc, Some(&landed), &pre, &post, PAIR);
             assert!(!v.pass(), "{ioc:?}");
         }
 
@@ -1506,7 +1506,7 @@ mod tests {
         let mut sol_spent = post.clone();
         sol_spent.sol_lamports = SOL - 10_001;
         for post in [&usdc_moved, &wsol_moved, &sol_spent] {
-            let v = verdict_ioc_nomatch(&gtc_ok(), &accepted, Some(&landed), &pre, post, PAIR);
+            let v = verdict_ioc_nomatch(&fok_ok(), &accepted, Some(&landed), &pre, post, PAIR);
             assert!(!v.pass(), "{post:?}");
         }
     }
@@ -1664,7 +1664,7 @@ mod tests {
             };
             assert!(!verdict_gate0(&resting(&g0), PAIR).pass(), "{counts:?}");
             let v = verdict_ioc_nomatch(
-                &gtc_ok(),
+                &fok_ok(),
                 &ioc,
                 Some(&tx(&[], 0)),
                 &npre,

@@ -31,10 +31,11 @@ use nautilus_common::messages::execution::{
     GenerateOrderStatusReport, GenerateOrderStatusReports, GeneratePositionStatusReports,
     ModifyOrder, QueryAccount, QueryOrder, SubmitOrder, SubmitOrderList,
 };
-use nautilus_common::messages::ExecutionEvent;
+use nautilus_common::messages::{ExecutionEvent, ExecutionReport};
 use nautilus_core::{UnixNanos, UUID4};
 use nautilus_model::enums::{
-    AccountType, AssetClass, LiquiditySide, OmsType, OrderSide, TimeInForce, TriggerType,
+    AccountType, AssetClass, LiquiditySide, OmsType, OrderSide, OrderStatus, TimeInForce,
+    TriggerType,
 };
 use nautilus_model::events::{AccountState, OrderAccepted, OrderEventAny, OrderSubmitted};
 use nautilus_model::identifiers::{
@@ -45,6 +46,7 @@ use nautilus_model::instruments::{CryptoPerpetual, InstrumentAny, PerpetualContr
 use nautilus_model::orders::{
     LimitOrder, MarketOrder, Order, OrderAny, OrderList, StopMarketOrder,
 };
+use nautilus_model::reports::OrderStatusReport;
 use nautilus_model::types::{AccountBalance, Currency, Money, Price, Quantity};
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::task::AbortHandle;
@@ -88,11 +90,16 @@ use drv_models::state::types::{AssetRecord, AssetType, CappedI64};
 
 use common::{
     account_id, blockhash, capture_logs, captured_logs, client_primary_bytes, confirmed_status,
-    drain, eventually, fixture_logs, instr0_pubkey, instr_snapshot_with_tob, program_data_lines,
-    sent_blockhash, sent_instructions, sent_new_spot_order, signing_key, spot_client_infos_bytes,
-    test_client, test_client_with, token_state_bytes, trader_id, tx_signature, Method, ScriptedRpc,
-    SendScript, Seq, BLOCKHASH_LVBH, SLOT_A, TX_SLOT, USDC_TOKEN_ID, WSOL_TOKEN_ID,
+    drain, eventually, fixture_logs, instr0_pubkey, instr_snapshot_with_tob,
+    order_account_addresses, program_data_lines, script_order_state, sent_blockhash,
+    sent_instructions, sent_new_spot_order, signing_key, spot_client_infos_bytes, test_client,
+    test_client_with, token_state_bytes, trader_id, tx_signature, Method, ScriptedRpc, SendScript,
+    Seq, BLOCKHASH_LVBH, SLOT_A, TX_SLOT, USDC_TOKEN_ID, WSOL_TOKEN_ID,
 };
+
+/// The tasks of a connected client with nothing in flight: the account-state
+/// interval and the order-state interval (spec Invariant 17).
+const IDLE_TASKS: usize = 2;
 
 fn program_id() -> Pubkey {
     Pubkey::from_str(PROGRAM_ID).expect("program id")
@@ -766,7 +773,7 @@ async fn connect_resolves_directory_and_emits_account_state() {
     let last_answer = *rpc.answer_times(Method::GetAccountInfo).last().unwrap();
     assert!(s.ts_event.as_u64() >= last_answer);
     assert_eq!(client.last_read_slot(), 200);
-    assert_eq!(client.task_count(), 1, "the account-state interval task");
+    assert_eq!(client.task_count(), IDLE_TASKS, "the two intervals only");
 }
 
 #[tokio::test]
@@ -937,7 +944,7 @@ async fn lower_slot_read_is_not_emitted() {
     assert_eq!(client.last_read_slot(), 100);
 
     client.query_account(query()).unwrap();
-    eventually(|| client.task_count() == 1).await;
+    eventually(|| client.task_count() == IDLE_TASKS).await;
     let primary_reads = rpc
         .account_calls()
         .iter()
@@ -1021,7 +1028,7 @@ async fn start_is_sync_and_stop_dispose_are_idempotent() {
     client.start().unwrap();
     client.connect().await.expect("connect");
     assert!(client.is_connected());
-    assert_eq!(client.task_count(), 1);
+    assert_eq!(client.task_count(), IDLE_TASKS);
     client.stop().unwrap();
     assert!(!client.is_connected());
     assert_eq!(client.task_count(), 0);
@@ -1033,23 +1040,23 @@ async fn start_is_sync_and_stop_dispose_are_idempotent() {
     // A disconnect, then a reconnect re-arms the account task.
     client.start().unwrap();
     client.connect().await.expect("reconnect");
-    assert_eq!(client.task_count(), 1);
+    assert_eq!(client.task_count(), IDLE_TASKS);
     client.disconnect().await.unwrap();
     client.disconnect().await.unwrap();
     assert!(!client.is_connected());
     assert_eq!(client.task_count(), 0);
     client.connect().await.expect("reconnect");
     assert!(client.is_connected());
-    assert_eq!(client.task_count(), 1);
+    assert_eq!(client.task_count(), IDLE_TASKS);
 }
 
 #[tokio::test]
 async fn account_task_is_tracked_and_dispose_empties_registry() {
     let (mut client, _rx, _cache) = test_client(Arc::new(ScriptedRpc::mainnet()));
     client.connect().await.expect("connect");
-    assert_eq!(client.task_count(), 1);
+    assert_eq!(client.task_count(), IDLE_TASKS);
     let handles = client.task_abort_handles();
-    assert_eq!(handles.len(), 1);
+    assert_eq!(handles.len(), IDLE_TASKS);
     assert!(!handles[0].is_finished());
 
     client.dispose().unwrap();
@@ -1438,7 +1445,7 @@ async fn every_local_refusal_is_denied_never_submitted_nothing_sent() {
         );
     }
     assert_eq!(client.in_flight(), 0);
-    assert_eq!(client.task_count(), 1, "the account-state interval only");
+    assert_eq!(client.task_count(), IDLE_TASKS, "the two intervals only");
 
     // Not connected.
     let (offline, mut rx, cache) = test_client(rpc.clone());
@@ -1510,7 +1517,7 @@ async fn submit_order_list_denies_each_order_nothing_sent() {
     }
     assert_nothing_sent(&rpc);
     assert_eq!(rpc.account_calls().len(), reads);
-    assert_eq!((client.in_flight(), client.task_count()), (0, 1));
+    assert_eq!((client.in_flight(), client.task_count()), (0, IDLE_TASKS));
 }
 
 #[tokio::test]
@@ -2227,7 +2234,7 @@ async fn settled(
     client: &DeriverseExecutionClient,
     rx: &mut UnboundedReceiver<ExecutionEvent>,
 ) -> Vec<OrderEventAny> {
-    eventually(|| client.task_count() == 1).await;
+    eventually(|| client.task_count() == IDLE_TASKS).await;
     drained_orders(rx)
 }
 
@@ -2637,7 +2644,7 @@ async fn post_confirm_account_state_follows_the_order_events() {
         &cache,
         &ioc_buy("O-POST", spot, Quantity::from("0.064514173")),
     );
-    eventually(|| client.task_count() == 1).await;
+    eventually(|| client.task_count() == IDLE_TASKS).await;
     let events = drain(&mut rx);
     let kinds: Vec<&str> = events
         .iter()
@@ -2684,7 +2691,7 @@ async fn post_confirm_read_below_confirmed_slot_is_not_emitted() {
     let (client, mut rx, cache) = connected(rpc.clone()).await;
     assert_eq!(client.last_read_slot(), 100);
     submit(&client, &cache, &ioc_buy("O-BELOW", spot, qty()));
-    eventually(|| client.task_count() == 1).await;
+    eventually(|| client.task_count() == IDLE_TASKS).await;
     let primary_reads = || {
         rpc.account_calls()
             .iter()
@@ -2697,7 +2704,7 @@ async fn post_confirm_read_below_confirmed_slot_is_not_emitted() {
     assert_eq!(client.last_read_slot(), 100);
 
     client.query_account(query()).unwrap();
-    eventually(|| client.task_count() == 1).await;
+    eventually(|| client.task_count() == IDLE_TASKS).await;
     assert_eq!(primary_reads(), 3);
     assert_eq!(account_states(&drain(&mut rx)).len(), 1);
     assert_eq!(client.last_read_slot(), TX_SLOT);
@@ -2967,7 +2974,7 @@ async fn a_cancel_naming_no_entry_is_denied_per_order_no_rpc() {
         ]
     );
     assert_eq!(rpc.total_calls(), calls, "no RPC");
-    assert_eq!((client.in_flight(), client.task_count()), (0, 1));
+    assert_eq!((client.in_flight(), client.task_count()), (0, IDLE_TASKS));
 }
 
 /// The command each cancel or modify denial answers.
@@ -3056,7 +3063,7 @@ async fn cancel_all_with_no_entry_does_nothing() {
     }
     assert!(drained_orders(&mut rx).is_empty());
     assert_eq!(rpc.total_calls(), calls, "no RPC");
-    assert_eq!((client.in_flight(), client.task_count()), (0, 1));
+    assert_eq!((client.in_flight(), client.task_count()), (0, IDLE_TASKS));
 }
 
 #[tokio::test]
@@ -3081,7 +3088,7 @@ async fn query_order_emits_nothing_no_rpc() {
         ))
         .unwrap();
     tokio::time::sleep(Duration::from_millis(50)).await;
-    assert_eq!(client.task_count(), 1, "no task beyond the interval");
+    assert_eq!(client.task_count(), IDLE_TASKS, "the two intervals only");
     assert!(drain(&mut rx).is_empty());
     assert_eq!(rpc.total_calls(), calls, "no RPC");
 }
@@ -3362,8 +3369,9 @@ async fn mass_status_after_connect_reports_nothing_resting() {
 #[tokio::test]
 async fn mass_status_errs_when_venue_holds_resting_orders() {
     let rpc = Arc::new(ScriptedRpc::mainnet());
-    script_spot_orders(&rpc, resting(1 << 16, 0)).await;
-    let (client, _rx, _cache) = connected(rpc).await;
+    let (_, infos) = script_spot_orders(&rpc, resting(0, 0)).await;
+    let (client, _rx, _cache) = connected(rpc.clone()).await;
+    rpc.set_account(&infos, &[200], infos_with(1, resting(1 << 16, 0)));
     let e = client
         .generate_mass_status(None)
         .await
@@ -3387,7 +3395,11 @@ async fn dispose_aborts_in_flight_poll_and_empties_registry() {
     eventually(|| rpc.calls(Method::GetSignatureStatus) == 1).await;
 
     let handles = client.task_abort_handles();
-    assert_eq!(handles.len(), 2, "the interval and the submit's poll");
+    assert_eq!(
+        handles.len(),
+        IDLE_TASKS + 1,
+        "the intervals and the submit's poll"
+    );
     client.dispose().unwrap();
     eventually(|| handles.iter().all(AbortHandle::is_finished)).await;
     assert_eq!(client.task_count(), 0);
@@ -4568,4 +4580,393 @@ async fn an_order_held_for_a_submit_that_did_not_place_it_goes_when_that_submit_
     assert_eq!(shape(&events), [("Accepted", vid(702))]);
     assert_eq!(client.in_flight(), 1, "retained on its anomaly row");
     assert_eq!(client.table(), OrderTable::default());
+}
+
+// ── Client: the order-state read, the table at connect (spec §1.8, §1.9 Read) ──
+
+/// The six accounts of an order-state read of instrument 0, as asked.
+async fn order_state_accounts() -> Vec<String> {
+    let ctx = venue_ctx().await;
+    let infos = spot_client_infos_address(&ctx.dir, &ctx.dir.instruments[&0]).to_string();
+    let [bids, asks, lines] = order_account_addresses();
+    vec![
+        ctx.client_primary.to_string(),
+        instr0_pubkey(),
+        infos,
+        bids,
+        asks,
+        lines,
+    ]
+}
+
+async fn primary_address() -> String {
+    venue_ctx().await.client_primary.to_string()
+}
+
+fn entry(side: u8, price: i64, quantity: i64, remaining: i64) -> Entry {
+    Entry {
+        side,
+        price,
+        quantity,
+        remaining,
+    }
+}
+
+/// The order-status reports already in `rx`, and its order events.
+fn drained_reports(
+    rx: &mut UnboundedReceiver<ExecutionEvent>,
+) -> (Vec<OrderStatusReport>, Vec<OrderEventAny>) {
+    let (mut reports, mut orders) = (Vec::new(), Vec::new());
+    for e in drain(rx) {
+        match e {
+            ExecutionEvent::Report(ExecutionReport::Order(r)) => reports.push(*r),
+            ExecutionEvent::Order(o) => orders.push(o),
+            _ => {}
+        }
+    }
+    (reports, orders)
+}
+
+/// `(venue_order_id, client_order_id, status, quantity, filled_qty)` of a
+/// report, as displayed.
+fn report_shown(r: &OrderStatusReport) -> (String, Option<String>, OrderStatus, String, String) {
+    (
+        r.venue_order_id.to_string(),
+        r.client_order_id.map(|c| c.to_string()),
+        r.order_status,
+        r.quantity.to_string(),
+        r.filled_qty.to_string(),
+    )
+}
+
+/// Spec §1.9 Read: a `connect` with an empty table takes the order-state
+/// read as the table. One `getMultipleAccounts` of the ClientPrimary account
+/// and the instrument's five accounts; each order of the read becomes an
+/// entry, its quantity the cached order's of that venue order id when the
+/// cache holds one at least as large as what remains, else what remains;
+/// `base` is the read's slot and the instrument's sequence head.
+#[tokio::test]
+async fn a_connect_with_an_empty_table_takes_the_orders_on_chain_as_its_table() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    script_order_state(
+        &rpc,
+        &primary_address().await,
+        900,
+        5_000,
+        &[
+            (700, 0, 60_000_000, PX_RAW),
+            (701, 1, QTY_RAW, 77_000_000_000),
+            (702, 1, 2 * QTY_RAW, 78_000_000_000),
+        ],
+    );
+    let (mut client, mut rx, cache) = test_client(rpc.clone());
+    // The cache holds an order of 0.1 under venue order 700, of which 0.06
+    // rests, and one of 0.1 under 702, of which 0.2 rests.
+    cache_open(&cache, &gtc("O-700", spot, OrderSide::Buy), 700);
+    cache_open(&cache, &gtc("O-702", spot, OrderSide::Sell), 702);
+    client.connect().await.expect("connect");
+
+    assert_eq!(rpc.multi_calls(), [order_state_accounts().await]);
+    let table = client.table();
+    assert_eq!(
+        table.entries,
+        BTreeMap::from([
+            ((0, 700), entry(0, PX_RAW, QTY_RAW, 60_000_000)),
+            ((0, 701), entry(1, 77_000_000_000, QTY_RAW, QTY_RAW)),
+            ((0, 702), entry(1, 78_000_000_000, 2 * QTY_RAW, 2 * QTY_RAW)),
+        ])
+    );
+    assert_eq!(table.base, BTreeMap::from([(0, (900, 5_000))]));
+    assert!(drained_orders(&mut rx).is_empty(), "the read emits nothing");
+    assert_eq!(client.task_count(), IDLE_TASKS);
+}
+
+/// Spec §1.9 Read: a read that fails at `connect` is `connect`'s `Err`: the
+/// client is not connected and has started no task. An RPC failure, an
+/// orders account the walk runs off, and an instrument account that is not
+/// there.
+#[tokio::test]
+async fn an_order_state_read_that_fails_at_connect_is_connect_s_err() {
+    let primary = primary_address().await;
+    let scripted = || {
+        let rpc = Arc::new(ScriptedRpc::mainnet());
+        script_order_state(&rpc, &primary, 900, 5_000, &[(700, 0, QTY_RAW, PX_RAW)]);
+        rpc
+    };
+    let [bids, _, _] = order_account_addresses();
+    for (case, break_it) in [
+        (
+            "rpc",
+            &(|rpc: &ScriptedRpc| rpc.fail_multiple_accounts(true)) as &dyn Fn(&ScriptedRpc),
+        ),
+        ("walk", &|rpc: &ScriptedRpc| {
+            rpc.set_account(&bids, &[900], vec![0; 24]);
+        }),
+    ] {
+        let rpc = scripted();
+        break_it(&rpc);
+        let (mut client, mut rx, _cache) = test_client(rpc.clone());
+        let err = client.connect().await.expect_err(case);
+        assert!(!client.is_connected(), "{case}: {err:#}");
+        assert_eq!(client.task_count(), 0, "{case}");
+        assert_eq!(client.table(), OrderTable::default(), "{case}");
+        assert_eq!(rpc.calls(Method::GetMultipleAccounts), 1, "{case}");
+        // The account-state read came first, and was emitted.
+        assert_eq!(account_states(&drain(&mut rx)).len(), 1, "{case}");
+    }
+    // The control: the same script connects.
+    let (mut client, _rx, _cache) = test_client(scripted());
+    client.connect().await.expect("connect");
+}
+
+/// Spec §1.9 Read: the read is of each directory instrument that has an
+/// entry, or a `SpotOrders` row in the ClientPrimary account last read. With
+/// neither, `connect` reads no order state.
+#[tokio::test]
+async fn connect_reads_no_order_state_without_an_entry_or_a_spot_orders_row() {
+    let primary = primary_address().await;
+    // No ClientPrimary account.
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let (_client, _rx, _cache) = connected(rpc.clone()).await;
+    assert_eq!(rpc.calls(Method::GetMultipleAccounts), 0);
+    // An account with a token row only.
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    rpc.set_account(
+        &primary,
+        &[100],
+        client_primary_bytes(&[token_row(USDC_TOKEN_ID, 12_340_000)]),
+    );
+    let (client, _rx, _cache) = connected(rpc.clone()).await;
+    assert_eq!(rpc.calls(Method::GetMultipleAccounts), 0);
+    assert_eq!(client.table(), OrderTable::default());
+}
+
+/// Spec §1.9 Read: after `connect`'s, one read every
+/// `order_state_interval_secs` (0 is read as 1) of each instrument with an
+/// entry or a `SpotOrders` row. A read that fails is logged at `error` and
+/// skipped: the next interval reads again.
+#[tokio::test(start_paused = true)]
+async fn the_order_state_is_read_every_interval() {
+    let primary = primary_address().await;
+    for (secs, period) in [(5, 5), (0, 1)] {
+        let rpc = Arc::new(ScriptedRpc::mainnet());
+        script_order_state(&rpc, &primary, 900, 5_000, &[]);
+        let config = DeriverseExecClientConfig {
+            order_state_interval_secs: secs,
+            ..Default::default()
+        };
+        let (mut client, _rx, _cache) = test_client_with(rpc.clone(), config);
+        client.connect().await.expect("connect");
+        assert_eq!(rpc.calls(Method::GetMultipleAccounts), 1, "connect's read");
+        let reads = || rpc.calls(Method::GetMultipleAccounts);
+        tokio::time::sleep(Duration::from_millis(period * 1_000 - 100)).await;
+        assert_eq!(reads(), 1, "none before the interval ({secs})");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(reads(), 2, "one at the interval ({secs})");
+
+        capture_logs();
+        rpc.fail_multiple_accounts(true);
+        tokio::time::sleep(Duration::from_secs(period)).await;
+        assert_eq!(reads(), 3);
+        let errors: Vec<String> = captured_logs()
+            .into_iter()
+            .filter(|(level, _)| *level == log::Level::Error)
+            .map(|(_, msg)| msg)
+            .collect();
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("order-state read"), "{}", errors[0]);
+        rpc.fail_multiple_accounts(false);
+        tokio::time::sleep(Duration::from_secs(period)).await;
+        assert_eq!(reads(), 4, "the next interval reads again");
+        assert!(client.is_connected());
+
+        client.disconnect().await.unwrap();
+        tokio::time::sleep(Duration::from_secs(3 * period)).await;
+        assert_eq!(reads(), 4, "no read after disconnect");
+    }
+}
+
+/// Spec Invariant 20: `disconnect` keeps the table, and a later `connect`
+/// with a table that is not empty does not take its read as the table.
+#[tokio::test]
+async fn a_connect_with_a_table_keeps_it() {
+    let primary = primary_address().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    script_order_state(&rpc, &primary, 900, 5_000, &[(700, 0, QTY_RAW, PX_RAW)]);
+    let (mut client, _rx, _cache) = test_client(rpc.clone());
+    client.connect().await.expect("connect");
+    let table = client.table();
+    assert_eq!(table.entries.len(), 1);
+    client.disconnect().await.unwrap();
+    assert_eq!(client.table(), table);
+
+    // The chain moved on while the client was away.
+    script_order_state(&rpc, &primary, 950, 5_100, &[(705, 1, QTY_RAW, PX_RAW)]);
+    client.connect().await.expect("reconnect");
+    assert_eq!(rpc.calls(Method::GetMultipleAccounts), 2, "read at connect");
+    assert_eq!(client.table(), table, "settled like any read, not replaced");
+}
+
+/// The cancel of entry 700 (send `index`), confirmed with its tag-13 line.
+fn cancel_script() -> SendScript {
+    SendScript::confirmed(
+        TX_SLOT,
+        program_data_lines(&[bytemuck::bytes_of(&cancel_report(700))]),
+    )
+}
+
+/// A connected client whose table holds bid 700 (0.1 at `PX`, 0.06
+/// remaining) from the read at `connect`; `prepare` runs on its cache
+/// before `connect`.
+async fn with_an_order_on_chain(
+    rpc: &Arc<ScriptedRpc>,
+    prepare: impl FnOnce(&Rc<RefCell<Cache>>),
+) -> (
+    DeriverseExecutionClient,
+    UnboundedReceiver<ExecutionEvent>,
+    Rc<RefCell<Cache>>,
+) {
+    script_order_state(
+        rpc,
+        &primary_address().await,
+        900,
+        5_000,
+        &[(700, 0, 60_000_000, PX_RAW)],
+    );
+    rpc.set_send_scripts(vec![cancel_script()]);
+    let (mut client, mut rx, cache) = test_client(rpc.clone());
+    prepare(&cache);
+    client.connect().await.expect("connect");
+    drain(&mut rx);
+    (client, rx, cache)
+}
+
+/// Spec §1.9 Table: a line that names an entry with no order moves the
+/// table like any other, and the entry's `OrderStatusReport` is sent in
+/// place of its event. Here the entry came from the read at `connect`, the
+/// cache holds no order under its venue order id, and the line is its
+/// cancel's: the report is `CANCELED`, under no client order id, and no
+/// `OrderCanceled` is emitted.
+#[tokio::test]
+async fn a_line_of_an_entry_with_no_order_sends_the_entry_s_report_in_its_event_s_place() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let (client, mut rx, _cache) = with_an_order_on_chain(&rpc, |_| {}).await;
+    assert_eq!(
+        client.table().entries[&(0, 700)],
+        entry(0, PX_RAW, 60_000_000, 60_000_000)
+    );
+    client
+        .cancel_order(cancel(spot, "O-CMD", vid(700)))
+        .unwrap();
+    eventually(|| client.task_count() == IDLE_TASKS).await;
+
+    let (reports, orders) = drained_reports(&mut rx);
+    assert!(orders.is_empty(), "{orders:?}");
+    assert_eq!(reports.len(), 1);
+    assert_eq!(
+        report_shown(&reports[0]),
+        (
+            "0-700".to_string(),
+            None,
+            OrderStatus::Canceled,
+            "0.060000000".to_string(),
+            "0.000000000".to_string()
+        )
+    );
+    assert_eq!(
+        (
+            reports[0].instrument_id,
+            reports[0].order_side,
+            reports[0].price
+        ),
+        (spot, Some(OrderSide::Buy), Some(Price::from(PX)))
+    );
+    assert!(client.table().entries.is_empty(), "the table moved");
+    assert_eq!(client.in_flight(), 0, "terminal");
+}
+
+/// Spec §1.9 Table, §2.4: `register_external_order` records the order the
+/// node registered under an entry's venue order id, and the entry's events
+/// name it from then on. It emits nothing.
+#[tokio::test]
+async fn an_entry_s_events_name_the_order_the_node_registered() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let (client, mut rx, _cache) = with_an_order_on_chain(&rpc, |_| {}).await;
+    let external = ClientOrderId::from("0-700");
+    let calls = rpc.total_calls();
+    client.register_external_order(
+        external,
+        vid(700).unwrap(),
+        spot,
+        StrategyId::from("EXTERNAL"),
+        UnixNanos::default(),
+    );
+    // One that names no entry is not recorded.
+    client.register_external_order(
+        ClientOrderId::from("0-999"),
+        vid(999).unwrap(),
+        spot,
+        StrategyId::from("EXTERNAL"),
+        UnixNanos::default(),
+    );
+    assert!(drain(&mut rx).is_empty(), "no event");
+    assert_eq!(rpc.total_calls(), calls, "no RPC");
+
+    client
+        .cancel_order(cancel(spot, "O-CMD", vid(700)))
+        .unwrap();
+    eventually(|| client.task_count() == IDLE_TASKS).await;
+    let (reports, orders) = drained_reports(&mut rx);
+    assert!(reports.is_empty(), "{reports:?}");
+    assert_eq!(shape(&orders), [("Canceled", vid(700))]);
+    assert_eq!(
+        (orders[0].client_order_id(), orders[0].strategy_id()),
+        (external, StrategyId::from("EXTERNAL"))
+    );
+}
+
+/// Spec §1.9 Table: with no submit of this process and no registration, an
+/// entry's order is the cache's under its venue order id at the last cache
+/// read, here an order a persistent cache restored; and the node's
+/// registration, when there is one, comes before it.
+#[tokio::test]
+async fn an_entry_s_events_name_the_cached_order_unless_the_node_registered_one() {
+    let spot = spot_id().await;
+    for registered in [false, true] {
+        let rpc = Arc::new(ScriptedRpc::mainnet());
+        let (client, mut rx, _cache) = with_an_order_on_chain(&rpc, |cache| {
+            cache_open(cache, &gtc("O-RESTORED", spot, OrderSide::Buy), 700);
+        })
+        .await;
+        // The cached order's quantity, 0.1, is the entry's.
+        assert_eq!(
+            client.table().entries[&(0, 700)],
+            entry(0, PX_RAW, QTY_RAW, 60_000_000)
+        );
+        if registered {
+            client.register_external_order(
+                ClientOrderId::from("O-REGISTERED"),
+                vid(700).unwrap(),
+                spot,
+                strategy_id(),
+                UnixNanos::default(),
+            );
+        }
+        client
+            .cancel_order(cancel(spot, "O-CMD", vid(700)))
+            .unwrap();
+        eventually(|| client.task_count() == IDLE_TASKS).await;
+        let (reports, orders) = drained_reports(&mut rx);
+        assert!(reports.is_empty(), "{reports:?}");
+        assert_eq!(shape(&orders), [("Canceled", vid(700))]);
+        let named = if registered {
+            "O-REGISTERED"
+        } else {
+            "O-RESTORED"
+        };
+        assert_eq!(orders[0].client_order_id(), ClientOrderId::from(named));
+    }
 }

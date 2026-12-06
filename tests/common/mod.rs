@@ -8,7 +8,15 @@
 //! 9 dp) and instrument 0 (tag 7: `fixtures/instr0_mainnet.bin`), whose
 //! account is also readable by `get_account_info` at its capture slot.
 //! `mainnet_6dp()` patches the instrument header's `asset_token_decs_count`
-//! to 6; the token registry is unchanged.
+//! to 6; the token registry is unchanged. Instrument 0's order accounts
+//! (`SpotBidOrders`, `SpotAskOrders`, `SpotLines`) are served empty;
+//! `script_order_state` writes a client's resting orders into them.
+//!
+//! `get_multiple_accounts` answers from the same accounts, all at one slot
+//! (`set_multi_slots`; `SLOT_A` when none is set). `get_transaction` reads
+//! the confirm script of a signature the mock was sent, else the
+//! transaction `set_transaction` scripted under it, else `None`.
+//! `get_signatures_for_address` serves the page `set_signatures` scripted.
 //!
 //! Confirm path: each `send_transaction` takes the next send result (empty
 //! script ⇒ `Ok`, the tx's own signature) and records the sent base64. Send
@@ -30,13 +38,14 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use bytemuck::Zeroable;
+use drv_models::constants::nulls::NULL_ORDER;
 use drv_models::instruction_data::NewSpotOrderData;
 use drv_models::new_types::client::ClientId;
 use drv_models::state::client_primary_account_header::ClientPrimaryAccountHeader;
 use drv_models::state::instrument::InstrAccountHeader;
 use drv_models::state::spots::spot_infos::SpotClientInfo;
 use drv_models::state::types::account_type::AccountType;
-use drv_models::state::types::AssetRecord;
+use drv_models::state::types::{AssetRecord, AssetType, CappedI64, Order, PxOrders};
 use ed25519_dalek::SigningKey;
 use nautilus_common::cache::{Cache, CacheView};
 use nautilus_common::clients::ExecutionClient;
@@ -58,7 +67,7 @@ use deriverse_nt::execution::DeriverseExecutionClient;
 use deriverse_nt::factories::DeriverseExecutionClientFactory;
 use deriverse_nt::rpc::{SendError, SignatureEntry, SignatureStatus, SolanaRpc, TransactionRead};
 use deriverse_nt::tx::accounts::{
-    derive_drvs_authority, discriminator_memcmp_base58, program_token_account,
+    derive_drvs_authority, discriminator_memcmp_base58, instr_account_by_tag, program_token_account,
 };
 use deriverse_nt::tx::send::ROOTING_MARGIN_SLOTS;
 
@@ -112,6 +121,8 @@ pub enum Method {
     GetSignatureStatusSearched,
     SendTransaction,
     GetTransaction,
+    GetMultipleAccounts,
+    GetSignaturesForAddress,
 }
 
 /// Scripted answer sequence: each read takes the next value; the last
@@ -220,6 +231,19 @@ struct State {
     /// The signature of every `get_signature_status` call, in order.
     status_calls: Vec<String>,
     answers: Vec<(Method, u64)>,
+    /// `get_multiple_accounts`: the `context.slot` of each reply (the last
+    /// repeats), whether it fails, and the accounts each call asked.
+    multi_slots: Option<Seq<u64>>,
+    multi_fails: bool,
+    multi_calls: Vec<Vec<String>>,
+    /// Transactions of the chain the mock was not sent, by signature.
+    chain: HashMap<String, Seq<Option<TransactionRead>>>,
+    /// `get_signatures_for_address` pages by address, newest first, and
+    /// whether the call fails.
+    signatures: HashMap<String, Vec<SignatureEntry>>,
+    signatures_fail: bool,
+    /// The signature of every `get_transaction` call, in order.
+    transaction_calls: Vec<String>,
 }
 
 impl State {
@@ -237,6 +261,14 @@ impl State {
         self.live
             .get_mut(sig)
             .expect("a signature the mock was sent")
+    }
+
+    /// The next `get_transaction` answer for `sig`.
+    fn transaction(&mut self, sig: &str) -> Option<TransactionRead> {
+        if let Some(script) = self.live.get_mut(sig) {
+            return script.transaction.next();
+        }
+        self.chain.get_mut(sig).and_then(Seq::next)
     }
 
     fn answered(&mut self, m: Method) {
@@ -323,6 +355,13 @@ impl ScriptedRpc {
             vec![(instr0_pubkey(), instr.clone())],
         );
         rpc.set_account(&instr0_pubkey(), &[instr0_slot()], instr);
+        for (address, tag) in order_account_addresses().into_iter().zip([
+            AccountType::SpotBidOrders,
+            AccountType::SpotAskOrders,
+            AccountType::SpotLines,
+        ]) {
+            rpc.set_account(&address, &[instr0_slot()], spot_trade_account(tag, &[]));
+        }
         rpc
     }
 
@@ -436,6 +475,46 @@ impl ScriptedRpc {
     #[must_use]
     pub fn sent(&self) -> Vec<String> {
         self.st().sent.clone()
+    }
+
+    /// The `context.slot` of each `get_multiple_accounts` reply, one per
+    /// call (the last repeats).
+    pub fn set_multi_slots(&self, slots: Seq<u64>) {
+        self.st().multi_slots = Some(slots);
+    }
+
+    /// `get_multiple_accounts` returns `Err` while `failing`.
+    pub fn fail_multiple_accounts(&self, failing: bool) {
+        self.st().multi_fails = failing;
+    }
+
+    /// The accounts each `get_multiple_accounts` call asked, in order.
+    #[must_use]
+    pub fn multi_calls(&self) -> Vec<Vec<String>> {
+        self.st().multi_calls.clone()
+    }
+
+    /// A transaction of the chain that this mock was not sent:
+    /// `get_transaction(signature)` takes the next of `reads` (the last
+    /// repeats).
+    pub fn set_transaction(&self, signature: &str, reads: Seq<Option<TransactionRead>>) {
+        self.st().chain.insert(signature.to_string(), reads);
+    }
+
+    /// The `get_signatures_for_address(address)` page, newest first.
+    pub fn set_signatures(&self, address: &str, page: Vec<SignatureEntry>) {
+        self.st().signatures.insert(address.to_string(), page);
+    }
+
+    /// `get_signatures_for_address` returns `Err` while `failing`.
+    pub fn fail_signatures(&self, failing: bool) {
+        self.st().signatures_fail = failing;
+    }
+
+    /// The signature of every `get_transaction` call, in order.
+    #[must_use]
+    pub fn transaction_calls(&self) -> Vec<String> {
+        self.st().transaction_calls.clone()
     }
 }
 
@@ -566,24 +645,41 @@ impl SolanaRpc for ScriptedRpc {
 
     async fn get_transaction(&self, signature: &str) -> anyhow::Result<Option<TransactionRead>> {
         let mut st = self.st();
-        let answer = st.script(signature).transaction.next();
+        st.transaction_calls.push(signature.to_string());
+        let answer = st.transaction(signature);
         st.answered(Method::GetTransaction);
         Ok(answer)
     }
 
     async fn get_multiple_accounts(
         &self,
-        _pubkeys: &[String],
+        pubkeys: &[String],
     ) -> anyhow::Result<(u64, Vec<Option<Vec<u8>>>)> {
-        anyhow::bail!("getMultipleAccounts is not scripted")
+        let mut st = self.st();
+        st.multi_calls.push(pubkeys.to_vec());
+        st.answered(Method::GetMultipleAccounts);
+        anyhow::ensure!(!st.multi_fails, "scripted getMultipleAccounts failure");
+        let slot = st.multi_slots.as_mut().map_or(SLOT_A, Seq::next);
+        let accounts = pubkeys
+            .iter()
+            .map(|p| st.accounts.get(p).map(|a| a.bytes.clone()))
+            .collect();
+        Ok((slot, accounts))
     }
 
     async fn get_signatures_for_address(
         &self,
-        _address: &str,
-        _limit: usize,
+        address: &str,
+        limit: usize,
     ) -> anyhow::Result<Vec<SignatureEntry>> {
-        anyhow::bail!("getSignaturesForAddress is not scripted")
+        let mut st = self.st();
+        st.answered(Method::GetSignaturesForAddress);
+        anyhow::ensure!(
+            !st.signatures_fail,
+            "scripted getSignaturesForAddress failure"
+        );
+        let page = st.signatures.get(address).cloned().unwrap_or_default();
+        Ok(page.into_iter().take(limit).collect())
     }
 }
 
@@ -763,6 +859,135 @@ pub fn spot_client_infos_bytes(rows: &[SpotClientInfo]) -> Vec<u8> {
         b.extend_from_slice(bytemuck::bytes_of(r));
     }
     b
+}
+
+/// The fixture venue's directory facts of instrument 0: program, authority
+/// and its two token ids.
+fn instr0_account(tag: AccountType) -> String {
+    let program_id = Pubkey::from_str(PROGRAM_ID).expect("program id");
+    instr_account_by_tag(
+        &program_id,
+        PROGRAM_VERSION,
+        tag as u32,
+        WSOL_TOKEN_ID,
+        USDC_TOKEN_ID,
+        &derive_drvs_authority(&program_id),
+    )
+    .to_string()
+}
+
+/// Instrument 0's `SpotBidOrders`, `SpotAskOrders` and `SpotLines` accounts.
+#[must_use]
+pub fn order_account_addresses() -> [String; 3] {
+    [
+        AccountType::SpotBidOrders,
+        AccountType::SpotAskOrders,
+        AccountType::SpotLines,
+    ]
+    .map(instr0_account)
+}
+
+/// A spot trade account of instrument 0 (`PROGRAM_VERSION`): the
+/// `SPOT_TRADE_HEADER_LEN` header, then `rows`.
+#[must_use]
+pub fn spot_trade_account(tag: AccountType, rows: &[u8]) -> Vec<u8> {
+    let mut b = vec![0u8; SPOT_TRADE_HEADER_LEN];
+    b[0..4].copy_from_slice(&(tag as u32).to_le_bytes());
+    b[4..8].copy_from_slice(&PROGRAM_VERSION.to_le_bytes());
+    b.extend_from_slice(rows);
+    b
+}
+
+/// One resting order of the tests' client on instrument 0: `(order_id,
+/// side, remaining, price)`, raw.
+pub type Resting = (i64, u8, i64, i64);
+
+/// Script what a spec §1.8 order-state read of instrument 0 finds at
+/// `slot`: the header's `log_seq_no` = `head`, and `orders` resting for
+/// client 65. Writes the instrument account, the ClientPrimary account at
+/// `primary` (12.34 USDC and instrument 0's `SpotOrders` row at `temp_id`
+/// 1), that row with each side's head and count, the two orders accounts
+/// (a side's orders chained by `cl_next` in the order given) and the lines
+/// account (one line per order); `get_multiple_accounts` answers at `slot`
+/// from here on.
+pub fn script_order_state(
+    rpc: &ScriptedRpc,
+    primary: &str,
+    slot: u64,
+    head: i64,
+    orders: &[Resting],
+) {
+    let mut instr = INSTR0_BIN.to_vec();
+    let at = offset_of!(InstrAccountHeader, log_seq_no);
+    instr[at..at + 8].copy_from_slice(&head.to_le_bytes());
+    rpc.set_account(&instr0_pubkey(), &[slot], instr);
+    let records = [
+        AssetRecord {
+            asset_id: AssetType::Token as u32 | USDC_TOKEN_ID,
+            temp_id: 0,
+            value: 12_340_000,
+        },
+        AssetRecord {
+            asset_id: AssetType::SpotOrders as u32,
+            temp_id: 1,
+            value: 0,
+        },
+    ];
+    rpc.set_account(primary, &[slot], client_primary_bytes(&records));
+
+    let mut lines = Vec::new();
+    let mut entries = [0u32, 0u32];
+    let mut accounts = [Vec::new(), Vec::new()];
+    for side in [0u8, 1] {
+        let of_side: Vec<&Resting> = orders.iter().filter(|o| o.1 == side).collect();
+        let count = u32::try_from(of_side.len()).expect("orders");
+        entries[usize::from(side)] = (count << 16) | if count == 0 { NULL_ORDER } else { 0 };
+        for (i, (order_id, _, remaining, price)) in of_side.iter().enumerate() {
+            let i = u32::try_from(i).expect("orders");
+            let order = Order {
+                qty: CappedI64 { value: *remaining },
+                order_id: *order_id,
+                orig_client_id: ClientId(65),
+                line: u32::try_from(lines.len()).expect("lines"),
+                cl_next: if i + 1 == count { NULL_ORDER } else { i + 1 },
+                ..Order::zeroed()
+            };
+            accounts[usize::from(side)].extend_from_slice(bytemuck::bytes_of(&order));
+            lines.push(PxOrders {
+                price: *price,
+                ..PxOrders::zeroed()
+            });
+        }
+    }
+    let row = SpotClientInfo {
+        client: ClientId(65),
+        bids_entry: entries[0],
+        asks_entry: entries[1],
+        ..SpotClientInfo::zeroed()
+    };
+    rpc.set_account(
+        &instr0_account(AccountType::SpotClientInfos),
+        &[slot],
+        spot_client_infos_bytes(&[SpotClientInfo::zeroed(), row]),
+    );
+    let [bids, asks, lines_at] = order_account_addresses();
+    let [bid_rows, ask_rows] = accounts;
+    rpc.set_account(
+        &bids,
+        &[slot],
+        spot_trade_account(AccountType::SpotBidOrders, &bid_rows),
+    );
+    rpc.set_account(
+        &asks,
+        &[slot],
+        spot_trade_account(AccountType::SpotAskOrders, &ask_rows),
+    );
+    rpc.set_account(
+        &lines_at,
+        &[slot],
+        spot_trade_account(AccountType::SpotLines, bytemuck::cast_slice(&lines)),
+    );
+    rpc.set_multi_slots(Seq::of([slot]));
 }
 
 /// Mainnet instrument 0 with spot level-0 px `bid_raw` / `ask_raw` (spec

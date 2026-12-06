@@ -199,11 +199,13 @@ use crate::decode::client::{
 };
 use crate::decode::instr::decode_instr_account;
 use crate::decode::logs::{decode_reports, logs_truncated, DeriverseLogEvent};
-use crate::decode::spot::{order_count, spot_client_info, spot_client_info_end};
+use crate::decode::spot::{
+    client_orders, order_count, spot_client_info, spot_client_info_end, RestingOrder,
+};
 use crate::rpc::{endpoint_text, SolanaRpc, ENDPOINT_TEXT_CHARS};
 use crate::tx::accounts::{
-    resolve_directory, resolve_instrument_lut, spot_client_infos_address, InstrMeta, VenueContext,
-    VenueDirectory,
+    resolve_directory, resolve_instrument_lut, spot_client_infos_address, spot_order_accounts,
+    InstrMeta, VenueContext, VenueDirectory,
 };
 use crate::tx::build::{
     qty_to_raw, Instruction, NewSpotOrderArgs, ResolvedLut, SpotOrderCancelArgs, TxBuilder,
@@ -959,6 +961,100 @@ pub async fn read_spot_state(
     }))
 }
 
+/// One spec §1.8 order-state read of an instrument.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OrderState {
+    /// The reply's one `context.slot`: `s`.
+    pub slot: u64,
+    /// The instrument header's `log_seq_no`: the `seq_no` its next report
+    /// takes.
+    pub head: i64,
+    /// The client's resting orders: `R`.
+    pub orders: Vec<RestingOrder>,
+    /// The instruments of the ClientPrimary account's `SpotOrders` rows;
+    /// `None`: no such account.
+    pub rows: Option<Vec<u32>>,
+}
+
+/// Read the order state of instrument `meta` (spec §1.8): one
+/// `getMultipleAccounts` of the ClientPrimary account and the instrument's
+/// `Instr`, `SpotClientInfos`, `SpotBidOrders`, `SpotAskOrders` and
+/// `SpotLines` accounts, all at the reply's slot. No ClientPrimary account,
+/// or one with no `SpotOrders` row for the instrument: no order. `Err`: an
+/// RPC failure, no instrument account, a row owned by another client than
+/// the header's `id`, a failed decode or walk ([`client_orders`]).
+pub async fn read_order_state(
+    rpc: &dyn SolanaRpc,
+    ctx: &VenueContext,
+    meta: &InstrMeta,
+) -> anyhow::Result<OrderState> {
+    let version = ctx.dir.version;
+    let instr_id = meta.instr_id;
+    let [bids, asks, lines] = spot_order_accounts(&ctx.dir, meta);
+    let keys = [
+        ctx.client_primary,
+        meta.account,
+        spot_client_infos_address(&ctx.dir, meta),
+        bids,
+        asks,
+        lines,
+    ]
+    .map(|k| k.to_string());
+    let (slot, accounts) = rpc.get_multiple_accounts(&keys).await?;
+    let account = |at: usize, name: &str| {
+        accounts
+            .get(at)
+            .and_then(Option::as_deref)
+            .with_context(|| format!("no {name} account {} (instr {instr_id})", keys[at]))
+    };
+    let instr = decode_instr_account(account(1, "instrument")?, slot, version)?;
+    anyhow::ensure!(
+        instr.header.instr_id.0 == instr_id,
+        "instrument account {} is instr {}, not {instr_id}",
+        keys[1],
+        instr.header.instr_id.0
+    );
+    let head = instr.header.log_seq_no;
+    let Some(primary) = accounts.first().and_then(Option::as_deref) else {
+        return Ok(OrderState {
+            slot,
+            head,
+            orders: Vec::new(),
+            rows: None,
+        });
+    };
+    let (header, records) = decode_client_primary(primary, version)?;
+    let rows = spot_orders_records(&records);
+    let orders = match rows.iter().find(|(i, _)| *i == instr_id) {
+        None => Vec::new(),
+        Some((_, temp_id)) => {
+            let info =
+                spot_client_info(account(2, "SpotClientInfos")?, version, instr_id, *temp_id)?;
+            anyhow::ensure!(
+                info.client.0 == header.id.0,
+                "SpotClientInfo of instr {instr_id} belongs to client {}, not {}",
+                info.client.0,
+                header.id.0
+            );
+            client_orders(
+                &info,
+                header.id.0,
+                account(3, "SpotBidOrders")?,
+                account(4, "SpotAskOrders")?,
+                account(5, "SpotLines")?,
+                version,
+                instr_id,
+            )?
+        }
+    };
+    Ok(OrderState {
+        slot,
+        head,
+        orders,
+        rows: Some(rows.into_iter().map(|(i, _)| i).collect()),
+    })
+}
+
 /// The spec §1.8 emission gate.
 #[derive(Debug, Default)]
 struct EmitGate {
@@ -1103,6 +1199,8 @@ impl fmt::Display for Operation {
 #[derive(Clone, Copy, Debug)]
 struct Placed {
     order: Ident,
+    /// `P.qty`: the order's quantity.
+    quantity: i64,
     /// The submit is retained on the anomaly row: it made no entry, and a
     /// re-base may.
     anomaly: bool,
@@ -1112,6 +1210,9 @@ struct Placed {
 #[derive(Clone, Copy, Debug)]
 struct CachedOrder {
     order: Ident,
+    /// The order's quantity in raw asset units; `None` when its instrument
+    /// is no spot instrument of the directory.
+    quantity: Option<i64>,
     open: bool,
 }
 
@@ -1139,6 +1240,12 @@ struct Resting {
     /// The signature of each applied transaction, and its slot: a
     /// transaction is applied once (spec §1.9 Apply).
     applied: HashMap<String, u64>,
+    /// The directory instruments with a `SpotOrders` row in the ClientPrimary
+    /// account the client last read (spec §1.9 Read).
+    rows: BTreeSet<u32>,
+    /// The order-state read of an instrument that is not settled yet: the
+    /// last one taken (spec §1.9 Settle).
+    reads: BTreeMap<u32, OrderState>,
 }
 
 impl Resting {
@@ -1151,6 +1258,36 @@ impl Resting {
         placed
             .or_else(|| self.registered.get(key).copied())
             .or_else(|| self.cached.get(key).map(|c| c.order))
+    }
+
+    /// The quantity of an order a read finds resting for `remaining` and
+    /// that no applied report placed in the table: its submit's `P.qty`,
+    /// else the cached order's of its venue order id at the last cache
+    /// read, each when at least `remaining`; else `remaining`.
+    fn quantity_of(&self, key: &OrderKey, remaining: i64) -> i64 {
+        let placed = self.placed.get(key).map(|p| p.quantity);
+        let cached = self.cached.get(key).and_then(|c| c.quantity);
+        placed
+            .into_iter()
+            .chain(cached)
+            .find(|q| *q >= remaining)
+            .unwrap_or(remaining)
+    }
+
+    /// The read at a `connect` that found the table empty is the table
+    /// (spec §1.9 Read): each order of `R` an entry, `base = (s, head)`.
+    fn take_as_table(&mut self, instr_id: u32, read: &OrderState) {
+        for o in &read.orders {
+            let key = (instr_id, o.order_id);
+            let entry = Entry {
+                side: o.side,
+                price: o.price,
+                quantity: self.quantity_of(&key, o.remaining),
+                remaining: o.remaining,
+            };
+            self.table.entries.insert(key, entry);
+        }
+        self.table.base.insert(instr_id, (read.slot, read.head));
     }
 }
 
@@ -1234,7 +1371,15 @@ impl AccountReader {
         let Some(state) = read_spot_state(&*t.rpc, &t.ctx, None, self.clock).await? else {
             return Ok(());
         };
-        self.resting.lock().expect("resting lock").client = Some(state.client_id);
+        {
+            let mut resting = self.resting.lock().expect("resting lock");
+            resting.client = Some(state.client_id);
+            resting.rows = spot_orders_records(&state.records)
+                .into_iter()
+                .map(|(instr_id, _)| instr_id)
+                .filter(|instr_id| t.ids.contains_key(instr_id))
+                .collect();
+        }
         let balances = spot_balances(&state.records, &state.infos, &t.ctx.dir)?;
         let mut gate = self.gate.lock().expect("emit gate lock");
         if state.slot < gate.last_read_slot || state.slot < gate.max_confirmed_slot {
@@ -1754,9 +1899,10 @@ impl Runner {
             log::error!("{at}: {e}");
         }
         // The submit's order is the order of the venue order its `P` names.
-        if let (Some(order), Some((key, _))) = (&own, applied.placed) {
+        if let (Some(order), Some((key, quantity))) = (&own, applied.placed) {
             let placed = Placed {
                 order: Ident::of(order),
+                quantity,
                 anomaly: applied.anomaly.is_some(),
             };
             resting.placed.insert(key, placed);
@@ -1844,6 +1990,88 @@ impl Runner {
         placed.retain(|key, p| p.anomaly || table.entries.contains_key(key));
         registered.retain(|key, _| table.entries.contains_key(key));
         Some(applied)
+    }
+
+    /// The directory instruments an order-state read is due of (spec §1.9
+    /// Read): each with an entry, or with a `SpotOrders` row in the
+    /// ClientPrimary account the client last read; in `instr_id` order.
+    fn instruments_to_read(&self) -> Vec<InstrMeta> {
+        let t = &self.transport;
+        let resting = self.reader.resting.lock().expect("resting lock");
+        let dir = &t.ctx.dir.instruments;
+        dir.values()
+            .filter(|meta| t.ids.contains_key(&meta.instr_id))
+            .filter(|meta| {
+                let i = meta.instr_id;
+                resting.rows.contains(&i) || resting.table.entries.keys().any(|k| k.0 == i)
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// One order-state read of `meta` (spec §1.8). The `SpotOrders` rows it
+    /// saw are the rows of the ClientPrimary account last read.
+    async fn read_order_state(&self, meta: &InstrMeta) -> anyhow::Result<OrderState> {
+        let t = &self.transport;
+        let read = read_order_state(&*t.rpc, &t.ctx, meta).await?;
+        if let Some(rows) = &read.rows {
+            let mut resting = self.reader.resting.lock().expect("resting lock");
+            resting.rows = rows
+                .iter()
+                .copied()
+                .filter(|i| t.ids.contains_key(i))
+                .collect();
+        }
+        Ok(read)
+    }
+
+    /// `connect`'s order-state reads (spec §1.9 Read): one per instrument
+    /// due. `Err`: one failed.
+    async fn read_at_connect(&self) -> anyhow::Result<Vec<(u32, OrderState)>> {
+        let mut reads = Vec::new();
+        for meta in self.instruments_to_read() {
+            let read = self
+                .read_order_state(&meta)
+                .await
+                .with_context(|| format!("order-state read of instrument {}", meta.instr_id))?;
+            reads.push((meta.instr_id, read));
+        }
+        Ok(reads)
+    }
+
+    /// What `connect` does with its reads (spec §1.9 Read, Invariant 20):
+    /// with an empty table they are the table; with any entry, each is its
+    /// instrument's read to settle. A read left from the session before is
+    /// dropped either way: the one that replaces it covers its window.
+    fn take_reads(&self, reads: Vec<(u32, OrderState)>) {
+        let mut resting = self.reader.resting.lock().expect("resting lock");
+        resting.reads.clear();
+        let empty = resting.table.entries.is_empty();
+        for (instr_id, read) in reads {
+            if empty {
+                resting.take_as_table(instr_id, &read);
+            } else {
+                resting.reads.insert(instr_id, read);
+            }
+        }
+    }
+
+    /// One pass of the order-state interval (spec §1.9 Read): a read of
+    /// each instrument due. A read that fails is logged at error and
+    /// skipped.
+    async fn order_state_pass(&self) {
+        for meta in self.instruments_to_read() {
+            let instr_id = meta.instr_id;
+            match self.read_order_state(&meta).await {
+                Ok(read) => {
+                    let mut resting = self.reader.resting.lock().expect("resting lock");
+                    resting.reads.insert(instr_id, read);
+                }
+                Err(e) => log::error!(
+                    "deriverse: order-state read of instrument {instr_id} failed: {e:#}"
+                ),
+            }
+        }
     }
 
     /// One taker `OrderFilled` of a submit's order and its `FillReport`.
@@ -2313,6 +2541,21 @@ impl DeriverseExecutionClient {
         });
     }
 
+    /// An order-state pass every `order_state_interval_secs` (0 is read as
+    /// 1), the first one period after connect's reads (spec §1.9 Read).
+    fn spawn_order_state_interval(&self, runner: Runner) {
+        let period = Duration::from_secs(self.config.order_state_interval_secs.max(1));
+        self.tasks.spawn(async move {
+            let mut every = tokio::time::interval(period);
+            every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            every.tick().await; // completes at once
+            loop {
+                every.tick().await;
+                runner.order_state_pass().await;
+            }
+        });
+    }
+
     /// Restart the spec §1.6 step-7 poll of every ledger entry neither
     /// terminal nor in `anomalies` (spec Invariant 17). A submit whose order
     /// is not cached, or whose instrument is not a spot instrument of
@@ -2458,10 +2701,14 @@ impl DeriverseExecutionClient {
     /// each of `more`, by the venue order each names. On the node's thread
     /// only: `connect`, each command and each report method call it, and a
     /// task takes what the last call read.
-    fn read_cache(&self, more: &[OrderKey]) {
+    fn read_cache(&self, transport: Option<&Transport>, more: &[OrderKey]) {
         let cache = self.core.cache();
+        let transport = transport.or(self.transport.as_deref());
         let cached = |order: &OrderAny| CachedOrder {
             order: Ident::of(order),
+            quantity: transport
+                .and_then(|t| t.instruments.get(&order.instrument_id()))
+                .map(|meta| qty_to_raw(order.quantity().as_f64(), meta.asset_decs)),
             open: order.is_open(),
         };
         let mut read: HashMap<OrderKey, CachedOrder> = cache
@@ -2646,8 +2893,11 @@ impl ExecutionClient for DeriverseExecutionClient {
     }
 
     /// The RPC client and signer, the venue directory, the spot instruments
-    /// and their LUTs, one spec §1.8 read, the account-state interval, then
-    /// the re-poll of the retained ledger entries (spec Invariant 17).
+    /// and their LUTs, one spec §1.8 account-state read, the order-state
+    /// read of each instrument due (the table, when the table is empty:
+    /// spec §1.9 Read), the two intervals, then the re-poll of the retained
+    /// ledger entries (spec Invariant 17). A read that fails is `Err`, and
+    /// no task is started.
     async fn connect(&mut self) -> anyhow::Result<()> {
         if self.core.is_connected() {
             return Ok(());
@@ -2655,8 +2905,16 @@ impl ExecutionClient for DeriverseExecutionClient {
         let transport = Arc::new(self.open_transport().await?);
         let reader = self.account_reader(&transport);
         reader.read_and_emit().await?;
-        self.read_cache(&[]);
+        let runner = self.runner(Arc::clone(&transport));
+        let reads = runner.read_at_connect().await?;
+        let found: Vec<OrderKey> = reads
+            .iter()
+            .flat_map(|(i, read)| read.orders.iter().map(|o| (*i, o.order_id)))
+            .collect();
+        self.read_cache(Some(&transport), &found);
+        runner.take_reads(reads);
         self.spawn_account_interval(reader);
+        self.spawn_order_state_interval(runner);
         self.repoll(&transport);
         log::info!(
             "Connected Deriverse execution client {}: signer {}, {} spot instruments",
@@ -2677,7 +2935,7 @@ impl ExecutionClient for DeriverseExecutionClient {
     /// A spec §1.4 DENIED row's `OrderDenied`, or `OrderSubmitted` and the
     /// order's send task (spec §1.9).
     fn submit_order(&self, cmd: SubmitOrder) -> anyhow::Result<()> {
-        self.read_cache(&[]);
+        self.read_cache(None, &[]);
         let Some(order) = self
             .core
             .cache()
@@ -2711,7 +2969,7 @@ impl ExecutionClient for DeriverseExecutionClient {
 
     /// `OrderDenied(UNSUPPORTED_ORDER_LIST: …)` per order (spec §1.4).
     fn submit_order_list(&self, cmd: SubmitOrderList) -> anyhow::Result<()> {
-        self.read_cache(&[]);
+        self.read_cache(None, &[]);
         let reason = OrderDeniedReason::UnsupportedOrderList {
             detail: "one order per transaction".to_owned(),
         }
@@ -2723,7 +2981,7 @@ impl ExecutionClient for DeriverseExecutionClient {
     }
 
     fn query_account(&self, _cmd: QueryAccount) -> anyhow::Result<()> {
-        self.read_cache(&[]);
+        self.read_cache(None, &[]);
         let Some(transport) = &self.transport else {
             log::warn!("deriverse: query_account while disconnected: no account read");
             return Ok(());
@@ -2737,7 +2995,7 @@ impl ExecutionClient for DeriverseExecutionClient {
     /// `OrderModifyDenied(DERIVERSE_NO_MODIFY)`; the venue order id is the
     /// command's, else the cached order's; no RPC (spec §2.4).
     fn modify_order(&self, cmd: ModifyOrder) -> anyhow::Result<()> {
-        self.read_cache(&[]);
+        self.read_cache(None, &[]);
         let venue_order_id = cmd.venue_order_id.or_else(|| {
             self.core
                 .cache()
@@ -2758,7 +3016,7 @@ impl ExecutionClient for DeriverseExecutionClient {
 
     /// Spec §1.9 Cancel.
     fn cancel_order(&self, cmd: CancelOrder) -> anyhow::Result<()> {
-        self.read_cache(&[]);
+        self.read_cache(None, &[]);
         self.cancel(&cmd);
         Ok(())
     }
@@ -2767,7 +3025,7 @@ impl ExecutionClient for DeriverseExecutionClient {
     /// one (spec §1.9 Cancel). None: nothing. With a side: one cancel per
     /// entry. With none: one mass cancel.
     fn cancel_all_orders(&self, cmd: CancelAllOrders) -> anyhow::Result<()> {
-        self.read_cache(&[]);
+        self.read_cache(None, &[]);
         let side = cmd.order_side.map(venue_side);
         let targets: Vec<Target> = {
             let resting = self.resting.lock().expect("resting lock");
@@ -2814,7 +3072,7 @@ impl ExecutionClient for DeriverseExecutionClient {
 
     /// One `cancel_order` per member (spec §1.9 Cancel).
     fn batch_cancel_orders(&self, cmd: BatchCancelOrders) -> anyhow::Result<()> {
-        self.read_cache(&[]);
+        self.read_cache(None, &[]);
         for c in &cmd.cancels {
             self.cancel(c);
         }
@@ -2824,7 +3082,7 @@ impl ExecutionClient for DeriverseExecutionClient {
     /// No event and no RPC: the order's spec §1.6 step-7 poll resolves it
     /// (spec §2.4).
     fn query_order(&self, cmd: QueryOrder) -> anyhow::Result<()> {
-        self.read_cache(&[]);
+        self.read_cache(None, &[]);
         log::debug!(
             "deriverse: query_order {}: its confirm poll resolves it",
             cmd.client_order_id
@@ -2837,7 +3095,7 @@ impl ExecutionClient for DeriverseExecutionClient {
         &self,
         _cmd: &GenerateOrderStatusReport,
     ) -> anyhow::Result<Option<OrderStatusReport>> {
-        self.read_cache(&[]);
+        self.read_cache(None, &[]);
         Ok(None)
     }
 
@@ -2847,7 +3105,7 @@ impl ExecutionClient for DeriverseExecutionClient {
         &self,
         cmd: &GenerateOrderStatusReports,
     ) -> anyhow::Result<Vec<OrderStatusReport>> {
-        self.read_cache(&[]);
+        self.read_cache(None, &[]);
         self.ensure_nothing_rests(cmd.instrument_id).await?;
         Ok(Vec::new())
     }
@@ -2859,7 +3117,7 @@ impl ExecutionClient for DeriverseExecutionClient {
         &self,
         cmd: GenerateFillReports,
     ) -> anyhow::Result<Vec<FillReport>> {
-        self.read_cache(&[]);
+        self.read_cache(None, &[]);
         Ok(self
             .fills
             .lock()
@@ -2880,7 +3138,7 @@ impl ExecutionClient for DeriverseExecutionClient {
         &self,
         _cmd: &GeneratePositionStatusReports,
     ) -> anyhow::Result<Vec<PositionStatusReport>> {
-        self.read_cache(&[]);
+        self.read_cache(None, &[]);
         Ok(Vec::new())
     }
 }
@@ -3193,6 +3451,7 @@ mod tests {
         assert_eq!(resting.order_of(&key), None);
         let cached = CachedOrder {
             order: ident("O-CACHED"),
+            quantity: Some(5),
             open: false,
         };
         resting.cached.insert(key, cached);
@@ -3201,6 +3460,7 @@ mod tests {
         assert_eq!(resting.order_of(&key), Some(ident("O-REGISTERED")));
         let placed = Placed {
             order: ident("O-SUBMIT"),
+            quantity: 5,
             anomaly: false,
         };
         resting.placed.insert(key, placed);

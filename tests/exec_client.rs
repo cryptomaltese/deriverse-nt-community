@@ -67,7 +67,8 @@ use deriverse_nt::decode::spot::spot_client_info;
 use deriverse_nt::execution::{
     venue_order_id, DeriverseExecutionClient, Entry, OrderTable, ACCOUNT_STATE_INTERVAL_SECS,
     DERIVERSE_EXPIRED, DERIVERSE_NOT_RESTING, DERIVERSE_NO_MODIFY, DERIVERSE_NO_QUOTE,
-    DERIVERSE_PROGRAM_ERROR, DERIVERSE_SUBMIT_ERROR, HINT_ATTEMPTS, HISTORY_SCAN_MAX,
+    DERIVERSE_PROGRAM_ERROR, DERIVERSE_SUBMIT_ERROR, FILL_REPORTS_MAX, HINT_ATTEMPTS,
+    HISTORY_SCAN_MAX,
 };
 use deriverse_nt::factories::DeriverseExecutionClientFactory;
 use deriverse_nt::rpc::http::definitive_reject;
@@ -3187,6 +3188,49 @@ async fn fill_reports_served_from_session_record_no_rpc() {
     assert_eq!(rpc.total_calls(), calls, "no RPC");
 }
 
+/// Spec §2.4, §4: the client keeps the newest `FILL_REPORTS_MAX` fill
+/// reports. One order whose transaction carries one fill more than that:
+/// every fill is an `OrderFilled`, and `generate_fill_reports` serves all
+/// but the oldest.
+#[tokio::test]
+async fn the_fill_record_keeps_the_newest_fill_reports_max() {
+    assert_eq!(FILL_REPORTS_MAX, 10_000);
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let fills = i64::try_from(FILL_REPORTS_MAX).expect("fills") + 1;
+    // Each fill takes 1 000 raw units; the order is for their sum.
+    let lines: Vec<SpotFillOrderReport> =
+        (0..fills).map(|i| fill_report(1_000, 1_000 + i)).collect();
+    let place = place_report(1_000 * fills);
+    let mut reports = vec![bytemuck::bytes_of(&place)];
+    reports.extend(lines.iter().map(bytemuck::bytes_of));
+    rpc.set_send_scripts(vec![SendScript::confirmed(
+        TX_SLOT,
+        program_data_lines(&reports),
+    )]);
+    let (client, mut rx, cache) = connected(rpc.clone()).await;
+    submit(
+        &client,
+        &cache,
+        &ioc_buy("O-MANY", spot, Quantity::from("0.010001000")),
+    );
+    let filled = settled(&client, &mut rx)
+        .await
+        .iter()
+        .filter(|e| matches!(e, OrderEventAny::Filled(_)))
+        .count();
+    assert_eq!(filled, FILL_REPORTS_MAX + 1, "every fill is an event");
+
+    let kept = client
+        .generate_fill_reports(fill_reports(None, None, None, None))
+        .await
+        .unwrap();
+    assert_eq!(kept.len(), FILL_REPORTS_MAX);
+    let trade_id = |i: usize| kept[i].trade_id.to_string();
+    assert_eq!(trade_id(0), "0-1001", "the oldest went");
+    assert_eq!(trade_id(FILL_REPORTS_MAX - 1), "0-11000", "the newest last");
+}
+
 #[tokio::test]
 async fn position_reports_always_empty() {
     let spot = spot_id().await;
@@ -4457,18 +4501,13 @@ async fn an_order_a_mass_cancel_names_ahead_of_its_submit_stays_held_across_a_re
     assert_eq!(client.table().canceled, held);
 }
 
-/// A submit on another instrument cannot have placed the order a mass
-/// cancel's line names. With no submit on the line's own instrument waiting
-/// to be applied the order is not held, and the line is one error.
-#[tokio::test(start_paused = true)]
-async fn a_submit_pending_on_another_instrument_holds_no_order_of_a_mass_cancel() {
-    let spot = spot_id().await;
-    let rpc = Arc::new(ScriptedRpc::mainnet());
-    // Instrument 1 trades token 3 (a mint of its own, 9 dp) against USDC.
+/// Script a second spot instrument on `rpc`'s venue: instrument 1 trades
+/// token 3 (a mint of its own, `decimals` dp) against USDC. Its NT id.
+async fn second_spot_instrument(rpc: &ScriptedRpc, decimals: u32) -> InstrumentId {
     let tokens = [
         (USDC_TOKEN_ID, Pubkey::from_str(USDC_MINT).expect("usdc"), 6),
         (WSOL_TOKEN_ID, Pubkey::from_str(WSOL_MINT).expect("wsol"), 9),
-        (3, Pubkey::new_from_array([42u8; 32]), 9),
+        (3, Pubkey::new_from_array([42u8; 32]), decimals),
     ]
     .into_iter()
     .map(|(id, mint, decimals)| {
@@ -4485,6 +4524,10 @@ async fn a_submit_pending_on_another_instrument_holds_no_order_of_a_mass_cancel(
     for (at, value) in [
         (offset_of!(InstrAccountHeader, instr_id), 1u32),
         (offset_of!(InstrAccountHeader, asset_token_id), 3),
+        (
+            offset_of!(InstrAccountHeader, asset_token_decs_count),
+            decimals,
+        ),
     ] {
         instr1[at..at + 4].copy_from_slice(&value.to_le_bytes());
     }
@@ -4493,12 +4536,22 @@ async fn a_submit_pending_on_another_instrument_holds_no_order_of_a_mass_cancel(
         DrvAccountType::Instr as u32,
         vec![(instr0_pubkey(), instr0), (instr1_account, instr1)],
     );
-    let dir = resolve_directory(&*rpc, &program_id(), PROGRAM_VERSION)
+    let dir = resolve_directory(rpc, &program_id(), PROGRAM_VERSION)
         .await
         .expect("directory");
-    let other = instrument_from_meta(&dir.instruments[&1], &dir, UnixNanos::default())
+    instrument_from_meta(&dir.instruments[&1], &dir, UnixNanos::default())
         .expect("instrument 1")
-        .0;
+        .0
+}
+
+/// A submit on another instrument cannot have placed the order a mass
+/// cancel's line names. With no submit on the line's own instrument waiting
+/// to be applied the order is not held, and the line is one error.
+#[tokio::test(start_paused = true)]
+async fn a_submit_pending_on_another_instrument_holds_no_order_of_a_mass_cancel() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let other = second_spot_instrument(&rpc, 9).await;
 
     let mass = SendScript::confirmed(
         TX_SLOT + 1,
@@ -4521,6 +4574,50 @@ async fn a_submit_pending_on_another_instrument_holds_no_order_of_a_mass_cancel(
     let errors = errors_naming_sent(&rpc, 2);
     assert_eq!(errors.len(), 1, "{errors:?}");
     assert!(errors[0].contains("706"), "{}", errors[0]);
+}
+
+/// Spec §1.9 Apply: the report of a cached order that is no entry states
+/// the order's quantity in the units of the instrument its venue order id
+/// names. A cached open order of another spot instrument under that id has
+/// a known quantity, in its own instrument's units (here 6 decimals, where
+/// instrument 0 has 9), and the line left less than that number: the report
+/// would state a thousandth of the order. It is not sent: one error that
+/// names both instruments, and the plain `OrderCanceled` in its place.
+#[tokio::test]
+async fn a_cancel_line_naming_a_cached_order_of_another_spot_instrument_sends_no_report() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let other = second_spot_instrument(&rpc, 6).await;
+    let mass = SendScript::confirmed(
+        TX_SLOT + 1,
+        mass_cancel_logs(&[(VID, QTY_RAW), (709, 40_000)]),
+    );
+    let (client, mut rx, cache) = with_resting_order(&rpc, vec![mass]).await;
+    // Open in the cache under instrument 0's venue order id of 709: an
+    // order of instrument 1 for 0.1, which is 100 000 of its raw units.
+    cache_open(&cache, &gtc("O-OTHER", other, OrderSide::Buy), 709);
+    capture_logs();
+    client.cancel_all_orders(cancel_all(spot, None)).unwrap();
+    eventually(|| rpc.sent().len() == 2 && client.task_count() == IDLE_TASKS).await;
+
+    let (reports, events) = drained_reports(&mut rx);
+    assert!(reports.is_empty(), "{reports:?}");
+    assert_eq!(
+        shape(&events),
+        [("Canceled", vid(VID)), ("Canceled", vid(709))]
+    );
+    assert_eq!(
+        (events[1].client_order_id(), events[1].instrument_id()),
+        (ClientOrderId::from("O-OTHER"), other)
+    );
+    let errors = errors_naming_sent(&rpc, 1);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    let reason = format!("the cached order is of {other}, not of {spot}");
+    assert!(
+        errors[0].contains("0-709") && errors[0].contains(&reason),
+        "{}",
+        errors[0]
+    );
 }
 
 /// An order held for a submit that did not place it goes when that submit

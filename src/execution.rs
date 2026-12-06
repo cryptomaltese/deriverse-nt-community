@@ -198,7 +198,7 @@
 //! | `query_account` | a §1.8 read | §1.8 |
 //! | `register_external_order` | records the order the node registered under an entry's venue order id; no event | §1.9 Table |
 //! | `generate_order_status_reports` | one `OrderStatusReport` per entry of the command's instrument, else per entry; `generate_order_status_report`: the entry's that the command's venue order id names, else the cached order's of its client order id, else `Ok(None)`. `Err` while not connected | §1.9, Inv 16 |
-//! | `generate_fill_reports` | the session's emitted `OrderFilled`s as `FillReport`s, filtered per the command | §2.4 |
+//! | `generate_fill_reports` | the newest [`FILL_REPORTS_MAX`] of the `OrderFilled`s emitted since `new`, as `FillReport`s, filtered per the command | §2.4 |
 //! | `generate_position_status_reports` | `Ok(vec![])` | §2.4 |
 //! | `generate_mass_status` | the trait's default: the three report sets above; an `Err` propagates under a context naming its set | §2.4 |
 //!
@@ -211,7 +211,7 @@
 //! line that moved it is put on the event channel, under one lock, and a
 //! report is built under that lock.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::future::Future;
 use std::str::FromStr;
@@ -1224,6 +1224,9 @@ pub const ACCOUNT_STATE_INTERVAL_SECS: u64 = 30;
 pub const HISTORY_SCAN_MAX: usize = 1_000;
 /// `getTransaction` reads of a hinted signature (spec §1.9 Hint, §4).
 pub const HINT_ATTEMPTS: u32 = 3;
+/// `FillReport`s kept for `generate_fill_reports`: the newest (spec §2.4,
+/// §4).
+pub const FILL_REPORTS_MAX: usize = 10_000;
 
 // Reasons of every event but `OrderDenied` (spec §1.9, §2.4). Each value is
 // its name and meets the consuming strategy's reject-reason contract (spec
@@ -1501,8 +1504,8 @@ impl Transport {
     }
 
     /// [`cached_report`] of a cached order under a venue order id of one of
-    /// the spot instruments. `Err` too when the order is not of the
-    /// instrument its venue order id names.
+    /// the spot instruments. `Err` too when the order is of another spot
+    /// instrument than the one its venue order id names.
     fn cached_report(
         &self,
         account_id: AccountId,
@@ -1517,8 +1520,10 @@ impl Transport {
             .get(&key.0)
             .zip(self.ctxs.get(&key.0))
             .with_context(|| format!("instrument {} is not in the venue directory", key.0))?;
-        // An order of another instrument has no known quantity: that is
-        // the reason given for it.
+        // A known quantity is in the units of the cached order's own
+        // instrument: a report of another instrument cannot state it. An
+        // order whose quantity is not known (a perp, an instrument outside
+        // the directory) is refused for that, by `cached_report`.
         anyhow::ensure!(
             !quantity_known || *id == cached.order.instrument_id,
             "the cached order is of {}, not of {id}",
@@ -1912,7 +1917,7 @@ struct Runner {
     ledger: Arc<TxLedger<Operation>>,
     anomalies: Arc<Mutex<HashSet<Operation>>>,
     unpolled: Arc<Mutex<HashSet<Operation>>>,
-    fills: Arc<Mutex<Vec<FillReport>>>,
+    fills: Arc<Mutex<VecDeque<FillReport>>>,
     /// The spec §1.8 read after an applied transaction's events; its
     /// `resting` is the table [`apply`] moves.
     reader: AccountReader,
@@ -2890,10 +2895,20 @@ impl Runner {
         resting.prune_applied();
     }
 
+    /// Record the `FillReport` of an `OrderFilled` this client emits: the
+    /// newest [`FILL_REPORTS_MAX`] are kept (spec §2.4).
+    fn record_fill(&self, report: FillReport) {
+        let mut fills = self.fills.lock().expect("fills lock");
+        if fills.len() >= FILL_REPORTS_MAX {
+            fills.pop_front();
+        }
+        fills.push_back(report);
+    }
+
     /// One taker `OrderFilled` of a submit's order and its `FillReport`.
     fn emit_fill(&self, order: &OrderAny, key: OrderKey, fill: &Fill, ts: UnixNanos) {
         let id = venue_order_id(key);
-        self.fills.lock().expect("fills lock").push(FillReport::new(
+        self.record_fill(FillReport::new(
             self.emitter.account_id(),
             order.instrument_id(),
             id,
@@ -2951,7 +2966,7 @@ impl Runner {
         let id = venue_order_id(key);
         let side = order_side(entry.side);
         let ts_init = self.clock.get_time_ns();
-        self.fills.lock().expect("fills lock").push(FillReport::new(
+        self.record_fill(FillReport::new(
             self.emitter.account_id(),
             order.instrument_id,
             id,
@@ -3163,8 +3178,9 @@ pub struct DeriverseExecutionClient {
     /// The resting orders (spec §1.9 Table). `stop`, `disconnect` and
     /// `dispose` keep them (spec Invariant 20).
     resting: Arc<Mutex<Resting>>,
-    /// One `FillReport` per emitted `OrderFilled`.
-    fills: Arc<Mutex<Vec<FillReport>>>,
+    /// One `FillReport` per emitted `OrderFilled`: the newest
+    /// [`FILL_REPORTS_MAX`], oldest first (spec §2.4).
+    fills: Arc<Mutex<VecDeque<FillReport>>>,
     emit_gate: Arc<Mutex<EmitGate>>,
 }
 
@@ -4091,9 +4107,9 @@ impl ExecutionClient for DeriverseExecutionClient {
         })
     }
 
-    /// The session's `FillReport`s (one per emitted `OrderFilled`) of the
-    /// command's instrument and venue order id, `ts_event` within
-    /// `[start, end]`; no RPC (spec §2.4).
+    /// The newest [`FILL_REPORTS_MAX`] `FillReport`s (one per `OrderFilled`
+    /// emitted since `new`) of the command's instrument and venue order id,
+    /// `ts_event` within `[start, end]`; no RPC (spec §2.4).
     async fn generate_fill_reports(
         &self,
         cmd: GenerateFillReports,

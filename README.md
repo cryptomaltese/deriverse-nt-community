@@ -477,7 +477,11 @@ execution client also asks for `logsSubscribe` (the logs that mention the
 venue program), `getMultipleAccounts` and `getSignaturesForAddress`: how it
 learns of a resting order's fill. The default endpoint is Deriverse's own, and
 it serves the first four; the client's use of the other three has not run on
-mainnet yet.
+mainnet yet. The execution client's websocket carries that log subscription
+and nothing else, so on a program with no transaction for 30 seconds (devnet,
+by the `program_id` override) the client takes the socket for dead and
+reconnects: one error line each time and a short gap in the notifications,
+while the periodic read of the order accounts still finds a fill.
 
 ```rust
 let data_config = DeriverseDataClientConfig {

@@ -75,8 +75,21 @@
 //! `Expired` proof (block height > that entry's `last_valid_block_height`).
 //!
 //! The table moves only by an applied report; `stop`, `disconnect` and
-//! `dispose` keep it. Beside each entry the client holds the order whose
-//! submit made it: an entry's events name that order.
+//! `dispose` keep it. A transaction is applied once, by its signature, as
+//! what the ledger holds it as.
+//!
+//! An entry's events name the entry's order (spec §1.9 Table): the order of
+//! the submit whose place report carried its order id; else the order the
+//! node registered under its venue order id (`register_external_order`);
+//! else the cache's order under that id at the client's last read of the
+//! cache. The cache is read on the node's thread only, at `connect` and in
+//! each command and report method; the tasks that apply transactions take
+//! the last read. The client holds identifiers, not orders: the strategy,
+//! instrument and client order id an event carries (an entry is a LIMIT
+//! order on the entry's side). A line that names an entry with no order
+//! moves the table all the same, and the entry's `OrderStatusReport` is
+//! sent in its event's place, as the line leaves the entry: `CANCELED` for
+//! a cancel, `FILLED` at nothing remaining, else `PARTIALLY_FILLED`.
 //!
 //! Each transaction is confirmed by its own poll, so a cancel or a mass
 //! cancel can be applied before the submit of an order it took off the book.
@@ -161,8 +174,10 @@ use nautilus_core::time::{get_atomic_clock_realtime, AtomicTime};
 use nautilus_core::{Params, UnixNanos, UUID4};
 use nautilus_live::{ExecutionClientCore, ExecutionEventEmitter};
 use nautilus_model::accounts::AccountAny;
-use nautilus_model::enums::{LiquiditySide, OmsType, OrderSide, OrderType, TimeInForce};
-use nautilus_model::events::OrderDeniedReason;
+use nautilus_model::enums::{
+    LiquiditySide, OmsType, OrderSide, OrderStatus, OrderType, TimeInForce,
+};
+use nautilus_model::events::{OrderCanceled, OrderDeniedReason, OrderEventAny, OrderFilled};
 use nautilus_model::identifiers::{
     AccountId, ClientId, ClientOrderId, InstrumentId, StrategyId, TradeId, Venue, VenueOrderId,
 };
@@ -300,17 +315,28 @@ pub enum Effect {
     },
     /// `OrderCanceled`, with P's venue order id or none.
     Canceled(Option<OrderKey>),
-    /// `OrderFilled`, maker, of the entry.
-    EntryFilled(OrderKey, Fill),
-    /// `OrderCanceled` of the entry; in a cancel or a mass cancel of the
-    /// ledger, of the order its line names, an entry or not.
-    EntryCanceled(OrderKey),
+    /// `OrderFilled`, maker, of the entry, and the entry as the line leaves
+    /// it (`remaining` 0: it went).
+    EntryFilled(OrderKey, Fill, Entry),
+    /// `OrderCanceled` of the entry, with the entry as it went; in a cancel
+    /// or a mass cancel of the ledger, of the order its line names, an entry
+    /// or not (`None`).
+    EntryCanceled(OrderKey, Option<Entry>),
+}
+
+impl Effect {
+    /// This is the `OrderCanceled` of `key`'s entry or order.
+    fn cancels(&self, key: OrderKey) -> bool {
+        matches!(self, Self::EntryCanceled(k, _) if *k == key)
+    }
 }
 
 /// What applying a transaction gave (spec §1.9 Apply).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Applied {
     pub effects: Vec<Effect>,
+    /// A submit's `P`: the order it names, and `P.qty`.
+    pub placed: Option<(OrderKey, i64)>,
     /// A submit's anomaly row, or truncated or null logs of any other
     /// transaction: why. One `error` record; a ledger entry is retained.
     pub anomaly: Option<String>,
@@ -443,6 +469,7 @@ pub fn apply(
         .into_iter();
 
     out.effects.extend(own_key.map(Effect::Accepted));
+    out.placed = place.map(|p| ((p.instr_id.0, p.order_id), p.qty));
     // The fourth to seventh rows read an untruncated transaction.
     let read = unread.is_none();
     let of_ledger = role == Role::Cancel;
@@ -649,10 +676,11 @@ fn maker_fill(
     match admitted {
         Ok(fill) => {
             entry.remaining -= f.qty;
-            if entry.remaining == 0 {
+            let left = *entry;
+            if left.remaining == 0 {
                 table.entries.remove(&key);
             }
-            out.effects.push(Effect::EntryFilled(key, fill));
+            out.effects.push(Effect::EntryFilled(key, fill, left));
         }
         Err(e) => out.errors.push(format!(
             "SpotFillOrder (side {}, qty {}, seq_no {}) of {} is not applied: {e:#}",
@@ -678,14 +706,21 @@ fn cancel_line(
     ours: bool,
     effects: &mut Vec<Effect>,
 ) {
-    if of_ledger {
-        if table.entries.remove(&key).is_none() {
+    let entry = if of_ledger {
+        let entry = table.entries.remove(&key);
+        if entry.is_none() {
             table.canceled.insert(key);
         }
-    } else if !ours || table.below_head(key.0, seq_no) || table.entries.remove(&key).is_none() {
+        entry
+    } else if !ours || table.below_head(key.0, seq_no) {
         return;
-    }
-    effects.push(Effect::EntryCanceled(key));
+    } else {
+        let Some(entry) = table.entries.remove(&key) else {
+            return;
+        };
+        Some(entry)
+    };
+    effects.push(Effect::EntryCanceled(key, entry));
 }
 
 /// Spot `AccountState` balances (spec §1.8), one per token `t` of the
@@ -942,22 +977,69 @@ struct Transport {
     key: Arc<SigningKey>,
     /// The spot instruments.
     instruments: HashMap<InstrumentId, InstrMeta>,
-    /// What [`apply`] scales each of them by, and its LUT, by `instr_id`:
-    /// `open_transport` fills the three in one loop.
+    /// What [`apply`] scales each of them by, its LUT and its NT id, by
+    /// `instr_id`: `open_transport` fills the four in one loop.
     ctxs: HashMap<u32, InstrCtx>,
     luts: HashMap<u32, ResolvedLut>,
+    ids: HashMap<u32, InstrumentId>,
     sender: TxSender<dyn SolanaRpc>,
 }
 
-/// A cancel's target: an entry, and the order its events name.
+impl Transport {
+    /// [`entry_report`] of an entry of one of the spot instruments.
+    fn entry_report(
+        &self,
+        account_id: AccountId,
+        key: OrderKey,
+        entry: &Entry,
+        client_order_id: Option<ClientOrderId>,
+        stated: Stated,
+        ts: UnixNanos,
+    ) -> anyhow::Result<OrderStatusReport> {
+        let (id, ctx) = self
+            .ids
+            .get(&key.0)
+            .zip(self.ctxs.get(&key.0))
+            .with_context(|| format!("instrument {} is not in the venue directory", key.0))?;
+        entry_report(
+            account_id,
+            (*id, ctx),
+            key,
+            entry,
+            client_order_id,
+            stated,
+            ts,
+        )
+    }
+}
+
+/// An order of the node, by the identifiers its events carry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct Ident {
+    strategy_id: StrategyId,
+    instrument_id: InstrumentId,
+    client_order_id: ClientOrderId,
+}
+
+impl Ident {
+    fn of(order: &OrderAny) -> Self {
+        Self {
+            strategy_id: order.strategy_id(),
+            instrument_id: order.instrument_id(),
+            client_order_id: order.client_order_id(),
+        }
+    }
+}
+
+/// A cancel's target: an entry, and the order its `OrderCancelRejected`
+/// names: the command's for a `cancel_order`, the entry's order (spec §1.9
+/// Table) for a `cancel_all_orders`, which may know none.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct Target {
     key: OrderKey,
     /// The entry's side: `SpotOrderCancel` names it.
     side: u8,
-    strategy_id: StrategyId,
-    instrument_id: InstrumentId,
-    client_order_id: ClientOrderId,
+    order: Option<Ident>,
 }
 
 /// One cancel transaction (spec §1.9 Cancel) and the command it answers.
@@ -1016,18 +1098,121 @@ impl fmt::Display for Operation {
     }
 }
 
+/// The order a submit's place report named (spec §1.9 Table, the first
+/// source of an entry's order).
+#[derive(Clone, Copy, Debug)]
+struct Placed {
+    order: Ident,
+    /// The submit is retained on the anomaly row: it made no entry, and a
+    /// re-base may.
+    anomaly: bool,
+}
+
+/// One order of the node's cache, as the client last read it.
+#[derive(Clone, Copy, Debug)]
+struct CachedOrder {
+    order: Ident,
+    open: bool,
+}
+
 /// The table, and what the client holds beside it (spec §1.9).
 #[derive(Default)]
 struct Resting {
     table: OrderTable,
-    /// The order each entry's events name: the one whose submit made the
-    /// entry. The tasks that apply transactions cannot read the cache.
-    orders: BTreeMap<OrderKey, OrderAny>,
+    /// The order of the submit whose `P` carried an order id: the first
+    /// source of an entry's order (spec §1.9 Table). Kept while the order is
+    /// an entry, or its submit is retained on the anomaly row.
+    placed: BTreeMap<OrderKey, Placed>,
+    /// The order the node registered under an entry's venue order id
+    /// (`register_external_order`): the second source.
+    registered: BTreeMap<OrderKey, Ident>,
+    /// The cache's orders by venue order id at the client's last read of the
+    /// cache: its open orders, and its order under each entry's venue order
+    /// id. The third source; the tasks that apply transactions take it, as
+    /// the cache is read on the node's thread only.
+    cached: HashMap<OrderKey, CachedOrder>,
     /// `c`, once a spec §1.8 read has seen the ClientPrimary account.
     client: Option<u32>,
-    /// The instrument of each submit sent and not resolved yet: the ledger
-    /// keys a submit by its client order id alone.
-    submits: HashMap<ClientOrderId, u32>,
+    /// Each submit sent and not applied or resolved yet: its instrument and
+    /// its order. The ledger keys a submit by its client order id alone.
+    submits: HashMap<ClientOrderId, (u32, OrderAny)>,
+    /// The signature of each applied transaction, and its slot: a
+    /// transaction is applied once (spec §1.9 Apply).
+    applied: HashMap<String, u64>,
+}
+
+impl Resting {
+    /// An entry's order (spec §1.9 Table): the first of the order of the
+    /// submit whose `P` carried its order id, the order the node registered
+    /// under its venue order id, and the cache's order under that id at the
+    /// last cache read.
+    fn order_of(&self, key: &OrderKey) -> Option<Ident> {
+        let placed = self.placed.get(key).map(|p| p.order);
+        placed
+            .or_else(|| self.registered.get(key).copied())
+            .or_else(|| self.cached.get(key).map(|c| c.order))
+    }
+}
+
+/// How an entry's `OrderStatusReport` states it (spec §1.9).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stated {
+    /// As the table holds it, or as a fill's line leaves it: `ACCEPTED`
+    /// with nothing filled, `FILLED` with nothing remaining, else
+    /// `PARTIALLY_FILLED`.
+    Open,
+    /// In place of a cancel's event: `CANCELED`.
+    Canceled,
+}
+
+/// The `OrderStatusReport` of an entry (spec §1.9): `LIMIT`, `GTC`, its
+/// side, price and quantity, `filled_qty = quantity − remaining`, under the
+/// entry's venue order id and its order's client order id, if it has one.
+fn entry_report(
+    account_id: AccountId,
+    (instrument_id, ctx): (InstrumentId, &InstrCtx),
+    key: OrderKey,
+    entry: &Entry,
+    client_order_id: Option<ClientOrderId>,
+    stated: Stated,
+    ts: UnixNanos,
+) -> anyhow::Result<OrderStatusReport> {
+    let filled = entry
+        .quantity
+        .checked_sub(entry.remaining)
+        .with_context(|| {
+            format!(
+                "quantity {} − remaining {}",
+                entry.quantity, entry.remaining
+            )
+        })?;
+    let status = match stated {
+        Stated::Canceled => OrderStatus::Canceled,
+        Stated::Open if entry.remaining == 0 => OrderStatus::Filled,
+        Stated::Open if filled == 0 => OrderStatus::Accepted,
+        Stated::Open => OrderStatus::PartiallyFilled,
+    };
+    let side = match entry.side {
+        0 => OrderSide::Buy,
+        _ => OrderSide::Sell,
+    };
+    Ok(OrderStatusReport::new(
+        account_id,
+        instrument_id,
+        client_order_id,
+        venue_order_id(key),
+        Some(side),
+        OrderType::Limit,
+        TimeInForce::Gtc,
+        status,
+        quantity(entry.quantity, ctx)?,
+        quantity(filled, ctx)?,
+        ts,
+        ts,
+        ts,
+        None,
+    )
+    .with_price(price_from_raw(entry.price, PRICE_PRECISION)?))
 }
 
 /// One account-state read and its emission, owned by the task that runs it.
@@ -1072,15 +1257,16 @@ impl AccountReader {
     }
 }
 
-/// One operation's send path (spec §1.4, §1.6, §1.9), owned by the task that
-/// runs it.
+/// One operation's send path (spec §1.4, §1.6, §1.9), and what applies a
+/// landed transaction; owned by the task that runs it.
+#[derive(Clone)]
 struct Runner {
     transport: Arc<Transport>,
     ledger: Arc<TxLedger<Operation>>,
     anomalies: Arc<Mutex<HashSet<Operation>>>,
     fills: Arc<Mutex<Vec<FillReport>>>,
-    /// The spec §1.8 read after a `Confirmed` outcome's events; its `resting`
-    /// is the table [`apply`] moves.
+    /// The spec §1.8 read after an applied transaction's events; its
+    /// `resting` is the table [`apply`] moves.
     reader: AccountReader,
     emitter: ExecutionEventEmitter,
     clock: &'static AtomicTime,
@@ -1103,36 +1289,43 @@ fn program_error(e: &str) -> String {
     )
 }
 
+/// The NT side of a venue side (spec §1.4).
+fn order_side(side: u8) -> OrderSide {
+    match side {
+        0 => OrderSide::Buy,
+        _ => OrderSide::Sell,
+    }
+}
+
 impl Runner {
     /// An admitted order's send path: price, sign, record, send, confirm,
     /// then the outcome's events.
     async fn run_submit(self, order: OrderAny, meta: InstrMeta, wire_qty_raw: i64) {
         let op = Operation::Submit(order.client_order_id());
         let sent = match self.order_ix(&order, &meta, wire_qty_raw).await {
-            Ok(ix) => self.send(&op, ix, meta.instr_id).await,
+            Ok(ix) => self.send(&op, ix, meta.instr_id, Some(&order)).await,
             Err(reason) => Err(reason),
         };
         let ts = self.clock.get_time_ns();
         match sent {
-            Ok(outcome) => self.resolve_submit(&order, outcome, ts).await,
+            Ok((signature, outcome)) => self.resolve_submit(&order, &signature, outcome, ts).await,
             Err(reason) => self.emitter.emit_order_rejected(&order, &reason, ts, false),
         }
     }
 
     /// A cancel's or a mass cancel's send path (spec §1.9 Cancel): sign,
-    /// record, send, confirm, then the outcome's events. `cached`: see
-    /// [`Self::apply_and_emit`].
-    async fn run_cancel(self, cancel: Cancel, cached: HashMap<OrderKey, OrderAny>) {
+    /// record, send, confirm, then the outcome's events.
+    async fn run_cancel(self, cancel: Cancel) {
         let sent = match self.cancel_ix(&cancel) {
             Ok((ix, instr_id)) => {
                 let op = Operation::Cancel(cancel.clone());
-                self.send(&op, ix, instr_id).await
+                self.send(&op, ix, instr_id, None).await
             }
             Err(e) => Err(submit_error(&e)),
         };
         let ts = self.clock.get_time_ns();
         match sent {
-            Ok(outcome) => self.resolve_cancel(&cancel, &cached, outcome, ts).await,
+            Ok((signature, outcome)) => self.resolve_cancel(&cancel, &signature, outcome, ts).await,
             Err(reason) => self.reject_cancel(&cancel, cancel.targets(), &reason, ts),
         }
     }
@@ -1142,20 +1335,15 @@ impl Runner {
     async fn poll_submit(&self, order: &OrderAny, signature: &str, lvbh: u64) {
         let outcome = self.transport.sender.poll_to_outcome(signature, lvbh).await;
         let ts = self.clock.get_time_ns();
-        self.resolve_submit(order, outcome.into(), ts).await;
+        self.resolve_submit(order, signature, outcome.into(), ts)
+            .await;
     }
 
     /// [`Self::poll_submit`] of a sent cancel or mass cancel.
-    async fn poll_cancel(
-        &self,
-        cancel: &Cancel,
-        cached: &HashMap<OrderKey, OrderAny>,
-        signature: &str,
-        lvbh: u64,
-    ) {
+    async fn poll_cancel(&self, cancel: &Cancel, signature: &str, lvbh: u64) {
         let outcome = self.transport.sender.poll_to_outcome(signature, lvbh).await;
         let ts = self.clock.get_time_ns();
-        self.resolve_cancel(cancel, cached, outcome.into(), ts)
+        self.resolve_cancel(cancel, signature, outcome.into(), ts)
             .await;
     }
 
@@ -1248,17 +1436,18 @@ impl Runner {
     /// Sign `ix`, an instruction on instrument `instr_id`, against a
     /// blockhash read for it, insert the transaction as `op`'s ledger entry,
     /// log `deriverse tx: … signature=… lvbh=…` (a submit as
-    /// `client_order_id=…`), then send and confirm it (spec §1.6). `Err`: the
-    /// spec §1.9 pre-send reason of a blockhash or build error, or of a
-    /// signature another entry holds; nothing was sent and `op` has no
-    /// entry. A send whose outcome is unknown is polled (spec §1.9
-    /// transport-failure row).
+    /// `client_order_id=…`), then send and confirm it (spec §1.6): its
+    /// signature and its outcome. `own`: a submit's order. `Err`: the spec
+    /// §1.9 pre-send reason of a blockhash or build error, or of a signature
+    /// another entry holds; nothing was sent and `op` has no entry. A send
+    /// whose outcome is unknown is polled (spec §1.9 transport-failure row).
     async fn send(
         &self,
         op: &Operation,
         ix: Instruction,
         instr_id: u32,
-    ) -> Result<SubmitOutcome, String> {
+        own: Option<&OrderAny>,
+    ) -> Result<(String, SubmitOutcome), String> {
         let t = &self.transport;
         let signed = async {
             let lut = t
@@ -1277,26 +1466,33 @@ impl Runner {
             venue_order_id: None,
             last_valid_block_height: lvbh,
         };
-        if let Err(holder) = self.ledger.insert_before_send(op.clone(), record) {
-            let e = anyhow::anyhow!("transaction identical to {holder}'s ({signature})");
-            return Err(submit_error(&e));
-        }
-        if let Operation::Submit(client_order_id) = op {
+        {
+            // The entry and the submit's order go in under one lock: a
+            // transaction the ledger holds as a submit has its order.
             let mut resting = self.reader.resting.lock().expect("resting lock");
-            resting.submits.insert(*client_order_id, instr_id);
+            if let Err(holder) = self.ledger.insert_before_send(op.clone(), record) {
+                let e = anyhow::anyhow!("transaction identical to {holder}'s ({signature})");
+                return Err(submit_error(&e));
+            }
+            if let (Operation::Submit(client_order_id), Some(order)) = (op, own) {
+                resting
+                    .submits
+                    .insert(*client_order_id, (instr_id, order.clone()));
+            }
         }
         let what = match op {
             Operation::Submit(client_order_id) => format!("client_order_id={client_order_id}"),
             Operation::Cancel(cancel) => cancel.to_string(),
         };
         log::info!("deriverse tx: {what} signature={signature} lvbh={lvbh}");
-        Ok(match t.sender.submit_and_confirm(&tx, lvbh).await {
+        let outcome = match t.sender.submit_and_confirm(&tx, lvbh).await {
             Ok(outcome) => outcome,
             Err(e) => {
                 log::warn!("deriverse: {op} send of {signature} failed ({e:#}): polling it");
                 t.sender.poll_to_outcome(&signature, lvbh).await.into()
             }
-        })
+        };
+        Ok((signature, outcome))
     }
 
     /// `true` for a `Confirmed` outcome, whose slot raises
@@ -1307,9 +1503,14 @@ impl Runner {
         let SubmitOutcome::Confirmed { slot, .. } = outcome else {
             return false;
         };
-        let mut gate = self.reader.gate.lock().expect("emit gate lock");
-        gate.max_confirmed_slot = gate.max_confirmed_slot.max(*slot);
+        self.note_slot(*slot);
         true
+    }
+
+    /// `slot` is that of a transaction whose spec §1.9 events are emitted.
+    fn note_slot(&self, slot: u64) {
+        let mut gate = self.reader.gate.lock().expect("emit gate lock");
+        gate.max_confirmed_slot = gate.max_confirmed_slot.max(slot);
     }
 
     /// The pruned rows: the expiry proof read a block height past the
@@ -1323,7 +1524,13 @@ impl Runner {
     /// The spec §1.9 Submit row of a sent order's outcome; every event
     /// carries `ts`. A terminal row marks its entry, a pruned row prunes it,
     /// before it emits.
-    async fn resolve_submit(&self, order: &OrderAny, outcome: SubmitOutcome, ts: UnixNanos) {
+    async fn resolve_submit(
+        &self,
+        order: &OrderAny,
+        signature: &str,
+        outcome: SubmitOutcome,
+        ts: UnixNanos,
+    ) {
         let op = Operation::Submit(order.client_order_id());
         let confirmed = self.note_confirmed(&outcome);
         match outcome {
@@ -1352,7 +1559,7 @@ impl Runner {
                 logs,
                 err: None,
             } => {
-                self.apply_and_emit(&op, Some(order), &HashMap::new(), &logs, slot, ts);
+                self.apply_tx(signature, slot, &logs, ts);
             }
         }
         {
@@ -1365,13 +1572,11 @@ impl Runner {
     }
 
     /// The spec §1.9 Cancel row of a sent cancel's or mass cancel's outcome:
-    /// its `OrderCancelRejected` goes to each target. Applied, a target none
-    /// of the transaction's lines cancels is rejected for want of its
-    /// report.
+    /// its `OrderCancelRejected` goes to each target.
     async fn resolve_cancel(
         &self,
         cancel: &Cancel,
-        cached: &HashMap<OrderKey, OrderAny>,
+        signature: &str,
         outcome: SubmitOutcome,
         ts: UnixNanos,
     ) {
@@ -1403,14 +1608,7 @@ impl Runner {
                 logs,
                 err: None,
             } => {
-                let applied = self.apply_and_emit(&op, None, cached, &logs, slot, ts);
-                if applied.anomaly.is_none() {
-                    let unreported = targets
-                        .iter()
-                        .filter(|t| !applied.effects.contains(&Effect::EntryCanceled(t.key)));
-                    let reason = format!("{DERIVERSE_PROGRAM_ERROR}: no cancel report");
-                    self.reject_cancel(cancel, unreported, &reason, ts);
-                }
+                self.apply_tx(signature, slot, &logs, ts);
             }
         }
         if confirmed {
@@ -1419,7 +1617,8 @@ impl Runner {
     }
 
     /// One `OrderCancelRejected(reason)` per target, under the cancel's
-    /// command.
+    /// command. A target with no order to name gets none, and one `error`
+    /// (spec §1.9 Table).
     fn reject_cancel<'a>(
         &self,
         cancel: &Cancel,
@@ -1428,11 +1627,18 @@ impl Runner {
         ts: UnixNanos,
     ) {
         for t in targets {
+            let id = venue_order_id(t.key);
+            let Some(order) = t.order else {
+                log::error!(
+                    "deriverse: {cancel}: {id} has no order to name:                      OrderCancelRejected({reason}) is not emitted"
+                );
+                continue;
+            };
             self.emitter.emit_order_cancel_rejected_event(
-                t.strategy_id,
-                t.instrument_id,
-                t.client_order_id,
-                Some(venue_order_id(t.key)),
+                order.strategy_id,
+                order.instrument_id,
+                order.client_order_id,
+                Some(id),
                 reason,
                 ts,
                 Some(cancel.command_id()),
@@ -1443,104 +1649,148 @@ impl Runner {
     /// The ledger holds a submit on instrument `instr_id` that is not applied
     /// yet: an entry neither terminal nor retained on its anomaly. `submits`
     /// gives each submit's instrument.
-    fn submit_unapplied(&self, submits: &HashMap<ClientOrderId, u32>, instr_id: u32) -> bool {
+    fn submit_unapplied(
+        &self,
+        submits: &HashMap<ClientOrderId, (u32, OrderAny)>,
+        instr_id: u32,
+    ) -> bool {
         let entries = self.ledger.entries();
         let anomalies = self.anomalies.lock().expect("anomalies lock");
         entries.iter().any(|(op, _)| {
-            matches!(op, Operation::Submit(id) if submits.get(id) == Some(&instr_id))
+            matches!(op, Operation::Submit(id) if submits.get(id).is_some_and(|s| s.0 == instr_id))
                 && !anomalies.contains(op)
         })
     }
 
-    /// Apply `op`'s landed transaction (spec §1.9 Apply) and emit its events
-    /// at `ts`. Before them the ledger entry is marked terminal, or, on an
-    /// anomaly, logged at error, retained and recorded in `anomalies`.
+    /// Apply the landed transaction `signature` (spec §1.9 Apply), once, as
+    /// what the ledger holds it as, and emit its events at `ts`. `None`: it
+    /// was applied before, and nothing is done.
     ///
-    /// `own`: a submit's order (`None`: a cancel or a mass cancel). An
-    /// entry's event names the order held beside the table; the cancel of an
-    /// order that is no entry names `cached`'s, the cache's open order under
-    /// that venue order id when the command came. An event with no order to
-    /// name is not emitted, and logged at error.
+    /// A transaction of the ledger: before its events its entry is marked
+    /// terminal, or, on an anomaly, logged at error, retained and recorded
+    /// in `anomalies`. A cancel's target that no line cancels is rejected
+    /// for want of its report, after the transaction's other events.
     ///
-    /// The exception is a cancel's line that names no entry and no cached
-    /// order while [`Self::submit_unapplied`] holds for its instrument: that
-    /// submit may have placed the order. It stays in the table's `canceled`
-    /// for the submit's own apply, and is logged at warn. Every apply drops
-    /// from `canceled` the orders of an instrument no such submit is left on.
-    fn apply_and_emit(
+    /// A submit's events name its order. An entry's name the entry's order
+    /// (spec §1.9 Table); with none, the entry's `OrderStatusReport` is sent
+    /// in the event's place. The cancel of an order that is no entry, in a
+    /// cancel of the ledger, names the order the cache held open under that
+    /// venue order id at the last cache read; with none, it is not emitted
+    /// and logged at error.
+    ///
+    /// The exception is such a line while [`Self::submit_unapplied`] holds
+    /// for its instrument: that submit may have placed the order. It stays
+    /// in the table's `canceled` for the submit's own apply, and is logged
+    /// at warn. Every apply drops from `canceled` the orders of an
+    /// instrument no such submit is left on.
+    fn apply_tx(
         &self,
-        op: &Operation,
-        own: Option<&OrderAny>,
-        cached: &HashMap<OrderKey, OrderAny>,
-        logs: &[String],
+        signature: &str,
         slot: u64,
+        logs: &[String],
         ts: UnixNanos,
-    ) -> Applied {
-        let role = match own {
-            Some(order) => Role::Submit {
+    ) -> Option<Applied> {
+        let t = &self.transport;
+        let mut resting = self.reader.resting.lock().expect("resting lock");
+        if resting.applied.contains_key(signature) {
+            return None;
+        }
+        let op = self
+            .ledger
+            .entries()
+            .into_iter()
+            .find(|(_, record)| record.signature == signature)
+            .map(|(op, _)| op);
+        if let Some(op) = &op {
+            // Retained on its anomaly: applied, by this signature.
+            if self.anomalies.lock().expect("anomalies lock").contains(op) {
+                return None;
+            }
+        }
+        let own = match &op {
+            Some(Operation::Submit(id)) => {
+                let Some((_, order)) = resting.submits.get(id) else {
+                    log::error!(
+                        "deriverse: tx {signature} is {id}'s submit and its order is not held:                          not applied"
+                    );
+                    return None;
+                };
+                Some(order.clone())
+            }
+            _ => None,
+        };
+        let role = match (&op, &own) {
+            (_, Some(order)) => Role::Submit {
                 wire_price: order.price().and_then(|p| price_raw(p).ok()),
             },
-            None => Role::Cancel,
+            (Some(_), None) => Role::Cancel,
+            (None, None) => Role::Other,
         };
-        let signature = self.ledger.get(op).map(|r| r.signature).unwrap_or_default();
-        let at = format!("deriverse: {op} tx {signature} confirmed at slot {slot}");
-        let mut resting = self.reader.resting.lock().expect("resting lock");
+        let at = match &op {
+            Some(op) => format!("deriverse: {op} tx {signature} confirmed at slot {slot}"),
+            None => format!("deriverse: tx {signature} at slot {slot}"),
+        };
         let c = resting.client;
-        let t = &self.transport;
         let applied = apply(&mut resting.table, c, role, logs, &t.program_id, &t.ctxs);
-        match &applied.anomaly {
-            Some(reason) => {
+        resting.applied.insert(signature.to_owned(), slot);
+        match (&op, &applied.anomaly) {
+            (Some(op), Some(reason)) => {
                 log::error!("{at}: {reason}; no terminal event, ledger entry retained");
                 self.anomalies
                     .lock()
                     .expect("anomalies lock")
                     .insert(op.clone());
             }
-            None => self.ledger.mark_terminal(op),
+            (Some(op), None) => self.ledger.mark_terminal(op),
+            (None, Some(reason)) => {
+                log::error!("{at}: {reason}: no line is read; the settling read decides");
+            }
+            (None, None) => {}
+        }
+        if let Some(Operation::Submit(id)) = &op {
+            resting.submits.remove(id);
         }
         for e in &applied.errors {
             log::error!("{at}: {e}");
         }
+        // The submit's order is the order of the venue order its `P` names.
+        if let (Some(order), Some((key, _))) = (&own, applied.placed) {
+            let placed = Placed {
+                order: Ident::of(order),
+                anomaly: applied.anomaly.is_some(),
+            };
+            resting.placed.insert(key, placed);
+        }
         // Held: no order to name, and a submit that may have placed it.
-        let Resting { table, submits, .. } = &mut *resting;
-        table
-            .canceled
-            .retain(|key| !cached.contains_key(key) && self.submit_unapplied(submits, key.0));
+        let Resting {
+            table,
+            submits,
+            cached,
+            ..
+        } = &mut *resting;
+        table.canceled.retain(|key| {
+            !cached.get(key).is_some_and(|c| c.open) && self.submit_unapplied(submits, key.0)
+        });
+        if !applied.effects.is_empty() {
+            self.note_slot(slot);
+        }
         for effect in &applied.effects {
-            let order = match effect {
-                Effect::Accepted(_)
-                | Effect::Filled(..)
-                | Effect::Updated { .. }
-                | Effect::Canceled(_) => own,
-                Effect::EntryFilled(key, _) => resting.orders.get(key),
-                Effect::EntryCanceled(key) => resting.orders.get(key).or_else(|| cached.get(key)),
-            };
-            let Some(order) = order else {
-                match effect {
-                    Effect::EntryCanceled(key) if resting.table.canceled.contains(key) => {
-                        log::warn!(
-                            "{at}: {} is no entry and no cached order: held for a submit \
-                             on its instrument that is not applied yet",
-                            venue_order_id(*key)
-                        );
-                    }
-                    _ => log::error!("{at}: no order to name: {effect:?} is not emitted"),
-                }
-                continue;
-            };
-            match effect {
-                Effect::Accepted(key) => {
+            match (effect, &own) {
+                (Effect::Accepted(key), Some(order)) => {
                     self.emitter
                         .emit_order_accepted(order, venue_order_id(*key), ts);
                 }
-                Effect::Filled(key, fill) => {
-                    self.emit_fill(order, *key, fill, LiquiditySide::Taker, ts);
+                (Effect::Filled(key, fill), Some(order)) => {
+                    self.emit_fill(order, *key, fill, ts);
                 }
-                Effect::Updated {
-                    key,
-                    quantity,
-                    price,
-                } => self.emitter.emit_order_updated(
+                (
+                    Effect::Updated {
+                        key,
+                        quantity,
+                        price,
+                    },
+                    Some(order),
+                ) => self.emitter.emit_order_updated(
                     order,
                     venue_order_id(*key),
                     *quantity,
@@ -1549,42 +1799,55 @@ impl Runner {
                     None,
                     ts,
                 ),
-                Effect::Canceled(key) => {
+                (Effect::Canceled(key), Some(order)) => {
                     self.emitter
                         .emit_order_canceled(order, key.map(venue_order_id), ts);
                 }
-                Effect::EntryFilled(key, fill) => {
-                    self.emit_fill(order, *key, fill, LiquiditySide::Maker, ts);
+                (Effect::EntryFilled(key, fill, left), _) => {
+                    self.emit_entry(resting.order_of(key), *key, left, Some(fill), ts);
                 }
-                Effect::EntryCanceled(key) => {
-                    self.emitter
-                        .emit_order_canceled(order, Some(venue_order_id(*key)), ts);
+                (Effect::EntryCanceled(key, Some(entry)), _) => {
+                    self.emit_entry(resting.order_of(key), *key, entry, None, ts);
+                }
+                (Effect::EntryCanceled(key, None), _) => {
+                    let id = venue_order_id(*key);
+                    match resting.cached.get(key).filter(|c| c.open) {
+                        Some(cached) => self.emit_canceled(cached.order, *key, ts),
+                        None if resting.table.canceled.contains(key) => log::warn!(
+                            "{at}: {id} is no entry and no cached open order: held for a                              submit on its instrument that is not applied yet"
+                        ),
+                        None => log::error!(
+                            "{at}: {id} is no entry and no cached open order: its                              OrderCanceled is not emitted"
+                        ),
+                    }
+                }
+                (effect, None) => {
+                    log::error!("{at}: no order to name: {effect:?} is not emitted");
                 }
             }
         }
-        // The orders held beside the table follow it: the submit's order
-        // when it became an entry, none for an entry that went.
-        let accepted = applied.effects.iter().find_map(|e| match e {
-            Effect::Accepted(key) => Some(*key),
-            _ => None,
-        });
-        let Resting { table, orders, .. } = &mut *resting;
-        if let (Some(order), Some(key)) = (own, accepted) {
-            orders.insert(key, order.clone());
+        if let (Some(Operation::Cancel(cancel)), None) = (&op, &applied.anomaly) {
+            let unreported = cancel
+                .targets()
+                .iter()
+                .filter(|t| !applied.effects.iter().any(|e| e.cancels(t.key)));
+            let reason = format!("{DERIVERSE_PROGRAM_ERROR}: no cancel report");
+            self.reject_cancel(cancel, unreported, &reason, ts);
         }
-        orders.retain(|key, _| table.entries.contains_key(key));
-        applied
+        // What is held beside the table follows it.
+        let Resting {
+            table,
+            placed,
+            registered,
+            ..
+        } = &mut *resting;
+        placed.retain(|key, p| p.anomaly || table.entries.contains_key(key));
+        registered.retain(|key, _| table.entries.contains_key(key));
+        Some(applied)
     }
 
-    /// One `OrderFilled` of `order` and its `FillReport`.
-    fn emit_fill(
-        &self,
-        order: &OrderAny,
-        key: OrderKey,
-        fill: &Fill,
-        liquidity_side: LiquiditySide,
-        ts: UnixNanos,
-    ) {
+    /// One taker `OrderFilled` of a submit's order and its `FillReport`.
+    fn emit_fill(&self, order: &OrderAny, key: OrderKey, fill: &Fill, ts: UnixNanos) {
         let id = venue_order_id(key);
         self.fills.lock().expect("fills lock").push(FillReport::new(
             self.emitter.account_id(),
@@ -1595,7 +1858,7 @@ impl Runner {
             fill.qty,
             fill.px,
             fill.commission,
-            liquidity_side,
+            LiquiditySide::Taker,
             Some(order.client_order_id()),
             None,
             ts,
@@ -1611,9 +1874,122 @@ impl Runner {
             fill.px,
             fill.commission.currency,
             Some(fill.commission),
-            liquidity_side,
+            LiquiditySide::Taker,
             ts,
         );
+    }
+
+    /// The event of a line that names an entry (spec §1.9 Table): `entry`
+    /// as the line leaves it, `fill` for a tag-11 line (the maker
+    /// `OrderFilled` and its `FillReport`), `None` for a line that takes the
+    /// order off the book (`OrderCanceled`). With no `order`, the entry's
+    /// `OrderStatusReport` in the event's place.
+    fn emit_entry(
+        &self,
+        order: Option<Ident>,
+        key: OrderKey,
+        entry: &Entry,
+        fill: Option<&Fill>,
+        ts: UnixNanos,
+    ) {
+        let Some(order) = order else {
+            let stated = match fill {
+                Some(_) => Stated::Open,
+                None => Stated::Canceled,
+            };
+            self.send_entry_report(key, entry, None, stated, ts);
+            return;
+        };
+        let Some(fill) = fill else {
+            self.emit_canceled(order, key, ts);
+            return;
+        };
+        let id = venue_order_id(key);
+        let side = order_side(entry.side);
+        let ts_init = self.clock.get_time_ns();
+        self.fills.lock().expect("fills lock").push(FillReport::new(
+            self.emitter.account_id(),
+            order.instrument_id,
+            id,
+            fill.trade_id,
+            side,
+            fill.qty,
+            fill.px,
+            fill.commission,
+            LiquiditySide::Maker,
+            Some(order.client_order_id),
+            None,
+            ts,
+            ts_init,
+            None,
+        ));
+        // An entry is a LIMIT order.
+        self.emitter
+            .send_order_event(OrderEventAny::Filled(OrderFilled::new(
+                self.emitter.trader_id(),
+                order.strategy_id,
+                order.instrument_id,
+                order.client_order_id,
+                id,
+                self.emitter.account_id(),
+                fill.trade_id,
+                side,
+                OrderType::Limit,
+                fill.qty,
+                fill.px,
+                fill.commission.currency,
+                LiquiditySide::Maker,
+                UUID4::new(),
+                ts,
+                ts_init,
+                false,
+                None,
+                Some(fill.commission),
+                None,
+            )));
+    }
+
+    /// `OrderCanceled` of `order` under `key`'s venue order id.
+    fn emit_canceled(&self, order: Ident, key: OrderKey, ts: UnixNanos) {
+        self.emitter
+            .send_order_event(OrderEventAny::Canceled(OrderCanceled::new(
+                self.emitter.trader_id(),
+                order.strategy_id,
+                order.instrument_id,
+                order.client_order_id,
+                UUID4::new(),
+                ts,
+                self.clock.get_time_ns(),
+                false,
+                Some(venue_order_id(key)),
+                Some(self.emitter.account_id()),
+                None,
+            )));
+    }
+
+    /// Send the `OrderStatusReport` of `key`'s entry (spec §1.9).
+    fn send_entry_report(
+        &self,
+        key: OrderKey,
+        entry: &Entry,
+        order: Option<Ident>,
+        stated: Stated,
+        ts: UnixNanos,
+    ) {
+        match self.transport.entry_report(
+            self.emitter.account_id(),
+            key,
+            entry,
+            order.map(|o| o.client_order_id),
+            stated,
+            ts,
+        ) {
+            Ok(report) => self.emitter.send_order_status_report(report),
+            Err(e) => log::error!(
+                "deriverse: no OrderStatusReport of {} ({entry:?}): {e:#}",
+                venue_order_id(key)
+            ),
+        }
     }
 }
 
@@ -1814,6 +2190,7 @@ impl DeriverseExecutionClient {
         let mut instruments = HashMap::new();
         let mut ctxs = HashMap::new();
         let mut luts = HashMap::new();
+        let mut ids = HashMap::new();
         for meta in ctx.dir.instruments.values() {
             let Some((id, instrument)) = instrument_from_meta(meta, &ctx.dir, ts_init) else {
                 continue;
@@ -1826,6 +2203,7 @@ impl DeriverseExecutionClient {
                 quote: instrument.quote_currency(),
             };
             ctxs.insert(meta.instr_id, scale);
+            ids.insert(meta.instr_id, id);
             instruments.insert(id, meta.clone());
         }
         Ok(Transport {
@@ -1840,6 +2218,7 @@ impl DeriverseExecutionClient {
             instruments,
             ctxs,
             luts,
+            ids,
         })
     }
 
@@ -1951,10 +2330,9 @@ impl DeriverseExecutionClient {
             let cid = match op {
                 Operation::Submit(cid) => cid,
                 Operation::Cancel(cancel) => {
-                    let cached = self.cached_open(&cancel);
                     log::info!("deriverse: re-polling {cancel}: signature={signature} lvbh={lvbh}");
                     self.tasks.spawn(async move {
-                        runner.poll_cancel(&cancel, &cached, &signature, lvbh).await;
+                        runner.poll_cancel(&cancel, &signature, lvbh).await;
                     });
                     continue;
                 }
@@ -2032,9 +2410,11 @@ impl DeriverseExecutionClient {
         let target = Target {
             key,
             side,
-            strategy_id: cmd.strategy_id,
-            instrument_id: cmd.instrument_id,
-            client_order_id: cmd.client_order_id,
+            order: Some(Ident {
+                strategy_id: cmd.strategy_id,
+                instrument_id: cmd.instrument_id,
+                client_order_id: cmd.client_order_id,
+            }),
         };
         self.spawn_cancel(Cancel::Order {
             command_id: cmd.command_id,
@@ -2049,11 +2429,19 @@ impl DeriverseExecutionClient {
         let Some(transport) = &self.transport else {
             let reason = format!("{DERIVERSE_SUBMIT_ERROR}: not connected");
             for t in cancel.targets() {
+                let id = venue_order_id(t.key);
+                let Some(order) = t.order else {
+                    log::error!(
+                        "deriverse: {cancel}: {id} has no order to name: \
+                         OrderCancelDenied({reason}) is not emitted"
+                    );
+                    continue;
+                };
                 self.emitter.emit_order_cancel_denied_event(
-                    t.strategy_id,
-                    t.instrument_id,
-                    t.client_order_id,
-                    Some(venue_order_id(t.key)),
+                    order.strategy_id,
+                    order.instrument_id,
+                    order.client_order_id,
+                    Some(id),
                     &reason,
                     self.clock.get_time_ns(),
                     Some(cancel.command_id()),
@@ -2061,30 +2449,40 @@ impl DeriverseExecutionClient {
             }
             return;
         };
-        let cached = self.cached_open(&cancel);
         let runner = self.runner(Arc::clone(transport));
-        self.tasks.spawn(runner.run_cancel(cancel, cached));
+        self.tasks.spawn(runner.run_cancel(cancel));
     }
 
-    /// The cache's open orders of the cancel's instrument, by the venue
-    /// order each names: what a line of the cancel's transaction names when
-    /// it names no entry (spec §1.9 Apply).
-    fn cached_open(&self, cancel: &Cancel) -> HashMap<OrderKey, OrderAny> {
-        let Some(target) = cancel.targets().first() else {
-            return HashMap::new();
+    /// Read the node's cache (spec §1.9 Table): its open orders of this
+    /// venue, and its order under the venue order id of each entry and of
+    /// each of `more`, by the venue order each names. On the node's thread
+    /// only: `connect`, each command and each report method call it, and a
+    /// task takes what the last call read.
+    fn read_cache(&self, more: &[OrderKey]) {
+        let cache = self.core.cache();
+        let cached = |order: &OrderAny| CachedOrder {
+            order: Ident::of(order),
+            open: order.is_open(),
         };
-        self.core
-            .cache()
-            .orders_open(
-                Some(&*DERIVERSE_VENUE),
-                Some(&target.instrument_id),
-                None,
-                None,
-                None,
-            )
+        let mut read: HashMap<OrderKey, CachedOrder> = cache
+            .orders_open(Some(&*DERIVERSE_VENUE), None, None, None, None)
             .into_iter()
-            .filter_map(|o| Some((order_key(&o.venue_order_id()?)?, o.cloned())))
-            .collect()
+            .filter_map(|o| Some((order_key(&o.venue_order_id()?)?, cached(&o))))
+            .collect();
+        let mut resting = self.resting.lock().expect("resting lock");
+        let keys: Vec<OrderKey> = resting.table.entries.keys().chain(more).copied().collect();
+        for key in keys {
+            if read.contains_key(&key) {
+                continue;
+            }
+            let order = cache
+                .client_order_id(&venue_order_id(key))
+                .and_then(|id| cache.order(id));
+            if let Some(order) = order {
+                read.insert(key, cached(&order));
+            }
+        }
+        resting.cached = read;
     }
 
     /// A spec §1.8 `SpotClientInfo` read of `instrument_id`'s instrument,
@@ -2178,6 +2576,37 @@ impl ExecutionClient for DeriverseExecutionClient {
         false
     }
 
+    /// Record the order the node registered under an entry's venue order id
+    /// (spec §1.9 Table, §2.4): that entry's events name it from here on,
+    /// unless a submit's place report named the order. No event. A venue
+    /// order id that names no entry is not recorded: the node registers an
+    /// order after a report of this client, and a report sent as its line
+    /// took the entry off leaves none to name.
+    fn register_external_order(
+        &self,
+        client_order_id: ClientOrderId,
+        venue_order_id: VenueOrderId,
+        instrument_id: InstrumentId,
+        strategy_id: StrategyId,
+        _ts_init: UnixNanos,
+    ) {
+        let mut resting = self.resting.lock().expect("resting lock");
+        let entry = order_key(&venue_order_id).filter(|k| resting.table.entries.contains_key(k));
+        let Some(key) = entry else {
+            log::debug!(
+                "deriverse: register_external_order {client_order_id}: {venue_order_id} names \
+                 no entry"
+            );
+            return;
+        };
+        let order = Ident {
+            strategy_id,
+            instrument_id,
+            client_order_id,
+        };
+        resting.registered.insert(key, order);
+    }
+
     fn generate_account_state(
         &self,
         balances: Vec<AccountBalance>,
@@ -2226,6 +2655,7 @@ impl ExecutionClient for DeriverseExecutionClient {
         let transport = Arc::new(self.open_transport().await?);
         let reader = self.account_reader(&transport);
         reader.read_and_emit().await?;
+        self.read_cache(&[]);
         self.spawn_account_interval(reader);
         self.repoll(&transport);
         log::info!(
@@ -2247,6 +2677,7 @@ impl ExecutionClient for DeriverseExecutionClient {
     /// A spec §1.4 DENIED row's `OrderDenied`, or `OrderSubmitted` and the
     /// order's send task (spec §1.9).
     fn submit_order(&self, cmd: SubmitOrder) -> anyhow::Result<()> {
+        self.read_cache(&[]);
         let Some(order) = self
             .core
             .cache()
@@ -2280,6 +2711,7 @@ impl ExecutionClient for DeriverseExecutionClient {
 
     /// `OrderDenied(UNSUPPORTED_ORDER_LIST: …)` per order (spec §1.4).
     fn submit_order_list(&self, cmd: SubmitOrderList) -> anyhow::Result<()> {
+        self.read_cache(&[]);
         let reason = OrderDeniedReason::UnsupportedOrderList {
             detail: "one order per transaction".to_owned(),
         }
@@ -2291,6 +2723,7 @@ impl ExecutionClient for DeriverseExecutionClient {
     }
 
     fn query_account(&self, _cmd: QueryAccount) -> anyhow::Result<()> {
+        self.read_cache(&[]);
         let Some(transport) = &self.transport else {
             log::warn!("deriverse: query_account while disconnected: no account read");
             return Ok(());
@@ -2304,6 +2737,7 @@ impl ExecutionClient for DeriverseExecutionClient {
     /// `OrderModifyDenied(DERIVERSE_NO_MODIFY)`; the venue order id is the
     /// command's, else the cached order's; no RPC (spec §2.4).
     fn modify_order(&self, cmd: ModifyOrder) -> anyhow::Result<()> {
+        self.read_cache(&[]);
         let venue_order_id = cmd.venue_order_id.or_else(|| {
             self.core
                 .cache()
@@ -2324,6 +2758,7 @@ impl ExecutionClient for DeriverseExecutionClient {
 
     /// Spec §1.9 Cancel.
     fn cancel_order(&self, cmd: CancelOrder) -> anyhow::Result<()> {
+        self.read_cache(&[]);
         self.cancel(&cmd);
         Ok(())
     }
@@ -2332,23 +2767,25 @@ impl ExecutionClient for DeriverseExecutionClient {
     /// one (spec §1.9 Cancel). None: nothing. With a side: one cancel per
     /// entry. With none: one mass cancel.
     fn cancel_all_orders(&self, cmd: CancelAllOrders) -> anyhow::Result<()> {
+        self.read_cache(&[]);
         let side = cmd.order_side.map(venue_side);
         let targets: Vec<Target> = {
             let resting = self.resting.lock().expect("resting lock");
             let target = |(key, entry): (&OrderKey, &Entry)| {
-                let order = resting.orders.get(key)?;
+                let order = resting.order_of(key)?;
                 Some(Target {
                     key: *key,
                     side: entry.side,
-                    strategy_id: order.strategy_id(),
-                    instrument_id: order.instrument_id(),
-                    client_order_id: order.client_order_id(),
+                    order: Some(order),
                 })
             };
             let entries = resting.table.entries.iter();
             entries
                 .filter_map(target)
-                .filter(|t| t.instrument_id == cmd.instrument_id)
+                .filter(|t| {
+                    t.order
+                        .is_some_and(|o| o.instrument_id == cmd.instrument_id)
+                })
                 .filter(|t| side.is_none_or(|side| side == t.side))
                 .collect()
         };
@@ -2377,6 +2814,7 @@ impl ExecutionClient for DeriverseExecutionClient {
 
     /// One `cancel_order` per member (spec §1.9 Cancel).
     fn batch_cancel_orders(&self, cmd: BatchCancelOrders) -> anyhow::Result<()> {
+        self.read_cache(&[]);
         for c in &cmd.cancels {
             self.cancel(c);
         }
@@ -2386,6 +2824,7 @@ impl ExecutionClient for DeriverseExecutionClient {
     /// No event and no RPC: the order's spec §1.6 step-7 poll resolves it
     /// (spec §2.4).
     fn query_order(&self, cmd: QueryOrder) -> anyhow::Result<()> {
+        self.read_cache(&[]);
         log::debug!(
             "deriverse: query_order {}: its confirm poll resolves it",
             cmd.client_order_id
@@ -2398,6 +2837,7 @@ impl ExecutionClient for DeriverseExecutionClient {
         &self,
         _cmd: &GenerateOrderStatusReport,
     ) -> anyhow::Result<Option<OrderStatusReport>> {
+        self.read_cache(&[]);
         Ok(None)
     }
 
@@ -2407,6 +2847,7 @@ impl ExecutionClient for DeriverseExecutionClient {
         &self,
         cmd: &GenerateOrderStatusReports,
     ) -> anyhow::Result<Vec<OrderStatusReport>> {
+        self.read_cache(&[]);
         self.ensure_nothing_rests(cmd.instrument_id).await?;
         Ok(Vec::new())
     }
@@ -2418,6 +2859,7 @@ impl ExecutionClient for DeriverseExecutionClient {
         &self,
         cmd: GenerateFillReports,
     ) -> anyhow::Result<Vec<FillReport>> {
+        self.read_cache(&[]);
         Ok(self
             .fills
             .lock()
@@ -2438,6 +2880,7 @@ impl ExecutionClient for DeriverseExecutionClient {
         &self,
         _cmd: &GeneratePositionStatusReports,
     ) -> anyhow::Result<Vec<PositionStatusReport>> {
+        self.read_cache(&[]);
         Ok(Vec::new())
     }
 }
@@ -2693,10 +3136,10 @@ mod tests {
                 } => format!("Updated {} {quantity} {price}", venue_order_id(*key)),
                 Effect::Canceled(Some(k)) => format!("Canceled {}", venue_order_id(*k)),
                 Effect::Canceled(None) => "Canceled".to_string(),
-                Effect::EntryFilled(k, f) => {
+                Effect::EntryFilled(k, f, _) => {
                     format!("EntryFilled {} {}", venue_order_id(*k), fill(f))
                 }
-                Effect::EntryCanceled(k) => format!("EntryCanceled {}", venue_order_id(*k)),
+                Effect::EntryCanceled(k, _) => format!("EntryCanceled {}", venue_order_id(*k)),
             })
             .collect()
     }
@@ -2713,7 +3156,7 @@ mod tests {
         out.effects
             .iter()
             .filter_map(|e| match e {
-                Effect::Filled(_, f) | Effect::EntryFilled(_, f) => Some(f),
+                Effect::Filled(_, f) | Effect::EntryFilled(_, f, _) => Some(f),
                 _ => None,
             })
             .collect()
@@ -2728,6 +3171,126 @@ mod tests {
         for other in ["17782742", "0-", "-7", "a-7", "0-7x", "4294967296-7"] {
             assert_eq!(order_key(&VenueOrderId::new(other)), None, "{other}");
         }
+    }
+
+    // ── An entry's order and its report (spec §1.9 Table) ───────────────
+
+    fn ident(client_order_id: &str) -> Ident {
+        Ident {
+            strategy_id: StrategyId::from("S-001"),
+            instrument_id: InstrumentId::from("WSOL-USDC.DERIVERSE"),
+            client_order_id: ClientOrderId::from(client_order_id),
+        }
+    }
+
+    /// Spec §1.9 Table: an entry's order is the first of the submit's whose
+    /// place report carried its order id, the one the node registered under
+    /// its venue order id, and the cache's under that id at the last read.
+    #[test]
+    fn an_entry_s_order_is_the_submit_s_then_the_registered_then_the_cached() {
+        let key = (0, 700);
+        let mut resting = Resting::default();
+        assert_eq!(resting.order_of(&key), None);
+        let cached = CachedOrder {
+            order: ident("O-CACHED"),
+            open: false,
+        };
+        resting.cached.insert(key, cached);
+        assert_eq!(resting.order_of(&key), Some(ident("O-CACHED")));
+        resting.registered.insert(key, ident("O-REGISTERED"));
+        assert_eq!(resting.order_of(&key), Some(ident("O-REGISTERED")));
+        let placed = Placed {
+            order: ident("O-SUBMIT"),
+            anomaly: false,
+        };
+        resting.placed.insert(key, placed);
+        assert_eq!(resting.order_of(&key), Some(ident("O-SUBMIT")));
+        // Another order's sources name nothing here.
+        assert_eq!(resting.order_of(&(0, 701)), None);
+        assert_eq!(resting.order_of(&(1, 700)), None);
+    }
+
+    /// `(status, quantity, filled_qty)` of the report of an ask of 3 000 at
+    /// `PRICE` with `remaining` left.
+    fn reported(remaining: i64, stated: Stated) -> (OrderStatus, String, String) {
+        let entry = Entry {
+            side: 1,
+            price: PRICE,
+            quantity: 3_000,
+            remaining,
+        };
+        let id = InstrumentId::from("WSOL-USDC.DERIVERSE");
+        let account = AccountId::from("DERIVERSE-001");
+        let cid = Some(ClientOrderId::from("O-1"));
+        let ts = UnixNanos::from(7);
+        let r = entry_report(account, (id, &ctx()), (0, 700), &entry, cid, stated, ts)
+            .expect("a report");
+        assert_eq!(
+            (r.account_id, r.instrument_id, r.client_order_id),
+            (account, id, cid)
+        );
+        assert_eq!(r.venue_order_id.as_str(), "0-700");
+        assert_eq!(
+            (r.order_side, r.order_type, r.time_in_force),
+            (Some(OrderSide::Sell), OrderType::Limit, TimeInForce::Gtc)
+        );
+        assert_eq!(r.price.map(|p| p.to_string()), Some("77.500000000".into()));
+        assert_eq!((r.avg_px, r.ts_last), (None, ts));
+        (
+            r.order_status,
+            r.quantity.to_string(),
+            r.filled_qty.to_string(),
+        )
+    }
+
+    /// Spec §1.9: an entry's report is `ACCEPTED` iff nothing of it is
+    /// filled, else `PARTIALLY_FILLED`; sent in place of a line's event it
+    /// is `CANCELED` for a cancel and `FILLED` at `remaining = 0`.
+    /// `filled_qty = quantity − remaining`.
+    #[test]
+    fn an_entry_s_report_states_what_the_table_holds_of_it() {
+        let shown = |status, filled: &str| (status, "0.000003000".to_string(), filled.to_string());
+        assert_eq!(
+            reported(3_000, Stated::Open),
+            shown(OrderStatus::Accepted, "0.000000000")
+        );
+        assert_eq!(
+            reported(1_000, Stated::Open),
+            shown(OrderStatus::PartiallyFilled, "0.000002000")
+        );
+        assert_eq!(
+            reported(0, Stated::Open),
+            shown(OrderStatus::Filled, "0.000003000")
+        );
+        assert_eq!(
+            reported(1_000, Stated::Canceled),
+            shown(OrderStatus::Canceled, "0.000002000")
+        );
+        assert_eq!(
+            reported(3_000, Stated::Canceled),
+            shown(OrderStatus::Canceled, "0.000000000")
+        );
+        // A bid; and an entry the table could not hold has no report.
+        let bid = Entry {
+            side: 0,
+            price: PRICE,
+            quantity: 10,
+            remaining: 11,
+        };
+        let id = InstrumentId::from("WSOL-USDC.DERIVERSE");
+        let account = AccountId::from("DERIVERSE-001");
+        let ts = UnixNanos::default();
+        assert!(entry_report(account, (id, &ctx()), (0, 1), &bid, None, Stated::Open, ts).is_err());
+        let bid = Entry {
+            remaining: 10,
+            ..bid
+        };
+        let r = entry_report(account, (id, &ctx()), (0, 1), &bid, None, Stated::Open, ts)
+            .expect("a report");
+        assert_eq!(
+            (r.order_side, r.client_order_id),
+            (Some(OrderSide::Buy), None)
+        );
     }
 
     // ── A submit of the ledger (spec §1.9 Apply, rows 1 to 3) ──────────

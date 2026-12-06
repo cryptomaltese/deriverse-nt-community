@@ -85,7 +85,9 @@
 //! not applied yet, the order is held (`OrderTable::canceled`) until the
 //! submit whose place report carries its id is applied: `OrderAccepted`, its
 //! fills, `OrderCanceled`, and no entry. An order is held only while such a
-//! submit is left on its instrument, and `connect` drops every one held.
+//! submit is left on its instrument: every apply drops the others. `stop`,
+//! `disconnect`, `dispose` and `connect` keep the held orders with the
+//! table, since `connect` polls that submit again.
 //!
 //! # Account state (spec §1.8)
 //!
@@ -2209,9 +2211,6 @@ impl ExecutionClient for DeriverseExecutionClient {
         let reader = self.account_reader(&transport);
         reader.read_and_emit().await?;
         self.spawn_account_interval(reader);
-        // No order is held as canceled ahead of its submit from one
-        // connection to the next.
-        self.resting.lock().expect("resting lock").table.canceled = BTreeSet::new();
         self.repoll(&transport);
         log::info!(
             "Connected Deriverse execution client {}: signer {}, {} spot instruments",

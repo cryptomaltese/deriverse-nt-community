@@ -402,7 +402,9 @@ row; the order the node registered under the entry's `VenueOrderId`
 (`register_external_order`, §2.4); the cache's order under that
 `VenueOrderId` at the client's last read of the cache. The cache is read on
 the node's thread only, at `connect` and in each command and report method
-(§2.4); a task takes the last read. A line that names an entry with no
+(§2.4): its open orders of the venue, and its order under each entry's
+`VenueOrderId` (at `connect`, under each order's the reads hold). A task
+takes the last read. A line that names an entry with no
 order moves the table like any other (Invariant 20); in place of its event
 the entry's `OrderStatusReport` (below) is sent, as the line leaves the
 entry. The node books its fill as it does a re-base's (a node that holds
@@ -457,7 +459,8 @@ tag-13 line's. `batch_cancel_orders`: one `cancel_order` per member.
 **Apply.** Every event of a landed transaction comes from applying it: its
 signature, slot, `err` and log lines as `getTransaction` returned them (§1.6
 step 7, §2.1). A transaction is applied once, by signature, and only with
-`err = null`. In a submit transaction of the ledger, of order `o`: `P` = the
+`err = null`; an applied signature is kept while its slot is above the least
+`base.slot` of the instruments with a `base` or an entry. In a submit transaction of the ledger, of order `o`: `P` = the
 tag-10 line, `F` = the tag-11 lines after `P` (with no `P`: every tag-11
 line), `N` = a tag-12 line after `P` (with no `P`: any tag-12 line), `fees` =
 Σ tag-15 `fees`; logs holding a `Log truncated` line are truncated.
@@ -615,7 +618,8 @@ pub struct DeriverseRpcSubscriptionClient   // JSON-RPC over WS
 
 `Commitment` = enum `processed | confirmed | finalized`; adapter default
 `confirmed`. `DeriverseExecClientConfig::rpc_client()` is `Err` at
-`processed`; the data config builds at all three.
+`processed`, and so is that client's `connect`; its `subscription_client()`
+and the data config build at all three.
 
 Transaction reads: `getTransaction` asks for
 `maxSupportedTransactionVersion` 1 and yields `(slot, err, logs)`; a
@@ -747,8 +751,8 @@ The data client's `FeedFreshness` handle holds, per instrument, `last_slot`
 | `register_external_order` | records the order the node registered under a `VenueOrderId` that names an entry (§1.9 Table); no event. The node calls it once it has created an external order: at its startup reconciliation (NT `live/src/node/mod.rs:1056–1075`) and for a report at run time (NT `execution/src/engine/mod.rs:1472–1525`) |
 | `query_order` | no event; a `Pending` transaction's poll resolves its order (§1.6 step 7, which states the bound and what it needs of the endpoint) |
 | `query_account` | a §1.8 read |
-| `generate_order_status_reports` | one §1.9 `OrderStatusReport` per entry of the command's instrument, else per entry; `generate_order_status_report`: the entry's that the command's venue order id names, else the cached order's of its client order id, else `Ok(None)` |
-| `generate_fill_reports` | the `OrderFilled`s this client has emitted since `new`, as `FillReport`s, filtered per the command |
+| `generate_order_status_reports` | one §1.9 `OrderStatusReport` per entry of the command's instrument (none for an instrument outside the directory), else per entry (`Err` when an entry's instrument is outside the directory); `generate_order_status_report`: the entry's that the command's venue order id names, else the cached order's of its client order id, else `Ok(None)` |
+| `generate_fill_reports` | the newest `FILL_REPORTS_MAX` of the `OrderFilled`s this client has emitted since `new`, as `FillReport`s, filtered per the command |
 | `generate_position_status_reports` | `Ok(vec![])` |
 | `generate_mass_status` | the trait's default (`clients/execution.rs:458–468`): the three report sets above; an `Err` propagates under the default's context |
 | `retain_unresolved_submissions` | `true` (Invariant 5) |
@@ -1026,6 +1030,7 @@ the adapter authenticates the venue, not the Strategy.
 | `order_state_interval_secs` default | 5 s | adapter default (§1.9 Read) |
 | `HINT_ATTEMPTS` | 3 | `getTransaction` reads of a hinted signature (§1.9 Hint) |
 | `HISTORY_SCAN_MAX` | 1 000 | entries of one scan: one `getSignaturesForAddress` page (§1.9 Scan) |
+| `FILL_REPORTS_MAX` | 10 000 | `FillReport`s kept for `generate_fill_reports` (§2.4) |
 | `MEMO_PROGRAM_ID` | `MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr` | SPL Memo v2 (§1.6 step 1) |
 | `MEMO_TEXT` | `drv-nt/<crate version>` | the memo of a transaction built with `memo_tag` (§1.6 step 1); it names the software that built the transaction and nothing else |
 | expiry-proof bound: a blockhash read to its transaction's `Expired` outcome | `(151 + ROOTING_MARGIN_SLOTS)·t_block + 2·signature_poll_interval_ms`, `t_block` ≤ `SLOT_TIME_MAX`: `≤ 398 800 ms` at the default `signature_poll_interval_ms` | 151 = blocks from `getLatestBlockhash` to `blockHeight > last_valid_block_height` (Solana `MAX_PROCESSING_AGE` = 150); one poll interval before the read that records `slot_A`, one before the searched read past the margin |

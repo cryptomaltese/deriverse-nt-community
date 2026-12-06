@@ -496,6 +496,9 @@ pub struct Rebased {
     pub gone: Vec<(OrderKey, Entry)>,
     /// What the read and the table cannot both hold: one `error` each.
     pub errors: Vec<String>,
+    /// The orders of the read that the table does not hold and that were
+    /// left out, for an open submit on the instrument: one `warn` for all.
+    pub left_out: Vec<OrderKey>,
 }
 
 /// Re-base instrument `instr_id` on `read` against the table as of the
@@ -560,7 +563,9 @@ pub fn rebase(
             None => {
                 let untouched = !table.entries.contains_key(&key)
                     && !journal.iter().any(|m| past(m) && m.key == key);
-                if untouched && !open_submit {
+                if untouched && open_submit {
+                    out.left_out.push(key);
+                } else if untouched {
                     let entry = Entry {
                         side: o.side,
                         price: o.price,
@@ -892,6 +897,19 @@ impl OrderTable {
             .get(&instr_id)
             .is_some_and(|(slot, head)| read.slot <= *slot || read.head < *head)
     }
+}
+
+/// The `warn` of orders of a read that are left out of the table while their
+/// instrument has an open submit (spec §1.9 Read, Re-base): at a `connect`
+/// with an empty table, and at a re-base. Until a settle takes them, this
+/// client cannot cancel them, and a fill of one that leaves the book first
+/// is not reported.
+fn warn_left_out(instr_id: u32, orders: usize) {
+    log::warn!(
+        "deriverse: instrument {instr_id} has an open submit: {orders} order(s) of the read \
+         are left out of the table until it resolves; they cannot be cancelled through this \
+         client meanwhile [log:orders-left-out]"
+    );
 }
 
 /// The `warn` of a read that is dropped for not being past its instrument's
@@ -1727,11 +1745,7 @@ impl Resting {
         self.table.base.insert(instr_id, (read.slot, read.head));
         if open_submit {
             if !read.orders.is_empty() {
-                log::info!(
-                    "deriverse: connect: instrument {instr_id} has an open submit: the {} \
-                     order(s) resting on it are left to that submit and to the next settle",
-                    read.orders.len()
-                );
+                warn_left_out(instr_id, read.orders.len());
             }
             return;
         }
@@ -2832,6 +2846,9 @@ impl Runner {
         });
         for e in &rebased.errors {
             log::error!("{at}: {e}");
+        }
+        if !rebased.left_out.is_empty() {
+            warn_left_out(instr_id, rebased.left_out.len());
         }
         for (key, entry) in &rebased.gone {
             log::error!(
@@ -5505,7 +5522,11 @@ mod tests {
         let (mut t, mut journal) = moved_table();
         let r = read(77, 42, &[(700, 0, 2_000), (705, 1, 40)]);
         let out = rebase(&mut t, &mut journal, 0, &r, true, |_, q| q);
-        assert_eq!(out, Rebased::default());
+        let left_out = Rebased {
+            left_out: vec![(0, 705)],
+            ..Default::default()
+        };
+        assert_eq!(out, left_out, "left out, and counted for the warn");
         assert_eq!(remaining(&t.entries), [(700, 2_000)]);
         assert_eq!(t.base[&0], (77, 42), "the read is settled all the same");
         let out = rebase(&mut t, &mut journal, 0, &r, false, |_, q| q);

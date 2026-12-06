@@ -18,7 +18,7 @@ order id: with `memo_tag` unset, the signed bytes of the golden transactions are
   the tick, a post-only price that would have traded), `OrderUpdated` carries that price.
 - **`cancel_order`, `batch_cancel_orders` and `cancel_all_orders` send transactions.** A
   cancel of an order this client rested is one `SpotOrderCancel`: `OrderCanceled` once its
-  transaction reports it. `cancel_all_orders` with no side is one `SpotMassCancel` for the
+  transaction reports it, or the order's `CANCELED` status report (next but one item). `cancel_all_orders` with no side is one `SpotMassCancel` for the
   instrument; with a side, one cancel per order of that side. A cancel that names nothing
   this client rested is `OrderCancelDenied(DERIVERSE_NOT_RESTING)`, with nothing sent. One
   the venue refuses because the order no longer rests (its errors 175 and 212) is
@@ -50,8 +50,21 @@ order id: with `memo_tag` unset, the signed bytes of the golden transactions are
   node books the difference as one fill at the order's price, with no commission. An order
   the read no longer holds, with no report of its leaving read, is dropped with one error
   and no event.
+- **A cancel's report is read for what it left of the order.** The venue's cancel, mass-cancel
+  and revoke reports each carry what remained of the order when it left the book. When that
+  is less than the client held, a fill came before that the client had not read: the order's
+  `OrderStatusReport`, `CANCELED` with that fill in its filled quantity, is sent in place of
+  `OrderCanceled`, and the node books the fill from it. The fill's own transaction, read
+  later, changes nothing. The same holds for an order cancelled before its own submit was
+  read. A report that left more than the client held is one error, and `OrderCanceled`.
+- **A read of the order accounts from behind the last settled one is dropped**, with one
+  warning: an endpoint whose backends differ in height can answer one. The client's view of an
+  instrument never moves back.
 - **`connect` reads the wallet's resting orders.** With no resting order known, the orders the
   read finds are the client's table: a restarted client can cancel them, and reports them.
+  The orders of an instrument on which a submit of this client is still in flight (a client
+  disconnected and connected again within one process) are left out: that submit's own
+  transaction makes its order known, and the next read but one takes the others.
   A read that fails is `connect`'s error.
 - **The order status reports state the table.** `generate_order_status_reports` is one report
   per resting order of the command's instrument, else per resting order;
@@ -84,7 +97,10 @@ order id: with `memo_tag` unset, the signed bytes of the golden transactions are
 
 - **The execution client opens a websocket**, to `ws_url` or the default endpoint, and keeps a
   program-wide log subscription on it while connected; `drv-exec-live` and the `drv-node`
-  example do so with it. With one order resting and nothing happening it makes 16 HTTP calls
+  example do so with it. Both took `--ws-url` before and did not use it: with
+  `--api-key-file`, the key now goes to the `--ws-url` endpoint's handshake as well as to
+  `--rpc-url`, and with `--ws-url` left out the subscription runs on the default endpoint
+  without the key. The `endpoints:` line says which. With one order resting and nothing happening it makes 16 HTTP calls
   a minute at the defaults (12 `getMultipleAccounts`, 4 `getAccountInfo`); each fill named by
   a notification adds one `getTransaction` and one account-state read.
 - **`endpoints()` of the execution config names the websocket.** The first line `drv-setup`,

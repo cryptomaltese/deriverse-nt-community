@@ -183,10 +183,14 @@ units, by integer arithmetic.
 
 ### 1.5 Transaction logs (the fill path)
 
-Log lines with prefix `Program data: ` carry base64-encoded tag-prefixed
-`Pod` reports (`crates/models/src/log.rs`; reference decoder
-`kit/src/engine/logs-decoder.ts`). Tags the adapter decodes
-(`log.rs` tag module):
+A log line with prefix `Program data: ` that the venue program emitted
+carries one base64-encoded tag-prefixed `Pod` report
+(`crates/models/src/log.rs`; reference decoder
+`kit/src/engine/logs-decoder.ts`). The venue program emitted a line iff the
+innermost `Program <id> invoke [<depth>]` line open before it names
+`program_id` (§2.5), an invocation being open until its `Program <id>
+success` or `Program <id> failed` line. Other programs emit lines with that
+prefix: Invariant 21. Tags the adapter decodes (`log.rs` tag module):
 
 | Tag | Report struct | Adapter use |
 |---|---|---|
@@ -212,7 +216,10 @@ Log lines with prefix `Program data: ` carry base64-encoded tag-prefixed
 Instrument-scoped reports carry `seq_no: i64`, one sequence per instrument
 shared by all clients, over the reports of transactions with `err = null`;
 the header's `log_seq_no` is the last report's `seq_no` plus one. A failed
-transaction's reports carry numbers the sequence gives again. A
+transaction's reports carry numbers the sequence gives again. The sequence
+also numbers tag 48 (`KaminoChangePositionReport`, `seq_no: u32`), which the
+adapter does not decode: the reports it decodes leave gaps in an
+instrument's sequence. A
 report without `instr_id` (tags 11, 12, 14, 15, 17) belongs to the instrument
 of the nearest report before it, in its transaction, that carries one (tags
 10, 13, 16, 31); with none before it, it has no instrument (§1.9).
@@ -353,7 +360,8 @@ funding.
   `context.slot` over its calls, an answer that carries none counting as 0. A read
   with no ClientPrimary emits no `AccountState` and logs once at `warn`,
   naming the account. Read and emitted (`reported = true`) at connect, after the
-  §1.9 events of each applied transaction, on `query_account`, and every
+  §1.9 events of each applied transaction and of each
+  `Confirmed{err: Some(e)}` outcome, on `query_account`, and every
   `ACCOUNT_STATE_INTERVAL_SECS`; a read is emitted only at a slot ≥ the last
   emitted read's slot and ≥ the highest slot of a transaction whose §1.9
   events are emitted. A read that fails (an RPC error, a failed decode) at `connect`
@@ -380,7 +388,10 @@ NT built-in `Currency` uses it (USDC: precision 8), any other registers at
 
 ### 1.9 Spot order events
 
-`c` = the ClientPrimary `id`. `VenueOrderId` = `{instr_id}-{order_id}`.
+`c` = the ClientPrimary `id`, unknown until an account-state read (§1.8) has
+seen the account; while it is unknown no `client_id` equals it, and nothing
+below reads a line by `client_id = c`. `VenueOrderId` =
+`{instr_id}-{order_id}`.
 `ts_event` of every event below and of every §1.8 `AccountState` = wall-clock
 time (`UnixNanos`) at which the response resolving it arrives; for a pre-send
 failure, the failure's time. Prices and quantities of an event come from the
@@ -389,8 +400,10 @@ logs, never the NT order.
 **Table.** The client holds its resting orders, `(instr_id, order_id) →
 { side, price, quantity, remaining }` in raw units, and per instrument `base
 = (slot, head)`, the last settled order-state read (§1.8). An entry's
-`ClientOrderId` is the cache's for its `VenueOrderId`; an event for an entry
-the cache holds no order for is not emitted, one `error`.
+order, whose `ClientOrderId` its events carry, is the order of the submit
+that made the entry; of an entry a `connect` read or a re-base made, the
+cache's order under its `VenueOrderId`. An event for an entry with no order
+is not emitted, one `error`.
 
 **Submit.** Each submit transaction carries exactly one `NewSpotOrder`. A
 `SubmitOrder` whose order is absent from the cache or closed is logged and
@@ -403,7 +416,7 @@ nothing after it, at the next `connect` neither: its order stays in flight.
 
 | Outcome | NT events | Ledger (Inv 11) |
 |---|---|---|
-| pre-send failure: MARKET with no two-sided book or a bound past `i64`; a MARKET book read that fails (an error reply, no account, a failed decode), a blockhash or build error, a signature equal to another entry's (Inv 11) | `OrderRejected(DERIVERSE_NO_QUOTE)` for the first; `OrderRejected(DERIVERSE_SUBMIT_ERROR: <e>)` for the others; nothing sent | none |
+| pre-send failure: MARKET with no two-sided book or a bound past `i64`; a LIMIT price that is no multiple of `1/DF` or is past `i64` in raw units, a MARKET book read that fails (an error reply, no account, a failed decode), a blockhash or build error, a signature equal to another entry's (Inv 11) | `OrderRejected(DERIVERSE_NO_QUOTE)` for the first; `OrderRejected(DERIVERSE_SUBMIT_ERROR: <e>)` for the others; nothing sent | none |
 | `Rejected` or `Confirmed` whose `err` equals `{"InstructionError":[2,{"Custom":210}]}`: `NoTradeIOC` (§1.4) from the spot instruction, at index 2 of its transaction | `OrderCanceled` (no venue order id) | terminal |
 | any other `Rejected{reason}` (§1.6) | `OrderRejected(reason)` | terminal |
 | `Expired` (§1.6 step 7) | `OrderCanceled` (no venue order id) | pruned |
@@ -413,16 +426,17 @@ nothing after it, at the next `connect` neither: its order stays in flight.
 
 **Cancel.** `cancel_order` reads the command's `venue_order_id`, else the
 cached order's. None, or one that names no entry:
-`OrderCancelDenied(DERIVERSE_NOT_RESTING)`, nothing sent. Else one
-transaction carrying `SpotOrderCancel { side, instr_id, order_id }` of the
-entry, through §1.6; every `OrderCancelRejected` and `OrderCancelDenied`
-carries `causation_id` = the command's id:
+`OrderCancelDenied(DERIVERSE_NOT_RESTING)`, nothing sent. Else the entry's
+cancel, whose transaction carries `SpotOrderCancel { side, instr_id,
+order_id }` and goes through §1.6; every `OrderCancelRejected` and
+`OrderCancelDenied` carries `causation_id` = the command's id:
 
 | Outcome | NT events | Ledger |
 |---|---|---|
+| client not connected | `OrderCancelDenied(DERIVERSE_SUBMIT_ERROR: not connected)` (Invariant 6); nothing built or sent | none |
 | pre-send failure: a blockhash or build error, a signature equal to another entry's | `OrderCancelRejected(DERIVERSE_SUBMIT_ERROR: <e>)`; nothing sent | none |
-| `Confirmed{err: None}` | the transaction is applied (below): its tag-13 line is the order's `OrderCanceled`; with no such line, untruncated, `OrderCancelRejected(DERIVERSE_PROGRAM_ERROR: no cancel report)`; truncated or null logs: nothing, error logged | terminal; retained when truncated or null |
-| `Rejected` or `Confirmed` whose `err` equals `{"InstructionError":[2,{"Custom":175}]}` or the same with 212 (§1.4) | `OrderCancelRejected(DERIVERSE_NOT_RESTING)` | terminal |
+| `Confirmed{err: None}` | the transaction is applied (below): a tag-13 line that names the order is its `OrderCanceled`; with no such line, untruncated, `OrderCancelRejected(DERIVERSE_PROGRAM_ERROR: no cancel report)`; truncated or null logs: nothing, error logged | terminal; retained when truncated or null |
+| `Rejected` or `Confirmed` whose `err` equals `{"InstructionError":[2,{"Custom":175}]}` or the same with 212 (§1.4) | `OrderCancelRejected(DERIVERSE_NOT_RESTING)`; the entry stays (Invariant 20): the settling read decides (below) | terminal |
 | any other `Rejected{reason}` | `OrderCancelRejected(reason)` | terminal |
 | any other `Confirmed{err: Some(e)}` | `OrderCancelRejected(DERIVERSE_PROGRAM_ERROR: <e>)` | terminal |
 | `Expired` | `OrderCancelRejected(DERIVERSE_EXPIRED)` | pruned |
@@ -430,10 +444,10 @@ carries `causation_id` = the command's id:
 
 `cancel_all_orders` targets the entries of the command's instrument, of its
 side when it names one. No such entry: nothing. With a side: one
-`cancel_order` per entry. With none: one transaction carrying
-`SpotMassCancel { instr_id }`, whose rows are the cancel's with every
-targeted entry in the order's place (applied, each tag-17 line is an
-`OrderCanceled`). `batch_cancel_orders`: one `cancel_order` per member.
+`cancel_order` per entry. With none: one mass cancel, whose transaction
+carries `SpotMassCancel { instr_id }` and whose rows are the cancel's, read
+per targeted entry: each entry in the order's place, a tag-17 line in the
+tag-13 line's. `batch_cancel_orders`: one `cancel_order` per member.
 
 **Apply.** Every event of a landed transaction comes from applying it: its
 signature, slot, `err` and log lines as `getTransaction` returned them (§1.6
@@ -445,9 +459,9 @@ line), `N` = a tag-12 line after `P` (with no `P`: any tag-12 line), `fees` =
 
 | Lines | Effect |
 |---|---|
-| submit of `o`, untruncated: `P`, `F` × k ≥ 0 each convertible by the mapping below, and `N` iff `ioc = 0` and `P.qty − Σ F.qty > 0`, with `N.qty` equal to it | `OrderAccepted(P.order_id)`, `OrderFilled` × k (taker). With `N`: the entry `{P.side, P.price, quantity = P.qty, remaining = N.qty}`, and `OrderUpdated(price = P.price)` iff `P.price ≠` the wire price sent. Without `N`: `OrderCanceled` iff `Σ F.qty < P.qty` |
+| submit of `o`, untruncated: `P`, `F` × k ≥ 0 each convertible by the mapping below, and `N` iff `P.ioc = 0` and `P.qty − Σ F.qty > 0`, with `N.qty` equal to it | `OrderAccepted(P.order_id)`, then `OrderFilled` × k (taker). With `N`: the entry `{P.side, P.price, quantity = P.qty, remaining = N.qty}`, then `OrderUpdated(price = P.price)` iff `P.price ≠` the wire price sent. Without `N`: then `OrderCanceled` iff `Σ F.qty < P.qty` |
 | submit of `o`, untruncated, with log lines: no `P`, no `F`, no `N` | `OrderCanceled` (no venue order id) |
-| submit of `o`, any other logs: none (`meta.logMessages` null), truncated, an `N` the first row does not admit, `F` without `P`, or an `F` the mapping cannot convert | the anomaly row: iff `P` exists, `OrderAccepted` and one `OrderFilled` per `F` the mapping converts; no terminal event, no entry; error logged; ledger retained |
+| submit of `o`, any other logs: none (`meta.logMessages` null), truncated, an `N` the first row does not admit, no `N` where `P.ioc = 0` and `P.qty − Σ F.qty > 0`, `F` without `P`, or an `F` the mapping cannot convert | the anomaly row: iff `P` exists, `OrderAccepted` and one `OrderFilled` per `F` the mapping converts; no terminal event, no entry; error logged; ledger retained |
 | any transaction, untruncated: a tag-11 line with `client_id = c` naming an entry (instrument per §1.5), `F.side` the entry's and `F.qty ≤ remaining` | `OrderFilled` (maker); `remaining −= F.qty`; at 0 the entry goes |
 | any transaction, untruncated: a tag-13 or tag-14 line with `client_id = c`, or a tag-17 line under a tag-16 line with `client_id = c`, naming an entry | `OrderCanceled`; the entry goes |
 | any transaction not of the ledger, truncated or null logs | no line is read, one `error`; the settling read decides (below) |
@@ -457,9 +471,17 @@ One line may meet the first row and the fourth (an own order matched
 against an own entry). The fourth and fifth rows do not read a line with
 `seq_no <` its instrument's `base.head`.
 A cancel or a mass cancel of the ledger is the exception: each of its
-tag-13 or tag-17 lines, whatever its `seq_no`, is the `OrderCanceled` of the
-entry it names, else of the order the cache holds open under that
-`VenueOrderId`.
+tag-13 lines, and of its tag-17 lines under a tag-16 line, whatever the
+line's `seq_no`, whatever `client_id` it or its tag-16 line carries and
+whether or not `c` is known, is the `OrderCanceled` of the entry it names,
+else of the order the cache holds open under that `VenueOrderId`. A line
+that names neither gives no event and one `error`, unless the ledger holds a
+submit entry on that instrument, neither terminal nor retained on the
+anomaly row: its `(instr_id, order_id)` is then a held order, one `warn`. A
+submit whose `P` names a held order takes it out, on the anomaly row too; on
+the first row with `N`, `OrderCanceled` then follows its `OrderFilled`s in
+place of the entry and of `OrderUpdated`. Every apply ends by dropping the
+held orders of each instrument the ledger holds no such submit entry on.
 
 **Fill path.** Three feeders hand transactions to Apply: the §1.6 step-7
 poll of each ledger entry; the hint; the scan.
@@ -497,7 +519,7 @@ poll of each ledger entry; the hint; the scan.
     (below) is sent: the node books a lower `remaining` as one fill at the
     order's price, with no commission;
   - an entry `R` does not hold: it goes, with no event and one `error` that
-    names it;
+    names it (the node's order: open, §7);
   - an order of `R` the table does not hold, once the ledger holds no
     `Pending` submit on its instrument: it becomes an entry, `quantity =
     remaining`, and one `OrderStatusReport` of it is sent.
@@ -514,7 +536,8 @@ OrderFilled, taker, per F of a submit:
                     venue_order_id = P's           side = P.side = 1 − F.side
                     trade_id = "{instr_id}-{F.seq_no}"
                     last_qty = F.qty / 10^asset_decs  last_px = F.price / DF
-                    commission = fees / 10^crncy_decs (crncy) on the last OrderFilled, 0 on the others
+                    commission = fees / 10^crncy_decs (crncy) on the last F the mapping
+                                 converts, 0 on the others
                     liquidity_side = Taker
 OrderFilled, maker, per F naming an entry:
                     venue_order_id = the entry's   side = F.side
@@ -523,7 +546,7 @@ OrderFilled, maker, per F naming an entry:
                     commission = −F.rebates / 10^crncy_decs (crncy)
                     liquidity_side = Maker
 OrderStatusReport of an entry:
-                    venue_order_id, client_order_id = the cache's or none
+                    venue_order_id, client_order_id = the entry's order's (Table) or none
                     LIMIT, GTC, side, price, quantity, filled_qty = quantity − remaining
                     status = ACCEPTED iff filled_qty = 0, else PARTIALLY_FILLED
 ```
@@ -854,7 +877,8 @@ the adapter authenticates the venue, not the Strategy.
    strategy's reject-reason contract (§6). A cancel or a modify refused
    synchronously, with no RPC call, is an `OrderCancelDenied` or
    `OrderModifyDenied`
-   (`DERIVERSE_NOT_RESTING`, `DERIVERSE_NO_MODIFY`).
+   (`DERIVERSE_NOT_RESTING`, `DERIVERSE_SUBMIT_ERROR: not connected`,
+   `DERIVERSE_NO_MODIFY`).
 7. Decode is offset-exact against the pinned `drv-models` commit; account
    discriminator (tag + version) is verified before any field read;
    mismatch fails loud, never a partial parse.
@@ -897,9 +921,9 @@ the adapter authenticates the venue, not the Strategy.
     idempotently. An aborted poll's ledger entry is retained (Invariant 11).
     The next `connect` restarts the §1.6 step-7 poll of every retained entry
     but three kinds, which stay as they are: one that a §1.9 retained row
-    left on a `Confirmed` transaction; one whose order is not in the cache
-    and one whose instrument is not a spot instrument of the new directory,
-    each logged at `error`.
+    left on a `Confirmed` transaction; a submit entry whose order is not in
+    the cache and a submit entry whose instrument is not a spot instrument
+    of the new directory, each logged at `error`.
 18. The data client's `stop`, `disconnect`, `reset` and `dispose` end its
     session: every task it spawned stops at its next wait, and its socket, or
     its connect in progress, closes. Every wait of a session task polls the
@@ -915,8 +939,12 @@ the adapter authenticates the venue, not the Strategy.
     only from a re-base's report and from the reports of its startup
     reconciliation.
 20. The table moves only by an applied report, by a `connect` with an empty
-    table and by a re-base (§1.9). `stop`, `disconnect` and `dispose` keep
-    it; a later `connect` settles it like any read.
+    table and by a re-base (§1.9); the held orders (§1.9 Apply) only by an
+    apply. `stop`, `disconnect` and `dispose` keep both; a later `connect`
+    keeps the held orders and settles the table like any read.
+21. No `Program data: ` line emitted outside an invocation of the venue
+    program is read as a report (§1.5), in a `getTransaction` reply or in a
+    `logsSubscribe` notification.
 
 ## 4. Constants
 
@@ -993,7 +1021,12 @@ Out:
 - Venue questions carried open: `MakerOnly` via `NewPerpOrder`; the band
   reference (mid vs EMA) and its perp applicability; the price a spot
   `MakerOnly` order is placed at when its own would trade; when the program
-  revokes a resting order (tag 14).
+  revokes a resting order (tag 14); whether the program matches an order
+  against a resting order of the same client (the venue's user guide says
+  such an order is rejected; it says the same of a `MakerOnly` order that
+  would trade, which the program places, §1.4).
+- Adapter question carried open: what closes the node's order of an entry a
+  re-base removes with no event (§1.9).
 - L2 depth beyond TOB in NT (the ladders are decoded; only `QuoteTick`
   is emitted).
 - RB-tree book reconstruction; candles; LP/launchpad/swap/Kamino surfaces;

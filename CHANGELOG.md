@@ -18,7 +18,8 @@ order id: with `memo_tag` unset, the signed bytes of the golden transactions are
   the tick, a post-only price that would have traded), `OrderUpdated` carries that price.
 - **`cancel_order`, `batch_cancel_orders` and `cancel_all_orders` send transactions.** A
   cancel of an order this client rested is one `SpotOrderCancel`: `OrderCanceled` once its
-  transaction reports it, or the order's `CANCELED` status report (next but one item). `cancel_all_orders` with no side is one `SpotMassCancel` for the
+  transaction reports it, or the order's `CANCELED` status report (below, "A cancel's report
+  is read"). `cancel_all_orders` with no side is one `SpotMassCancel` for the
   instrument; with a side, one cancel per order of that side. A cancel that names nothing
   this client rested is `OrderCancelDenied(DERIVERSE_NOT_RESTING)`, with nothing sent. One
   the venue refuses because the order no longer rests (its errors 175 and 212) is
@@ -57,6 +58,12 @@ order id: with `memo_tag` unset, the signed bytes of the golden transactions are
   `OrderCanceled`, and the node books the fill from it. The fill's own transaction, read
   later, changes nothing. The same holds for an order cancelled before its own submit was
   read. A report that left more than the client held is one error, and `OrderCanceled`.
+  A cancel or mass cancel of this client's can also take off an order the node holds open
+  and the client's table does not (one whose submit could not be read whole, say). The client
+  held nothing of it to compare, so that order's report is always sent: `CANCELED`, its
+  filled quantity the order's quantity less what the cancel's report left, and the node
+  books what it has not. A report that left more than the order's quantity is one error,
+  and `OrderCanceled`.
 - **A read of the order accounts from behind the last settled one is dropped**, with one
   warning: an endpoint whose backends differ in height can answer one. The client's view of an
   instrument never moves back.

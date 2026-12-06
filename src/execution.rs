@@ -387,22 +387,30 @@ pub enum Effect {
     /// `OrderFilled`, maker, of the entry, and the entry as the line leaves
     /// it (`remaining` 0: it went).
     EntryFilled(OrderKey, Fill, Entry),
-    /// `OrderCanceled` of the entry, with the entry as it went; in a cancel
-    /// or a mass cancel of the ledger, of the order its line names, an entry
-    /// or not (`None`).
-    EntryCanceled(OrderKey, Option<Entry>),
+    /// `OrderCanceled` of the entry, with the entry as it went.
+    EntryCanceled(OrderKey, Entry),
     /// The entry went, and its line left less than the table held (`qty <
     /// remaining`): fills the client has not applied came before it. The
     /// entry's `OrderStatusReport`, `CANCELED`, in the `OrderCanceled`'s
     /// place: the entry with `remaining` the line's `qty`.
     EntryCanceledShort(OrderKey, Entry),
+    /// A line of a cancel or a mass cancel of the ledger that names no
+    /// entry: the order it names, and the `qty` the line says was left of
+    /// it. The cancel of the order the cache held open under that venue
+    /// order id, as that order's `OrderStatusReport`, `CANCELED`; else a
+    /// held order, or nothing.
+    NoEntryCanceled(OrderKey, i64),
 }
 
 impl Effect {
     /// This takes `key`'s entry or order off: its cancel, as an event or as
     /// the report in the event's place.
     fn cancels(&self, key: OrderKey) -> bool {
-        matches!(self, Self::EntryCanceled(k, _) | Self::EntryCanceledShort(k, _) if *k == key)
+        matches!(
+            self,
+            Self::EntryCanceled(k, _) | Self::EntryCanceledShort(k, _) | Self::NoEntryCanceled(k, _)
+                if *k == key
+        )
     }
 }
 
@@ -627,7 +635,7 @@ pub struct Applied {
 /// | submit, any other logs (null, truncated, an `N` the first row does not admit or one it wants and does not find, `F` without `P`, an `F` not convertible) | `anomaly`: `Accepted` and one `Filled` per convertible `F` iff `P`; no terminal effect, no entry |
 /// | any transaction, untruncated: a tag-11 line of `c` naming an entry, on the entry's side, `F.qty ≤ remaining` | `EntryFilled`; `remaining −= F.qty`; at 0 the entry goes |
 /// | any transaction, untruncated: a tag-13 or tag-14 line of `c`, or a tag-17 line under a tag-16 line of `c`, naming an entry | `EntryCanceled`; the entry goes. A line whose `qty` is below the entry's `remaining`: `EntryCanceledShort` in its place; above it: one text in `errors` |
-/// | a cancel of the ledger, untruncated: each tag-13 line, and each tag-17 line under a tag-16 line | the row above for the order it names, an entry or not, whatever its `seq_no`; one that is no entry goes to `table.canceled` with its `qty` |
+/// | a cancel of the ledger, untruncated: each tag-13 line, and each tag-17 line under a tag-16 line | the row above for the entry it names, whatever its `seq_no`; for an order that is no entry, `NoEntryCanceled` with the line's `qty`, and the order goes to `table.canceled` with it |
 /// | no submit, truncated or null logs | `anomaly`; no line is read |
 /// | any transaction, untruncated: a tag-11 or tag-14 line of `c` with no instrument (spec §1.5), or a tag-11 line naming an entry that does not admit it | one text in `errors`; the other lines are read |
 ///
@@ -1051,7 +1059,7 @@ fn cancel_line(
         Some(entry)
     };
     let Some(entry) = entry else {
-        out.effects.push(Effect::EntryCanceled(key, None));
+        out.effects.push(Effect::NoEntryCanceled(key, qty));
         return;
     };
     out.moves.push(Move {
@@ -1074,7 +1082,7 @@ fn cancel_line(
             entry.remaining
         ));
     }
-    out.effects.push(Effect::EntryCanceled(key, Some(entry)));
+    out.effects.push(Effect::EntryCanceled(key, entry));
 }
 
 /// Spot `AccountState` balances (spec §1.8), one per token `t` of the
@@ -1458,6 +1466,33 @@ impl Transport {
             ts,
         )
     }
+
+    /// [`cached_report`] of a cached order under a venue order id of one of
+    /// the spot instruments. `Err` too when the order is not of the
+    /// instrument its venue order id names.
+    fn cached_report(
+        &self,
+        account_id: AccountId,
+        key: OrderKey,
+        cached: &CachedOrder,
+        left: i64,
+        ts: UnixNanos,
+    ) -> anyhow::Result<OrderStatusReport> {
+        let quantity_known = cached.quantity.is_some();
+        let (id, ctx) = self
+            .ids
+            .get(&key.0)
+            .zip(self.ctxs.get(&key.0))
+            .with_context(|| format!("instrument {} is not in the venue directory", key.0))?;
+        // An order of another instrument has no known quantity: that is
+        // the reason given for it.
+        anyhow::ensure!(
+            !quantity_known || *id == cached.order.instrument_id,
+            "the cached order is of {}, not of {id}",
+            cached.order.instrument_id
+        );
+        cached_report(account_id, ctx, key, cached, left, ts)
+    }
 }
 
 /// An order of the node, by the identifiers its events carry.
@@ -1561,10 +1596,52 @@ struct Placed {
 #[derive(Clone, Copy, Debug)]
 struct CachedOrder {
     order: Ident,
+    side: OrderSide,
     /// The order's quantity in raw asset units; `None` when its instrument
     /// is no spot instrument of the directory.
     quantity: Option<i64>,
     open: bool,
+}
+
+/// The `OrderStatusReport` of a cached order that is no entry (spec §1.9),
+/// for a line of a cancel of the ledger that names it and left `left` of
+/// it: `CANCELED`, `LIMIT`, `GTC`, no price, the cached order's client order
+/// id, side and quantity, `filled_qty = quantity − left`. The client held
+/// nothing of the order to compare `left` with: the node books what it has
+/// not. `Err`: the cached order's quantity is not known, or `left` is
+/// outside `[0, quantity]`.
+fn cached_report(
+    account_id: AccountId,
+    ctx: &InstrCtx,
+    key: OrderKey,
+    cached: &CachedOrder,
+    left: i64,
+    ts: UnixNanos,
+) -> anyhow::Result<OrderStatusReport> {
+    let whole = cached.quantity.context(
+        "the cached order's quantity is not known: its instrument is no spot instrument of \
+         the directory",
+    )?;
+    anyhow::ensure!(
+        (0..=whole).contains(&left),
+        "its line left {left}, outside the cached order's quantity of {whole}"
+    );
+    Ok(OrderStatusReport::new(
+        account_id,
+        cached.order.instrument_id,
+        Some(cached.order.client_order_id),
+        venue_order_id(key),
+        Some(cached.side),
+        OrderType::Limit,
+        TimeInForce::Gtc,
+        OrderStatus::Canceled,
+        quantity(whole, ctx)?,
+        quantity(whole - left, ctx)?,
+        ts,
+        ts,
+        ts,
+        None,
+    ))
 }
 
 /// The table, and what the client holds beside it (spec §1.9).
@@ -2193,7 +2270,8 @@ impl Runner {
             let id = venue_order_id(t.key);
             let Some(order) = t.order else {
                 log::error!(
-                    "deriverse: {cancel}: {id} has no order to name:                      OrderCancelRejected({reason}) is not emitted"
+                    "deriverse: {cancel}: {id} has no order to name: \
+                     OrderCancelRejected({reason}) is not emitted"
                 );
                 continue;
             };
@@ -2242,9 +2320,11 @@ impl Runner {
     /// A submit's events name its order. An entry's name the entry's order
     /// (spec §1.9 Table); with none, the entry's `OrderStatusReport` is sent
     /// in the event's place. The cancel of an order that is no entry, in a
-    /// cancel of the ledger, names the order the cache held open under that
-    /// venue order id at the last cache read; with none, it is not emitted
-    /// and logged at error.
+    /// cancel of the ledger, is that of the order the cache held open under
+    /// that venue order id at the last cache read: its `OrderStatusReport`,
+    /// `CANCELED`, with its quantity less what the line left as filled
+    /// ([`Self::cancel_cached`]); with no such order, nothing is emitted and
+    /// one error is logged.
     ///
     /// The exception is such a line while its instrument has an open submit
     /// ([`Self::open_submit`]): that submit may have placed the order. It
@@ -2301,7 +2381,8 @@ impl Runner {
             Some(Operation::Submit(id)) => {
                 let Some((_, order)) = resting.submits.get(id) else {
                     log::error!(
-                        "deriverse: tx {signature} is {id}'s submit and its order is not held:                          not applied"
+                        "deriverse: tx {signature} is {id}'s submit and its order is not held: \
+                         not applied"
                     );
                     return None;
                 };
@@ -2402,22 +2483,24 @@ impl Runner {
                 (Effect::EntryFilled(key, fill, left), _) => {
                     self.emit_entry(resting.order_of(key), *key, left, Some(fill), ts);
                 }
-                (Effect::EntryCanceled(key, Some(entry)), _) => {
+                (Effect::EntryCanceled(key, entry), _) => {
                     self.emit_entry(resting.order_of(key), *key, entry, None, ts);
                 }
                 (Effect::EntryCanceledShort(key, left), _) => {
                     let order = resting.order_of(key);
                     self.send_entry_report(*key, left, order, Stated::Canceled, ts);
                 }
-                (Effect::EntryCanceled(key, None), _) => {
+                (Effect::NoEntryCanceled(key, left), _) => {
                     let id = venue_order_id(*key);
                     match resting.cached.get(key).filter(|c| c.open) {
-                        Some(cached) => self.emit_canceled(cached.order, *key, ts),
+                        Some(cached) => self.cancel_cached(&at, *key, cached, *left, ts),
                         None if resting.table.canceled.contains_key(key) => log::warn!(
-                            "{at}: {id} is no entry and no cached open order: held for a                              submit on its instrument that is not applied yet"
+                            "{at}: {id} is no entry and no cached open order: held for a \
+                             submit on its instrument that is not applied yet"
                         ),
                         None => log::error!(
-                            "{at}: {id} is no entry and no cached open order: its                              OrderCanceled is not emitted"
+                            "{at}: {id} is no entry and no cached open order: its \
+                             OrderCanceled is not emitted"
                         ),
                     }
                 }
@@ -2876,6 +2959,35 @@ impl Runner {
                 Some(fill.commission),
                 None,
             )));
+    }
+
+    /// The cancel of a cached order that is no entry (spec §1.9 Apply): a
+    /// line of a cancel of the ledger names it and left `left` of it. Its
+    /// `OrderStatusReport`, `CANCELED` ([`cached_report`]); where that
+    /// report cannot be built, one `error` and its `OrderCanceled`.
+    fn cancel_cached(
+        &self,
+        at: &str,
+        key: OrderKey,
+        cached: &CachedOrder,
+        left: i64,
+        ts: UnixNanos,
+    ) {
+        let account_id = self.emitter.account_id();
+        match self
+            .transport
+            .cached_report(account_id, key, cached, left, ts)
+        {
+            Ok(report) => self.emitter.send_order_status_report(report),
+            Err(e) => {
+                log::error!(
+                    "{at}: {} is a cached order and no entry, and has no status report: \
+                     {e:#}; OrderCanceled in its place",
+                    venue_order_id(key)
+                );
+                self.emit_canceled(cached.order, key, ts);
+            }
+        }
     }
 
     /// `OrderCanceled` of `order` under `key`'s venue order id.
@@ -3512,6 +3624,7 @@ impl DeriverseExecutionClient {
         let transport = transport.or(self.transport.as_deref());
         let cached = |order: &OrderAny| CachedOrder {
             order: Ident::of(order),
+            side: order.order_side(),
             quantity: transport
                 .and_then(|t| t.instruments.get(&order.instrument_id()))
                 .map(|meta| qty_to_raw(order.quantity().as_f64(), meta.asset_decs)),
@@ -4242,6 +4355,9 @@ mod tests {
                     format!("EntryFilled {} {}", venue_order_id(*k), fill(f))
                 }
                 Effect::EntryCanceled(k, _) => format!("EntryCanceled {}", venue_order_id(*k)),
+                Effect::NoEntryCanceled(k, left) => {
+                    format!("NoEntryCanceled {} {left}", venue_order_id(*k))
+                }
                 Effect::EntryCanceledShort(k, left) => {
                     format!(
                         "EntryCanceledShort {} {}",
@@ -4352,6 +4468,7 @@ mod tests {
         assert_eq!(resting.order_of(&key), None);
         let cached = CachedOrder {
             order: ident("O-CACHED"),
+            side: OrderSide::Buy,
             quantity: Some(5),
             open: false,
         };
@@ -4369,6 +4486,62 @@ mod tests {
         // Another order's sources name nothing here.
         assert_eq!(resting.order_of(&(0, 701)), None);
         assert_eq!(resting.order_of(&(1, 700)), None);
+    }
+
+    /// Spec §1.9, the report of a cached order that is no entry: `CANCELED`,
+    /// `LIMIT`, `GTC`, no price, the cached order's client order id, side
+    /// and quantity, `filled_qty` = that quantity less what the line left. A
+    /// line that left more than the quantity, or less than nothing, and a
+    /// cached order of unknown quantity have no report.
+    #[test]
+    fn a_cached_order_s_report_states_its_quantity_less_what_the_line_left() {
+        let cached = |quantity| CachedOrder {
+            order: ident("O-CACHED"),
+            side: OrderSide::Sell,
+            quantity,
+            open: true,
+        };
+        let account = AccountId::from("DERIVERSE-001");
+        let ts = UnixNanos::from(7);
+        let report =
+            |quantity, left| cached_report(account, &ctx(), (0, 705), &cached(quantity), left, ts);
+        for (left, filled) in [
+            (3_000, "0.000000000"),
+            (1_200, "0.000001800"),
+            (0, "0.000003000"),
+        ] {
+            let r = report(Some(3_000), left).expect("a report");
+            assert_eq!(
+                (
+                    r.order_status,
+                    r.quantity.to_string(),
+                    r.filled_qty.to_string()
+                ),
+                (
+                    OrderStatus::Canceled,
+                    "0.000003000".to_string(),
+                    filled.to_string()
+                ),
+                "left {left}"
+            );
+            assert_eq!(
+                (r.client_order_id, r.order_side, r.price, r.avg_px),
+                (
+                    Some(ClientOrderId::from("O-CACHED")),
+                    Some(OrderSide::Sell),
+                    None,
+                    None
+                )
+            );
+            assert_eq!(
+                (r.order_type, r.time_in_force, r.venue_order_id.as_str()),
+                (OrderType::Limit, TimeInForce::Gtc, "0-705")
+            );
+            assert_eq!(r.instrument_id, InstrumentId::from("WSOL-USDC.DERIVERSE"));
+        }
+        for (quantity, left) in [(Some(3_000), 3_001), (Some(3_000), -1), (None, 0)] {
+            assert!(report(quantity, left).is_err(), "{quantity:?} {left}");
+        }
     }
 
     /// `(status, quantity, filled_qty)` of the report of an ask of 3 000 at
@@ -5393,7 +5566,8 @@ mod tests {
             PROGRAM_ID,
             &ctxs(),
         );
-        assert_eq!(shown(&out), ["EntryCanceled 0-701"]);
+        // 701 is no entry: the line's order, and what it left of it.
+        assert_eq!(shown(&out), ["NoEntryCanceled 0-701 1"]);
         assert_eq!(order_ids(&entries), [700]);
 
         let mass = logs(&[
@@ -5402,7 +5576,10 @@ mod tests {
             mass_cancel(702, 1, 23),
         ]);
         let out = apply(&mut entries, None, Role::Cancel, &mass, PROGRAM_ID, &ctxs());
-        assert_eq!(shown(&out), ["EntryCanceled 0-700", "EntryCanceled 0-702"]);
+        assert_eq!(
+            shown(&out),
+            ["EntryCanceled 0-700", "NoEntryCanceled 0-702 1"]
+        );
         assert_eq!((out.anomaly, out.errors), (None, vec![]));
         assert!(entries.entries.is_empty());
     }
@@ -5432,7 +5609,10 @@ mod tests {
             PROGRAM_ID,
             &ctxs(),
         );
-        assert_eq!(shown(&out), ["EntryCanceled 0-700", "EntryCanceled 0-701"]);
+        assert_eq!(
+            shown(&out),
+            ["EntryCanceled 0-700", "NoEntryCanceled 0-701 2000"]
+        );
         // Held, with what its line says was left of it.
         assert_eq!(entries.canceled, BTreeMap::from([((0, 701), 2_000)]));
 

@@ -4091,61 +4091,154 @@ async fn reconnect_repolls_a_pending_cancel_to_its_row() {
 }
 
 /// Spec §1.9 Apply: a line of a mass cancel of the ledger that names no
-/// entry is the `OrderCanceled` of the order the cache holds open under that
-/// venue order id. With no such order there is no event, and one error.
+/// entry is the cancel of the order the cache holds open under that venue
+/// order id. The client holds nothing of that order to compare with what
+/// the line left, so it sends the order's `OrderStatusReport`, `CANCELED`,
+/// with `filled_qty` = the cached order's quantity less the line's `qty`,
+/// and the node books what it has not: here nothing, the line having left
+/// the whole quantity. A `qty` above the order's quantity, and a cached
+/// order whose quantity is unknown (no spot instrument of the directory),
+/// are one error each and the plain `OrderCanceled`. With no cached order
+/// there is no event, and one error. An entry's line is the entry's.
 #[tokio::test]
-async fn a_mass_cancel_line_naming_no_entry_cancels_the_cached_open_order() {
+async fn a_mass_cancel_line_naming_a_cached_order_that_is_no_entry_sends_that_order_s_report() {
     let spot = spot_id().await;
     let rpc = Arc::new(ScriptedRpc::mainnet());
-    let head = SpotPlaceMassCancelReport {
-        tag: log_type::SPOT_PLACE_MASS_CANCEL,
-        client_id: ClientId(65),
-        seq_no: 30,
-        ..Default::default()
-    };
-    let lines: Vec<SpotMassCancelReport> = [700, 701, 705, 706]
-        .into_iter()
-        .map(|order_id| SpotMassCancelReport {
-            tag: log_type::SPOT_MASS_CANCEL,
-            order_id,
-            qty: QTY_RAW,
-            seq_no: 31,
-            ..Default::default()
-        })
-        .collect();
-    let mut reports = vec![bytemuck::bytes_of(&head)];
-    reports.extend(lines.iter().map(bytemuck::bytes_of));
     let scripts = vec![SendScript::confirmed(
         TX_SLOT + 1,
-        program_data_lines(&reports),
+        mass_cancel_logs(&[
+            (700, QTY_RAW),
+            (701, QTY_RAW),
+            (705, QTY_RAW),
+            (707, 2 * QTY_RAW),
+            (708, QTY_RAW),
+            (706, QTY_RAW),
+        ]),
     )];
     let (client, mut rx, cache) = with_two_resting_orders(&rpc, scripts).await;
-    // Open in the cache under venue order 705, and no entry of the table;
-    // nothing is known of 706.
-    cache_open(&cache, &gtc("O-EXT", spot, OrderSide::Buy), 705);
+    // Open in the cache, each of 0.1, and no entry of the table: 705 and
+    // 707 on the spot instrument, 708 on one the directory does not hold.
+    // Nothing is known of 706.
+    cache_open(&cache, &gtc("O-EXT", spot, OrderSide::Sell), 705);
+    cache_open(&cache, &gtc("O-OVER", spot, OrderSide::Buy), 707);
+    cache_open(&cache, &gtc("O-PERP", perp_id(), OrderSide::Buy), 708);
     capture_logs();
     client.cancel_all_orders(cancel_all(spot, None)).unwrap();
+    eventually(|| rpc.sent().len() == 3 && client.task_count() == IDLE_TASKS).await;
 
-    let events = settled(&client, &mut rx).await;
+    let (reports, events) = drained_reports(&mut rx);
     assert_eq!(
         shape(&events),
         [
             ("Canceled", vid(700)),
             ("Canceled", vid(701)),
-            ("Canceled", vid(705))
+            ("Canceled", vid(707)),
+            ("Canceled", vid(708)),
         ]
     );
-    assert_eq!(events[2].client_order_id(), ClientOrderId::from("O-EXT"));
-    let signature = tx_signature(&rpc.sent()[2]);
-    let errors: Vec<String> = captured_logs()
-        .into_iter()
-        .filter(|(level, msg)| *level == log::Level::Error && msg.contains(&signature))
-        .map(|(_, msg)| msg)
+    let named: Vec<_> = events
+        .iter()
+        .map(|e| e.client_order_id().to_string())
         .collect();
-    assert_eq!(errors.len(), 1, "{errors:?}");
-    assert!(errors[0].contains("706"), "{}", errors[0]);
+    assert_eq!(named, ["O-BUY", "O-SELL", "O-OVER", "O-PERP"]);
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    let r = &reports[0];
+    assert_eq!(
+        report_shown(r),
+        (
+            "0-705".to_string(),
+            Some("O-EXT".to_string()),
+            OrderStatus::Canceled,
+            "0.100000000".to_string(),
+            "0.000000000".to_string()
+        )
+    );
+    assert_eq!(
+        (r.instrument_id, r.order_side, r.price, r.avg_px),
+        (spot, Some(OrderSide::Sell), None, None)
+    );
+    assert_eq!(
+        (r.order_type, r.time_in_force),
+        (nautilus_model::enums::OrderType::Limit, TimeInForce::Gtc)
+    );
+    let errors = errors_naming_sent(&rpc, 2);
+    assert_eq!(errors.len(), 3, "{errors:?}");
+    for (error, order_id) in errors.iter().zip(["0-707", "0-708", "0-706"]) {
+        assert!(error.contains(order_id), "{error}");
+    }
     assert!(client.table().entries.is_empty());
     assert_eq!(client.in_flight(), 0, "terminal");
+}
+
+/// The order such a line names can be one whose fills the client did not
+/// follow. A submit on the anomaly row gave `OrderAccepted` and its taker
+/// fill of 0.05, and made no entry: 0.15 of its 0.2 rests, untracked. A
+/// mass cancel then takes it off, and its line leaves 0.12: 0.03 was filled
+/// in between. The order's report is `CANCELED` with 0.08 filled, the whole
+/// of what was filled, of which the node has booked the 0.05; no
+/// `OrderCanceled` is emitted for it. The entry beside it is cancelled by
+/// its own line, as an entry is.
+#[tokio::test]
+async fn a_mass_cancel_of_an_order_on_the_anomaly_row_reports_what_its_line_left() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let place = SpotPlaceOrderReport {
+        ioc: 0,
+        order_id: 702,
+        ..place_report(2 * QTY_RAW)
+    };
+    let mut cut = program_data_lines(&[
+        bytemuck::bytes_of(&place),
+        bytemuck::bytes_of(&fill_report(50_000_000, 11)),
+    ]);
+    cut.pop();
+    cut.push(LOG_TRUNCATED.to_string());
+    let mass = mass_cancel_logs(&[(VID, QTY_RAW), (702, 120_000_000)]);
+    let scripts = vec![
+        SendScript::confirmed(TX_SLOT + 1, cut),
+        SendScript::confirmed(TX_SLOT + 2, mass),
+    ];
+    let (client, mut rx, cache) = with_resting_order(&rpc, scripts).await;
+    let order = limit(
+        "O-ANOM",
+        spot,
+        OrderSide::Buy,
+        Quantity::from("0.200000000"),
+        TimeInForce::Gtc,
+        NO_FLAGS,
+    );
+    let events = submit_cached(&client, &mut rx, &cache, &order).await;
+    assert_eq!(
+        shape(&events),
+        [
+            ("Submitted", None),
+            ("Accepted", vid(702)),
+            ("Filled", vid(702))
+        ]
+    );
+    assert_eq!(client.in_flight(), 1, "retained on its anomaly row");
+    assert_eq!(client.table().entries, the_resting_entry(), "and no entry");
+
+    client.cancel_all_orders(cancel_all(spot, None)).unwrap();
+    eventually(|| rpc.sent().len() == 3 && client.task_count() == IDLE_TASKS).await;
+    let (reports, events) = drained_reports(&mut rx);
+    assert_eq!(shape(&events), [("Canceled", vid(VID))]);
+    assert_eq!(events[0].client_order_id(), ClientOrderId::from("O-REST"));
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert_eq!(
+        report_shown(&reports[0]),
+        canceled_report(702, Some("O-ANOM"), "0.200000000", "0.080000000")
+    );
+    assert_eq!(
+        (
+            reports[0].instrument_id,
+            reports[0].order_side,
+            reports[0].price
+        ),
+        (spot, Some(OrderSide::Buy), None)
+    );
+    assert_eq!(errors_naming_sent(&rpc, 2), Vec::<String>::new());
+    assert!(client.table().entries.is_empty());
 }
 
 /// The logs of our mass cancel of instrument 0 that took `orders` off the
@@ -4331,18 +4424,29 @@ async fn an_order_a_mass_cancel_names_ahead_of_its_submit_stays_held_across_a_re
     capture_logs();
     client.cancel_all_orders(cancel_all(spot, None)).unwrap();
 
-    let events = order_events(&mut rx, 4).await;
+    eventually(|| rpc.sent().len() == 4 && client.task_count() == IDLE_TASKS + 1).await;
+    let (reports, events) = drained_reports(&mut rx);
     assert_eq!(
         shape(&events),
         [
             ("Submitted", None),
             ("Canceled", vid(700)),
             ("Canceled", vid(701)),
-            ("Canceled", vid(705))
         ]
     );
-    // 705 had an order to name. 706 had none, and `O-PEND` may be the one
-    // that placed it.
+    // 705 had a cached order to name: its report, with nothing filled. 706
+    // had none, and `O-PEND` may be the one that placed it.
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert_eq!(
+        report_shown(&reports[0]),
+        (
+            "0-705".to_string(),
+            Some("O-EXT".to_string()),
+            OrderStatus::Canceled,
+            "0.100000000".to_string(),
+            "0.000000000".to_string()
+        )
+    );
     let held = BTreeMap::from([((0, 706), QTY_RAW)]);
     assert_eq!(client.table().canceled, held);
     assert_eq!(errors_naming_sent(&rpc, 3), Vec::<String>::new());

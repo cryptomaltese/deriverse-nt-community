@@ -4,8 +4,7 @@
 `deriverse-nt`, lib `deriverse_nt`).
 Venue sources cited below live in the research clone set (`deriverse/kit`,
 `deriverse/kit-example`, `deriverse/drv-smart-contract-common`). Line
-citations hold at kit 1.0.76 = `5f17de8` (the kit is at 1.0.77; its
-citations are not re-read there), drv-models v0.2.84 = `97982ab`,
+citations hold at kit 1.0.76 = `5f17de8`, drv-models v0.2.84 = `97982ab`,
 NT `nautilus-*` 0.69.0 (`v2.0.0rc10`).
 
 ---
@@ -48,7 +47,7 @@ Header fields:
 | `dec_factor` | `i64` | asset↔crncy decimal conversion factor |
 | `best_bid`, `best_ask` | `i64` | spot TOB prices (raw scaled) |
 | `perp_best_bid`, `perp_best_ask` | `i64` | perp TOB prices (raw scaled) |
-| `perp_funding_rate` | `f64` | current funding rate (units unverified pre-launch; §1.7) |
+| `perp_funding_rate` | `f64` | current funding rate (§1.7) |
 | `perp_funding_rate_time` | `u32` | last funding recalculation time |
 | `perp_underlying_px` | `i64` | index/underlying price used in calculations |
 | `slot`, `perp_slot` | `u32` | last writable-access slots (spot / perp) |
@@ -202,8 +201,7 @@ Instrument-scoped reports carry `seq_no: i64`, one sequence per instrument
 shared by all clients (head: the header's `log_seq_no`).
 
 A crossing order logs one tag-11 line per resting order or pool fill
-matched. Crossing-IOC
-shape: PLACE `ioc = 1`, FILL (resting order), FILL (pool), FEES, no NEW.
+matched.
 
 Venue order-id binding (the venue has no client-order-id field): §1.9.
 `TxRecord { signature, venue_order_id:
@@ -254,10 +252,10 @@ JSON-RPC `error`, else `HTTP <status>: <body excerpt>` (§2.1), and the send
 is not repeated. A reply with status ≥ 500 leaves the transaction `Pending`
 (Invariant 5), whatever its body holds. Of any other reply the body is read:
 a JSON-RPC `error` member (preflight or program error) is `Rejected{reason}`,
-reason = its message, then each `error.data.logs` line on a line of its own,
-as one endpoint text (§2.1); an undecodable body, and one with neither an
-`error` nor a signature, leave the transaction `Pending`, as no reply does.
-NT events: §1.9.
+reason = the error as endpoint text (§2.1); an undecodable body, and one with
+neither an `error` nor a signature, leave the transaction `Pending`, as no
+reply does. A `Rejected` carries `err` beside its reason: the reply's
+`error.data.err` as compact JSON, when the body holds one. NT events: §1.9.
 
 Each `TxRecord` pins the `last_valid_block_height` its transaction was signed
 against. In-flight states:
@@ -270,9 +268,9 @@ program failed), `Expired` (the only cancel-by-timeout).
 Continuous premium funding: the funding-rate integral accrues
 `(P_perp − P_asset) / 86 400` per second — a 24-hour funding period
 (whitepaper; engine constant visible in `perp_funding_rate` +
-`perp_funding_rate_time`). `perp_funding_rate` units are unverified until a
-perp book is live (Invariant 9; emitted unit: §6). `PerpFundingReport`
-(tag 24) gives per-client settled funding for attribution once live.
+`perp_funding_rate_time`). The unit of `perp_funding_rate`: Invariant 9; the
+emitted unit: §6. `PerpFundingReport` (tag 24) carries a client's settled
+funding.
 
 ### 1.8 Accounts read for state
 
@@ -332,7 +330,8 @@ Instrument provider: `getProgramAccounts` filtered to
 `AccountType::Instr = 7` discriminator → decode headers → one
 `CurrencyPair` per `Instr` account, whatever its `mask`; the token registry (`state/token.rs` / kit
 `TokenStateModel`) resolves `asset_token_id` / `crncy_token_id` to mint +
-decimals — it carries no ticker names. Price precision 9, from `DF`, and
+decimals — it carries no ticker names. An `Instr` account over a token the
+registry does not hold is skipped, one `warn`. Price precision 9, from `DF`, and
 `price_increment` = `1/DF`; size precision `min(asset_token_decs_count, 9)`
 and `size_increment` = one unit of it. Symbol grammar: `Symbol` =
 `{ASSET}-{CRNCY}` (mainnet instr_id 0 ⇒ `WSOL-USDC`); `InstrumentId` =
@@ -365,12 +364,12 @@ response resolving it arrives; for a pre-send failure, the failure's time.
 | Outcome | NT events | Ledger (Inv 11) |
 |---|---|---|
 | pre-send failure: MARKET with no two-sided book; a MARKET book read that fails (an error reply, no account, a failed decode), a blockhash or build error, a signature equal to another key's ledger entry (Inv 11) | `OrderRejected(DERIVERSE_NO_QUOTE)` for the first; `OrderRejected(DERIVERSE_SUBMIT_ERROR: <e>)` for the others; nothing sent | none |
-| `Rejected{reason}` or `Confirmed{err: Some(e)}`, where the spot instruction failed `NoTradeIOC` (210, §1.4) | `OrderCanceled` (no venue order id) | terminal |
+| `Rejected` or `Confirmed` whose `err` equals `{"InstructionError":[2,{"Custom":210}]}`: `NoTradeIOC` (§1.4) from the spot instruction, at index 2 of its transaction | `OrderCanceled` (no venue order id) | terminal |
 | any other `Rejected{reason}` (§1.6) | `OrderRejected(reason)` | terminal |
 | `Expired` (§1.6 step 7) | `OrderCanceled` (no venue order id) | pruned |
 | any other `Confirmed{err: Some(e)}` | `OrderRejected(DERIVERSE_PROGRAM_ERROR: <e>)`, `<e>` as endpoint text (§2.1) | terminal |
 | `Confirmed{err: None}`, untruncated: `P`, `F` × k ≥ 0 each convertible by the mapping below, no `N` | `OrderAccepted(P.order_id)`, `OrderFilled` × k, then `OrderCanceled` iff `Σ F.qty < P.qty` | terminal |
-| `Confirmed{err: None}`, untruncated, with log lines: no `P`, no `F` | `OrderCanceled` (no venue order id) | terminal |
+| `Confirmed{err: None}`, untruncated, with log lines: no `P`, no `F`, no `N` | `OrderCanceled` (no venue order id) | terminal |
 | `Confirmed{err: None}`: no log lines (`meta.logMessages` null), truncated, `N` present, `F` without `P`, or an `F` the mapping below cannot convert | `OrderAccepted` + `OrderFilled` × k iff `P` exists; no terminal event; error logged | retained |
 | transport failure (§1.6) | none until a row above | retained |
 
@@ -488,10 +487,8 @@ pub enum TxOutcome {
 }
 ```
 
-The v0 transaction wire format is hand-rolled; `solana-pubkey` supplies
-the `Pubkey` type and PDA derivation (no solana-sdk dependency). `build_signed_tx(...) ->
-VersionedTransaction` is byte-identical to `@deriverse/kit`'s for identical
-`(keypair, blockhash, order)`.
+`build_signed_tx(...) -> VersionedTransaction` is byte-identical to
+`@deriverse/kit`'s for identical `(keypair, blockhash, order)`.
 
 ### 2.4 Clients and factories
 
@@ -522,13 +519,13 @@ The data client's `FeedFreshness` handle holds, per instrument, `last_slot`
 | Method | Behaviour |
 |---|---|
 | `submit_order` | §1.4 mapping, §1.9 events |
-| `submit_order_list` | the §1.4 `UNSUPPORTED_ORDER_LIST` row per order, and no other row |
+| `submit_order_list` | §1.4: the `UNSUPPORTED_ORDER_LIST` row, per order |
 | `modify_order` | `OrderModifyDenied(DERIVERSE_NOTHING_RESTS)`, `venue_order_id` = the command's, else the cached order's, `causation_id` = the command's id |
 | `cancel_order`, `batch_cancel_orders`, `cancel_all_orders` | one `OrderCancelDenied(DERIVERSE_NOTHING_RESTS)` per targeted order (`cancel_all_orders`: the open cached orders of its instrument and side, or of both sides when the command names none), `causation_id` = the command's id (`batch_cancel_orders`: the member cancel's) |
 | `query_order` | no event; a `Pending` transaction's poll resolves its order (§1.6 step 7, which states the bound and what it needs of the endpoint) |
 | `query_account` | a §1.8 read |
 | `generate_order_status_reports` | §1.8 `SpotClientInfo` read of the command's instrument, else of every `SpotOrders` row inside the directory: a bid or ask count > 0 ⇒ `Err(DERIVERSE_RESTING_ORDERS)`, else `Ok(vec![])`; `generate_order_status_report` ⇒ `Ok(None)` |
-| `generate_fill_reports` | the session's emitted `OrderFilled`s as `FillReport`s, filtered per the command |
+| `generate_fill_reports` | the `OrderFilled`s this client has emitted since `new`, as `FillReport`s, filtered per the command |
 | `generate_position_status_reports` | `Ok(vec![])` |
 | `generate_mass_status` | the trait's default (`clients/execution.rs:458–468`): the three report sets above; an `Err` propagates under the default's context |
 | `retain_unresolved_submissions` | `true` (Invariant 5) |
@@ -602,7 +599,8 @@ or a `u16` port;
 for any other value `endpoints()`, the config's builder of that transport and
 the transport's constructor (`DeriverseRpcClient::new`,
 `DeriverseRpcSubscriptionClient::new`) are `Err`, and the error names the
-field and no part of the value. A transport's constructor given an `http` or a
+field and no part of the value. The execution config builds no websocket and
+does not check `ws_url`. A transport's constructor given an `http` or a
 `ws` URL logs one `warn` record naming the field and `<host>[:<port>]`.
 `api_key_path` names
 a file holding one API key: visible ASCII, surrounding whitespace ignored, and
@@ -625,8 +623,8 @@ declares its subcommands and what each value flag takes (`Takes`: non-empty
 text, one of a word list, `u32`, `u64`, `i64`, a finite number).
 Errors: a first argument that is not a declared subcommand, or none where the
 bin declares any; `--flag=value`; a flag the bin does not take; a value flag
-without a value, with a value it does not take, or given twice; any other
-argument. No error of `CliArgs::parse` echoes a flag's value or a positional
+without a value (an argument that begins with `--` is not one), with a value
+it does not take, or given twice; any other argument. No error of `CliArgs::parse` echoes a flag's value or a positional
 argument; a flag is named, one the bin does not take included. A check a bin
 makes after it may name a value it has parsed. Each bin writes
 `endpoints: <endpoints()>` to stderr before any request, and `drv-exec-live`
@@ -646,8 +644,9 @@ the adapter authenticates the venue, not the Strategy.
    quote, §1.3).
    `ts_event` = wall-clock receive time (`UnixNanos`) at notification
    arrival; slot never enters the tick.
-2. Degraded flag. An instrument's feed is marked degraded, and surfaced
-   loudly, while either holds:
+2. Degraded flag. A watchdog pass, every 2 s from `connect`, marks an
+   instrument's feed degraded, and surfaces it loudly, when either holds,
+   and clears the mark when neither does:
    - silent: the heartbeat (the newest slot `slotSubscribe` notified) has
      not changed for `staleness_threshold_slots × SLOT_TIME_MAX`, a time
      each session's watchdog counts from its own start at `connect`;
@@ -661,16 +660,17 @@ the adapter authenticates the venue, not the Strategy.
    (`get_account_info`, `data_slice = (0, INSTR_SNAPSHOT_LEN)`) are a
    subscription's first and the interval's:
    - First read: when the subscription's drain starts, in a task of its
-     own. Emitted as the quote iff its slot is newer than `last_slot` and
-     its book is two-sided; a newer slot becomes `last_slot` either way.
+     own. Emitted as the quote iff its slot is newer than `last_slot`, its
+     book is two-sided and its top is a quote (§1.3); a newer slot becomes
+     `last_slot` either way.
    - Interval read: every subscription each `reconcile_interval_secs`, from
      one interval after `connect`. A two-sided REST top of book whose
      level-0 bid/ask `px` pair equals the last emitted quote's agrees (sizes
      are not compared): counted, nothing emitted. With another pair it
      diverges: counted, and emitted as the quote iff its slot is newer than
-     `last_slot`, which it then becomes. With no quote emitted yet in this
-     session (`connect` forgets the last quote's prices; `last_slot` stays)
-     it does neither, and is emitted under the same slot rule. A one-sided
+     `last_slot` and its top is a quote (§1.3). With no quote emitted yet in
+     this session (`connect` forgets the last quote's prices; `last_slot`
+     stays) it does neither, and is emitted under the same rule. A one-sided
      REST book is skipped. An agreeing read and a one-sided one leave
      `last_slot` as it is; any other sets it when its slot is newer, whether
      or not it emits a quote (§1.3).
@@ -730,8 +730,12 @@ the adapter authenticates the venue, not the Strategy.
 17. Every task the execution client spawns (each submit's confirm/expire
     poll, unbounded at the transport layer; the account-state interval) is
     tracked; `stop`, `disconnect` and `dispose` abort and drain them
-    idempotently. An aborted poll's ledger entry is retained (Invariant 11);
-    the next `connect` restarts that entry's §1.6 step-7 poll.
+    idempotently. An aborted poll's ledger entry is retained (Invariant 11).
+    The next `connect` restarts the §1.6 step-7 poll of every retained entry
+    but three kinds, which stay as they are: one that a §1.9 retained row
+    left on a `Confirmed` transaction; one whose order is not in the cache
+    and one whose instrument is not a spot instrument of the new directory,
+    each logged at `error`.
 18. The data client's `stop`, `disconnect`, `reset` and `dispose` end its
     session: every task it spawned stops at its next wait, and its socket, or
     its connect in progress, closes. Every wait of a session task polls the
@@ -817,8 +821,6 @@ Out:
   is emitted).
 - RB-tree book reconstruction; candles; LP/launchpad/swap/Kamino surfaces;
   liquidation (`PerpForcedClose`) as an action; seat resale strategy.
-- Resting spot orders (GTC, post_only as `MakerOnly`, maker fills, the spot
-  open-order decode, `SpotMassCancel`) and `modify_order` as one tag-88
-  `SpotQuotesReplaceV2` quote with `BailOnOrderNotFound` → `OrderUpdated`
-  (new venue id).
+- Resting spot orders (GTC, post-only, maker fills, the spot open-order
+  decode, `SpotMassCancel`) and `modify_order`.
 - Wiring into a consuming strategy; the reduce-only conflict: §6.

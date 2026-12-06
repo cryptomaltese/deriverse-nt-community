@@ -80,6 +80,9 @@ order id: with `memo_tag` unset, the signed bytes of the golden transactions are
   per resting order of the command's instrument, else per resting order;
   `generate_order_status_report` is the one the venue order id names, else the cached order's.
   Neither reads the endpoint, and both are an error while the client is not connected.
+- **`generate_fill_reports` serves the newest 10,000 fills** (`FILL_REPORTS_MAX`). The client
+  kept one fill report per `OrderFilled` for as long as it lived; it now drops the oldest
+  past that count.
 - **`register_external_order`.** The client records the order a node registers under a
   resting order's venue order id, and that order's events name it from then on. A resting
   order with no order of the node's (one found at `connect`, or by a read) has its

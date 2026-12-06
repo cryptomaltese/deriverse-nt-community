@@ -316,11 +316,12 @@ pub struct Entry {
 pub struct OrderTable {
     pub entries: BTreeMap<OrderKey, Entry>,
     pub base: BTreeMap<u32, (u64, i64)>,
-    /// The orders a cancel or a mass cancel of the ledger took off the book
-    /// that were no entry: the transaction was applied before the submit
+    /// The held orders: those a cancel or a mass cancel of the ledger took
+    /// off the book that were no entry, each with its line's `qty`, what
+    /// was left of it then. The transaction was applied before the submit
     /// that placed the order. That submit, applied, takes its order from
     /// here and is canceled in place of becoming an entry.
-    pub canceled: BTreeSet<OrderKey>,
+    pub canceled: BTreeMap<OrderKey, i64>,
 }
 
 /// What the ledger holds an applied transaction as (spec §1.9 Apply).
@@ -365,6 +366,12 @@ pub enum Effect {
     },
     /// `OrderCanceled`, with P's venue order id or none.
     Canceled(Option<OrderKey>),
+    /// The submit's order was held, and its cancel's line left less than
+    /// the submit's own lines did (`qty < N.qty`): fills the client has not
+    /// applied came between. The order's `OrderStatusReport`, `CANCELED`,
+    /// in the `OrderCanceled`'s place: side, price and quantity `P`'s,
+    /// `remaining` the held line's `qty`.
+    CanceledShort(OrderKey, Entry),
     /// `OrderFilled`, maker, of the entry, and the entry as the line leaves
     /// it (`remaining` 0: it went).
     EntryFilled(OrderKey, Fill, Entry),
@@ -372,12 +379,18 @@ pub enum Effect {
     /// or a mass cancel of the ledger, of the order its line names, an entry
     /// or not (`None`).
     EntryCanceled(OrderKey, Option<Entry>),
+    /// The entry went, and its line left less than the table held (`qty <
+    /// remaining`): fills the client has not applied came before it. The
+    /// entry's `OrderStatusReport`, `CANCELED`, in the `OrderCanceled`'s
+    /// place: the entry with `remaining` the line's `qty`.
+    EntryCanceledShort(OrderKey, Entry),
 }
 
 impl Effect {
-    /// This is the `OrderCanceled` of `key`'s entry or order.
+    /// This takes `key`'s entry or order off: its cancel, as an event or as
+    /// the report in the event's place.
     fn cancels(&self, key: OrderKey) -> bool {
-        matches!(self, Self::EntryCanceled(k, _) if *k == key)
+        matches!(self, Self::EntryCanceled(k, _) | Self::EntryCanceledShort(k, _) if *k == key)
     }
 }
 
@@ -601,8 +614,8 @@ pub struct Applied {
 /// | submit, untruncated, with log lines: no `P`, no `F`, no `N` | `Canceled(None)` |
 /// | submit, any other logs (null, truncated, an `N` the first row does not admit or one it wants and does not find, `F` without `P`, an `F` not convertible) | `anomaly`: `Accepted` and one `Filled` per convertible `F` iff `P`; no terminal effect, no entry |
 /// | any transaction, untruncated: a tag-11 line of `c` naming an entry, on the entry's side, `F.qty ≤ remaining` | `EntryFilled`; `remaining −= F.qty`; at 0 the entry goes |
-/// | any transaction, untruncated: a tag-13 or tag-14 line of `c`, or a tag-17 line under a tag-16 line of `c`, naming an entry | `EntryCanceled`; the entry goes |
-/// | a cancel of the ledger, untruncated: each tag-13 line, and each tag-17 line under a tag-16 line | `EntryCanceled` of the order it names, an entry or not, whatever its `seq_no`; one that is no entry goes to `table.canceled` |
+/// | any transaction, untruncated: a tag-13 or tag-14 line of `c`, or a tag-17 line under a tag-16 line of `c`, naming an entry | `EntryCanceled`; the entry goes. A line whose `qty` is below the entry's `remaining`: `EntryCanceledShort` in its place; above it: one text in `errors` |
+/// | a cancel of the ledger, untruncated: each tag-13 line, and each tag-17 line under a tag-16 line | the row above for the order it names, an entry or not, whatever its `seq_no`; one that is no entry goes to `table.canceled` with its `qty` |
 /// | no submit, truncated or null logs | `anomaly`; no line is read |
 /// | any transaction, untruncated: a tag-11 or tag-14 line of `c` with no instrument (spec §1.5), or a tag-11 line naming an entry that does not admit it | one text in `errors`; the other lines are read |
 ///
@@ -612,10 +625,11 @@ pub struct Applied {
 ///
 /// A cancel of the ledger may be applied before the submit of an order it
 /// took off the book: its line names no entry then, and the order is held
-/// in `table.canceled`. A submit takes its `P`'s order out of there,
-/// whatever its row; on the first row with `N`, the effect is `Canceled`
-/// with `P`'s order in place of the entry and of `Updated`. The caller
-/// decides which of these orders stay held between two transactions.
+/// in `table.canceled` with its line's `qty`. A submit takes its `P`'s
+/// order out of there, whatever its row; on the first row with `N`, the
+/// effect is `Canceled` with `P`'s order in place of the entry and of
+/// `Updated`, or `CanceledShort` when the held `qty` is below `N.qty`. The
+/// caller decides which of these orders stay held between two transactions.
 pub fn apply(
     table: &mut OrderTable,
     c: Option<u32>,
@@ -728,14 +742,14 @@ pub fn apply(
                 mass = None;
                 if read {
                     let (key, ours) = ((r.instr_id.0, r.order_id), c == Some(r.client_id.0));
-                    cancel_line(table, key, r.seq_no, of_ledger, ours, &mut out);
+                    cancel_line(table, key, (r.qty, r.seq_no), of_ledger, ours, &mut out);
                 }
             }
             DeriverseLogEvent::SpotOrderRevoke(r) if read && c == Some(r.client_id.0) => {
                 match instr {
                     Some(instr_id) => {
                         let key = (*instr_id, r.order_id);
-                        cancel_line(table, key, r.seq_no, false, true, &mut out);
+                        cancel_line(table, key, (r.qty, r.seq_no), false, true, &mut out);
                     }
                     None => out.errors.push(format!(
                         "SpotOrderRevoke of our order {} (seq_no {}) has no instrument",
@@ -749,7 +763,7 @@ pub fn apply(
             DeriverseLogEvent::SpotMassCancel(r) if read => {
                 if let Some((client, instr_id)) = mass {
                     let (key, ours) = ((instr_id, r.order_id), c == Some(client));
-                    cancel_line(table, key, r.seq_no, of_ledger, ours, &mut out);
+                    cancel_line(table, key, (r.qty, r.seq_no), of_ledger, ours, &mut out);
                 }
             }
             _ => {}
@@ -760,14 +774,36 @@ pub fn apply(
         return out;
     };
     // A cancel of the ledger, applied before this submit, took its order off.
-    let canceled = own_key.is_some_and(|key| table.canceled.remove(&key));
+    let held = own_key.and_then(|key| table.canceled.remove(&key));
     if !anomalies.is_empty() {
         out.anomaly = Some(anomalies.join("; "));
         return out;
     }
-    match (place, rests) {
-        (Some(_), Some(_)) if canceled => out.effects.push(Effect::Canceled(own_key)),
-        (Some(p), Some(n)) => {
+    match (place, rests, held) {
+        (Some(p), Some(n), Some(left)) => {
+            let key = (p.instr_id.0, p.order_id);
+            if (0..n.qty).contains(&left) {
+                // Fills the client has not applied came before the cancel.
+                let reported = Entry {
+                    side: p.side,
+                    price: p.price,
+                    quantity: p.qty,
+                    remaining: left,
+                };
+                out.effects.push(Effect::CanceledShort(key, reported));
+            } else {
+                if left != n.qty {
+                    out.errors.push(format!(
+                        "{} was cancelled with {left} left by its line, and its own submit \
+                         left {} of it",
+                        venue_order_id(key),
+                        n.qty
+                    ));
+                }
+                out.effects.push(Effect::Canceled(own_key));
+            }
+        }
+        (Some(p), Some(n), None) => {
             let key = (p.instr_id.0, p.order_id);
             let entry = Entry {
                 side: p.side,
@@ -809,11 +845,11 @@ pub fn apply(
                 }
             }
         }
-        (Some(p), None) if filled < i128::from(p.qty) => {
+        (Some(p), None, _) if filled < i128::from(p.qty) => {
             out.effects.push(Effect::Canceled(own_key));
         }
-        (Some(_), None) => {}
-        (None, _) => out.effects.push(Effect::Canceled(None)),
+        (Some(_), None, _) => {}
+        (None, _, _) => out.effects.push(Effect::Canceled(None)),
     }
     out
 }
@@ -969,16 +1005,21 @@ fn maker_fill(
     }
 }
 
-/// A line that takes `key` off the book (spec §1.9 Apply, the fifth row).
-/// `of_ledger`: a tag-13 or tag-17 line of a cancel or a mass cancel of the
-/// ledger, read whatever its `seq_no` and whether or not `key` is an entry;
-/// an order that is no entry goes to `table.canceled`.
-/// Any other line is read iff it is ours, at or past its instrument's base
-/// head, and names an entry.
+/// A line that takes `key` off the book (spec §1.9 Apply, the fifth row),
+/// and says `qty` was left of it. `of_ledger`: a tag-13 or tag-17 line of a
+/// cancel or a mass cancel of the ledger, read whatever its `seq_no` and
+/// whether or not `key` is an entry; an order that is no entry is held, in
+/// `table.canceled`, with its `qty`. Any other line is read iff it is ours,
+/// at or past its instrument's base head, and names an entry.
+///
+/// The entry goes. With `qty` below its `remaining`, fills the client has
+/// not applied came before the line: `EntryCanceledShort`, the entry's
+/// report in the `OrderCanceled`'s place. With `qty` above it, or below
+/// zero, one error. What a settle undoes is the entry as the table held it.
 fn cancel_line(
     table: &mut OrderTable,
     key: OrderKey,
-    seq_no: i64,
+    (qty, seq_no): (i64, i64),
     of_ledger: bool,
     ours: bool,
     out: &mut Applied,
@@ -986,7 +1027,7 @@ fn cancel_line(
     let entry = if of_ledger {
         let entry = table.entries.remove(&key);
         if entry.is_none() {
-            table.canceled.insert(key);
+            table.canceled.insert(key, qty);
         }
         entry
     } else if !ours || table.below_head(key.0, seq_no) {
@@ -997,14 +1038,31 @@ fn cancel_line(
         };
         Some(entry)
     };
-    if let Some(entry) = entry {
-        out.moves.push(Move {
-            seq_no,
-            key,
-            moved: Moved::Gone(entry),
-        });
+    let Some(entry) = entry else {
+        out.effects.push(Effect::EntryCanceled(key, None));
+        return;
+    };
+    out.moves.push(Move {
+        seq_no,
+        key,
+        moved: Moved::Gone(entry),
+    });
+    if (0..entry.remaining).contains(&qty) {
+        let reported = Entry {
+            remaining: qty,
+            ..entry
+        };
+        out.effects.push(Effect::EntryCanceledShort(key, reported));
+        return;
     }
-    out.effects.push(Effect::EntryCanceled(key, entry));
+    if qty != entry.remaining {
+        out.errors.push(format!(
+            "{} went with {qty} left by its line (seq_no {seq_no}), and the table held {} of it",
+            venue_order_id(key),
+            entry.remaining
+        ));
+    }
+    out.effects.push(Effect::EntryCanceled(key, Some(entry)));
 }
 
 /// Spot `AccountState` balances (spec §1.8), one per token `t` of the
@@ -2277,7 +2335,7 @@ impl Runner {
             cached,
             ..
         } = &mut *resting;
-        table.canceled.retain(|key| {
+        table.canceled.retain(|key, _| {
             !cached.get(key).is_some_and(|c| c.open) && self.open_submit(submits, key.0)
         });
         if !applied.effects.is_empty() {
@@ -2312,17 +2370,25 @@ impl Runner {
                     self.emitter
                         .emit_order_canceled(order, key.map(venue_order_id), ts);
                 }
+                (Effect::CanceledShort(key, left), Some(order)) => {
+                    let order = Some(Ident::of(order));
+                    self.send_entry_report(*key, left, order, Stated::Canceled, ts);
+                }
                 (Effect::EntryFilled(key, fill, left), _) => {
                     self.emit_entry(resting.order_of(key), *key, left, Some(fill), ts);
                 }
                 (Effect::EntryCanceled(key, Some(entry)), _) => {
                     self.emit_entry(resting.order_of(key), *key, entry, None, ts);
                 }
+                (Effect::EntryCanceledShort(key, left), _) => {
+                    let order = resting.order_of(key);
+                    self.send_entry_report(*key, left, order, Stated::Canceled, ts);
+                }
                 (Effect::EntryCanceled(key, None), _) => {
                     let id = venue_order_id(*key);
                     match resting.cached.get(key).filter(|c| c.open) {
                         Some(cached) => self.emit_canceled(cached.order, *key, ts),
-                        None if resting.table.canceled.contains(key) => log::warn!(
+                        None if resting.table.canceled.contains_key(key) => log::warn!(
                             "{at}: {id} is no entry and no cached open order: held for a                              submit on its instrument that is not applied yet"
                         ),
                         None => log::error!(
@@ -3963,24 +4029,28 @@ mod tests {
         })
     }
 
-    /// Tag 13: `client`'s cancel of `order_id` on instrument 0.
-    fn cancel(client: u32, order_id: i64, seq_no: i64) -> String {
+    /// Tag 13: `client`'s cancel of `order_id` on instrument 0, which left
+    /// `qty`.
+    fn cancel(client: u32, order_id: i64, qty: i64, seq_no: i64) -> String {
         line(&SpotOrderCancelReport {
             tag: log_type::SPOT_ORDER_CANCEL,
             client_id: ClientId(client),
             instr_id: InstrId(0),
             order_id,
+            qty,
             seq_no,
             ..Default::default()
         })
     }
 
-    /// Tag 14: the program took `client`'s `order_id` off the book.
-    fn revoke(client: u32, order_id: i64, seq_no: i64) -> String {
+    /// Tag 14: the program took `client`'s `order_id` off the book, which
+    /// left `qty`.
+    fn revoke(client: u32, order_id: i64, qty: i64, seq_no: i64) -> String {
         line(&SpotOrderRevokeReport {
             tag: log_type::SPOT_ORDER_REVOKE,
             client_id: ClientId(client),
             order_id,
+            qty,
             seq_no,
             ..Default::default()
         })
@@ -3997,11 +4067,12 @@ mod tests {
         })
     }
 
-    /// Tag 17: one order a mass cancel took off.
-    fn mass_cancel(order_id: i64, seq_no: i64) -> String {
+    /// Tag 17: one order a mass cancel took off, which left `qty`.
+    fn mass_cancel(order_id: i64, qty: i64, seq_no: i64) -> String {
         line(&SpotMassCancelReport {
             tag: log_type::SPOT_MASS_CANCEL,
             order_id,
+            qty,
             seq_no,
             ..Default::default()
         })
@@ -4104,11 +4175,21 @@ mod tests {
                     price,
                 } => format!("Updated {} {quantity} {price}", venue_order_id(*key)),
                 Effect::Canceled(Some(k)) => format!("Canceled {}", venue_order_id(*k)),
+                Effect::CanceledShort(k, left) => {
+                    format!("CanceledShort {} {}", venue_order_id(*k), left.remaining)
+                }
                 Effect::Canceled(None) => "Canceled".to_string(),
                 Effect::EntryFilled(k, f, _) => {
                     format!("EntryFilled {} {}", venue_order_id(*k), fill(f))
                 }
                 Effect::EntryCanceled(k, _) => format!("EntryCanceled {}", venue_order_id(*k)),
+                Effect::EntryCanceledShort(k, left) => {
+                    format!(
+                        "EntryCanceledShort {} {}",
+                        venue_order_id(*k),
+                        left.remaining
+                    )
+                }
             })
             .collect()
     }
@@ -4774,10 +4855,10 @@ mod tests {
             &mut entries,
             &logs(&[
                 fill_of_ours(1, 690, 1_000, 0, 11),
-                revoke(C, 691, 12),
+                revoke(C, 691, 1, 12),
                 // Another client's: not ours to report.
                 fill(13, 5, 1_000, 76_000_000_000, 13),
-                revoke(13, 6, 14),
+                revoke(13, 6, 1, 14),
             ]),
         );
         assert_eq!(out.effects, vec![]);
@@ -4797,21 +4878,21 @@ mod tests {
         let out = other(
             &mut entries,
             &logs(&[
-                cancel(C, 690, 20),
+                cancel(C, 690, 1, 20),
                 // Another client's cancel, and one of ours naming no entry.
-                cancel(13, 691, 21),
-                cancel(C, 555, 22),
+                cancel(13, 691, 1, 21),
+                cancel(C, 555, 1, 22),
                 // A revoke under the cancel's instrument.
-                revoke(C, 692, 23),
-                revoke(13, 691, 24),
+                revoke(C, 692, 1, 23),
+                revoke(13, 691, 1, 24),
                 mass_head(C, 25),
-                mass_cancel(693, 26),
+                mass_cancel(693, 1, 26),
                 // Under another client's head.
                 mass_head(13, 27),
-                mass_cancel(691, 28),
+                mass_cancel(691, 1, 28),
                 // Under no mass cancel's head.
                 place_by(13, 1, 900, 1, 29),
-                mass_cancel(694, 30),
+                mass_cancel(694, 1, 30),
             ]),
         );
         assert_eq!(
@@ -4826,6 +4907,131 @@ mod tests {
         assert_eq!(order_ids(&entries), [691, 694]);
     }
 
+    /// Spec §1.9 Apply, the fifth row: a line that takes an entry off says
+    /// what was left of it. Less than the table holds: fills the client has
+    /// not applied came before the line, and the entry's report takes the
+    /// `OrderCanceled`'s place, with `remaining` the line's `qty`. As much:
+    /// the `OrderCanceled`. More, or below zero: one error, and the
+    /// `OrderCanceled`. The entry goes in every case, and what the table
+    /// held of it is what a settle undoes. By tag 13, tag 14 and tag 17, in
+    /// a transaction of the ledger and in any other.
+    #[test]
+    fn a_line_that_takes_an_entry_off_is_read_for_what_it_left() {
+        let lines = |left: i64| {
+            [
+                (Role::Other, logs(&[cancel(C, 690, left, 20)])),
+                (
+                    Role::Other,
+                    logs(&[place_by(13, 1, 900, 1, 19), revoke(C, 690, left, 20)]),
+                ),
+                (
+                    Role::Other,
+                    logs(&[mass_head(C, 19), mass_cancel(690, left, 20)]),
+                ),
+                (Role::Cancel, logs(&[cancel(C, 690, left, 20)])),
+                (
+                    Role::Cancel,
+                    logs(&[mass_head(C, 19), mass_cancel(690, left, 20)]),
+                ),
+            ]
+        };
+        let held = table(&[(690, 1, 3_000)]).entries[&(0, 690)];
+        for (left, shows, errors) in [
+            (2_000, "EntryCanceledShort 0-690 2000", 0),
+            (0, "EntryCanceledShort 0-690 0", 0),
+            (3_000, "EntryCanceled 0-690", 0),
+            (3_001, "EntryCanceled 0-690", 1),
+            (-1, "EntryCanceled 0-690", 1),
+        ] {
+            for (n, (role, lines)) in lines(left).into_iter().enumerate() {
+                let mut t = table(&[(690, 1, 3_000)]);
+                let out = apply(&mut t, Some(C), role, &lines, PROGRAM_ID, &ctxs());
+                assert_eq!(shown(&out), [shows], "left {left}, case {n}");
+                assert_eq!(
+                    out.errors.len(),
+                    errors,
+                    "left {left}, case {n}: {:?}",
+                    out.errors
+                );
+                assert_eq!(out.anomaly, None);
+                assert!(t.entries.is_empty(), "left {left}, case {n}");
+                let gone = Move {
+                    seq_no: 20,
+                    key: (0, 690),
+                    moved: Moved::Gone(held),
+                };
+                assert_eq!(out.moves, [gone], "left {left}, case {n}");
+                // The report's entry is the table's, but for what is left.
+                if let Effect::EntryCanceledShort(_, reported) = &out.effects[0] {
+                    assert_eq!(
+                        *reported,
+                        Entry {
+                            remaining: left,
+                            ..held
+                        }
+                    );
+                }
+            }
+        }
+    }
+
+    /// Spec §1.9 Apply: a held order keeps its line's `qty`. The submit
+    /// whose `P` names it, on the first row with `N`: with less left by the
+    /// cancel's line than by the submit's own (`qty < N.qty`), the order's
+    /// report takes the `OrderCanceled`'s place, after the `OrderAccepted`
+    /// and the taker fills; with as much, the `OrderCanceled`. No entry
+    /// either way.
+    #[test]
+    fn a_held_order_is_reported_for_what_its_cancel_left_of_it() {
+        // P 3 000, one taker fill of 1 000, N 2 000.
+        let submit = logs(&[
+            place_gtc(701, 3_000, 10),
+            fill(13, 690, 1_000, 76_000_000_000, 11),
+            new_order(2_000, 12),
+            fees(5, 13),
+        ]);
+        let filled = "Filled 0-701 0-11 0.000001000 76.000000000 0.00000500 USDC";
+        for (left, last, errors) in [
+            (1_200, "CanceledShort 0-701 1200", 0),
+            (0, "CanceledShort 0-701 0", 0),
+            (2_000, "Canceled 0-701", 0),
+            (2_001, "Canceled 0-701", 1),
+        ] {
+            let mut t = OrderTable::default();
+            let role = Role::Cancel;
+            let mass = mass_of_700_and_701(left);
+            apply(&mut t, Some(C), role, &mass, PROGRAM_ID, &ctxs());
+            assert_eq!(
+                t.canceled,
+                BTreeMap::from([((0, 700), 1), ((0, 701), left)])
+            );
+            let out = submit_on(&mut t, &submit);
+            assert_eq!(shown(&out), ["Accepted 0-701", filled, last], "left {left}");
+            assert_eq!(out.errors.len(), errors, "left {left}: {:?}", out.errors);
+            assert_eq!((out.anomaly, &out.moves), (None, &vec![]));
+            assert!(t.entries.is_empty());
+            assert_eq!(t.canceled, BTreeMap::from([((0, 700), 1)]), "taken out");
+            if let Effect::CanceledShort(_, reported) = &out.effects[2] {
+                let of_p = Entry {
+                    side: 0,
+                    price: PRICE,
+                    quantity: 3_000,
+                    remaining: left,
+                };
+                assert_eq!(*reported, of_p);
+            }
+        }
+        // The anomaly row takes the held order out and gives no terminal
+        // effect, whatever its line left.
+        let mut t = OrderTable {
+            canceled: BTreeMap::from([((0, 701), 1_200)]),
+            ..Default::default()
+        };
+        let out = submit_on(&mut t, &truncated(&[place_gtc(701, 3_000, 10)]));
+        assert_eq!(kinds(&out), ["Accepted"]);
+        assert_eq!(t, OrderTable::default());
+    }
+
     /// The fourth and fifth rows do not read a line below its instrument's
     /// `base.head`: the settled read already holds it.
     #[test]
@@ -4838,7 +5044,7 @@ mod tests {
             &logs(&[
                 place_by(13, 1, 900, 1_000, 97),
                 fill_of_ours(1, 690, 1_000, 0, 98),
-                cancel(C, 691, 99),
+                cancel(C, 691, 1_000, 99),
             ]),
         );
         assert_eq!(out, Applied::default());
@@ -4849,7 +5055,7 @@ mod tests {
             &logs(&[
                 place_by(13, 1, 901, 1_000, 99),
                 fill_of_ours(1, 690, 1_000, 0, 100),
-                cancel(C, 691, 101),
+                cancel(C, 691, 1_000, 101),
             ]),
         );
         assert_eq!(kinds(&out), ["EntryFilled", "EntryCanceled"]);
@@ -4859,7 +5065,7 @@ mod tests {
             &mut entries,
             Some(C),
             Role::Cancel,
-            &logs(&[cancel(C, 692, 5)]),
+            &logs(&[cancel(C, 692, 1_000, 5)]),
             PROGRAM_ID,
             &ctxs(),
         );
@@ -4913,7 +5119,7 @@ mod tests {
                 place_by(13, 1, 901, 500, 30),
                 fill_of_ours(1, 690, 500, 0, 31),
             ],
-            [place_by(13, 1, 902, 1, 40), cancel(C, 691, 41)],
+            [place_by(13, 1, 902, 1, 40), cancel(C, 691, 800, 41)],
         ] {
             journal.extend(other(&mut t, &logs(&lines)).moves);
         }
@@ -5118,7 +5324,7 @@ mod tests {
     #[test]
     fn a_cancel_of_the_ledger_cancels_each_order_its_lines_name() {
         let mut entries = table(&[(700, 0, 1)]);
-        let single = logs(&[cancel(C, 701, 20)]);
+        let single = logs(&[cancel(C, 701, 1, 20)]);
         assert_eq!(other(&mut entries, &single), Applied::default());
         let out = apply(
             &mut entries,
@@ -5131,16 +5337,25 @@ mod tests {
         assert_eq!(shown(&out), ["EntryCanceled 0-701"]);
         assert_eq!(order_ids(&entries), [700]);
 
-        let mass = logs(&[mass_head(C, 21), mass_cancel(700, 22), mass_cancel(702, 23)]);
+        let mass = logs(&[
+            mass_head(C, 21),
+            mass_cancel(700, 1, 22),
+            mass_cancel(702, 1, 23),
+        ]);
         let out = apply(&mut entries, None, Role::Cancel, &mass, PROGRAM_ID, &ctxs());
         assert_eq!(shown(&out), ["EntryCanceled 0-700", "EntryCanceled 0-702"]);
         assert_eq!((out.anomaly, out.errors), (None, vec![]));
         assert!(entries.entries.is_empty());
     }
 
-    /// Our mass cancel of instrument 0 that took orders 700 and 701 off.
-    fn mass_of_700_and_701() -> Vec<String> {
-        logs(&[mass_head(C, 21), mass_cancel(700, 22), mass_cancel(701, 23)])
+    /// Our mass cancel of instrument 0 that took orders 700 and 701 off,
+    /// the second with `left_701` of it left.
+    fn mass_of_700_and_701(left_701: i64) -> Vec<String> {
+        logs(&[
+            mass_head(C, 21),
+            mass_cancel(700, 1, 22),
+            mass_cancel(701, left_701, 23),
+        ])
     }
 
     /// A mass cancel of the ledger applied before the submit of an order it
@@ -5154,11 +5369,13 @@ mod tests {
             &mut entries,
             Some(C),
             Role::Cancel,
-            &mass_of_700_and_701(),
+            &mass_of_700_and_701(2_000),
             PROGRAM_ID,
             &ctxs(),
         );
         assert_eq!(shown(&out), ["EntryCanceled 0-700", "EntryCanceled 0-701"]);
+        // Held, with what its line says was left of it.
+        assert_eq!(entries.canceled, BTreeMap::from([((0, 701), 2_000)]));
 
         let out = submit_on(
             &mut entries,
@@ -5199,7 +5416,7 @@ mod tests {
             &mut entries,
             Some(C),
             Role::Cancel,
-            &mass_of_700_and_701(),
+            &mass_of_700_and_701(3_000),
             PROGRAM_ID,
             &ctxs(),
         );
@@ -5214,7 +5431,7 @@ mod tests {
     #[test]
     fn an_order_canceled_ahead_of_its_submit_goes_with_the_submit_that_carries_its_id() {
         let canceled_701 = || OrderTable {
-            canceled: BTreeSet::from([(0, 701)]),
+            canceled: BTreeMap::from([((0, 701), 3_000)]),
             ..Default::default()
         };
         let mut entries = canceled_701();
@@ -5224,7 +5441,7 @@ mod tests {
         );
         assert_eq!(shown(&out), ["Accepted 0-702"]);
         assert_eq!(order_ids(&entries), [702]);
-        assert_eq!(entries.canceled, BTreeSet::from([(0, 701)]));
+        assert_eq!(entries.canceled, BTreeMap::from([((0, 701), 3_000)]));
 
         let rows = [
             // The anomaly row: accepted, no terminal effect.
@@ -5251,7 +5468,7 @@ mod tests {
                 &mut entries,
                 Some(C),
                 role,
-                &truncated(&[cancel(C, 690, 20)]),
+                &truncated(&[cancel(C, 690, 1, 20)]),
                 PROGRAM_ID,
                 &ctxs(),
             );

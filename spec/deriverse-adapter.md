@@ -356,7 +356,7 @@ The unit of `perp_funding_rate`: Invariant 9; the emitted unit: §6.
   `context.slot` over its calls, an answer that carries none counting as 0. A read
   with no ClientPrimary emits no `AccountState` and logs once at `warn`,
   naming the account. Read and emitted (`reported = true`) at connect, after the
-  §1.9 events of each applied transaction and of each
+  §1.9 events of each applied transaction that has any and of each
   `Confirmed{err: Some(e)}` outcome, on `query_account`, and every
   `ACCOUNT_STATE_INTERVAL_SECS`; a read is emitted only at a slot ≥ the last
   emitted read's slot and ≥ the highest slot of a transaction whose §1.9
@@ -470,7 +470,7 @@ line), `N` = a tag-12 line after `P` (with no `P`: any tag-12 line), `fees` =
 | submit of `o`, untruncated, with log lines: no `P`, no `F`, no `N` | `OrderCanceled` (no venue order id) |
 | submit of `o`, any other logs: none (`meta.logMessages` null), truncated, an `N` the first row does not admit, no `N` where `P.ioc = 0` and `P.qty − Σ F.qty > 0`, `F` without `P`, an `F` the mapping cannot convert, or a `fees` total it cannot (the commission is then 0) | the anomaly row: iff `P` exists, `OrderAccepted` and one `OrderFilled` per `F` the mapping converts; no terminal event, no entry; error logged; ledger retained |
 | any transaction, untruncated: a tag-11 line with `client_id = c` naming an entry (instrument per §1.5), `F.side` the entry's and `F.qty ≤ remaining` | `OrderFilled` (maker); `remaining −= F.qty`; at 0 the entry goes |
-| any transaction, untruncated: a tag-13 or tag-14 line with `client_id = c`, or a tag-17 line under a tag-16 line with `client_id = c`, naming an entry | `OrderCanceled`; the entry goes |
+| any transaction, untruncated: a tag-13 or tag-14 line with `client_id = c`, or a tag-17 line under a tag-16 line with `client_id = c`, naming an entry | `OrderCanceled`; the entry goes. A line whose `qty <` the entry's `remaining`: the entry's `OrderStatusReport` (below), CANCELED, in place of the `OrderCanceled`; whose `qty >` it: one `error` |
 | any transaction not of the ledger, truncated or null logs | no line is read, one `error`; the settling read decides (below) |
 | any transaction, untruncated: a tag-11 or tag-14 line with `client_id = c` whose instrument §1.5 does not give, or a tag-11 line naming an entry that the fourth row does not admit | that line yields nothing, one `error`; the other lines are read; the settling read decides |
 
@@ -494,7 +494,8 @@ unpolled at `connect` (Invariant 17). Its `(instr_id, order_id)` is then a
 held order, one `warn`. A
 submit whose `P` names a held order takes it out, on the anomaly row too; on
 the first row with `N`, `OrderCanceled` then follows its `OrderFilled`s in
-place of the entry and of `OrderUpdated`. Every apply ends by dropping the
+place of the entry and of `OrderUpdated`, or, the held line's `qty < N.qty`,
+the order's `OrderStatusReport`, CANCELED, in that `OrderCanceled`'s place. Every apply ends by dropping the
 held orders of each instrument with no open submit.
 
 **Fill path.** Three feeders hand transactions to Apply: the §1.6 step-7
@@ -504,41 +505,46 @@ poll of each ledger entry; the hint; the scan.
   with `err = null` that holds a tag-11 or tag-14 line with `client_id = c`,
   and whose signature is no ledger entry's: `getTransaction`, up to
   `HINT_ATTEMPTS` times `signature_poll_interval_ms` apart while it returns
-  nothing, then Apply, unless such a line of the reply names no entry: the
+  nothing or fails, then Apply, unless such a line of the reply names no entry: the
   transaction then stays unapplied, for the scan. The notification's own
   lines yield nothing (Invariant 4).
 - Read: at `connect`, after its account-state read (§1.8), then every
   `order_state_interval_secs`, an order-state read (§1.8) of each directory
   instrument that has an entry, or a `SpotOrders` row in the ClientPrimary
   the client last read. A `connect`
-  with an empty table takes the read as the table: per order of `R`,
-  `quantity` = the cached order's of that `VenueOrderId` when the cache
-  holds one with `quantity ≥ remaining`, else `remaining`; `base = (s,
-  head)`. A read that fails at `connect` is
+  with an empty table takes the read as the table, the orders of an
+  instrument with an open submit (Apply) left out: per order of `R`,
+  `quantity` = the `P.qty` of the submit that placed it, else the quantity
+  of the cache's order under its `VenueOrderId` at the last cache read
+  (Table), when that is ≥ `remaining`; else `remaining`; `base = (s, head)`. A read that fails at `connect` is
   `connect`'s `Err`; any other is logged at `error` and skipped.
 - Settle: a read `(s, head, R)` is settled at the next read of its
-  instrument, before that one is taken. It is compared with the table as of
+  instrument, before that one is taken; one with `s ≤ base.slot` or `head <
+  base.head` is dropped, one `warn`. It is compared with the table as of
   `head`: the table with every applied report of `seq_no ≥ head` undone.
-  Equal: `base = (s, head)`. Else the scan, then the comparison again; equal
+  Equal, the same orders with the same `remaining`: `base = (s, head)`. Else the scan, then the comparison again; equal
   now: `base = (s, head)`; else the re-base.
 - Scan of `(base.slot, s]`: one `getSignaturesForAddress` page of the
   `Instr` account, its newest `HISTORY_SCAN_MAX` entries. A page of
   `HISTORY_SCAN_MAX` entries whose oldest is at a slot > `base.slot` is not
   scanned: nothing is applied. Else each entry with `err = null`, a slot in
   the window and a signature not yet applied: `getTransaction`, then Apply,
-  oldest first; one that cannot be read is skipped, logged at `error`.
+  oldest first, a signature of the ledger as its entry's (Submit, Cancel);
+  one that cannot be read is skipped, logged at `error`. A page that cannot
+  be read applies nothing, one `error`.
 - Re-base on `R` against the table as of `head`, then `base = (s, head)`;
   an entry a report of `seq_no ≥ head` made or removed stays as that report
   left it:
   - an entry whose `remaining` as of `head` differs from `R`'s: `remaining`
     moves by the difference, and one `OrderStatusReport` of the entry
     (below) is sent: the node books a lower `remaining` as one fill at the
-    order's price, with no commission;
+    order's price, with no commission; a difference that would leave
+    `remaining ≤ 0`: one `error`, the entry stays as it is;
   - an entry `R` does not hold: it goes, with no event and one `error` that
     names it (the node's order: open, §7);
   - an order of `R` the table as of `head` does not hold, once its
-    instrument has no open submit (Apply): it becomes an entry, `quantity =
-    remaining`, and one `OrderStatusReport` of it is sent.
+    instrument has no open submit (Apply): it becomes an entry, `quantity` as
+    at `connect` (Read), and one `OrderStatusReport` of it is sent.
 
 Bound: a fill of an entry in a transaction at slot `f` is an `OrderFilled`,
 the report in its place (Table), or inside a re-base, by the settling of the
@@ -567,8 +573,12 @@ OrderStatusReport of an entry:
                     venue_order_id, client_order_id = the entry's order's (Table) or none
                     LIMIT, GTC, side, price, quantity, filled_qty = quantity − remaining
                     status = ACCEPTED iff filled_qty = 0, else PARTIALLY_FILLED;
-                             in place of a line's event (Table): CANCELED for a
-                             cancel, FILLED at remaining = 0
+                             in place of a line's event (Table, Apply): FILLED at
+                             remaining = 0; CANCELED for a cancel line, with
+                             filled_qty = quantity − min(remaining, the line's qty)
+OrderStatusReport of a held order (Apply):
+                    as an entry's, with side, price, quantity = P's, CANCELED,
+                    filled_qty = P.qty − the held line's qty
 ```
 
 `TradeId` ≤ 36 chars (NT `model/src/identifiers/trade_id.rs:67`).
@@ -722,7 +732,7 @@ The data client's `FeedFreshness` handle holds, per instrument, `last_slot`
 | `submit_order_list` | §1.4: the `UNSUPPORTED_ORDER_LIST` row, per order |
 | `modify_order` | `OrderModifyDenied(DERIVERSE_NO_MODIFY)`, `venue_order_id` = the command's, else the cached order's, `causation_id` = the command's id |
 | `cancel_order`, `batch_cancel_orders`, `cancel_all_orders` | §1.9 Cancel |
-| `register_external_order` | records the order the node registered under a `VenueOrderId` (§1.9 Table); no event. The node calls it once it has created an external order: at its startup reconciliation (NT `live/src/node/mod.rs:1056–1075`) and for a report at run time (NT `execution/src/engine/mod.rs:1472–1525`) |
+| `register_external_order` | records the order the node registered under a `VenueOrderId` that names an entry (§1.9 Table); no event. The node calls it once it has created an external order: at its startup reconciliation (NT `live/src/node/mod.rs:1056–1075`) and for a report at run time (NT `execution/src/engine/mod.rs:1472–1525`) |
 | `query_order` | no event; a `Pending` transaction's poll resolves its order (§1.6 step 7, which states the bound and what it needs of the endpoint) |
 | `query_account` | a §1.8 read |
 | `generate_order_status_reports` | one §1.9 `OrderStatusReport` per entry of the command's instrument, else per entry; `generate_order_status_report`: the entry's that the command's venue order id names, else the cached order's of its client order id, else `Ok(None)` |
@@ -958,8 +968,8 @@ the adapter authenticates the venue, not the Strategy.
     comes from one applied report, once (§1.9 Apply). An `OrderStatusReport`
     states the table, never the chain ahead of it: the node infers a fill
     only from a re-base's report, from a report sent in place of a line's
-    event (§1.9 Table), whose `OrderFilled` is never emitted, and from the
-    reports of its startup reconciliation.
+    event (§1.9 Table, Apply), whose `OrderFilled` is never emitted, and
+    from the reports of its startup reconciliation.
 20. The table moves only by an applied report, by a `connect` with an empty
     table and by a re-base (§1.9); the held orders (§1.9 Apply) only by an
     apply. `stop`, `disconnect` and `dispose` keep both; a later `connect`
@@ -1049,9 +1059,10 @@ Out:
   re-base removes with no event (§1.9); a line of an entry with no order
   under a node that filters unclaimed external orders
   (`filter_unclaimed_external_orders`), which drops the report and creates
-  no order (§1.9 Table); a report sent while the node's clients connect,
-  which the node handles before the order events sent ahead of it (NT
-  `live/src/node/mod.rs:3564–3571`).
+  no order (§1.9 Table); a report the node handles before order events
+  sent ahead of it: one sent while its clients connect (NT
+  `live/src/node/mod.rs:3564–3571`), and whether its periodic open-order
+  check (`open_check_interval_secs`) can ask for one so.
 - L2 depth beyond TOB in NT (the ladders are decoded; only `QuoteTick`
   is emitted).
 - RB-tree book reconstruction; candles; LP/launchpad/swap/Kamino surfaces;

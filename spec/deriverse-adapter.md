@@ -489,7 +489,8 @@ whether or not `c` is known, is the fifth row's of the entry it names, else
 the cancel of the order the cache held open under that `VenueOrderId` at the
 last cache read (Table): that order's `OrderStatusReport` (below),
 CANCELED, the node booking the fills it has not; a `qty` outside `[0,` that
-order's quantity`]`: one `error` and `OrderCanceled`. A line
+order's quantity`]`, or an order of another instrument than the line's: one
+`error` and `OrderCanceled`. A line
 that names neither gives no event and one `error`, unless its
 instrument has an open submit, a submit entry of the ledger that a poll can
 still resolve: neither terminal, nor retained on the anomaly row, nor left
@@ -528,7 +529,8 @@ poll of each ledger entry; the hint; the scan.
   is not taken as the table. A read that fails at `connect` is `connect`'s
   `Err`; any other is logged at `error` and skipped.
 - Settle: a read `(s, head, R)` is settled at the next read of its
-  instrument, before that one is taken; one with `s ≤ base.slot` or `head <
+  instrument, before that one is taken; one still unsettled when a session
+  ends is dropped at the next `connect`; one with `s ≤ base.slot` or `head <
   base.head` is dropped, one `warn`. It is compared with the table as of
   `head`: the table with every applied report of `seq_no ≥ head` undone.
   Equal, the same orders with the same `remaining`: `base = (s, head)`. Else the scan, then the comparison again; equal
@@ -618,8 +620,8 @@ pub struct DeriverseRpcSubscriptionClient   // JSON-RPC over WS
 
 `Commitment` = enum `processed | confirmed | finalized`; adapter default
 `confirmed`. `DeriverseExecClientConfig::rpc_client()` is `Err` at
-`processed`, and so is that client's `connect`; its `subscription_client()`
-and the data config build at all three.
+`processed`; its `subscription_client()` and the data config build at all
+three.
 
 Transaction reads: `getTransaction` asks for
 `maxSupportedTransactionVersion` 1 and yields `(slot, err, logs)`; a
@@ -867,8 +869,9 @@ the adapter authenticates the venue, not the Strategy.
 1. Per-instrument `last_slot` (data-client tracker, §2.4) is strictly
    monotone: a notification with `slot ≤ last_slot` is dropped, no emit.
    A notification at a newer slot sets `last_slot` whether or not it emits
-   a quote (a failed decode, a one-sided book, a top of book that is no
-   quote, §1.3).
+   a quote (a failed decode of the account, a one-sided book, a top of book
+   that is no quote, §1.3). One whose data does not decode from its
+   transport encoding (§2.1) is dropped, logged, and sets nothing.
    `ts_event` = wall-clock receive time (`UnixNanos`) at notification
    arrival; slot never enters the tick.
 2. Degraded flag. A watchdog pass, every 2 s from `connect`, marks an
@@ -939,7 +942,7 @@ the adapter authenticates the venue, not the Strategy.
     key back: an error and a reject reason hold the endpoint's own text
     (endpoint text, §2.1). Outside the crate:
     the websocket library logs the handshake request, the key header
-    included, at `trace` (`drv-probe` caps its log at `debug`).
+    included, at `trace` (`drv-probe` caps the handshake's log at `debug`).
     The HTTP client sends the header to `rpc_url`'s origin only: a redirect
     to another origin ends the request.
 11. A session-local ledger entry, the `TxRecord` of one submit, one cancel

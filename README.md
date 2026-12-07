@@ -97,13 +97,13 @@ project. There is no hosted API reference. Also worth a look: the
   records it as the instrument's `creator` (`drv-models`
   `InstrAccountHeader`: "can be any client"); only a pair with the venue's
   DRVS token needs the admin (`drv-errors` `NonAdminDrvsInstr`, custom error
-  287). This adapter names a token outside its curated WSOL/USDC table
-  `MINT` plus the mint's first four characters (`ticker_for_mint` in
-  `src/common/symbol.rs`), so two listed mints that share those four
-  characters get one ticker. The venue directory drops every instrument
-  whose symbol another instrument also builds, with a warning naming both,
-  so each instrument it holds has its own `InstrumentId`. The account-state
-  read logs a warning when two tokens share a currency code.
+  287). This adapter names a token outside its curated mint-to-ticker table
+  (WSOL, USDC, USDT and cbBTC) `MINT` plus the mint's first four characters
+  (`ticker_for_mint` in `src/common/symbol.rs`), so two listed mints that
+  share those four characters get one ticker. The venue directory drops every
+  instrument whose symbol another instrument also builds, with a warning
+  naming both, so each instrument it holds has its own `InstrumentId`. The
+  account-state read logs a warning when two tokens share a currency code.
 - **The trading fee scales with volatility.** A taker pays `spot_fee_rate` ×
   `FEE_RATE_STEP` × `day_volatility` of the trade's value, in the quote
   currency. The first is the instrument's raw rate, the second the venue's

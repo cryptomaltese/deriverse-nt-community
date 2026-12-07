@@ -58,3 +58,5 @@ pub const MEMO_TEXT: &str = concat!("drv-nt/", env!("CARGO_PKG_VERSION"));
 // decimals but NO names — common/symbol.rs maps mint → ticker).
 pub const WSOL_MINT: &str = "So11111111111111111111111111111111111111112";
 pub const USDC_MINT: &str = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
+pub const USDT_MINT: &str = "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB";
+pub const CBBTC_MINT: &str = "cbbtcf3aa214zXHbiAZQwf4122FBYbraNdFqgw4iMij";

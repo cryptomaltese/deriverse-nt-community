@@ -134,6 +134,9 @@ order id: with `memo_tag` unset, the signed bytes of the golden transactions are
 
 ### Changed
 
+- **Two spot instrument IDs change.** `MINTEs9v-USDC.DERIVERSE` becomes
+  `USDT-USDC.DERIVERSE`, and `MINTcbbt-USDC.DERIVERSE` becomes
+  `cbBTC-USDC.DERIVERSE`. Strategies subscribed to the old IDs must use the new ones.
 - **The execution client opens a websocket**, to `ws_url` or the default endpoint, and keeps a
   program-wide log subscription on it while connected; `drv-exec-live` and the `drv-node`
   example do so with it. Both took `--ws-url` before and did not use it: with

@@ -373,12 +373,12 @@ directory with no instrument, are `connect`'s `Err`. Price precision 9, from `DF
 and `size_increment` = one unit of it. Symbol grammar: `Symbol` =
 `{ASSET}-{CRNCY}` (mainnet instr_id 0 ⇒ `WSOL-USDC`); `InstrumentId` =
 `{symbol}.DERIVERSE`;
-tickers resolve via a curated mint→ticker table (WSOL, USDC), else `MINT` +
-the mint's first four base58 characters; the directory drops every
-instrument whose `InstrumentId` another instrument also builds, one warning
-per drop naming both instruments and their mints; a ticker with an
-NT built-in `Currency` uses it (USDC: precision 8), any other registers at
-`min(decimals, 9)` (WSOL: 9).
+tickers resolve via a curated mint→ticker table (WSOL, USDC, USDT, cbBTC),
+else `MINT` + the mint's first four base58 characters; the directory drops
+every instrument whose `InstrumentId` another instrument also builds, one
+warning per drop naming both instruments and their mints; a ticker with an
+NT built-in `Currency` uses it (USDC and USDT), any other registers at
+`min(decimals, 9)` (WSOL: 9, cbBTC: 8).
 
 ### 1.9 Spot order events
 

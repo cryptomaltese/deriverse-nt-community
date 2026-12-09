@@ -972,9 +972,8 @@ the adapter authenticates the venue, not the Strategy.
     outcome, `Pending` included, retains it. A transaction whose signature
     equals another entry's, terminal or not, is never sent.
 12. The configured wallet holds only venue capital + fee-level SOL.
-13. A new order's wire quantity (`qty_to_raw(order.quantity(),
-    asset_token_decs_count)`) is verified `> 0` before any instruction is
-    built (§1.4 DENIED row).
+13. A new order's wire quantity is `qty_to_raw(order.quantity(),
+    asset_token_decs_count)` (its refusal at `≤ 0`: §1.4 DENIED row).
 14. A quantity sized from a held balance derives exclusively via
     `qty_target_from_balance` (§1.8); float-space rounding or an epsilon floor
     is disallowed.
@@ -1008,9 +1007,7 @@ the adapter authenticates the venue, not the Strategy.
     states the table, never the chain ahead of it: the node infers a fill
     only from a re-base's report, from a report sent in place of a line's
     event (§1.9 Table, Apply), whose `OrderFilled` is never emitted, and
-    from the reports of its startup reconciliation. The node books an
-    `OrderFilled` the fill record holds once, whether it handles that event
-    or a later `OrderStatusReport` of its order first (§1.9 Fill record).
+    from the reports of its startup reconciliation.
 20. The table moves only by an applied report, by a `connect` with an empty
     table and by a re-base (§1.9); the held orders (§1.9 Apply) only by an
     apply. `stop`, `disconnect` and `dispose` keep both; a later `connect`

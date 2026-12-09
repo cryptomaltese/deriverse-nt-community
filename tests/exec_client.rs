@@ -5978,6 +5978,72 @@ async fn a_hinted_fill_left_to_a_scan_that_cannot_reach_it_ends_in_the_re_base()
     );
 }
 
+/// Spec §1.9 Hint, Read, Settle and Scan, on an instrument `connect` read
+/// no order state of: the wallet rests nothing there and its ClientPrimary
+/// holds no `SpotOrders` row. Another party's swap fills all of the order
+/// the client just sent, and the swap's notification is read before the
+/// submit's own poll applies the submit: its line names no entry, and the
+/// swap stays unapplied. The poll then applies the submit. The first read
+/// holds no order; at its settle the scan applies the swap: the order's one
+/// maker `OrderFilled`, and the entry goes.
+#[tokio::test(start_paused = true)]
+async fn a_hinted_fill_read_before_its_submit_on_an_instrument_connect_did_not_read_is_found_by_the_scan(
+) {
+    let primary = primary_address().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let spot = spot_id().await;
+    script_order_state(&rpc, &primary, 900, 5_000, &[]);
+    // At connect: the wallet's USDC, and no orders row.
+    let usdc = token_row(USDC_TOKEN_ID, 12_340_000);
+    rpc.set_account(&primary, &[900], client_primary_bytes(&[usdc]));
+    // The submit's own poll sees it confirmed at its third status read.
+    let mut late = SendScript::confirmed(905, resting_logs(700, 0, PX_RAW));
+    late.status = Seq::of([None, None, Some(confirmed_status(905, None))]);
+    rpc.set_send_scripts(vec![late]);
+    let (mut client, mut rx, cache, feed) = test_client_hinted(rpc.clone());
+    client.connect().await.expect("connect");
+    drain(&mut rx);
+    assert_eq!(rpc.calls(Method::GetMultipleAccounts), 0, "no order state");
+
+    submit(&client, &cache, &gtc("O-LATE", spot, OrderSide::Buy));
+    eventually(|| rpc.sent().len() == 1).await;
+    let submit_signature = tx_signature(&rpc.sent()[0]);
+    let swap = swap_logs(700, 0, QTY_RAW, 56, 5_002, false);
+    landed(&rpc, "SWAP", 906, swap.clone());
+    page(&rpc, &[("SWAP", 906), (&submit_signature, 905)]);
+    assert!(feed.notify("SWAP", 906, swap));
+    tokio::time::sleep(A_LITTLE).await;
+    assert_eq!(rpc.transaction_calls(), ["SWAP"], "read once, by the hint");
+    assert_eq!(client.table().entries, BTreeMap::new(), "and not applied");
+
+    eventually(|| client.table().entries.contains_key(&(0, 700))).await;
+    script_order_state(&rpc, &primary, 910, 5_006, &[]);
+    tokio::time::sleep(2 * PASS + A_LITTLE).await;
+    let (reports, events) = drained_reports(&mut rx);
+    assert_eq!(
+        shape(&events),
+        [
+            ("Submitted", None),
+            ("Accepted", vid(700)),
+            ("Filled", vid(700))
+        ],
+        "signature pages read: {}",
+        rpc.calls(Method::GetSignaturesForAddress)
+    );
+    assert_eq!(
+        fills_shown(&events),
+        [maker_usdc(
+            "0-5003-M",
+            "0.100000000",
+            PX,
+            "-0.00005600 USDC"
+        )]
+    );
+    assert_eq!(events[2].client_order_id(), ClientOrderId::from("O-LATE"));
+    assert!(reports.is_empty(), "{reports:?}");
+    assert_eq!(client.table().entries, BTreeMap::new());
+}
+
 /// Spec §1.9 Apply: a transaction is applied once, by signature. One swap
 /// is applied by its hint; the scan that a second, unhinted swap brings
 /// about finds both in its window and applies the second only.

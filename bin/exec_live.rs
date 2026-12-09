@@ -1713,6 +1713,26 @@ struct Watched {
 }
 
 impl Watched {
+    /// One event of the client: an order event of `cid` is a step; an order
+    /// status report is kept, with how many steps came before it. A report
+    /// sent with fills carries the `FillReport` of each `OrderFilled` the
+    /// client sent of the order: those are steps already, and are not taken
+    /// again. `decs`: the asset's and the quote's decimals.
+    fn note(&mut self, ev: &ExecutionEvent, cid: ClientOrderId, decs: (u32, u32)) {
+        match ev {
+            ExecutionEvent::Order(e) if e.client_order_id() == cid => {
+                self.steps.push(step(e, decs.0, decs.1));
+            }
+            ExecutionEvent::Report(
+                ExecutionReport::Order(r) | ExecutionReport::OrderWithFills(r, _),
+            ) => {
+                let after = self.steps.len();
+                self.reports.push((after, report_shown(r, decs.0)));
+            }
+            _ => {}
+        }
+    }
+
     /// The order status reports, in the order they came.
     fn reports(&self) -> Vec<ReportShown> {
         self.reports.iter().map(|(_, r)| r.clone()).collect()
@@ -1972,17 +1992,13 @@ impl Live {
         seen: &mut Watched,
     ) -> anyhow::Result<()> {
         out.event(ev)?;
+        seen.note(ev, cid, self.decs);
         match ev {
             ExecutionEvent::Order(e) if e.client_order_id() == cid => {
-                seen.steps.push(step(e, self.decs.0, self.decs.1));
                 // Best effort: the cache's order follows the events.
                 if let Err(err) = self.cache.borrow_mut().update_order(e) {
                     log::warn!("cache.update_order({cid}): {err}");
                 }
-            }
-            ExecutionEvent::Report(ExecutionReport::Order(r)) => {
-                let after = seen.steps.len();
-                seen.reports.push((after, report_shown(r, self.decs.0)));
             }
             _ => {}
         }
@@ -2636,6 +2652,13 @@ async fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    use nautilus_core::UnixNanos;
+    use nautilus_model::enums::{OrderStatus, OrderType};
+    use nautilus_model::events::OrderFilled;
+    use nautilus_model::identifiers::{InstrumentId, TradeId};
+    use nautilus_model::reports::FillReport;
+    use nautilus_model::types::Money;
+
     use super::*;
 
     const WSOL: u32 = 2;
@@ -3821,6 +3844,181 @@ mod tests {
         assert_eq!(v.facts["filled_qty_raw"], 10_000_000);
         assert_eq!(v.facts["fills"], "no fill");
         assert_eq!(v.facts["fill_form"], "status_report");
+    }
+
+    /// The asset's and the quote's decimals of instrument 0.
+    const DECS: (u32, u32) = (9, 6);
+
+    fn o1() -> ClientOrderId {
+        ClientOrderId::from("O-1")
+    }
+
+    /// The client's maker `OrderFilled` of `O-1` that `maker_fill(seq_no,
+    /// qty)` shows, and the `FillReport` the client records of it.
+    fn filled(seq_no: i64, qty: i64) -> (OrderEventAny, FillReport) {
+        let instrument_id = InstrumentId::from("SOL-USDC.DERIVERSE");
+        let account_id = AccountId::from("DERIVERSE-001");
+        let vid = VenueOrderId::from(VID);
+        let trade_id = TradeId::new(format!("0-{seq_no}-M"));
+        let last_qty = Quantity::from(decimal(qty.into(), 9, 9).as_str());
+        let px_decs = u32::from(PRICE_PRECISION);
+        let last_px = Price::from(decimal(REST_PX.into(), px_decs, px_decs).as_str());
+        let rebate: Money = "-0.000056 USDC".parse().expect("money");
+        let ts = UnixNanos::default();
+        let event = OrderFilled::new(
+            TraderId::from("TESTER-001"),
+            StrategyId::from(STRATEGY),
+            instrument_id,
+            o1(),
+            vid,
+            account_id,
+            trade_id,
+            OrderSide::Buy,
+            OrderType::Limit,
+            last_qty,
+            last_px,
+            rebate.currency,
+            LiquiditySide::Maker,
+            UUID4::new(),
+            ts,
+            ts,
+            false,
+            None,
+            Some(rebate),
+            None,
+        );
+        let report = FillReport::new(
+            account_id,
+            instrument_id,
+            vid,
+            trade_id,
+            OrderSide::Buy,
+            last_qty,
+            last_px,
+            rebate,
+            LiquiditySide::Maker,
+            Some(o1()),
+            None,
+            ts,
+            ts,
+            None,
+        );
+        (OrderEventAny::Filled(event), report)
+    }
+
+    /// The client's status report of `O-1` that `report(Some("O-1"), status,
+    /// filled)` shows, with `fills` as `OrderWithFills`, else alone.
+    fn sent_report(status: OrderStatus, filled: i64, fills: Vec<FillReport>) -> ExecutionEvent {
+        let ts = UnixNanos::default();
+        let qty = |raw: i64| Quantity::from(decimal(raw.into(), 9, 9).as_str());
+        let px_decs = u32::from(PRICE_PRECISION);
+        let report = OrderStatusReport::new(
+            AccountId::from("DERIVERSE-001"),
+            InstrumentId::from("SOL-USDC.DERIVERSE"),
+            Some(o1()),
+            VenueOrderId::from(VID),
+            Some(OrderSide::Buy),
+            OrderType::Limit,
+            TimeInForce::Gtc,
+            status,
+            qty(QTY),
+            qty(filled),
+            ts,
+            ts,
+            ts,
+            None,
+        )
+        .with_price(Price::from(
+            decimal(REST_PX.into(), px_decs, px_decs).as_str(),
+        ));
+        ExecutionEvent::Report(if fills.is_empty() {
+            ExecutionReport::Order(Box::new(report))
+        } else {
+            ExecutionReport::OrderWithFills(Box::new(report), fills)
+        })
+    }
+
+    /// `O-1` accepted, then `events` as the client sent them.
+    fn watched(events: &[ExecutionEvent]) -> Watched {
+        let mut seen = Watched {
+            steps: vec![Step::Submitted, Step::Accepted(VID.to_owned())],
+            reports: Vec::new(),
+        };
+        for ev in events {
+            seen.note(ev, o1(), DECS);
+        }
+        seen
+    }
+
+    /// A status report the client sends after an `OrderFilled` of the order
+    /// carries that fill's `FillReport` (`OrderWithFills`). The rung keeps
+    /// it as the report it is, after the steps that came before it, and
+    /// takes none of its fills as a step: each was noted by its event. What
+    /// the client stated filled is then what it is for the report alone.
+    #[test]
+    fn a_report_that_repeats_the_order_s_fills_is_kept_once_as_its_report() {
+        let (event, fill) = filled(41, 5_000_000);
+        let stated = |seen: &Watched| {
+            let s = stated_filled(&seen.steps, &seen.reports, VID);
+            (s.total, s.by_events, s.by_reports)
+        };
+        for fills in [vec![fill], Vec::new()] {
+            let sent = sent_report(OrderStatus::PartiallyFilled, 8_000_000, fills);
+            let seen = watched(&[ExecutionEvent::Order(event.clone()), sent]);
+            assert_eq!(seen.steps[2..], [maker_fill(41, 5_000_000)]);
+            assert_eq!(
+                seen.reports,
+                [(3, report(Some("O-1"), "PARTIALLY_FILLED", 8_000_000))]
+            );
+            assert_eq!(stated(&seen), (8_000_000, 5_000_000, 3_000_000));
+        }
+    }
+
+    /// `rest-touch` with a fill of 0.005 by its `OrderFilled`, and 0.005 more
+    /// that the client found by its own read, stated in a report that
+    /// carries the first fill: the cancel's `CANCELED` report in its event's
+    /// place, or a re-base's report and then `OrderCanceled`. 0.01 stated,
+    /// as the wallet received, by an event and a report.
+    #[test]
+    fn verdict_rest_touch_counts_a_report_that_carries_the_order_s_fills_once() {
+        let (r, pre, post) = rest_touch_case();
+        let (event, fill) = filled(41, 5_000_000);
+        let read = |status: OrderStatus| {
+            let sent = sent_report(status, 10_000_000, vec![fill.clone()]);
+            let mut seen = watched(&[ExecutionEvent::Order(event.clone()), sent]);
+            if status == OrderStatus::PartiallyFilled {
+                seen.steps.push(Step::Canceled(Some(VID.to_owned())));
+            }
+            let answered = seen.cancel_answered(VID);
+            let mut run = r.clone();
+            run.order.steps = seen.steps;
+            run.reports = seen.reports;
+            let v = rest_touch(&run, &pre, &post);
+            let fact = |name: &str| v.facts.get(name).cloned();
+            (
+                answered,
+                v.failures.clone(),
+                fact("cancel_form"),
+                fact("filled_qty_raw"),
+                fact("fill_form"),
+            )
+        };
+        for (status, cancel_form) in [
+            (OrderStatus::Canceled, "status_report"),
+            (OrderStatus::PartiallyFilled, "order_canceled"),
+        ] {
+            assert_eq!(
+                read(status),
+                (
+                    true,
+                    Vec::<String>::new(),
+                    Some(json!(cancel_form)),
+                    Some(json!(10_000_000)),
+                    Some(json!("order_filled and status_report"))
+                ),
+                "{cancel_form}"
+            );
+        }
     }
 
     /// The wallet's total moved and the client stated nothing, by an event

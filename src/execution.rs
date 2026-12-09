@@ -126,7 +126,9 @@
 //!   ClientPrimary account last read. A `connect` with an empty table takes
 //!   its reads as the table, the orders of an instrument with an open
 //!   submit left out, `base = (s, head)`. A read that fails at `connect` is
-//!   `connect`'s `Err`; any other is logged and skipped.
+//!   `connect`'s `Err`; any other is logged and skipped. Each pass first
+//!   drops the `base` and the unsettled read of every instrument no read is
+//!   due of and with no open submit.
 //! - Settle: a read is settled at the next read of its instrument, before
 //!   that one is taken. One that is not past `base` (its slot at or before
 //!   `base.slot`, or its head below `base.head`) is dropped, one `warn`:
@@ -335,9 +337,9 @@ pub struct Entry {
 }
 
 /// The client's resting orders, and per instrument `base = (slot, head)`:
-/// the last settled order-state read, else the one an entry's submit gives
-/// (spec §1.9 Table, Apply). [`apply`] moves `entries` and `canceled` and
-/// reads `base`.
+/// the last settled order-state read, else the one an entry's submit gives,
+/// until a pass finds the instrument out of the read set (spec §1.9 Table,
+/// Apply). [`apply`] moves `entries` and `canceled` and reads `base`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct OrderTable {
     pub entries: BTreeMap<OrderKey, Entry>,
@@ -1749,6 +1751,12 @@ impl Resting {
         quantity_of(&self.placed, &self.cached, key, remaining)
     }
 
+    /// An order-state read is due of `instr_id` (spec §1.9 Read): it has an
+    /// entry, or a `SpotOrders` row in the ClientPrimary account last read.
+    fn due(&self, instr_id: u32) -> bool {
+        self.rows.contains(&instr_id) || self.table.entries.keys().any(|k| k.0 == instr_id)
+    }
+
     /// The applied signatures no feeder can hand over again are dropped: a
     /// scan reads past its instrument's `base.slot` only, and a line at or
     /// before that slot is below `base.head`. None is dropped while an
@@ -2594,12 +2602,28 @@ impl Runner {
         let dir = &t.ctx.dir.instruments;
         dir.values()
             .filter(|meta| t.ids.contains_key(&meta.instr_id))
-            .filter(|meta| {
-                let i = meta.instr_id;
-                resting.rows.contains(&i) || resting.table.entries.keys().any(|k| k.0 == i)
-            })
+            .filter(|meta| resting.due(meta.instr_id))
             .cloned()
             .collect()
+    }
+
+    /// Each instrument with no read due and no open submit loses its `base`,
+    /// its unsettled read and its journal (spec §1.9 Table).
+    fn drop_unread(&self) {
+        let mut resting = self.reader.resting.lock().expect("resting lock");
+        let left: Vec<u32> = resting
+            .table
+            .base
+            .keys()
+            .chain(resting.reads.keys())
+            .copied()
+            .filter(|i| !resting.due(*i) && !self.open_submit(&resting.submits, *i))
+            .collect();
+        for i in left {
+            resting.table.base.remove(&i);
+            resting.reads.remove(&i);
+            resting.journal.retain(|m| m.key.0 != i);
+        }
     }
 
     /// One order-state read of `meta` (spec §1.8). The `SpotOrders` rows it
@@ -2655,10 +2679,12 @@ impl Runner {
         }
     }
 
-    /// One pass of the order-state interval (spec §1.9 Read, Settle): for
-    /// each instrument due, its last read is settled, then a read is taken.
-    /// A read that fails is logged at error and skipped.
+    /// One pass of the order-state interval (spec §1.9 Table, Read, Settle):
+    /// the instruments out of the read set lose their `base`, then for each
+    /// instrument due its last read is settled and a read is taken. A read
+    /// that fails is logged at error and skipped.
     async fn order_state_pass(&self) {
+        self.drop_unread();
         for meta in self.instruments_to_read() {
             let instr_id = meta.instr_id;
             let last = {

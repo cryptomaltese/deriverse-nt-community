@@ -6066,14 +6066,16 @@ async fn a_hinted_fill_read_before_its_submit_on_an_instrument_connect_did_not_r
 /// one more read of the instrument is taken, which finds none and is left
 /// unsettled. The swap leaves the row, so the instrument stays in the read
 /// set: a third order, filled the same way, is one maker `OrderFilled`
-/// too, and no read is dropped and no scan refused.
+/// too. From the cancel on no warn is logged: no read is dropped as behind
+/// the base and no scan refused.
 #[tokio::test(start_paused = true)]
 async fn a_whole_fill_no_hint_named_after_the_instrument_left_the_read_set_is_one_order_filled() {
     let spot = spot_id().await;
     let primary = primary_address().await;
     for read_left in [false, true] {
         let rpc = Arc::new(ScriptedRpc::mainnet());
-        let (client, mut rx, cache) = with_a_cached_order_on_chain(&rpc).await;
+        let (mut client, mut rx, cache) = with_a_cached_order_on_chain(&rpc).await;
+        capture_logs();
         let place = SpotPlaceOrderReport {
             ioc: 0,
             order_id: 701,
@@ -6142,7 +6144,6 @@ async fn a_whole_fill_no_hint_named_after_the_instrument_left_the_read_set_is_on
         );
         // The swap took the order off; the row stays.
         script_order_state_row_kept(&rpc, &primary, TX_SLOT + 15, 6_006, &[]);
-        capture_logs();
         tokio::time::sleep(2 * PASS + A_LITTLE).await;
 
         let warned: Vec<String> = captured_logs()
@@ -6179,7 +6180,6 @@ async fn a_whole_fill_no_hint_named_after_the_instrument_left_the_read_set_is_on
             TX_SLOT + 22,
             swap_logs(702, 0, 2 * QTY_RAW, 56, 6_012, false),
         );
-        capture_logs();
         let qty = Quantity::from("0.200000000");
         let order = limit(
             "O-THIRD",
@@ -6204,7 +6204,12 @@ async fn a_whole_fill_no_hint_named_after_the_instrument_left_the_read_set_is_on
             .filter(|(level, _)| *level == log::Level::Warn)
             .map(|(_, msg)| msg)
             .collect();
-        assert_eq!(warned, Vec::<String>::new(), "{read_left}");
+        assert_eq!(
+            warned,
+            Vec::<String>::new(),
+            "{read_left}: no warn, from the cancel on"
+        );
+        client.disconnect().await.unwrap();
     }
 }
 

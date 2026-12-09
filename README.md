@@ -807,16 +807,22 @@ and safe to run against mainnet at any time:
 | `drv-capture` | Saves an instrument account snapshot into `tests/fixtures/` |
 | `drv-setup` | Wallet onboarding — `keygen`, `check`, `init-deposit` (**sends transactions**) |
 | `drv-spot-order` | Attended spot order `place` / `cancel`, bypassing Nautilus; both take `--side bid\|ask`, since the venue's cancel names the side (**sends transactions**) |
-| `drv-exec-live` | Attended harness that submits a spot IOC order through the `ExecutionClient` itself — the worked reference for driving it outside a strategy. Its `rest-cancel` and `rest-touch` commands rest an order and cancel it (**sends transactions**) |
-| `drv-node` (example) | One `LiveNode` at its default config with both clients and a strategy that sends one order on the first quote — the worked reference for running the adapter in a node. Its `rest-cancel` and `rest-touch` commands rest the order from the strategy and cancel it, as `drv-exec-live`'s do through the client (**sends transactions**) |
+| `drv-exec-live` | Attended harness that submits a spot IOC order through the `ExecutionClient` itself — the worked reference for driving it outside a strategy. Its `rest-cancel` and `rest-touch` commands rest an order and cancel it, and `sell-back --qty q` (0.02 to 0.08) sells as taker what a run bought (**sends transactions**) |
+| `drv-node` (example) | One `LiveNode` at its default config with both clients and a strategy that sends one order on the first quote — the worked reference for running the adapter in a node. Its `rest-cancel` and `rest-touch` commands rest the order from the strategy and cancel it, as `drv-exec-live`'s do through the client; `rest-touch --qty q` rests 0.02 to 0.06, and `rest-mass-cancel` cancels the order with one mass cancel (**sends transactions**) |
 
 ```sh
 cargo run --bin drv-probe -- version
 cargo run --bin drv-probe -- account --instr 0
 cargo run --example drv-node -- post-only --keypair <path>
 cargo run --example drv-node -- rest-cancel --keypair <path> [--below-bps <b>]
-cargo run --example drv-node -- rest-touch --keypair <path> [--wait-secs <s>]
+cargo run --example drv-node -- rest-mass-cancel --keypair <path> [--below-bps <b>]
+cargo run --example drv-node -- rest-touch --keypair <path> [--wait-secs <s>] [--qty <q>]
 ```
+
+`rest-mass-cancel`'s mass cancel takes every order the wallet has resting on
+the instrument, not only the one the run placed. Like `rest-cancel` and
+`rest-touch`, it refuses to start, sending nothing, when the node already
+holds an open order on the instrument.
 
 ## Build and test
 

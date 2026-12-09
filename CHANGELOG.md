@@ -1,6 +1,12 @@
 # Changelog
 
-## Unreleased
+## 0.2.2 (2026-12-09)
+
+A fix for resting orders: the first order a process rested on an instrument could lose its fill
+when the fill's log notification was not applied. It was found by running the `drv-node`
+example on mainnet with the log notifications withheld, and the fixed client ran the same way;
+the README's Execution section says what ran. The example gains the commands those runs used.
+If you rest orders on 0.2.0 or 0.2.1, upgrade.
 
 ### Added
 
@@ -22,6 +28,11 @@
 - **`drv-exec-live sell-back --qty` takes up to 0.08** (was 0.03): the most one
   `drv-node rest-touch --qty` run buys, and a remainder under the venue's minimum. Its spend cap
   of 4 USD at the best bid still applies.
+- **`drv-node rest-touch` passes a cancel refused as `DERIVERSE_NOT_RESTING` when the order ends
+  `CANCELED`.** A partial fill whose remainder the venue removes can reach the strategy after
+  its cancel was refused: the node's order then ends `CANCELED` with that fill, which is the
+  venue's state. A cancel refused for another reason still fails the run unless the order ends
+  `FILLED`.
 
 ### Fixed
 
@@ -48,6 +59,9 @@
   `base` gives it `base = (slot − 1, N.seq_no)` (spec §1.9 Table, Apply): that settle's scan
   covers the window from the submit, reads the page and applies the fill's transaction, one
   maker `OrderFilled` with the rebate.
+  Submits are polled independently and can be applied out of chain order: while no read has
+  given the instrument its `base` since, a later-applied submit's entry lowers it to the lower
+  slot and the lower head, so a line of the earlier order is not skipped.
 
 ## 0.2.1 (2026-12-09)
 

@@ -160,7 +160,7 @@ Because Deriverse has no gateway, this adapter speaks Solana directly:
 | Transport substrate (`rpc/`, `decode/`, `tx/`) | **Live-proven on Solana mainnet** — golden-gated signing, live soak, live order round-trip |
 | Market-data client (`data.rs`, `factories.rs`) | **Live-proven on Solana mainnet**, wired into Nautilus |
 | Order execution **through Nautilus**, spot IOC orders | **Live-proven on Solana mainnet**. See [Execution](#execution) below |
-| Resting orders (GTC LIMIT, post-only), their cancel and mass cancel | **Built, not run on mainnet yet.** The order is sent and rests, a cancel is a transaction, a fill by another trader's order is reported to the node, the order status reports state the client's table of resting orders, and a client that connects reads the orders the wallet has resting. None of it has touched mainnet. Do not rest an order from a strategy on this version |
+| Resting orders (GTC LIMIT, post-only), their cancel and mass cancel | **Run on Solana mainnet through the client, not inside a node.** The order is sent and rests, a cancel is a transaction, a fill by another trader's order is reported to the node, the order status reports state the client's table of resting orders, and a client that connects reads the orders the wallet has resting. See [Execution](#execution) below for what ran and what did not. Do not rest an order from a strategy on this version |
 | Modify, reduce-only | **Not implemented** — denied locally, nothing sent |
 | Dropping a quote subscription (`unsubscribe_quotes`) | **Not implemented** — a subscription stays fed, and is fed again after every reconnect, until the client is reset |
 | Perpetual futures | Fixture-proven, waiting on the venue's perp launch |
@@ -321,7 +321,7 @@ Reading market data needs no wallet, no key and no venue account. Three steps.
 
 ```toml
 [dependencies]
-deriverse-nt = { git = "https://github.com/cryptomaltese/deriverse-nt-community", tag = "v0.1.3" }
+deriverse-nt = { git = "https://github.com/cryptomaltese/deriverse-nt-community", tag = "v0.2.0" }
 ```
 
 The Nautilus crates are the published `0.69.0` line (`2.0.0rc10`) from
@@ -476,8 +476,10 @@ whose transaction passes preflight never reaches a terminal event. The
 execution client also asks for `logsSubscribe` (the logs that mention the
 venue program), `getMultipleAccounts` and `getSignaturesForAddress`: how it
 learns of a resting order's fill. The default endpoint is Deriverse's own, and
-it serves the first four; the client's use of the other three has not run on
-mainnet yet. The execution client's websocket carries that log subscription
+it serves the first four. Against it the client has used `logsSubscribe` and
+`getMultipleAccounts` on mainnet (2026-12-09); its use of
+`getSignaturesForAddress` has not run on mainnet yet. The execution client's
+websocket carries that log subscription
 and nothing else, so on a program with no transaction for 30 seconds (devnet,
 by the `program_id` override) the client takes the socket for dead and
 reconnects: one error line each time and a short gap in the notifications,
@@ -551,10 +553,9 @@ That report also takes the place of `OrderCanceled` when the cancel's own
 report shows less left of the order than the client held: it is `CANCELED`
 and carries the fill.
 The client's order status reports state its table, and `connect` reads the
-wallet's resting orders from the chain. None of this has run on mainnet yet.
+wallet's resting orders from the chain.
 
-`drv-exec-live` has two commands for that first run. They are built and
-tested offline, and have not run on mainnet yet. `rest-cancel` rests a
+`drv-exec-live` has two commands that run this on mainnet. `rest-cancel` rests a
 post-only bid of the minimum quantity 5% under the best bid (`--below-bps`,
 200 to 800 basis points), checks the client's order status reports and the
 venue, connects a new client as a restarted process would, and cancels the
@@ -566,6 +567,18 @@ fill is under the venue's minimum order, and stays in the wallet. A run that
 fails after its order is sent asks for one mass cancel, and its verdict names
 every order that still rests with the `drv-spot-order cancel` command that
 removes it.
+
+Both ran on Solana mainnet on 2026-12-09 at commit `caea721`, driving the
+client directly, 0.02 SOL an order. `rest-cancel`: the order was accepted and
+rested, a new client read it back at `connect` and cancelled it, and the
+cancel came back as the order's `CANCELED` status report. `rest-touch`: two
+bids rested with no fill and were cancelled as `OrderCanceled`; a third was
+filled whole by another trader's transaction eleven slots after it was
+placed, and the client reported one `OrderFilled`, maker, with the venue's
+rebate as a negative commission, 1.97 s after the acceptance. Not run on
+mainnet: a partial fill that then rests, a fill the notification misses, a
+cancel that shows less left than the client held, a mass cancel, a fill of
+an order found at `connect`, and a resting order inside a Nautilus node.
 
 Two gaps are measured inside a Nautilus node and not closed
 (`tests/node_resting.rs` pins each):
@@ -777,7 +790,7 @@ and safe to run against mainnet at any time:
 | `drv-capture` | Saves an instrument account snapshot into `tests/fixtures/` |
 | `drv-setup` | Wallet onboarding — `keygen`, `check`, `init-deposit` (**sends transactions**) |
 | `drv-spot-order` | Attended spot order `place` / `cancel`, bypassing Nautilus; both take `--side bid\|ask`, since the venue's cancel names the side (**sends transactions**) |
-| `drv-exec-live` | Attended harness that submits a spot IOC order through the `ExecutionClient` itself — the worked reference for driving it outside a strategy. Its `rest-cancel` and `rest-touch` commands rest an order and cancel it: not run on mainnet yet (**sends transactions**) |
+| `drv-exec-live` | Attended harness that submits a spot IOC order through the `ExecutionClient` itself — the worked reference for driving it outside a strategy. Its `rest-cancel` and `rest-touch` commands rest an order and cancel it (**sends transactions**) |
 | `drv-node` (example) | One `LiveNode` at its default config with both clients and a strategy that sends one order on the first quote — the worked reference for running the adapter in a node (**sends transactions**) |
 
 ```sh

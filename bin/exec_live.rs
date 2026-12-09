@@ -1571,7 +1571,7 @@ impl Venue {
         let signature = signature?;
         for _ in 0..TX_ATTEMPTS {
             match self.rpc.get_transaction(signature).await {
-                Ok(Some((slot, _, logs))) => {
+                Ok(Some((slot, _, logs, _))) => {
                     let program_id = self.ctx.dir.program_id.to_string();
                     return Some(tx_reports(signature, slot, &logs, &program_id));
                 }
@@ -1615,7 +1615,7 @@ impl Venue {
             .filter(|(_, slot, err)| err.is_none() && *slot <= upto)
             .take(FILL_LOOKUP_READS);
         for (signature, slot, _) in candidates {
-            if let Ok(Some((_, None, logs))) = self.rpc.get_transaction(&signature).await {
+            if let Ok(Some((_, None, logs, _))) = self.rpc.get_transaction(&signature).await {
                 if holds_fill(&logs, &program_id, order_id, seq_no) {
                     return Some((signature, slot));
                 }

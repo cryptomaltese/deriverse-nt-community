@@ -197,7 +197,9 @@ async fn main() -> anyhow::Result<()> {
                 poll_interval_ms: cfg.signature_poll_interval_ms,
             };
             match sender.submit_and_confirm(&tx, lvbh).await? {
-                SubmitOutcome::Confirmed { slot, logs, err } => {
+                SubmitOutcome::Confirmed {
+                    slot, logs, err, ..
+                } => {
                     for line in &logs {
                         println!("  {line}");
                     }

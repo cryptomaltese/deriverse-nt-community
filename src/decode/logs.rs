@@ -544,6 +544,35 @@ mod tests {
         );
     }
 
+    /// Spec §1.5, Invariant 21: a transaction's lines end at its first `Log
+    /// truncated` line. A report before it is read; none at or after it,
+    /// though the runtime keeps later lines that fit: here a line of the
+    /// venue invocation the cut fell in, and a whole invocation of the venue
+    /// program after the cut. Text a program logs is no cut.
+    #[test]
+    fn a_line_at_or_after_the_cut_is_no_report() {
+        let logs = vec![
+            format!("Program {OTHER} invoke [1]"),
+            format!("Program {VENUE} invoke [2]"),
+            place_order(10),
+            "Program log: Log truncated".to_string(),
+            place_order(11),
+            format!("Program {VENUE} success"),
+            format!("Program {VENUE} invoke [2]"),
+            place_order(12),
+            LOG_TRUNCATED.to_string(),
+            place_order(13),
+            format!("Program {VENUE} success"),
+            format!("Program {VENUE} invoke [2]"),
+            place_order(14),
+            format!("Program {VENUE} success"),
+            LOG_TRUNCATED.to_string(),
+            format!("Program {OTHER} success"),
+        ];
+        assert_eq!(placed(&logs, VENUE), [10, 11, 12]);
+        assert_eq!(venue_lines(&logs, VENUE).len(), 3);
+    }
+
     #[test]
     fn truncation_marker_detected() {
         let lines = |ls: &[&str]| ls.iter().map(|l| (*l).to_string()).collect::<Vec<_>>();

@@ -460,6 +460,57 @@ fn a_truncated_log_keeps_the_reports_before_its_marker() {
     );
 }
 
+/// The route of 2026-12-09 whose cut lost no venue line: two venue
+/// invocations (instruments 1 and 0), both closed before the marker, the
+/// last of its 134 lines. The fill of client 65's ask 169247058 is read.
+#[test]
+fn the_fill_in_a_route_cut_after_its_venue_invocations_is_read() {
+    let logs = mainnet_logs(
+        "2vEEPXtx13x7NRPVQ1GPLJAztpE92fYFASTTaAE35J55f93q1DUWoFRsFRcDmXTmNS4bsfg4XRJEFV1Tzo1M9zRL",
+    );
+    let marker = logs.iter().position(|l| l == "Log truncated").unwrap();
+    assert_eq!((marker, logs.len()), (133, 134));
+    let mut want = vec![(31, Some(1)), (11, Some(1)), (11, Some(1)), (31, Some(0))];
+    want.extend([(11, Some(0)); 6]);
+    want.push((15, Some(0)));
+    assert_eq!(venue_tags(&logs), want);
+    let ours: Vec<_> = decode_reports(&logs, PROGRAM_ID)
+        .into_iter()
+        .filter_map(|(e, _)| match e {
+            DeriverseLogEvent::SpotFillOrder(f) if f.client_id.0 == 65 => Some(f),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ours.len(), 1);
+    let f = ours[0];
+    assert_eq!(
+        (f.side, f.order_id, f.qty, f.price, f.rebates, f.seq_no),
+        (1, 169_247_058, 20_000_000, 61_960_000_000, 13, 514_556_976)
+    );
+}
+
+/// A route whose cut fell inside the venue's invocation: its reports stand
+/// before the marker, the invocation's `consumed` line is lost, and its
+/// `success` line follows the marker (spec §1.5: no line after the cut is
+/// read).
+#[test]
+fn a_route_cut_inside_the_venue_s_invocation_keeps_its_reports_before_the_cut() {
+    let logs = mainnet_logs(
+        "5LkYH1vFgX17Sycj4JC9ZCnL8RXzCF5GxcTZotqSZz7K332p21Zrj3fb6zU3LP7KVfUfodKeMr2BMhPHNC74GLSg",
+    );
+    let marker = logs.iter().position(|l| l == "Log truncated").unwrap();
+    assert_eq!((marker, logs.len()), (147, 149));
+    assert_eq!(logs[148], format!("Program {PROGRAM_ID} success"));
+    assert_eq!(
+        venue_tags(&logs),
+        [(31, Some(0)), (11, Some(0)), (15, Some(0))]
+    );
+    let lines = venue_lines(&logs, PROGRAM_ID);
+    assert!(lines
+        .iter()
+        .all(|l| logs[..marker].iter().any(|k| k.as_str() == *l)));
+}
+
 /// A resting order of client 13 placed by a quotes instruction (tag 10, then
 /// tag 12), and its fill inside another party's swap two slots later: the
 /// fill names the order, its client and its side, at the price it rests at.

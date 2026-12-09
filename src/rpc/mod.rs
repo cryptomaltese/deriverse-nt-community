@@ -132,9 +132,12 @@ impl std::fmt::Display for SendError {
 }
 impl std::error::Error for SendError {}
 
-/// A `getTransaction` reply: `(slot, err, log_messages)`, `err` the
-/// transaction's own error (`meta.err`), `None` for one that succeeded.
-pub type TransactionRead = (u64, Option<serde_json::Value>, Vec<String>);
+/// A `getTransaction` reply: `(slot, err, log_messages, venue_instructions)`,
+/// `err` the transaction's own error (`meta.err`), `None` for one that
+/// succeeded; `venue_instructions` the number of its instructions whose
+/// program is the venue program, top-level and inner, `None` when the reply
+/// holds no inner instructions (`meta.innerInstructions` null; spec §2.1).
+pub type TransactionRead = (u64, Option<serde_json::Value>, Vec<String>, Option<u32>);
 
 /// One `getSignaturesForAddress` entry: `(signature, slot, err)`.
 pub type SignatureEntry = (String, u64, Option<serde_json::Value>);
@@ -188,8 +191,8 @@ pub trait SolanaRpc: Send + Sync {
     ) -> anyhow::Result<(u64, Option<SignatureStatus>)>;
     /// `sendTransaction` (base64, skipPreflight = false).
     async fn send_transaction(&self, tx_base64: &str) -> Result<String, SendError>;
-    /// `(slot, err, log_messages)` of a confirmed transaction, of version 0
-    /// or 1 (spec §2.1); `Ok(None)` if the node does not (yet) know the
+    /// `(slot, err, log_messages, venue_instructions)` of a confirmed
+    /// transaction, of version 0 or 1 (spec §2.1); `Ok(None)` if the node does not (yet) know the
     /// signature. `meta.logMessages` is null when
     /// the node did not record the transaction's logs (Solana JSON-RPC
     /// `getTransaction`: `logMessages: <array|null>`); it reads as an empty

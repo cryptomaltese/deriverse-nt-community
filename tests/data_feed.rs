@@ -1142,7 +1142,10 @@ async fn the_execution_client_reads_the_transaction_its_log_subscription_names()
     use nautilus_common::messages::{ExecutionEvent, ExecutionReport};
     use nautilus_model::enums::OrderStatus;
 
-    use common::{program_data_lines, script_order_state, signing_key, test_client_with, Seq};
+    use common::{
+        program_data_lines, script_order_state, signing_key, test_client_with, venue_invocations,
+        Seq,
+    };
     use deriverse_nt::config::DeriverseExecClientConfig;
     use deriverse_nt::tx::accounts::{resolve_directory, VenueContext};
     use deriverse_nt::tx::keys::signer_pubkey;
@@ -1196,7 +1199,8 @@ async fn the_execution_client_reads_the_transaction_its_log_subscription_names()
         ..Default::default()
     };
     let logs = program_data_lines(&[bytemuck::bytes_of(&head), bytemuck::bytes_of(&fill)]);
-    rpc.set_transaction("SWAP", Seq::of([Some((905, None, logs.clone()))]));
+    let read = (905, None, logs.clone(), venue_invocations(&logs));
+    rpc.set_transaction("SWAP", Seq::of([Some(read)]));
     server.notify_logs(905, "SWAP", &logs);
 
     let report = tokio::time::timeout(Duration::from_secs(10), async {

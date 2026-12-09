@@ -27,6 +27,8 @@ pub enum TxOutcome {
         slot: u64,
         logs: Vec<String>,
         err: Option<String>,
+        /// `getTransaction`'s count of venue instructions (spec §2.1).
+        venue_instructions: Option<u32>,
     },
     Expired,
 }
@@ -41,6 +43,7 @@ pub enum SubmitOutcome {
         slot: u64,
         logs: Vec<String>,
         err: Option<String>,
+        venue_instructions: Option<u32>,
     },
     Expired,
     Rejected {
@@ -52,7 +55,17 @@ pub enum SubmitOutcome {
 impl From<TxOutcome> for SubmitOutcome {
     fn from(outcome: TxOutcome) -> Self {
         match outcome {
-            TxOutcome::Confirmed { slot, logs, err } => Self::Confirmed { slot, logs, err },
+            TxOutcome::Confirmed {
+                slot,
+                logs,
+                err,
+                venue_instructions,
+            } => Self::Confirmed {
+                slot,
+                logs,
+                err,
+                venue_instructions,
+            },
             TxOutcome::Expired => Self::Expired,
         }
     }
@@ -352,8 +365,15 @@ impl<R: SolanaRpc + ?Sized> TxSender<R> {
                 // On-chain error travels WITH the confirmation: a landed-
                 // but-failed transaction must never read as success.
                 let err = status.err.as_ref().map(ToString::to_string);
-                if let Some((slot, _, logs)) = self.rpc.get_transaction(signature).await? {
-                    return Ok(Some(TxOutcome::Confirmed { slot, logs, err }));
+                if let Some((slot, _, logs, venue_instructions)) =
+                    self.rpc.get_transaction(signature).await?
+                {
+                    return Ok(Some(TxOutcome::Confirmed {
+                        slot,
+                        logs,
+                        err,
+                        venue_instructions,
+                    }));
                 }
                 // getTransaction may lag status by a beat; the tx is PROVEN
                 // landed, so never manufacture an error — keep polling.
@@ -487,6 +507,7 @@ mod tests {
                     status.slot,
                     status.err.clone(),
                     vec!["Program log: landed".to_string()],
+                    Some(0),
                 )
             }))
         }
@@ -729,7 +750,12 @@ mod tests {
             unimplemented!("not used")
         }
         async fn get_transaction(&self, _s: &str) -> anyhow::Result<Option<TransactionRead>> {
-            Ok(Some((99, None, vec!["Program log: landed".to_string()])))
+            Ok(Some((
+                99,
+                None,
+                vec!["Program log: landed".to_string()],
+                Some(0),
+            )))
         }
         async fn get_multiple_accounts(
             &self,
@@ -962,7 +988,12 @@ mod tests {
             if self.tx_calls.fetch_add(1, Ordering::SeqCst) < self.tx_lags {
                 Ok(None)
             } else {
-                Ok(Some((55, None, vec!["Program log: late".to_string()])))
+                Ok(Some((
+                    55,
+                    None,
+                    vec!["Program log: late".to_string()],
+                    Some(0),
+                )))
             }
         }
         async fn get_multiple_accounts(
@@ -1081,6 +1112,7 @@ mod tests {
                 42,
                 self.err.clone(),
                 vec!["Program log: x".to_string()],
+                Some(0),
             )))
         }
         async fn get_multiple_accounts(
@@ -1111,7 +1143,9 @@ mod tests {
         };
         let outcome = sender.poll_to_outcome("sig111", 105).await;
         match outcome {
-            TxOutcome::Confirmed { slot, logs, err } => {
+            TxOutcome::Confirmed {
+                slot, logs, err, ..
+            } => {
                 assert_eq!(slot, 42);
                 assert!(!logs.is_empty());
                 // Verbatim compact JSON of the status `err` member.

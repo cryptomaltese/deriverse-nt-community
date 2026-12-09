@@ -501,7 +501,7 @@ impl SolanaRpc for DeriverseRpcClient {
                             .collect()
                     })
                     .unwrap_or_default();
-                Ok(Some((slot, err, logs)))
+                Ok(Some((slot, err, logs, None)))
             }
         }
     }
@@ -1072,7 +1072,7 @@ mod tests {
         }})
         .to_string();
         let (url, _bodies, _heads) = spawn_reply_server(vec![Reply::ok(body)]).await;
-        let (slot, err, logs) = plain_client(url)
+        let (slot, err, logs, _) = plain_client(url)
             .get_transaction("sig")
             .await
             .expect("a reply")
@@ -1105,13 +1105,67 @@ mod tests {
         let failed = client.get_transaction("sig").await.expect("a reply");
         assert_eq!(
             failed,
-            Some((9, Some(on_chain), vec!["Program log: failed".to_string()]))
+            Some((
+                9,
+                Some(on_chain),
+                vec!["Program log: failed".to_string()],
+                None
+            ))
         );
         let landed = client.get_transaction("sig").await.expect("a reply");
-        assert_eq!(landed, Some((10, None, Vec::new())));
+        assert_eq!(landed, Some((10, None, Vec::new(), None)));
         let asked: Value = serde_json::from_str(&bodies.lock().unwrap()[0]).expect("a request");
         assert_eq!(asked["method"], "getTransaction");
         assert_eq!(asked["params"][1]["maxSupportedTransactionVersion"], 1);
+    }
+
+    /// Spec §2.1: `venue_instructions` counts the transaction's instructions
+    /// of the venue program, top-level and inner, each program read at its
+    /// `programIdIndex` in `accountKeys` followed by `meta.loadedAddresses`;
+    /// none when the reply holds no inner instructions. Mainnet replies,
+    /// unmodified: a submit of ours (one, top-level), one top-level under
+    /// three lookup tables, two routes whose venue program id is loaded
+    /// through a lookup table (one, inner), and a route of 2026-12-09 whose
+    /// logs are cut (two, inner).
+    #[tokio::test]
+    async fn the_venue_instructions_of_a_transaction_are_counted() {
+        let cases = [
+            ("5L2ZVmHMp8UjoL6DB8MqdRdkywiZMpRaDcZ9s3D5WPStaf2w6rkrkgybjEnspq9tXKHuBJM42o6BUVCESNz2pGUD", 1),
+            ("3HbD8CUKCXv7TsDZBrhdg3AwhvNj98PnVrknVfu6obrnX5FgNKr161UCmRErxBhdphAEAiXMPtsnXvqxemy27LNT", 1),
+            ("25upGYE46KDdpYrh7ERuujeo1pkysBkcCnrkTCyUiU56XfJVaYF6VCGEz1z27XVuAQbCikAQVxJXczLMB2jCUPM3", 1),
+            ("3KhTCfk6e6ozXcPHqEvjjoU88eopFPECEF8uD1B6ntfwq9iyD7qo6m8ThqjE71roDeD2WW5nsPb2K4gLpBPWFbj1", 1),
+            ("2vEEPXtx13x7NRPVQ1GPLJAztpE92fYFASTTaAE35J55f93q1DUWoFRsFRcDmXTmNS4bsfg4XRJEFV1Tzo1M9zRL", 2),
+        ];
+        let fixture = |signature: &str| {
+            let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/mainnet_tx");
+            std::fs::read_to_string(format!("{dir}/{signature}.json")).expect("fixture")
+        };
+        let mut replies: Vec<Reply> = cases.iter().map(|(s, _)| Reply::ok(fixture(s))).collect();
+        let program = crate::common::consts::PROGRAM_ID;
+        replies.push(Reply::ok(
+            json!({"jsonrpc": "2.0", "id": 6, "result": {
+                "slot": 11,
+                "transaction": {"message": {
+                    "accountKeys": [program],
+                    "instructions": [{"programIdIndex": 0, "accounts": [], "data": ""}],
+                }},
+                "meta": {"err": null, "logMessages": [], "innerInstructions": null},
+            }})
+            .to_string(),
+        ));
+        let (url, _bodies, _heads) = spawn_reply_server(replies).await;
+        let client = plain_client(url);
+        for (signature, count) in cases {
+            let read = client.get_transaction(signature).await.expect("a reply");
+            let (_, err, _, venue_instructions) = read.expect("a transaction");
+            assert_eq!(
+                (err, venue_instructions),
+                (None, Some(count)),
+                "{signature}"
+            );
+        }
+        let read = client.get_transaction("no-inner").await.expect("a reply");
+        assert_eq!(read.expect("a transaction").3, None);
     }
 
     /// The order-state read (spec §1.8): the accounts of one

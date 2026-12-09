@@ -163,7 +163,7 @@ pub fn confirmed_status(slot: u64, err: Option<serde_json::Value>) -> SignatureS
 #[derive(Clone, Debug)]
 pub struct SendScript {
     pub status: Seq<Option<SignatureStatus>>,
-    /// `get_transaction`: `(slot, err, logs)`.
+    /// `get_transaction`: `(slot, err, logs, venue_instructions)`.
     pub transaction: Seq<Option<TransactionRead>>,
     /// `get_epoch_info`: `(absolute_slot, block_height)`.
     pub epoch: Seq<(u64, u64)>,
@@ -182,9 +182,10 @@ impl SendScript {
     /// Confirmed at `slot` with on-chain error `err`.
     #[must_use]
     pub fn confirmed_err(slot: u64, logs: Vec<String>, err: Option<serde_json::Value>) -> Self {
+        let count = venue_invocations(&logs);
         Self {
             status: Seq::of([Some(confirmed_status(slot, err.clone()))]),
-            transaction: Seq::of([Some((slot, err, logs))]),
+            transaction: Seq::of([Some((slot, err, logs, count))]),
             epoch: Seq::of([(SLOT_A, BLOCKHASH_LVBH)]),
             searched: Seq::of([(SLOT_A, None)]),
         }
@@ -888,6 +889,15 @@ pub fn token_state_bytes(id: u32, mint: &Pubkey, vault: &Pubkey, decimals: u32) 
     b[72..76].copy_from_slice(&id.to_le_bytes());
     b[76..80].copy_from_slice(&decimals.to_le_bytes());
     b
+}
+
+/// The venue instructions a `getTransaction` reply of `logs` counts when no
+/// line is lost: one per `Program <PROGRAM_ID> invoke` line (spec §2.1).
+#[must_use]
+pub fn venue_invocations(logs: &[String]) -> Option<u32> {
+    let invoke = format!("Program {PROGRAM_ID} invoke [");
+    let count = logs.iter().filter(|l| l.starts_with(&invoke)).count();
+    Some(u32::try_from(count).expect("invocations"))
 }
 
 /// The program's invoke/success frame around one `Program data:` line per

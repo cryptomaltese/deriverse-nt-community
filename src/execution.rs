@@ -684,6 +684,7 @@ pub fn apply(
     c: Option<u32>,
     role: Role,
     logs: &[String],
+    _venue_instructions: Option<u32>,
     program_id: &str,
     ctxs: &HashMap<u32, InstrCtx>,
 ) -> Applied {
@@ -2257,8 +2258,9 @@ impl Runner {
                 slot,
                 logs,
                 err: None,
+                venue_instructions,
             } => {
-                self.apply_tx(signature, slot, &logs, Feeder::Poll, ts);
+                self.apply_tx(signature, slot, &logs, venue_instructions, Feeder::Poll, ts);
             }
         }
         {
@@ -2306,8 +2308,9 @@ impl Runner {
                 slot,
                 logs,
                 err: None,
+                venue_instructions,
             } => {
-                self.apply_tx(signature, slot, &logs, Feeder::Poll, ts);
+                self.apply_tx(signature, slot, &logs, venue_instructions, Feeder::Poll, ts);
             }
         }
         if confirmed {
@@ -2400,6 +2403,7 @@ impl Runner {
         signature: &str,
         slot: u64,
         logs: &[String],
+        venue_instructions: Option<u32>,
         feeder: Feeder,
         ts: UnixNanos,
     ) -> Option<Applied> {
@@ -2466,7 +2470,15 @@ impl Runner {
             None => format!("deriverse: tx {signature} at slot {slot}"),
         };
         let c = resting.client;
-        let applied = apply(&mut resting.table, c, role, logs, &t.program_id, &t.ctxs);
+        let applied = apply(
+            &mut resting.table,
+            c,
+            role,
+            logs,
+            venue_instructions,
+            &t.program_id,
+            &t.ctxs,
+        );
         resting.applied.insert(signature.to_owned(), slot);
         resting.journal.extend(applied.moves.iter().copied());
         let table = &mut resting.table;
@@ -2810,13 +2822,13 @@ impl Runner {
                 continue;
             }
             match t.rpc.get_transaction(&signature).await {
-                Ok(Some((slot, None, logs))) => {
+                Ok(Some((slot, None, logs, venue_instructions))) => {
                     let ts = self.clock.get_time_ns();
-                    self.apply_and_read(&signature, slot, &logs, Feeder::Scan, ts)
-                        .await;
+                    let tx = (&signature[..], slot, &logs[..], venue_instructions);
+                    self.apply_and_read(tx, Feeder::Scan, ts).await;
                 }
                 // A transaction is applied only with `err = null`.
-                Ok(Some((_, Some(_), _))) => {}
+                Ok(Some((_, Some(_), _, _))) => {}
                 Ok(None) => log::error!(
                     "deriverse: scan of instrument {instr_id}: tx {signature} cannot be read: \
                      skipped"
@@ -2864,12 +2876,12 @@ impl Runner {
                 tokio::time::sleep(wait).await;
             }
             match t.rpc.get_transaction(signature).await {
-                Ok(Some((slot, err, logs))) => {
+                Ok(Some((slot, err, logs, venue_instructions))) => {
                     // A transaction is applied only with `err = null`.
                     if err.is_none() {
                         let ts = self.clock.get_time_ns();
-                        self.apply_and_read(signature, slot, &logs, Feeder::Hint, ts)
-                            .await;
+                        let tx = (signature, slot, &logs[..], venue_instructions);
+                        self.apply_and_read(tx, Feeder::Hint, ts).await;
                     }
                     return;
                 }
@@ -2887,13 +2899,11 @@ impl Runner {
     /// over, then one spec §1.8 read when it gave an event.
     async fn apply_and_read(
         &self,
-        signature: &str,
-        slot: u64,
-        logs: &[String],
+        (signature, slot, logs, venue_instructions): (&str, u64, &[String], Option<u32>),
         feeder: Feeder,
         ts: UnixNanos,
     ) {
-        let applied = self.apply_tx(signature, slot, logs, feeder, ts);
+        let applied = self.apply_tx(signature, slot, logs, venue_instructions, feeder, ts);
         if applied.is_some_and(|a| !a.effects.is_empty()) {
             self.reader.read_and_emit_logged().await;
         }
@@ -4453,12 +4463,12 @@ mod tests {
         let role = Role::Submit {
             wire_price: Some(PRICE),
         };
-        apply(table, Some(C), role, logs, PROGRAM_ID, &ctxs())
+        apply(table, Some(C), role, logs, None, PROGRAM_ID, &ctxs())
     }
 
     /// `logs` applied as a transaction the ledger does not hold.
     fn other(table: &mut OrderTable, logs: &[String]) -> Applied {
-        apply(table, Some(C), Role::Other, logs, PROGRAM_ID, &ctxs())
+        apply(table, Some(C), Role::Other, logs, None, PROGRAM_ID, &ctxs())
     }
 
     /// Each effect as text: its kind, its venue order id, then a fill's
@@ -4846,6 +4856,7 @@ mod tests {
                 Some(C),
                 Role::Other,
                 &lines,
+                None,
                 PROGRAM_ID,
                 &widest,
             );
@@ -4954,7 +4965,7 @@ mod tests {
             fill(13, 690, 1_000, 76_000_000_000, 11),
             new_order(2_000, 12),
         ]);
-        let out = apply(&mut table, Some(C), role, &lines, PROGRAM_ID, &ctxs());
+        let out = apply(&mut table, Some(C), role, &lines, None, PROGRAM_ID, &ctxs());
         assert_eq!(
             shown(&out),
             [
@@ -4971,6 +4982,7 @@ mod tests {
             Some(C),
             role,
             &logs(&[place(701, 3_000, 10)]),
+            None,
             PROGRAM_ID,
             &ctxs(),
         );
@@ -5036,20 +5048,60 @@ mod tests {
         assert!(reason.contains("without a SpotPlaceOrder"), "{reason}");
     }
 
+    /// Spec §1.5, §1.9 Apply: a submit whose logs are cut inside its venue
+    /// invocation is not whole: the anomaly row, and its lines before the
+    /// cut are read by the rows of any transaction, so its fill of our entry
+    /// 690 moves that entry. Not counted, it is not whole either. Cut after
+    /// its invocation closed, as many as the reply counts, it is whole: read
+    /// as untruncated logs.
     #[test]
-    fn truncated_logs_are_anomaly() {
-        // The fill names an entry of ours: a truncated transaction moves
-        // no entry.
+    fn a_submit_not_whole_is_the_anomaly_row_and_its_lines_before_the_cut_are_read() {
+        let lines = [place(700, 3_000, 10), fill_of_ours(1, 690, 3_000, 0, 11)];
+        let role = Role::Submit {
+            wire_price: Some(PRICE),
+        };
+        let cut = truncated(&lines);
+        for (count, reason) in [
+            (
+                Some(1),
+                "logs truncated at line 4 of 4: 1 of 1 venue invocations do not close",
+            ),
+            (
+                None,
+                "logs truncated at line 4 of 4: its venue instructions are not counted",
+            ),
+        ] {
+            let mut entries = table(&[(690, 1, 3_000)]);
+            let out = apply(
+                &mut entries,
+                Some(C),
+                role,
+                &cut,
+                count,
+                PROGRAM_ID,
+                &ctxs(),
+            );
+            assert_eq!(kinds(&out), ["Accepted", "Filled", "EntryFilled"]);
+            let anomaly = out.anomaly.expect("an anomaly");
+            assert!(anomaly.contains(reason), "{anomaly}");
+            assert_eq!(order_ids(&entries), Vec::<i64>::new());
+        }
+
+        let mut whole = logs(&lines);
+        whole.push(LOG_TRUNCATED.to_string());
         let mut entries = table(&[(690, 1, 3_000)]);
-        let before = entries.clone();
-        let out = submit_on(
+        let out = apply(
             &mut entries,
-            &truncated(&[place(700, 3_000, 10), fill_of_ours(1, 690, 3_000, 0, 11)]),
+            Some(C),
+            role,
+            &whole,
+            Some(1),
+            PROGRAM_ID,
+            &ctxs(),
         );
-        assert_eq!(kinds(&out), ["Accepted", "Filled"]);
-        let reason = out.anomaly.expect("an anomaly");
-        assert!(reason.contains("truncated"), "{reason}");
-        assert_eq!(entries, before);
+        assert_eq!(out.anomaly, None);
+        assert_eq!(kinds(&out), ["Accepted", "Filled", "EntryFilled"]);
+        assert_eq!(order_ids(&entries), Vec::<i64>::new());
     }
 
     #[test]
@@ -5182,7 +5234,15 @@ mod tests {
             place_by(13, 1, 900, 1_000, 10),
             fill_of_ours(1, 690, 1_000, 0, 11),
         ]);
-        let out = apply(&mut entries, None, Role::Other, &ours, PROGRAM_ID, &ctxs());
+        let out = apply(
+            &mut entries,
+            None,
+            Role::Other,
+            &ours,
+            None,
+            PROGRAM_ID,
+            &ctxs(),
+        );
         assert_eq!(out, Applied::default());
         assert_eq!(entries, before);
     }
@@ -5307,7 +5367,7 @@ mod tests {
         ] {
             for (n, (role, lines)) in lines(left).into_iter().enumerate() {
                 let mut t = table(&[(690, 1, 3_000)]);
-                let out = apply(&mut t, Some(C), role, &lines, PROGRAM_ID, &ctxs());
+                let out = apply(&mut t, Some(C), role, &lines, None, PROGRAM_ID, &ctxs());
                 assert_eq!(shown(&out), [shows], "left {left}, case {n}");
                 assert_eq!(
                     out.errors.len(),
@@ -5362,7 +5422,7 @@ mod tests {
             let mut t = OrderTable::default();
             let role = Role::Cancel;
             let mass = mass_of_700_and_701(left);
-            apply(&mut t, Some(C), role, &mass, PROGRAM_ID, &ctxs());
+            apply(&mut t, Some(C), role, &mass, None, PROGRAM_ID, &ctxs());
             assert_eq!(
                 t.canceled,
                 BTreeMap::from([((0, 700), (1, 22)), ((0, 701), (left, 23))])
@@ -5446,6 +5506,7 @@ mod tests {
             Some(C),
             Role::Cancel,
             &logs(&[cancel(C, 692, 1_000, 5)]),
+            None,
             PROGRAM_ID,
             &ctxs(),
         );
@@ -5709,7 +5770,15 @@ mod tests {
     fn held_then_submitted(left: i64) -> (OrderTable, Vec<Move>) {
         let mut t = OrderTable::default();
         let mass = mass_of_700_and_701(left);
-        let held = apply(&mut t, Some(C), Role::Cancel, &mass, PROGRAM_ID, &ctxs());
+        let held = apply(
+            &mut t,
+            Some(C),
+            Role::Cancel,
+            &mass,
+            None,
+            PROGRAM_ID,
+            &ctxs(),
+        );
         assert_eq!(held.moves, [], "a held line moves no entry");
         let submit = logs(&[place_gtc(701, 3_000, 10), new_order(3_000, 12)]);
         let journal = submit_on(&mut t, &submit).moves;
@@ -5775,6 +5844,7 @@ mod tests {
             None,
             Role::Cancel,
             &single,
+            None,
             PROGRAM_ID,
             &ctxs(),
         );
@@ -5787,7 +5857,15 @@ mod tests {
             mass_cancel(700, 1, 22),
             mass_cancel(702, 1, 23),
         ]);
-        let out = apply(&mut entries, None, Role::Cancel, &mass, PROGRAM_ID, &ctxs());
+        let out = apply(
+            &mut entries,
+            None,
+            Role::Cancel,
+            &mass,
+            None,
+            PROGRAM_ID,
+            &ctxs(),
+        );
         assert_eq!(
             shown(&out),
             ["EntryCanceled 0-700", "NoEntryCanceled 0-702 1"]
@@ -5818,6 +5896,7 @@ mod tests {
             Some(C),
             Role::Cancel,
             &mass_of_700_and_701(2_000),
+            None,
             PROGRAM_ID,
             &ctxs(),
         );
@@ -5868,6 +5947,7 @@ mod tests {
             Some(C),
             Role::Cancel,
             &mass_of_700_and_701(3_000),
+            None,
             PROGRAM_ID,
             &ctxs(),
         );
@@ -5909,26 +5989,50 @@ mod tests {
         }
     }
 
-    /// Truncated or null logs of a transaction that is no submit: no line
-    /// is read.
+    /// Spec §1.5, §1.9 Apply: a transaction that is no submit and not whole
+    /// reads its lines before the cut (our cancel line takes entry 690 off)
+    /// and is an anomaly naming the cut; cut after the venue's invocation
+    /// closed it is whole, and no anomaly. Null logs: no line is read.
     #[test]
-    fn truncated_or_null_logs_of_no_submit_read_no_line() {
+    fn a_transaction_not_whole_reads_its_lines_before_the_cut_and_null_logs_none() {
+        let line = [cancel(C, 690, 1, 20)];
+        let mut whole = logs(&line);
+        whole.push(LOG_TRUNCATED.to_string());
         for role in [Role::Other, Role::Cancel] {
+            for (lines, count, anomaly) in [
+                (
+                    truncated(&line),
+                    Some(1),
+                    Some("1 of 1 venue invocations do not close"),
+                ),
+                (
+                    truncated(&line),
+                    None,
+                    Some("its venue instructions are not counted"),
+                ),
+                (whole.clone(), Some(1), None),
+            ] {
+                let mut entries = table(&[(690, 0, 1)]);
+                let out = apply(
+                    &mut entries,
+                    Some(C),
+                    role,
+                    &lines,
+                    count,
+                    PROGRAM_ID,
+                    &ctxs(),
+                );
+                assert_eq!(kinds(&out), ["EntryCanceled"], "{role:?} {count:?}");
+                match (out.anomaly, anomaly) {
+                    (Some(got), Some(want)) => assert!(got.contains(want), "{got}"),
+                    (got, want) => assert_eq!(got.as_deref(), want),
+                }
+                assert_eq!(order_ids(&entries), Vec::<i64>::new());
+            }
+
             let mut entries = table(&[(690, 0, 1)]);
             let before = entries.clone();
-            let out = apply(
-                &mut entries,
-                Some(C),
-                role,
-                &truncated(&[cancel(C, 690, 1, 20)]),
-                PROGRAM_ID,
-                &ctxs(),
-            );
-            assert_eq!(out.effects, vec![], "{role:?}");
-            let reason = out.anomaly.expect("an anomaly");
-            assert!(reason.contains("truncated"), "{reason}");
-
-            let out = apply(&mut entries, Some(C), role, &[], PROGRAM_ID, &ctxs());
+            let out = apply(&mut entries, Some(C), role, &[], None, PROGRAM_ID, &ctxs());
             assert_eq!(out.effects, vec![], "{role:?}");
             let reason = out.anomaly.expect("an anomaly");
             assert!(reason.contains("no log messages"), "{reason}");

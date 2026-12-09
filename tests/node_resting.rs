@@ -68,7 +68,8 @@ use drv_models::new_types::instrument::InstrId;
 
 use common::{
     account_id, instr0_pubkey, program_data_lines, script_order_state, script_order_state_holding,
-    signing_key, trader_id, HintFeed, Method, Resting, ScriptedRpc, SendScript, Seq,
+    signing_key, trader_id, venue_invocations, HintFeed, Method, Resting, ScriptedRpc, SendScript,
+    Seq,
 };
 
 /// The strategy's one order: a LIMIT GTC BUY of `QTY` at `PX`.
@@ -110,7 +111,7 @@ impl Venue {
     /// A transaction this client did not send has landed at `slot`:
     /// `getTransaction` serves it.
     fn lands(&self, signature: &str, slot: u64, logs: &[String]) {
-        let read = Some((slot, None, logs.to_vec()));
+        let read = Some((slot, None, logs.to_vec(), venue_invocations(logs)));
         self.rpc.set_transaction(signature, Seq::of([read]));
     }
 
@@ -1040,6 +1041,55 @@ async fn a_whole_fill_in_a_swap_whose_logs_are_cut_after_its_line_is_one_order_f
     .await;
 
     assert_eq!(venue.reads_of("SWAP"), 1, "the client read the swap");
+    assert_eq!(
+        kinds(&seen, CID),
+        ["Initialized", "Submitted", "Accepted", "Filled"]
+    );
+    assert_eq!(fills(&seen, CID), [maker("0-5004-M", QTY, PX)]);
+    assert_eq!(
+        held(&cache),
+        [held_as(CID, STRATEGY, 700, OrderStatus::Filled, QTY, QTY)]
+    );
+    ran.expect("node run");
+    node.dispose();
+}
+
+/// The same swap with no notification (spec §1.9 Settle, Scan): the read
+/// after it holds no order, and the scan of the instrument's signature page,
+/// which lists it, reads and applies it. The node holds the order `FILLED`
+/// by the line's one maker `OrderFilled`.
+#[tokio::test(start_paused = true)]
+async fn a_whole_fill_in_a_swap_whose_logs_are_cut_after_its_line_is_found_by_the_scan() {
+    /// 0.1 WSOL at 76.72, in raw USDC.
+    const LOCKED_RAW: i64 = 7_672_000;
+    let _one_node = ONE_NODE.lock().await;
+    let setup = Setup {
+        plan: Plan::Rest,
+        sends: vec![SendScript::confirmed(905, resting_logs(700, 5_000))],
+        ..Default::default()
+    };
+    let Staged {
+        mut node,
+        venue,
+        seen,
+        notes: _,
+        cache,
+    } = stage(setup).await;
+    let ran = play(&mut node, async {
+        until(|| kinds(&seen, CID).contains(&"Accepted")).await;
+        let resting = [(700, 0, QTY_RAW, PX_RAW)];
+        let (rpc, primary) = (&venue.rpc, &venue.primary);
+        script_order_state_holding(rpc, primary, 910, 5_002, &resting, [0, 0, 0, LOCKED_RAW]);
+        tokio::time::sleep(TWO_PASSES).await;
+        let swap = routed_swap_logs_cut(700, QTY_RAW, 5_002);
+        venue.lands("SWAP", 915, &swap);
+        rpc.set_signatures(&instr0_pubkey(), vec![("SWAP".to_owned(), 915, None)]);
+        script_order_state_holding(rpc, primary, 920, 5_007, &[], [QTY_RAW, REBATE_RAW, 0, 0]);
+        tokio::time::sleep(2 * TWO_PASSES).await;
+    })
+    .await;
+
+    assert_eq!(venue.reads_of("SWAP"), 1, "the scan read the swap");
     assert_eq!(
         kinds(&seen, CID),
         ["Initialized", "Submitted", "Accepted", "Filled"]

@@ -100,8 +100,8 @@ use common::{
     order_account_addresses, program_data_lines, script_order_state, script_order_state_row_kept,
     sent_blockhash, sent_instructions, sent_new_spot_order, signing_key, spot_client_infos_bytes,
     test_client, test_client_hinted, test_client_with, token_state_bytes, trader_id, tx_signature,
-    HintFeed, Method, ScriptedRpc, SendScript, Seq, BLOCKHASH_LVBH, SLOT_A, TX_SLOT, USDC_TOKEN_ID,
-    WSOL_TOKEN_ID,
+    venue_invocations, HintFeed, Method, ScriptedRpc, SendScript, Seq, BLOCKHASH_LVBH, SLOT_A,
+    TX_SLOT, USDC_TOKEN_ID, WSOL_TOKEN_ID,
 };
 
 /// The tasks of a connected client with nothing in flight: the account-state
@@ -309,6 +309,7 @@ async fn scripted_rpc_drives_tx_sender_to_confirmed_and_expired() {
             .unwrap(),
         SubmitOutcome::Confirmed {
             slot: 438_307_779,
+            venue_instructions: venue_invocations(&logs),
             logs,
             err: None,
         }
@@ -3754,18 +3755,24 @@ async fn a_cancel_that_cannot_be_signed_is_rejected_and_nothing_is_sent() {
     assert_eq!(client.table().entries, the_resting_entry());
 }
 
-/// Spec §1.9 Cancel, the `Confirmed{err: None}` row. Untruncated logs with
-/// no tag-13 line: `OrderCancelRejected(DERIVERSE_PROGRAM_ERROR: no cancel
-/// report)`, terminal. Truncated or null logs: no event, one error logged,
-/// and the ledger entry is retained.
+/// Spec §1.9 Cancel, the `Confirmed{err: None}` row, and §1.5. Whole logs
+/// with no tag-13 line, untruncated or cut after the venue's invocation
+/// closed: `OrderCancelRejected(DERIVERSE_PROGRAM_ERROR: no cancel
+/// report)`, terminal. Logs cut inside the venue's invocation before any
+/// line, or null logs: no event, one error logged, and the ledger entry is
+/// retained.
 #[tokio::test]
 async fn a_confirmed_cancel_without_its_report_is_rejected_or_retained() {
     let spot = spot_id().await;
-    let mut cut = program_data_lines(&[bytemuck::bytes_of(&cancel_report(VID, QTY_RAW))]);
-    cut.pop();
-    cut.push(LOG_TRUNCATED.to_string());
+    let mut whole_cut = program_data_lines(&[]);
+    whole_cut.push(LOG_TRUNCATED.to_string());
+    let cut = vec![
+        format!("Program {PROGRAM_ID} invoke [1]"),
+        LOG_TRUNCATED.to_string(),
+    ];
     let rows = [
         (program_data_lines(&[]), true),
+        (whole_cut, true),
         (cut, false),
         (Vec::new(), false),
     ];
@@ -4359,7 +4366,8 @@ async fn with_a_mass_cancel_applied_before_a_submit(
     let new = new_order_report(late_raw);
     let late_logs = program_data_lines(&[bytemuck::bytes_of(&place), bytemuck::bytes_of(&new)]);
     let mut late = SendScript::confirmed(TX_SLOT + 1, Vec::new());
-    late.transaction = Seq::of([None, Some((TX_SLOT + 1, None, late_logs))]);
+    let count = venue_invocations(&late_logs);
+    late.transaction = Seq::of([None, Some((TX_SLOT + 1, None, late_logs, count))]);
     let mass = SendScript::confirmed(
         TX_SLOT + 2,
         mass_cancel_logs(&[(VID, QTY_RAW), (701, late_raw)]),
@@ -4652,7 +4660,8 @@ async fn an_order_held_for_a_submit_that_did_not_place_it_goes_when_that_submit_
     cut.pop();
     cut.push(LOG_TRUNCATED.to_string());
     let mut late = SendScript::confirmed(TX_SLOT + 1, Vec::new());
-    late.transaction = Seq::of([None, Some((TX_SLOT + 1, None, cut))]);
+    let count = venue_invocations(&cut);
+    late.transaction = Seq::of([None, Some((TX_SLOT + 1, None, cut, count))]);
     // Send 2, the mass cancel: order 706 is no order of this client.
     let mass = SendScript::confirmed(
         TX_SLOT + 2,
@@ -5147,7 +5156,8 @@ fn swap_logs_leaving(
 /// A transaction of the chain that the client did not send: `signature`
 /// landed at `slot` with `logs`.
 fn landed(rpc: &ScriptedRpc, signature: &str, slot: u64, logs: Vec<String>) {
-    rpc.set_transaction(signature, Seq::of([Some((slot, None, logs))]));
+    let count = venue_invocations(&logs);
+    rpc.set_transaction(signature, Seq::of([Some((slot, None, logs, count))]));
 }
 
 /// Instrument 0's signature page, newest first: `(signature, slot)` each,
@@ -5274,9 +5284,18 @@ async fn a_failed_transaction_s_lines_are_not_read() {
     let err = instruction_error(2, 131);
     rpc.set_transaction(
         "FAILED",
-        Seq::of([Some((905, Some(err.clone()), lines.clone()))]),
+        Seq::of([Some((
+            905,
+            Some(err.clone()),
+            lines.clone(),
+            venue_invocations(&lines),
+        ))]),
     );
-    rpc.set_transaction("LATE-ERR", Seq::of([Some((906, Some(err.clone()), lines))]));
+    let count = venue_invocations(&lines);
+    rpc.set_transaction(
+        "LATE-ERR",
+        Seq::of([Some((906, Some(err.clone()), lines, count))]),
+    );
     rpc.set_signatures(
         &instr0_pubkey(),
         vec![
@@ -5468,7 +5487,9 @@ async fn with_a_submit_applied_late(
     script_order_state_row_kept(rpc, &primary_address().await, 900, 5_000, &[]);
     let mut late = SendScript::confirmed(905, Vec::new());
     let mut answers = vec![None; reads - 1];
-    answers.push(Some((905, None, resting_logs(700, 0, PX_RAW))));
+    let logs = resting_logs(700, 0, PX_RAW);
+    let count = venue_invocations(&logs);
+    answers.push(Some((905, None, logs, count)));
     late.transaction = Seq::of(answers);
     rpc.set_send_scripts(vec![late]);
     let (client, mut rx, cache) = connected(rpc.clone()).await;
@@ -5845,7 +5866,7 @@ async fn a_hinted_signature_is_read_up_to_hint_attempts_times() {
     for readable in [true, false] {
         let rpc = Arc::new(ScriptedRpc::mainnet());
         let (client, mut rx, _cache, feed) = hinted_with_an_order_on_chain(&rpc).await;
-        let third = readable.then(|| (905, None, lines.clone()));
+        let third = readable.then(|| (905, None, lines.clone(), venue_invocations(&lines)));
         rpc.set_transaction("SWAP", Seq::of([None, None, third, None]));
         assert!(feed.notify("SWAP", 905, lines.clone()));
 
@@ -6453,7 +6474,8 @@ async fn the_hint_tasks_stop_at_disconnect_and_connect_subscribes_again() {
     let (mut client, mut rx, _cache, feed) = hinted_with_an_order_on_chain(&rpc).await;
     let lines = swap_logs(700, 0, 10_000_000, 56, 5_000, false);
     // A hint whose transaction is not readable yet: its read waits.
-    rpc.set_transaction("SWAP", Seq::of([None, Some((905, None, lines.clone()))]));
+    let read = (905, None, lines.clone(), venue_invocations(&lines));
+    rpc.set_transaction("SWAP", Seq::of([None, Some(read)]));
     assert!(feed.notify("SWAP", 905, lines.clone()));
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(client.task_count(), HINTED_TASKS + 1);
@@ -6470,6 +6492,208 @@ async fn the_hint_tasks_stop_at_disconnect_and_connect_subscribes_again() {
     assert!(feed.notify("SWAP", 905, lines));
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(shape(&drained_orders(&mut rx)), [("Filled", vid(700))]);
+}
+
+// ── Client: logs the runtime cut (spec §1.5, §1.9 Apply) ──
+
+/// The router of mainnet transaction `2vEEPXtx…` (slot 479 556 617), and its
+/// next leg after the venue's.
+const ROUTER: &str = "proVF4pMXVaYqmy4NjniPh4pqKNfMmsihgd4wdkCX3u";
+const NEXT_LEG: &str = "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA";
+
+/// The router's invocation, `inner` inside it, then the runtime's cut.
+fn routed(inner: &[String]) -> Vec<String> {
+    let mut logs = vec![format!("Program {ROUTER} invoke [1]")];
+    logs.extend_from_slice(inner);
+    logs.push(LOG_TRUNCATED.to_string());
+    logs
+}
+
+/// `frame`, a venue invocation of `program_data_lines`, at depth 2, its
+/// first `lines` lines only when given.
+fn venue_at_2(frame: &[String], lines: Option<usize>) -> Vec<String> {
+    let mut v = frame[..lines.unwrap_or(frame.len())].to_vec();
+    v[0] = format!("Program {PROGRAM_ID} invoke [2]");
+    v
+}
+
+/// The router's next leg, which logs nothing of the venue.
+fn next_leg() -> Vec<String> {
+    vec![
+        format!("Program {NEXT_LEG} invoke [2]"),
+        "Program log: Instruction: Swap".to_string(),
+    ]
+}
+
+/// A transaction of another party landed at `slot` with `logs`, its reply
+/// counting `venue_instructions`.
+fn landed_counted(rpc: &ScriptedRpc, signature: &str, slot: u64, logs: Vec<String>, n: u32) {
+    rpc.set_transaction(signature, Seq::of([Some((slot, None, logs, Some(n)))]));
+}
+
+/// Spec §1.5, §1.9 Apply: a routed swap fills part of the entry and the
+/// program removes what is left, below its minimum (tag 14); both lines
+/// stand before the cut, after the venue's invocation closed. The
+/// transaction is whole: one maker `OrderFilled`, then the entry's
+/// `OrderCanceled`, and no error.
+#[tokio::test]
+async fn a_partial_fill_and_the_removal_of_its_remainder_before_the_cut_are_one_fill_then_the_cancel(
+) {
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let (client, mut rx, _cache, feed) = hinted_with_an_order_on_chain(&rpc).await;
+    capture_logs();
+    let frame = swap_logs_leaving(700, 0, 59_999_990, 56, 5_000, Some(10));
+    let mut inner = venue_at_2(&frame, None);
+    inner.extend(next_leg());
+    let logs = routed(&inner);
+    landed_counted(&rpc, "SWAP", 905, logs.clone(), 1);
+    assert!(feed.notify("SWAP", 905, logs));
+
+    let events = order_events(&mut rx, 2).await;
+    assert_eq!(
+        shape(&events),
+        [("Filled", vid(700)), ("Canceled", vid(700))]
+    );
+    assert_eq!(
+        fills_shown(&events[..1]),
+        [maker_usdc(
+            "0-5001-M",
+            "0.059999990",
+            PX,
+            "-0.00005600 USDC"
+        )]
+    );
+    assert!(client.table().entries.is_empty());
+    assert_eq!(errors_holding("SWAP"), Vec::<String>::new());
+}
+
+/// Spec §1.5, §1.9 Apply: the cut falls inside the venue's invocation,
+/// after our fill's line. The transaction is not whole, and its lines
+/// before the cut are read: the fill is the entry's maker `OrderFilled`,
+/// and one `error` names the cut and the venue invocation that does not
+/// close before it. The next read agrees with the table.
+#[tokio::test(start_paused = true)]
+async fn a_cut_inside_the_venue_s_invocation_after_our_fill_still_reports_the_fill() {
+    let primary = primary_address().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let (client, mut rx, _cache, feed) = hinted_with_an_order_on_chain(&rpc).await;
+    capture_logs();
+    let frame = swap_logs(700, 0, 10_000_000, 56, 5_000, false);
+    // The venue's invoke, the swap's head and our fill; then the cut.
+    let logs = routed(&venue_at_2(&frame, Some(3)));
+    landed_counted(&rpc, "SWAP", 905, logs.clone(), 1);
+    page(&rpc, &[("SWAP", 905)]);
+    script_order_state(&rpc, &primary, 910, 5_004, &[(700, 0, 50_000_000, PX_RAW)]);
+    assert!(feed.notify("SWAP", 905, logs));
+
+    let events = order_events(&mut rx, 1).await;
+    assert_eq!(shape(&events), [("Filled", vid(700))]);
+    assert_eq!(
+        fills_shown(&events),
+        [maker_usdc(
+            "0-5001-M",
+            "0.010000000",
+            PX,
+            "-0.00005600 USDC"
+        )]
+    );
+    let cut = errors_holding("tx SWAP");
+    assert_eq!(cut.len(), 1, "{cut:?}");
+    assert!(
+        cut[0].contains("1 of 1 venue invocations do not close before the cut"),
+        "{cut:?}"
+    );
+
+    tokio::time::sleep(2 * PASS + A_LITTLE).await;
+    let (reports, events) = drained_reports(&mut rx);
+    assert!(
+        reports.is_empty() && events.is_empty(),
+        "{reports:?} {events:?}"
+    );
+    assert_eq!(
+        client.table().entries[&(0, 700)],
+        entry(0, PX_RAW, QTY_RAW, 50_000_000)
+    );
+    assert_eq!(rpc.transaction_calls(), ["SWAP"]);
+}
+
+/// Spec §1.5, §1.9 Apply, Re-base: the reply counts one venue instruction,
+/// and the venue's leg comes after the cut: no line of it is read. One
+/// `error` names the cut; the next read holds no order, and the re-base
+/// drops the entry with no event and one `error` that names it.
+#[tokio::test(start_paused = true)]
+async fn a_venue_leg_after_the_cut_reads_nothing_and_the_re_base_drops_the_entry() {
+    let primary = primary_address().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let (client, mut rx, _cache, _feed) = hinted_with_an_order_on_chain(&rpc).await;
+    capture_logs();
+    landed_counted(&rpc, "SWAP", 905, routed(&next_leg()), 1);
+    page(&rpc, &[("SWAP", 905)]);
+    script_order_state(&rpc, &primary, 910, 5_004, &[]);
+    tokio::time::sleep(2 * PASS + A_LITTLE).await;
+
+    let (reports, events) = drained_reports(&mut rx);
+    assert!(
+        reports.is_empty() && events.is_empty(),
+        "{reports:?} {events:?}"
+    );
+    assert!(client.table().entries.is_empty());
+    let cut = errors_holding("tx SWAP");
+    assert_eq!(cut.len(), 1, "{cut:?}");
+    assert!(
+        cut[0].contains("1 of 1 venue invocations do not close before the cut"),
+        "{cut:?}"
+    );
+    let gone = errors_holding("0-700");
+    assert_eq!(gone.len(), 1, "{gone:?}");
+    assert!(gone[0].contains("rests no more"), "{gone:?}");
+}
+
+/// Spec §1.5, §1.9 Hint, Invariant 21: the runtime keeps lines after the
+/// cut that fit, here a whole invocation of the venue program holding our
+/// fill's line. That line is no report: the notification does not name
+/// the signature, and when the scan reads the transaction its one line of
+/// ours yields nothing. One `error` names the cut and the venue invocation
+/// that does not close before it.
+#[tokio::test(start_paused = true)]
+async fn a_line_of_ours_after_the_cut_is_never_read() {
+    let primary = primary_address().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let (client, mut rx, _cache, feed) = hinted_with_an_order_on_chain(&rpc).await;
+    capture_logs();
+    let pool = program_data_lines(&[
+        bytemuck::bytes_of(&PlaceSwapOrderReport {
+            tag: log_type::SWAP_ORDER,
+            instr_id: InstrId(0),
+            seq_no: 5_000,
+            ..Default::default()
+        }),
+        bytemuck::bytes_of(&fees_report(450)),
+    ]);
+    let ours = swap_logs(700, 0, 60_000_000, 56, 5_002, false);
+    let mut logs = routed(&venue_at_2(&pool, None));
+    logs.extend(venue_at_2(&ours, None));
+    landed_counted(&rpc, "SWAP", 905, logs.clone(), 2);
+    assert!(feed.notify("SWAP", 905, logs));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(rpc.transaction_calls(), Vec::<String>::new(), "not hinted");
+
+    page(&rpc, &[("SWAP", 905)]);
+    script_order_state(&rpc, &primary, 910, 5_007, &[]);
+    tokio::time::sleep(2 * PASS + A_LITTLE).await;
+    let (reports, events) = drained_reports(&mut rx);
+    assert!(
+        reports.is_empty() && events.is_empty(),
+        "{reports:?} {events:?}"
+    );
+    assert_eq!(rpc.transaction_calls(), ["SWAP"], "read by the scan");
+    let cut = errors_holding("tx SWAP");
+    assert_eq!(cut.len(), 1, "{cut:?}");
+    assert!(
+        cut[0].contains("1 of 2 venue invocations do not close before the cut"),
+        "{cut:?}"
+    );
+    assert!(client.table().entries.is_empty());
 }
 
 // ── Client: the order-status reports (spec §2.4, Invariants 16, 19) ──
@@ -7594,7 +7818,8 @@ async fn with_a_held_order_and_a_read_between(
     let placed = program_data_lines(&[bytemuck::bytes_of(&place), bytemuck::bytes_of(&new)]);
     let mut late = SendScript::confirmed(1_000, Vec::new());
     let mut answers = vec![None; 14];
-    answers.push(Some((1_000, None, placed)));
+    let count = venue_invocations(&placed);
+    answers.push(Some((1_000, None, placed, count)));
     late.transaction = Seq::of(answers);
     let mass = SendScript::confirmed(
         1_002,

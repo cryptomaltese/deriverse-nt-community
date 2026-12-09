@@ -306,7 +306,9 @@ async fn main() -> anyhow::Result<()> {
             // ledger by ClientOrderId and keeps a terminal record until a
             // block-height read passes its last_valid_block_height.
             match sender.submit_and_confirm(&tx, lvbh).await? {
-                SubmitOutcome::Confirmed { slot, logs, err } => {
+                SubmitOutcome::Confirmed {
+                    slot, logs, err, ..
+                } => {
                     if let Some(err) = err {
                         for line in &logs {
                             println!("  {line}");
@@ -363,7 +365,9 @@ async fn main() -> anyhow::Result<()> {
             let tx = builder.build_signed_tx(&[ix], &key, &blockhash, &luts)?;
             println!("sig: {}", tx.signature_base58());
             match sender.submit_and_confirm(&tx, lvbh).await? {
-                SubmitOutcome::Confirmed { slot, logs, err } => {
+                SubmitOutcome::Confirmed {
+                    slot, logs, err, ..
+                } => {
                     if let Some(err) = err {
                         for line in &logs {
                             println!("  {line}");

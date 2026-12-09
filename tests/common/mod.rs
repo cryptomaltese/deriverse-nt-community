@@ -995,7 +995,14 @@ pub fn script_order_state(
     head: i64,
     orders: &[Resting],
 ) {
-    script_orders(rpc, primary, (slot, head), orders, !orders.is_empty());
+    script_orders(
+        rpc,
+        primary,
+        (slot, head),
+        orders,
+        !orders.is_empty(),
+        [0; 4],
+    );
 }
 
 /// [`script_order_state`] with instrument 0's `SpotOrders` row whether or
@@ -1008,7 +1015,23 @@ pub fn script_order_state_row_kept(
     head: i64,
     orders: &[Resting],
 ) {
-    script_orders(rpc, primary, (slot, head), orders, true);
+    script_orders(rpc, primary, (slot, head), orders, true, [0; 4]);
+}
+
+/// The tokens of a `SpotClientInfo` row, raw: `[avail_asset_tokens,
+/// avail_crncy_tokens, in_orders_asset_tokens, in_orders_crncy_tokens]`.
+pub type RowTokens = [i64; 4];
+
+/// [`script_order_state_row_kept`], the row holding `tokens`.
+pub fn script_order_state_holding(
+    rpc: &ScriptedRpc,
+    primary: &str,
+    slot: u64,
+    head: i64,
+    orders: &[Resting],
+    tokens: RowTokens,
+) {
+    script_orders(rpc, primary, (slot, head), orders, true, tokens);
 }
 
 fn script_orders(
@@ -1017,6 +1040,7 @@ fn script_orders(
     (slot, head): (u64, i64),
     orders: &[Resting],
     row: bool,
+    [avail_asset, avail_crncy, in_orders_asset, in_orders_crncy]: RowTokens,
 ) {
     let mut instr = INSTR0_BIN.to_vec();
     let at = offset_of!(InstrAccountHeader, log_seq_no);
@@ -1073,6 +1097,14 @@ fn script_orders(
         client: ClientId(65),
         bids_entry: entries[0],
         asks_entry: entries[1],
+        avail_asset_tokens: CappedI64 { value: avail_asset },
+        avail_crncy_tokens: CappedI64 { value: avail_crncy },
+        in_orders_asset_tokens: CappedI64 {
+            value: in_orders_asset,
+        },
+        in_orders_crncy_tokens: CappedI64 {
+            value: in_orders_crncy,
+        },
         ..SpotClientInfo::zeroed()
     };
     rpc.set_account(

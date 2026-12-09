@@ -10,12 +10,11 @@
 //! pass while a test waits.
 //!
 //! The tests named `pinned_…` state what a NautilusTrader 0.69.0 node does
-//! at the three points the spec's §7 carries open: a status report sent
-//! while the node's clients connect, a node that filters unclaimed external
-//! orders, and the node's order of an entry a re-base removes with no
-//! event. They assert what happens, not what should. Those marked KNOWN BAD
-//! end with a quantity the chain does not hold, a fill booked nowhere, or
-//! an order that stays open at the node.
+//! at the two points the spec's §7 carries open: a node that filters
+//! unclaimed external orders, and the node's order of an entry a re-base
+//! removes with no event. They assert what happens, not what should. Those
+//! marked KNOWN BAD end with a fill booked nowhere, or an order that stays
+//! open at the node.
 
 mod common;
 
@@ -1145,7 +1144,7 @@ async fn a_cancel_that_left_less_than_the_table_held_books_the_missed_fill_once(
     node.dispose();
 }
 
-// ── Spec §7: what the node does at the three points carried open ──
+// ── Reports sent while the node's clients connect (spec §1.9), and spec §7's open points ──
 
 /// The strategy cancels `CID` between two events, as its own code may at
 /// any moment.
@@ -1176,14 +1175,20 @@ enum Second {
     /// leaves 0.07 where the table holds 0.09 (spec §1.9 Apply, the fifth
     /// row): the order's status report, `CANCELED`, 0.03 filled in all.
     Revoke,
+    /// By the re-base's report, as `ReBase`; then a third fill, of 0.01,
+    /// named by its notification (the client's `OrderFilled`), and a fourth,
+    /// of 0.02, by a revoke whose line leaves 0.04 where the table holds
+    /// 0.06: the order's status report, `CANCELED`, 0.06 filled in all.
+    ReBaseThenRevoke,
 }
 
 /// `CID` is in the node's cache as a persistent cache restores it, accepted
 /// under venue order 700, and the wallet has it resting whole. Two fills
 /// follow, once `ready` holds: one of 0.01 named by its notification (the
 /// client's `OrderFilled`), then one of 0.02 that no feeder applies, which
-/// reaches the client as `second` says, in a status report. `slow_peer`:
-/// another venue's client beside ours, whose `connect` takes this long.
+/// reaches the client as `second` says, in a status report; two more with
+/// `Second::ReBaseThenRevoke`. `slow_peer`: another venue's client beside
+/// ours, whose `connect` takes this long.
 async fn two_fills_of_a_restored_order(
     exec_engine: LiveExecutionEngineConfig,
     slow_peer: Option<Duration>,
@@ -1223,6 +1228,20 @@ async fn two_fills_of_a_restored_order(
                 venue.lands("REVOKE", 907, &revoke);
                 venue.rests(910, 5_008, &[]);
                 venue.hints("REVOKE", 907, &revoke);
+                until(|| venue.reads_of("REVOKE") == 1).await;
+            }
+            Second::ReBaseThenRevoke => {
+                venue.rests(910, 5_006, &[(700, 0, 70_000_000, PX_RAW)]);
+                until(|| venue.rpc.calls(Method::GetSignaturesForAddress) == 1).await;
+                let third = swap_logs(700, PX_RAW, 10_000_000, 5_010);
+                venue.lands("THIRD", 915, &third);
+                venue.hints("THIRD", 915, &third);
+                until(|| venue.reads_of("THIRD") == 1).await;
+                // The fourth fill, of 0.02, is on no signature page.
+                let revoke = revoke_logs(700, 40_000_000, 5_014);
+                venue.lands("REVOKE", 917, &revoke);
+                venue.rests(920, 5_016, &[]);
+                venue.hints("REVOKE", 917, &revoke);
                 until(|| venue.reads_of("REVOKE") == 1).await;
             }
         }
@@ -1305,47 +1324,70 @@ fn ours_connected(venue: &Venue, _: &Notes) -> bool {
     venue.feed.subscriptions() == 1
 }
 
-/// Spec §7, the third open point (a report the node handles before order
-/// events sent ahead of it). KNOWN BAD, pinned as NautilusTrader 0.69.0
-/// does it: the same two fills while the node's clients connect. Our client
-/// sends the `OrderFilled` of the first fill, then the re-base's report.
-/// The node buffers both until every client is connected, then handles
-/// every report before any order event (`live/node/mod.rs`,
-/// `PendingEvents::drain`): it infers a fill of 0.03 from the report, then
-/// books the `OrderFilled` of 0.01 on top, 0.04 where the chain filled
-/// 0.03. Its startup reconciliation follows at once, reads 0.03 in the
-/// client's status report, and voids the client's own fill: the order ends
-/// with 0.03 filled, by the inferred fill alone. The maker fill's trade id,
-/// liquidity side and rebate are gone from the node's order.
+/// A maker fill the client reported from its own line, booked by the node
+/// from the `FillReport` a status report of the order carried (spec §1.9
+/// Fill record): flagged `reconciliation`.
+fn maker_by_report(trade_id: &str, qty: &str, px: &str) -> FillShown {
+    let (trade_id, qty, px, liquidity, commission, _) = maker(trade_id, qty, px);
+    (trade_id, qty, px, liquidity, commission, true)
+}
+
+/// A fill as the node infers it from a status report, but for its trade id,
+/// which the node makes up.
+fn inferred(fill: &FillShown) -> (&str, &str, LiquiditySide, &str, bool) {
+    (
+        fill.1.as_str(),
+        fill.2.as_str(),
+        fill.3,
+        fill.4.as_str(),
+        fill.5,
+    )
+}
+
+/// What the node books of the two fills when a status report overtakes the
+/// `OrderFilled` sent ahead of it (spec §1.9 Fill record): the first fill
+/// from the `FillReport` the report carries, with its trade id, liquidity
+/// side and rebate; the second inferred from the report; the client's
+/// `OrderFilled` then refused as a duplicate. 0.03 filled, as on chain, and
+/// nothing voided.
+fn assert_each_fill_booked_once(node: &Booked, kinds: &[&str], status: OrderStatus) {
+    assert_eq!(node.kinds, kinds);
+    assert_eq!(node.fills.len(), 2, "{:?}", node.fills);
+    assert_eq!(
+        node.fills[0],
+        maker_by_report("0-5001-M", "0.010000000", PX)
+    );
+    assert_eq!(
+        inferred(&node.fills[1]),
+        ("0.020000000", PX, LiquiditySide::NoLiquiditySide, "", true)
+    );
+    assert_eq!(node.voided, []);
+    assert_eq!(node.held, restored_as(status, "0.030000000"));
+    assert_eq!(node.positions, ["0.030000000"]);
+}
+
+/// Spec §1.9 Fill record: the same two fills while the node's clients
+/// connect. Our client sends the `OrderFilled` of the first fill, then the
+/// re-base's report, which carries that fill's `FillReport`. The node
+/// buffers both until every client is connected, then handles every report
+/// before any order event (`live/node/mod.rs`, `PendingEvents::drain`): it
+/// books the first fill from the report's `FillReport` and infers the
+/// second, then refuses the `OrderFilled` of the first, whose trade id it
+/// holds. Its startup reconciliation follows and changes nothing.
 #[tokio::test(start_paused = true)]
-async fn pinned_a_report_sent_while_clients_connect_overtakes_the_order_filled_ahead_of_it() {
+async fn a_report_sent_while_clients_connect_books_the_fill_it_overtakes_once() {
     let config = LiveExecutionEngineConfig::default();
     let node =
         two_fills_of_a_restored_order(config, Some(SLOW_CONNECT), ours_connected, Second::ReBase)
             .await;
-    assert_eq!(node.kinds, ["Filled", "Filled", "FillVoided"]);
-    assert_eq!(
-        sized(&node.fills),
-        [("0.030000000", true), ("0.010000000", false)]
-    );
-    assert_eq!(node.fills[1], maker("0-5001-M", "0.010000000", PX));
-    assert_eq!(
-        node.voided,
-        [("0-5001-M".to_owned(), "0.010000000".to_owned())]
-    );
-    assert_eq!(
-        node.held,
-        restored_as(OrderStatus::PartiallyFilled, "0.030000000")
-    );
-    assert_eq!(node.positions, ["0.030000000"]);
+    assert_each_fill_booked_once(&node, &["Filled", "Filled"], OrderStatus::PartiallyFilled);
 }
 
 /// The same with the node's startup reconciliation off
-/// (`LiveExecutionEngineConfig.reconciliation = false`). KNOWN BAD, pinned:
-/// nothing takes the second booking back, and the node's order and position
-/// hold 0.04 where the chain filled 0.03.
+/// (`LiveExecutionEngineConfig.reconciliation = false`): the same events and
+/// the same 0.03.
 #[tokio::test(start_paused = true)]
-async fn pinned_with_reconciliation_off_that_fill_stays_counted_twice() {
+async fn with_reconciliation_off_the_fill_a_report_overtakes_is_booked_once_too() {
     let config = LiveExecutionEngineConfig {
         reconciliation: false,
         ..Default::default()
@@ -1353,43 +1395,65 @@ async fn pinned_with_reconciliation_off_that_fill_stays_counted_twice() {
     let node =
         two_fills_of_a_restored_order(config, Some(SLOW_CONNECT), ours_connected, Second::ReBase)
             .await;
-    assert_eq!(node.kinds, ["Filled", "Filled"]);
-    assert_eq!(
-        sized(&node.fills),
-        [("0.030000000", true), ("0.010000000", false)]
-    );
-    assert_eq!(node.voided, []);
-    assert_eq!(
-        node.held,
-        restored_as(OrderStatus::PartiallyFilled, "0.040000000")
-    );
-    assert_eq!(node.positions, ["0.040000000"]);
+    assert_each_fill_booked_once(&node, &["Filled", "Filled"], OrderStatus::PartiallyFilled);
 }
 
-/// The same point where the report is one that closes the order. KNOWN
-/// BAD, pinned as NautilusTrader 0.69.0 does it at its default
-/// configuration: while the node's clients connect, our client sends the
-/// `OrderFilled` of the first fill, then the report of a revoke that left
-/// less than the table held: `CANCELED`, 0.03 filled in all. The node
-/// handles the report first: an inferred fill of 0.03, then `OrderCanceled`.
-/// It then books the `OrderFilled` of 0.01 on the closed order. Its startup
-/// reconciliation gets no status report of an order that rests no more, so
-/// nothing takes the second booking back: the node's order is `CANCELED`
-/// with 0.04 filled, and its position is 0.04, where the chain filled 0.03.
+/// The same where the report is one that closes the order: while the node's
+/// clients connect, our client sends the `OrderFilled` of the first fill,
+/// then the report of a revoke that left less than the table held:
+/// `CANCELED`, 0.03 filled in all, carrying the first fill's `FillReport`.
+/// The node books that fill from it, infers the second, cancels the order,
+/// then refuses the `OrderFilled` on the closed order as a duplicate.
 #[tokio::test(start_paused = true)]
-async fn pinned_a_closing_report_sent_while_clients_connect_overtakes_the_order_filled_too() {
+async fn a_closing_report_sent_while_clients_connect_books_the_fill_it_overtakes_once() {
     let config = LiveExecutionEngineConfig::default();
     let node =
         two_fills_of_a_restored_order(config, Some(SLOW_CONNECT), ours_connected, Second::Revoke)
             .await;
-    assert_eq!(node.kinds, ["Filled", "Canceled", "Filled"]);
-    assert_eq!(
-        sized(&node.fills),
-        [("0.030000000", true), ("0.010000000", false)]
+    assert_each_fill_booked_once(
+        &node,
+        &["Filled", "Filled", "Canceled"],
+        OrderStatus::Canceled,
     );
+}
+
+/// Two fills and two reports, all while the node's clients connect: the
+/// `OrderFilled` of 0.01, the re-base's report (0.03 filled, carrying the
+/// first fill), the `OrderFilled` of a third fill of 0.01, then a revoke's
+/// report (`CANCELED`, 0.06 filled, carrying the first and the third). The
+/// node handles both reports first: the first report books the first fill
+/// and infers 0.02; the second skips the first fill, whose trade id the
+/// order holds, books the third and infers 0.02 more. Both `OrderFilled`s
+/// are then refused. 0.06 filled, as on chain.
+#[tokio::test(start_paused = true)]
+async fn two_fills_and_two_reports_sent_while_clients_connect_book_each_fill_once() {
+    let config = LiveExecutionEngineConfig::default();
+    let node = two_fills_of_a_restored_order(
+        config,
+        Some(SLOW_CONNECT),
+        ours_connected,
+        Second::ReBaseThenRevoke,
+    )
+    .await;
+    assert_eq!(
+        node.kinds,
+        ["Filled", "Filled", "Filled", "Filled", "Canceled"]
+    );
+    assert_eq!(node.fills.len(), 4, "{:?}", node.fills);
+    let inferred_02 = ("0.020000000", PX, LiquiditySide::NoLiquiditySide, "", true);
+    assert_eq!(
+        node.fills[0],
+        maker_by_report("0-5001-M", "0.010000000", PX)
+    );
+    assert_eq!(inferred(&node.fills[1]), inferred_02);
+    assert_eq!(
+        node.fills[2],
+        maker_by_report("0-5011-M", "0.010000000", PX)
+    );
+    assert_eq!(inferred(&node.fills[3]), inferred_02);
     assert_eq!(node.voided, []);
-    assert_eq!(node.held, restored_as(OrderStatus::Canceled, "0.040000000"));
-    assert_eq!(node.positions, ["0.040000000"]);
+    assert_eq!(node.held, restored_as(OrderStatus::Canceled, "0.060000000"));
+    assert_eq!(node.positions, ["0.060000000"]);
 }
 
 /// Spec §7, the second open point (a node that filters unclaimed external

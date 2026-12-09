@@ -64,11 +64,10 @@ use drv_models::log::{
 };
 use drv_models::new_types::client::ClientId as VenueClientId;
 use drv_models::new_types::instrument::InstrId;
-use drv_models::state::types::{AssetRecord, AssetType};
 
 use common::{
-    account_id, client_primary_bytes, instr0_pubkey, program_data_lines, script_order_state,
-    signing_key, trader_id, HintFeed, Method, Resting, ScriptedRpc, SendScript, Seq, USDC_TOKEN_ID,
+    account_id, instr0_pubkey, program_data_lines, script_order_state, signing_key, trader_id,
+    HintFeed, Method, Resting, ScriptedRpc, SendScript, Seq,
 };
 
 /// The strategy's one order: a LIMIT GTC BUY of `QTY` at `PX`.
@@ -502,8 +501,8 @@ struct Staged {
 }
 
 /// A node around the client over a scripted venue whose wallet holds 12.34
-/// USDC and an orders row on instrument 0, with instrument 0 cached and the
-/// strategy added.
+/// USDC, and an orders row on instrument 0 while `on_chain` holds an order,
+/// with instrument 0 cached and the strategy added.
 async fn stage(setup: Setup) -> Staged {
     let rpc = Arc::new(ScriptedRpc::mainnet());
     let dir = resolve_directory(
@@ -910,16 +909,6 @@ async fn a_whole_fill_no_hint_named_on_an_instrument_connect_did_not_read_is_one
         notes: _,
         cache,
     } = stage(setup).await;
-    // At connect: the wallet's USDC, and no orders row.
-    let usdc = AssetRecord {
-        asset_id: AssetType::Token as u32 | USDC_TOKEN_ID,
-        temp_id: 0,
-        value: 12_340_000,
-    };
-    venue
-        .rpc
-        .set_account(&venue.primary, &[900], client_primary_bytes(&[usdc]));
-
     let ran = play(&mut node, async {
         until(|| kinds(&seen, CID).contains(&"Accepted")).await;
         let swap = swap_logs(700, PX_RAW, QTY_RAW, 5_002);

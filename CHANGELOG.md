@@ -15,9 +15,12 @@
   the node's `filled_qty`. It prints each fill's quantity, liquidity side, commission and
   `reconciliation` flag. Both send nothing when the node holds an open order on the
   instrument or the free quote balance in the node's account does not cover the order, or is
-  not known. Each wait after the order is sent is bounded by the strategy's own timer; one that
-  ends with the order open sends one `cancel_all_orders` of the instrument, and a failed run
-  prints the venue order id with the `drv-spot-order cancel` command that removes it. The
+  not known. A fill that reaches the strategy with no liquidity side, inferred by the node
+  from a status report, fails `rest-touch`. Each wait after the order is sent is bounded by
+  the strategy's own timer; a wait for the order's `OrderAccepted` or for its cancel's answer
+  that ends with the order open sends one `cancel_all_orders` of the instrument, which cancels
+  every order the wallet has resting on it, and a failed run prints the venue order id with
+  the `drv-spot-order cancel` command that removes it. The
   price step, the bid and the two flags' bounds are in `common::resting`, which `drv-exec-live`
   uses too.
 

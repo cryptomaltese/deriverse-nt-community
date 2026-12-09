@@ -55,6 +55,15 @@ The library's behaviour does not change; `common::resting` is new public API.
   - Not run on mainnet: a whole fill inside a node, a partial fill that then rests, a fill
     the notification misses, a cancel that shows less left than the client held, a mass
     cancel, and a fill of an order found at `connect`.
+- Live on Solana mainnet on 2026-12-09, at commit `7af7aed`, against that program, without a
+  fill.
+  - Through the client (`drv-exec-live`): a FOK order denied locally; an IOC that cannot
+    match, canceled at no cost.
+  - Through a `LiveNode` at its default configuration (`drv-node`): a post-only order denied
+    in `on_order_denied`; an IOC that cannot match, canceled; `rest-cancel`: a post-only bid
+    500 basis points under the best bid, accepted and cancelled by the strategy, nothing left
+    resting.
+  - The wallet's token balances were the same before and after.
 
 ## 0.2.0 (2026-12-09)
 

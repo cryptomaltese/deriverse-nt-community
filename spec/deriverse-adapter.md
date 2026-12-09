@@ -191,9 +191,9 @@ prefix: Invariant 21.
 
 A transaction's lines are its log lines before its first `Log truncated`
 line, its cut, and all of them when it has none; a line at or after the cut is
-no report. A transaction is truncated when it has a cut, and whole when it has
-none or when, before its cut, as many invocations of `program_id` open and
-close as it has venue instructions (§2.1); `unclosed` = its venue
+no report. A transaction is whole when it has no cut, or when, before its
+cut, as many invocations of `program_id` open and close as it has venue
+instructions (§2.1); `unclosed` = its venue
 instructions minus those invocations, unknown when the instructions are not
 counted.
 

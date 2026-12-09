@@ -323,7 +323,7 @@ Reading market data needs no wallet, no key and no venue account. Three steps.
 
 ```toml
 [dependencies]
-deriverse-nt = { git = "https://github.com/cryptomaltese/deriverse-nt-community", tag = "v0.2.1" }
+deriverse-nt = { git = "https://github.com/cryptomaltese/deriverse-nt-community", tag = "v0.2.2" }
 ```
 
 The Nautilus crates are the published `0.69.0` line (`2.0.0rc10`) from
@@ -479,9 +479,9 @@ whose transaction passes preflight never reaches a terminal event. The
 execution client also asks for `logsSubscribe` (the logs that mention the
 venue program), `getMultipleAccounts` and `getSignaturesForAddress`: how it
 learns of a resting order's fill. The default endpoint is Deriverse's own, and
-it serves the first four. Against it the client has used `logsSubscribe` and
-`getMultipleAccounts` on mainnet (2026-12-09); its use of
-`getSignaturesForAddress` has not run on mainnet yet. The execution client's
+it serves the first four. Against it the client has used `logsSubscribe`,
+`getMultipleAccounts` and `getSignaturesForAddress` on mainnet (2026-12-09).
+The execution client's
 websocket carries that log subscription
 and nothing else, so on a program with no transaction for 30 seconds (devnet,
 by the `program_id` override) the client takes the socket for dead and
@@ -578,10 +578,11 @@ cancel came back as the order's `CANCELED` status report. `rest-touch`: two
 bids rested with no fill and were cancelled as `OrderCanceled`; a third was
 filled whole by another trader's transaction eleven slots after it was
 placed, and the client reported one `OrderFilled`, maker, with the venue's
-rebate as a negative commission, 1.97 s after the acceptance. Not run on
-mainnet: a partial fill that then rests, a fill the notification misses, a
-cancel that shows less left than the client held, a mass cancel, and a fill
-of an order found at `connect`.
+rebate as a negative commission, 1.97 s after the acceptance. Not run
+through the client directly: a partial fill that then rests, a fill the
+notification misses and a mass cancel, which ran inside a node (below); a
+cancel that shows less left than the client held and a fill of an order found
+at `connect`, which have not run on mainnet.
 
 Inside a Nautilus node, the same day at commit `a795311`, the strategy of the
 `drv-node` example rested that order twice. `rest-cancel`: the bid was
@@ -591,8 +592,35 @@ for 0.002023291 of its 0.02 by another trader's transaction 17 s after its
 acceptance, and the venue removed what was left in that same transaction, a
 remainder under its minimum order. The strategy got one `OrderFilled`, maker,
 with the rebate, then one `OrderCanceled`, with no cancel sent, and the node's
-order ended `CANCELED` with that quantity filled. A whole fill has not run
-inside a node on mainnet.
+order ended `CANCELED` with that quantity filled.
+
+The example ran the other shapes later that day. At commit `2a70e1e`, a bid of
+0.02 at the best bid was filled whole 5.2 s after its acceptance: one
+`OrderFilled`, maker, with the rebate, and the node's order ended `FILLED`. At
+commit `9d2eb73`, `rest-mass-cancel`: the strategy's `cancel_all_orders` came
+back as the order's `OrderCanceled` 0.93 s after its acceptance. And
+`rest-touch --qty 0.06`: a bid was filled for 0.013682098, the 0.046317902
+left rested for 1.7 s, and a second transaction filled it: two `OrderFilled`,
+maker, and the order `FILLED`. It was the sixteenth bid of 0.06: ten were
+filled whole, two partial fills left less than the venue's minimum order,
+which the venue removed, and three were not filled.
+
+A fill the client is not notified of was run with `--ws-url` set to a relay
+that passes everything but log notifications, so the client had to find the
+fill by its order-state read and its scan (`getSignaturesForAddress`). At
+commit `2a70e1e` (0.2.1) the fill was lost: a bid was filled whole three slots
+after it was placed, the client logged that the order `rests no more and no
+report of its leaving was read`, the node's order stayed `ACCEPTED`, and its
+cancel was denied. That is the defect 0.2.2 fixes
+([CHANGELOG.md](CHANGELOG.md)). At commit `157a283`, a bid was filled for
+0.008101458 3.2 s after `connect`, before the client's first order-state
+read, and the venue removed what was left: the strategy got one `OrderFilled`,
+maker, with its trade id and the rebate, then `OrderCanceled`, 7.6 s after the
+notification was withheld. In that run the scan also met another party's
+transaction with truncated logs, and logged one error for it. Not run inside a
+node on mainnet: a cancel that shows less left than the client held, a fill
+of an order found at `connect`, and a fill in a transaction whose logs are
+truncated.
 
 Two gaps are measured inside a Nautilus node and not closed
 (`tests/node_resting.rs` pins each):

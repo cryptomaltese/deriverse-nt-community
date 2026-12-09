@@ -25,20 +25,29 @@
 
 ### Fixed
 
-- **A resting order's fill that no hint applied, before the first order-state read of its
-  instrument, was lost (0.2.0 and 0.2.1).** The trigger: the first order a process rests on an
-  instrument it had no order on at `connect`, filled before the first order-state read after
-  it, with no hint applied: its log notification lost, or read before the order's own submit
-  was applied. `connect` reads no order state of such an instrument (the wallet holds no
-  orders row there), so the instrument had no `base`, and the settle that found the order
-  gone ran a scan that returned without reading the instrument's signature page. The re-base
-  then dropped the entry with one error and no event: no `OrderFilled`, the node's order
-  stayed `ACCEPTED`, and its cancel was denied with `DERIVERSE_NOT_RESTING`. A fill whose
-  transaction also removed what was left of the order ended the same way; a partial fill that
-  left the order resting reached the node only as the fill a re-base's report states, at the
-  order's price and with no commission. Now an entry the submit makes on an instrument with
-  no `base` gives it `base = (slot − 1, N.seq_no)` (spec §1.9 Apply): that settle's scan reads
-  the page and applies the fill's transaction, one maker `OrderFilled` with the rebate.
+- **A resting order's fill that no hint applied, before the first order-state read after the
+  order rested, was lost (0.2.0 and 0.2.1).** Two triggers, each with the fill's log
+  notification lost or read before the order's own submit was applied:
+  - the first order a process rests on an instrument it had no order on at `connect`:
+    `connect` reads no order state of such an instrument (the wallet holds no orders row
+    there), so the instrument had no `base`, and the scan of the settle that found the order
+    gone returned without reading the instrument's signature page;
+  - the first order a process rests on an instrument after its orders there are gone and the
+    wallet's orders row with them: the instrument is no longer read, and its `base` stayed at
+    a read from the last time it was read, minutes or hours old. The settle's scan of the
+    window from there met a page of `HISTORY_SCAN_MAX` signatures that did not reach back to
+    it on a busy instrument, and was refused (one warn).
+
+  Either way the re-base then dropped the entry with one error and no event: no
+  `OrderFilled`, the node's order stayed `ACCEPTED`, and its cancel was denied with
+  `DERIVERSE_NOT_RESTING`. A fill whose transaction also removed what was left of the order
+  ended the same way; a partial fill that left the order resting reached the node only as the
+  fill a re-base's report states, at the order's price and with no commission. Now an
+  order-state pass drops the `base` and any unsettled read of an instrument with no entry, no
+  orders row and no open submit, and an entry the submit makes on an instrument with no
+  `base` gives it `base = (slot − 1, N.seq_no)` (spec §1.9 Table, Apply): that settle's scan
+  covers the window from the submit, reads the page and applies the fill's transaction, one
+  maker `OrderFilled` with the rebate.
 
 ## 0.2.1 (2026-12-09)
 

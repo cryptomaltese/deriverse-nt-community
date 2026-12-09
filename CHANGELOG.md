@@ -63,6 +63,44 @@ If you rest orders on 0.2.0 or 0.2.1, upgrade.
   given the instrument its `base` since, a later-applied submit's entry lowers it to the lower
   slot and the lower head, so a line of the earlier order is not skipped.
 
+### Verified
+
+- 456 tests (`cargo test --locked`), after the format check and the lint, on Rust 1.100.0.
+- Read on 2026-12-09, as CONTRIBUTING asks: no `drv-models` tag is newer than `v0.2.84`,
+  `@deriverse/kit` is at `1.0.77`, and the on-chain program is as the venue last changed it
+  at slot 475,835,000 (unchanged since 0.1.0).
+- The `drv-node` example ran on Solana mainnet on 2026-12-09, in a `LiveNode` at its default
+  configuration, post-only bids on WSOL/USDC.
+  - A whole fill, at commit `2a70e1e`: a bid of 0.02 at the best bid, filled 5.2 s after its
+    acceptance; one `OrderFilled`, maker; the order ended `FILLED`.
+  - `rest-mass-cancel`, at commit `9d2eb73`: `Submitted`, `Accepted`, and `Canceled` 0.93 s
+    after the acceptance, from one `SpotMassCancel`; nothing filled.
+  - `rest-touch --qty 0.06`, at commit `9d2eb73`: filled for 0.013682098; the 0.046317902
+    left rested 1.7 s and a second transaction filled it; two `OrderFilled`, maker; the order
+    ended `FILLED`.
+  - With the log notifications withheld by a relay (`--ws-url`), at commit `2a70e1e`: a bid
+    of 0.02 was filled whole three slots after it was placed; no event reached the node, its
+    order stayed `ACCEPTED` and its cancel was denied (the defect fixed above).
+  - The same at commit `157a283`: a bid of 0.02 was filled for 0.008101458 3.2 s after
+    `connect`, before the first order-state read, and the venue removed what was left; one
+    `OrderFilled`, maker, with its trade id and rebate, then `OrderCanceled`, 7.6 s after the
+    notification was withheld. The scan (`getSignaturesForAddress`) ran on mainnet for the
+    first time; it also met another party's transaction with truncated logs and logged one
+    error for it.
+  - Not run inside a node on mainnet: a cancel that shows less left than the client held, a
+    fill of an order found at `connect`, and a fill in a transaction whose logs are
+    truncated.
+- Live on Solana mainnet on 2026-12-09, at commit `5ebd214`, against that program, without a
+  fill.
+  - Through the client (`drv-exec-live`): a FOK order denied locally; an IOC that cannot
+    match, canceled at no cost.
+  - Through a `LiveNode` at its default configuration (`drv-node`): a post-only order denied
+    in `on_order_denied`; an IOC that cannot match, canceled; `rest-cancel` and
+    `rest-mass-cancel`: a post-only bid 500 basis points under the best bid each, accepted,
+    one cancelled by the strategy's `cancel_order` and one by its mass cancel, nothing left
+    resting.
+  - The wallet's token balances were the same before and after.
+
 ## 0.2.1 (2026-12-09)
 
 A resting order has run inside a Nautilus node on mainnet. The `drv-node` example gains the

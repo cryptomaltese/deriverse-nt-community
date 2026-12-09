@@ -15,7 +15,7 @@
 //! | `post-only` | LIMIT IOC BUY `QTY`, post-only, at best bid × 0.95 | `Denied(UNSUPPORTED_POST_ONLY)` alone, in `on_order_denied`; nothing sent |
 //! | `rest-cancel` | LIMIT GTC post-only BUY `QTY`, `--below-bps b` under the best bid (default 500, `200 ≤ b ≤ 800`), floored to the venue's price step; `cancel_order` on its `OrderAccepted` | `Submitted`, `Accepted`, (`Updated`), `Canceled`; nothing filled |
 //! | `rest-mass-cancel` | the order of `rest-cancel`, under the same `--below-bps b`; on its `OrderAccepted`, one `cancel_all_orders` of the instrument with no side, which the client sends as one `SpotMassCancel` and which cancels every order the wallet has resting on the instrument | as `rest-cancel` |
-//! | `rest-touch` | LIMIT GTC post-only BUY `--qty q` (default 0.02, `0.02 ≤ q ≤ 0.06`) at the best bid, floored to the price step; a fill is waited for `--wait-secs s` (default 120, `1 ≤ s ≤ 3600`) from its `OrderAccepted`, then what is left is cancelled, after a partial fill too | `Submitted`, `Accepted`, (`Updated`), then `Filled`, `Canceled`, `CancelRejected`, `CancelDenied` only; each `OrderFilled` a maker fill at the order's price; the order `FILLED` or `CANCELED`, its fills summing to its `filled_qty`; a refused cancel only on an order that ends `FILLED` |
+//! | `rest-touch` | LIMIT GTC post-only BUY `--qty q` (default 0.02, `0.02 ≤ q ≤ 0.06`) at the best bid, floored to the price step; a fill is waited for `--wait-secs s` (default 120, `1 ≤ s ≤ 3600`) from its `OrderAccepted`, then what is left is cancelled, after a partial fill too | `Submitted`, `Accepted`, (`Updated`), then `Filled`, `Canceled`, `CancelRejected`, `CancelDenied` only; each `OrderFilled` a maker fill at the order's price; the order `FILLED` or `CANCELED`, its fills summing to its `filled_qty`; a refused cancel only on an order that ends `FILLED`, or `CANCELED` when each refusal is `DERIVERSE_NOT_RESTING` |
 //!
 //! Each step is recorded in the strategy callback of its name. The run
 //! prints `drv-node <command>: <steps>`, whatever the node's end, then `PASS`
@@ -572,8 +572,20 @@ fn verdict_rest(rung: Rung, run: &Run) -> Result<(), String> {
                 ));
             }
         }
-        if steps.iter().any(refusal) && ended != Some(OrderStatus::Filled) {
-            why.push("its cancel was refused and the order did not end FILLED".to_owned());
+        // A refused cancel: the order ends FILLED, or, each refusal being
+        // that the venue held it no more, CANCELED.
+        let gone = |s: &&str| s.ends_with("(DERIVERSE_NOT_RESTING)");
+        let refused_ok = match ended {
+            Some(OrderStatus::Filled) => true,
+            Some(OrderStatus::Canceled) => steps.iter().filter(|s| refusal(s)).all(gone),
+            _ => false,
+        };
+        if steps.iter().any(refusal) && !refused_ok {
+            why.push(
+                "its cancel was refused and the order did not end FILLED, or CANCELED after \
+                 each refusal as not resting"
+                    .to_owned(),
+            );
         }
         let total = filled_total(&run.fills);
         if run.order.map(|(_, filled)| filled) != Some(total) {
@@ -1308,6 +1320,21 @@ mod tests {
             vec![fill("0.020000000", PX, LiquiditySide::Maker, false)],
         );
         assert_eq!(verdict(TOUCH, &raced), Ok(()));
+        // The cancel refused: a fill took part of the order and the venue
+        // removed the rest first; the fill and the cancel reached the node
+        // after it.
+        let removed = ran(
+            &[
+                "Submitted",
+                "Accepted",
+                "CancelRejected(DERIVERSE_NOT_RESTING)",
+                "Filled",
+                "Canceled",
+            ],
+            (OrderStatus::Canceled, "0.008000000"),
+            vec![fill("0.008000000", PX, LiquiditySide::Maker, false)],
+        );
+        assert_eq!(verdict(TOUCH, &removed), Ok(()));
     }
 
     #[test]

@@ -1,5 +1,26 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **`drv-node rest-cancel` and `rest-touch`: the example's strategy rests an order inside a
+  `LiveNode` at its default config.** `rest-cancel` submits a LIMIT GTC post-only bid of the
+  minimum quantity under the best bid (`--below-bps`, default 500, 200 to 800), floored to the
+  venue's price step, and calls `cancel_order` on its `OrderAccepted`; it passes on
+  `Submitted`, `Accepted`, (`Updated`), `Canceled` with nothing filled. `rest-touch` rests the
+  same bid at the best bid, waits `--wait-secs` (default 120, 1 to 3600) from its
+  `OrderAccepted` for a fill, and cancels what is left; it passes when each `OrderFilled` is a
+  maker fill at the order's price, the order ends `FILLED` or `CANCELED`, and the fills sum to
+  the node's `filled_qty`. It prints each fill's quantity, liquidity side, commission and
+  `reconciliation` flag. Both send nothing when the node holds an open order on the
+  instrument or the free quote balance in the node's account does not cover the order, or is
+  not known. Each wait after the order is sent is bounded by the strategy's own timer; one that
+  ends with the order open sends one `cancel_all_orders` of the instrument, and a failed run
+  prints the venue order id with the `drv-spot-order cancel` command that removes it. The
+  price step, the bid and the two flags' bounds are in `common::resting`, which `drv-exec-live`
+  uses too.
+
 ## 0.2.0 (2026-12-09)
 
 Resting orders: a `LIMIT` + `GTC` order is sent and rests, a cancel is a transaction, a fill of

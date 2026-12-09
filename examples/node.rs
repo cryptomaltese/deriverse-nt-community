@@ -27,9 +27,11 @@
 //! node's account does not cover it or is not known; a one-sided book emits no
 //! quote, and nothing is sent. Once the order is sent, the strategy bounds
 //! each wait on its own clock: the order's `OrderAccepted` and its cancel's
-//! answer `ANSWER_WAIT` each, `rest-touch`'s fill `--wait-secs`. A wait that
-//! ends with the order open sends one `cancel_all_orders` of the instrument
-//! and waits `CLEANUP_WAIT` for the order to close; the run then fails. Before
+//! answer `ANSWER_WAIT` each, `rest-touch`'s fill `--wait-secs`. The fill's
+//! wait ends with the `cancel_order` of what is left. Either other wait,
+//! ending with the order open, sends one `cancel_all_orders` of the
+//! instrument, which cancels every order the wallet has resting on it, and
+//! waits `CLEANUP_WAIT` for the order to close; the run then fails. Before
 //! its steps line, a resting command prints each fill (quantity, price,
 //! liquidity side, commission, and `reconciliation`: `true` when the node
 //! booked it from a status report, `false` from the event), the total of the

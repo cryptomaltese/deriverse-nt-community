@@ -980,11 +980,14 @@ pub type Resting = (i64, u8, i64, i64);
 /// Script what a spec §1.8 order-state read of instrument 0 finds at
 /// `slot`: the header's `log_seq_no` = `head`, and `orders` resting for
 /// client 65. Writes the instrument account, the ClientPrimary account at
-/// `primary` (12.34 USDC and instrument 0's `SpotOrders` row at `temp_id`
-/// 1), that row with each side's head and count, the two orders accounts
-/// (a side's orders chained by `cl_next` in the order given) and the lines
-/// account (one line per order); the next `get_multiple_accounts` answers
-/// at `slot`, and each one after it one slot on.
+/// `primary` (12.34 USDC, and instrument 0's `SpotOrders` row at `temp_id`
+/// 1 while `orders` holds any; with none, as mainnet shows a client with no
+/// order on the instrument, a record of asset id 0 in the row's place,
+/// `temp_id` 1, value `slot`), that row with each side's head and count, the
+/// two orders accounts (a side's orders chained by `cl_next` in the order
+/// given) and the lines account (one line per order); the next
+/// `get_multiple_accounts` answers at `slot`, and each one after it one slot
+/// on.
 pub fn script_order_state(
     rpc: &ScriptedRpc,
     primary: &str,
@@ -992,21 +995,53 @@ pub fn script_order_state(
     head: i64,
     orders: &[Resting],
 ) {
+    script_orders(rpc, primary, (slot, head), orders, !orders.is_empty());
+}
+
+/// [`script_order_state`] with instrument 0's `SpotOrders` row whether or
+/// not `orders` holds any: the row a client still holds after another
+/// party's transaction filled its last order there.
+pub fn script_order_state_row_kept(
+    rpc: &ScriptedRpc,
+    primary: &str,
+    slot: u64,
+    head: i64,
+    orders: &[Resting],
+) {
+    script_orders(rpc, primary, (slot, head), orders, true);
+}
+
+fn script_orders(
+    rpc: &ScriptedRpc,
+    primary: &str,
+    (slot, head): (u64, i64),
+    orders: &[Resting],
+    row: bool,
+) {
     let mut instr = INSTR0_BIN.to_vec();
     let at = offset_of!(InstrAccountHeader, log_seq_no);
     instr[at..at + 8].copy_from_slice(&head.to_le_bytes());
     rpc.set_account(&instr0_pubkey(), &[slot], instr);
+    let row = if row {
+        AssetRecord {
+            asset_id: AssetType::SpotOrders as u32,
+            temp_id: 1,
+            value: 0,
+        }
+    } else {
+        AssetRecord {
+            asset_id: 0,
+            temp_id: 1,
+            value: i64::try_from(slot).expect("slot"),
+        }
+    };
     let records = [
         AssetRecord {
             asset_id: AssetType::Token as u32 | USDC_TOKEN_ID,
             temp_id: 0,
             value: 12_340_000,
         },
-        AssetRecord {
-            asset_id: AssetType::SpotOrders as u32,
-            temp_id: 1,
-            value: 0,
-        },
+        row,
     ];
     rpc.set_account(primary, &[slot], client_primary_bytes(&records));
 

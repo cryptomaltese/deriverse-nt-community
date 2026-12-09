@@ -97,10 +97,10 @@ use drv_models::state::types::{AssetRecord, AssetType, CappedI64};
 use common::{
     account_id, blockhash, capture_logs, captured_logs, client_primary_bytes, confirmed_status,
     drain, eventually, fixture_logs, instr0_pubkey, instr_snapshot_with_tob,
-    order_account_addresses, program_data_lines, script_order_state, sent_blockhash,
-    sent_instructions, sent_new_spot_order, signing_key, spot_client_infos_bytes, test_client,
-    test_client_hinted, test_client_with, token_state_bytes, trader_id, tx_signature, HintFeed,
-    Method, ScriptedRpc, SendScript, Seq, BLOCKHASH_LVBH, SLOT_A, TX_SLOT, USDC_TOKEN_ID,
+    order_account_addresses, program_data_lines, script_order_state, script_order_state_row_kept,
+    sent_blockhash, sent_instructions, sent_new_spot_order, signing_key, spot_client_infos_bytes,
+    test_client, test_client_hinted, test_client_with, token_state_bytes, trader_id, tx_signature,
+    HintFeed, Method, ScriptedRpc, SendScript, Seq, BLOCKHASH_LVBH, SLOT_A, TX_SLOT, USDC_TOKEN_ID,
     WSOL_TOKEN_ID,
 };
 
@@ -4851,7 +4851,7 @@ async fn the_order_state_is_read_every_interval() {
     let primary = primary_address().await;
     for (secs, period) in [(5, 5), (0, 1)] {
         let rpc = Arc::new(ScriptedRpc::mainnet());
-        script_order_state(&rpc, &primary, 900, 5_000, &[]);
+        script_order_state_row_kept(&rpc, &primary, 900, 5_000, &[]);
         let config = DeriverseExecClientConfig {
             order_state_interval_secs: secs,
             ..Default::default()
@@ -5463,7 +5463,7 @@ async fn with_a_submit_applied_late(
     Rc<RefCell<Cache>>,
 ) {
     let spot = spot_id().await;
-    script_order_state(rpc, &primary_address().await, 900, 5_000, &[]);
+    script_order_state_row_kept(rpc, &primary_address().await, 900, 5_000, &[]);
     let mut late = SendScript::confirmed(905, Vec::new());
     let mut answers = vec![None; reads - 1];
     answers.push(Some((905, None, resting_logs(700, 0, PX_RAW))));
@@ -5677,7 +5677,7 @@ async fn hinted_with_a_submit_confirmed_late(
     polls: usize,
 ) -> Hinted {
     let spot = spot_id().await;
-    script_order_state(rpc, &primary_address().await, 900, 5_000, resting);
+    script_order_state_row_kept(rpc, &primary_address().await, 900, 5_000, resting);
     let mut late = SendScript::confirmed(905, resting_logs(700, 0, PX_RAW));
     let mut status = vec![None; polls];
     status.push(Some(confirmed_status(905, None)));
@@ -6005,9 +6005,6 @@ async fn a_hinted_fill_read_before_its_submit_on_an_instrument_connect_did_not_r
     let rpc = Arc::new(ScriptedRpc::mainnet());
     let spot = spot_id().await;
     script_order_state(&rpc, &primary, 900, 5_000, &[]);
-    // At connect: the wallet's USDC, and no orders row.
-    let usdc = token_row(USDC_TOKEN_ID, 12_340_000);
-    rpc.set_account(&primary, &[900], client_primary_bytes(&[usdc]));
     // The submit's own poll sees it confirmed at its third status read.
     let mut late = SendScript::confirmed(905, resting_logs(700, 0, PX_RAW));
     late.status = Seq::of([None, None, Some(confirmed_status(905, None))]);
@@ -6123,7 +6120,7 @@ async fn a_fill_of_a_held_order_reaches_the_node_by_the_report_of_its_cancel() {
     landed(&rpc, "SWAP", 906, swap.clone());
     assert!(feed.notify("SWAP", 906, swap));
     page(&rpc, &[("SWAP", 906)]);
-    script_order_state(&rpc, &primary, 910, 5_010, &[]);
+    script_order_state_row_kept(&rpc, &primary, 910, 5_010, &[]);
     tokio::time::sleep(3 * PASS + A_LITTLE).await;
 
     let (reports, events) = drained_reports(&mut rx);
@@ -6767,7 +6764,7 @@ async fn a_read_not_past_the_base_is_dropped() {
 async fn a_connect_does_not_take_a_read_not_past_the_base_as_its_table() {
     let primary = primary_address().await;
     let rpc = Arc::new(ScriptedRpc::mainnet());
-    script_order_state(&rpc, &primary, 900, 5_000, &[]);
+    script_order_state_row_kept(&rpc, &primary, 900, 5_000, &[]);
     let (mut client, _rx, _cache) = test_client(rpc.clone());
     client.connect().await.expect("connect");
     assert_eq!(client.table().base[&0], (900, 5_000));
@@ -6855,7 +6852,7 @@ async fn a_cancel_that_left_less_than_the_table_held_reports_the_fill_no_feeder_
     assert_eq!(client.in_flight(), 0, "terminal");
 
     // The reads after it hold no order, as the table: no scan.
-    script_order_state(&rpc, &primary, 910, 5_005, &[]);
+    script_order_state_row_kept(&rpc, &primary, 910, 5_005, &[]);
     tokio::time::sleep(2 * PASS + A_LITTLE).await;
     assert_eq!(rpc.calls(Method::GetSignaturesForAddress), 0);
     assert_eq!(client.table().base[&0], (910, 5_005));
@@ -7081,7 +7078,7 @@ async fn a_read_between_a_fill_no_feeder_applied_and_its_cancel_reports_nothing_
         report_shown(&reports[0]),
         canceled_report(700, Some("O-REST"), "0.100000000", "0.050000000")
     );
-    script_order_state(&rpc, &primary, 915, 5_005, &[]);
+    script_order_state_row_kept(&rpc, &primary, 915, 5_005, &[]);
 
     // 10 s: the settle of the read from before the cancel.
     tokio::time::sleep(PASS).await;
@@ -7362,7 +7359,7 @@ async fn with_a_held_order_and_a_read_between(
     script_order_state(rpc, &primary, 1_001, head, &between);
     tokio::time::sleep(PASS + A_LITTLE).await;
     assert!(drain(&mut rx).is_empty(), "the submit is not applied yet");
-    script_order_state(rpc, &primary, 1_003, 113, &[]);
+    script_order_state_row_kept(rpc, &primary, 1_003, 113, &[]);
     (client, rx)
 }
 

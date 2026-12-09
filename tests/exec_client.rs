@@ -3482,6 +3482,16 @@ async fn with_resting_order(
     (client, rx, cache)
 }
 
+/// The table once the entry `with_resting_order` leaves has gone: no entry,
+/// and the `base` its submit gave instrument 0, the slot before the
+/// submit's and its `N`'s `seq_no` (spec §1.9 Apply).
+fn the_resting_entry_gone() -> OrderTable {
+    OrderTable {
+        base: BTreeMap::from([(0, (TX_SLOT - 1, 12))]),
+        ..OrderTable::default()
+    }
+}
+
 /// The entry `with_resting_order` leaves.
 fn the_resting_entry() -> BTreeMap<(u32, i64), Entry> {
     let entry = Entry {
@@ -3960,15 +3970,17 @@ async fn an_own_order_matched_against_an_own_resting_order_fills_both() {
         &[100],
         client_primary_bytes(&[token_row(USDC_TOKEN_ID, 12_340_000)]),
     );
+    // The IOC's lines follow the resting order's, whose `N` is at 12.
     let place = SpotPlaceOrderReport {
         order_id: 702,
+        seq_no: 13,
         ..place_report(QTY_RAW)
     };
     let fill = SpotFillOrderReport {
         client_id: ClientId(65),
         order_id: 701,
         rebates: 30,
-        ..fill_report(QTY_RAW, 11)
+        ..fill_report(QTY_RAW, 14)
     };
     let logs = program_data_lines(&[
         bytemuck::bytes_of(&place),
@@ -4000,7 +4012,7 @@ async fn an_own_order_matched_against_an_own_resting_order_fills_both() {
         ]
     );
     let maker = (
-        "0-11-M".to_string(),
+        "0-14-M".to_string(),
         "0.100000000".to_string(),
         "76.720000000".to_string(),
         "-0.00003000 USDC".to_string(),
@@ -4010,7 +4022,7 @@ async fn an_own_order_matched_against_an_own_resting_order_fills_both() {
     assert_eq!(
         fills_shown(&events),
         [
-            taker_usdc("0-11", "0.100000000", "76.720000000", "0.00030000 USDC"),
+            taker_usdc("0-14", "0.100000000", "76.720000000", "0.00030000 USDC"),
             maker
         ]
     );
@@ -4399,7 +4411,7 @@ async fn a_mass_cancel_applied_before_the_submit_it_cancels_cancels_that_order_w
     let (client, mut rx, _cache) = with_a_mass_cancel_applied_before_a_submit(&rpc).await;
 
     assert_late_order_accepted_then_canceled(&settled(&client, &mut rx).await);
-    assert_eq!(client.table(), OrderTable::default());
+    assert_eq!(client.table(), the_resting_entry_gone());
     assert_eq!(client.in_flight(), 0, "terminal");
 
     client
@@ -4436,7 +4448,7 @@ async fn a_mass_cancel_applied_before_a_submit_cancels_its_order_across_a_reconn
 
     client.connect().await.expect("reconnect");
     assert_late_order_accepted_then_canceled(&settled(&client, &mut rx).await);
-    assert_eq!(client.table(), OrderTable::default());
+    assert_eq!(client.table(), the_resting_entry_gone());
     assert_eq!(client.in_flight(), 0, "terminal");
 }
 
@@ -4570,7 +4582,7 @@ async fn a_submit_pending_on_another_instrument_holds_no_order_of_a_mass_cancel(
         shape(&events),
         [("Submitted", None), ("Canceled", vid(VID))]
     );
-    assert_eq!(client.table(), OrderTable::default());
+    assert_eq!(client.table(), the_resting_entry_gone());
     let errors = errors_naming_sent(&rpc, 2);
     assert_eq!(errors.len(), 1, "{errors:?}");
     assert!(errors[0].contains("706"), "{}", errors[0]);
@@ -4664,7 +4676,7 @@ async fn an_order_held_for_a_submit_that_did_not_place_it_goes_when_that_submit_
     let events = settled(&client, &mut rx).await;
     assert_eq!(shape(&events), [("Accepted", vid(702))]);
     assert_eq!(client.in_flight(), 1, "retained on its anomaly row");
-    assert_eq!(client.table(), OrderTable::default());
+    assert_eq!(client.table(), the_resting_entry_gone());
 }
 
 // ── Client: the order-state read, the table at connect (spec §1.8, §1.9 Read) ──
@@ -6485,42 +6497,48 @@ async fn a_mass_cancel_targets_an_entry_with_no_order() {
 
 // ── Client: more of the fill path (spec §1.9) ──
 
-/// Spec §1.9 Table and Scan: for an instrument with no `base` the scan
-/// applies nothing. The table here came from a submit, on a wallet that had
-/// no orders row at `connect`: the first read that differs from it is
-/// re-based on without a signature page being asked, and gives the
-/// instrument its `base`.
+/// Spec §1.9 Apply, Settle and Scan: the table here came from a submit, on
+/// a wallet that had no orders row at `connect`, so `connect` read no order
+/// state. The entry gives the instrument `base = (TX_SLOT − 1, 12)`, the
+/// slot before the submit's and its `N`'s `seq_no`. Another party's swap
+/// fills 0.04 of it; the first read that differs from the table is settled
+/// after the scan of `(TX_SLOT − 1, s]`, which applies the swap: the order's
+/// one maker `OrderFilled`, and no report.
 #[tokio::test(start_paused = true)]
-async fn an_instrument_with_no_base_is_re_based_without_a_scan() {
+async fn an_entry_a_submit_makes_on_an_instrument_with_no_base_is_scanned_from_that_submit() {
     let primary = primary_address().await;
     let rpc = Arc::new(ScriptedRpc::mainnet());
+    // At connect: the wallet's USDC, and no orders row.
+    let usdc = token_row(USDC_TOKEN_ID, 12_340_000);
+    rpc.set_account(&primary, &[900], client_primary_bytes(&[usdc]));
     let (client, mut rx, _cache) = with_resting_order(&rpc, vec![]).await;
-    assert_eq!(client.table().base, BTreeMap::new());
-    page(&rpc, &[("SWAP", 905)]);
+    assert_eq!(client.table().base, the_resting_entry_gone().base);
+    page(&rpc, &[("SWAP", TX_SLOT + 2)]);
     landed(
         &rpc,
         "SWAP",
-        905,
+        TX_SLOT + 2,
         swap_logs(VID, 0, 40_000_000, 56, 5_000, false),
     );
-    script_order_state(&rpc, &primary, 910, 5_004, &[(VID, 0, 60_000_000, PX_RAW)]);
+    let left = [(VID, 0, 60_000_000, PX_RAW)];
+    script_order_state(&rpc, &primary, TX_SLOT + 5, 5_004, &left);
     tokio::time::sleep(2 * PASS + A_LITTLE).await;
 
-    assert_eq!(rpc.calls(Method::GetSignaturesForAddress), 0);
+    assert_eq!(rpc.calls(Method::GetSignaturesForAddress), 1);
     let (reports, orders) = drained_reports(&mut rx);
-    assert!(orders.is_empty(), "{orders:?}");
-    assert_eq!(reports.len(), 1);
+    assert!(reports.is_empty(), "{reports:?}");
     assert_eq!(
-        report_shown(&reports[0]),
-        (
-            "0-700".to_string(),
-            Some("O-REST".to_string()),
-            OrderStatus::PartiallyFilled,
-            "0.100000000".to_string(),
-            "0.040000000".to_string()
-        )
+        fills_shown(&orders),
+        [maker_usdc(
+            "0-5001-M",
+            "0.040000000",
+            PX,
+            "-0.00005600 USDC"
+        )]
     );
-    assert_eq!(client.table().base[&0], (910, 5_004));
+    let table = client.table();
+    assert_eq!(table.entries[&(0, VID)].remaining, 60_000_000);
+    assert_eq!(table.base[&0], (TX_SLOT + 5, 5_004));
 }
 
 /// Spec Invariant 20: a `connect` with a table settles it like any read.

@@ -241,6 +241,17 @@ below). An IOC is sent and resolved as in 0.1.3, under a new form of venue order
   - Not run on mainnet: a partial fill that then rests, a fill the notification misses, a
     cancel that shows less left than the client held, a mass cancel, a fill of an order found
     at `connect`, and a resting order inside a `LiveNode`.
+- Live on Solana mainnet on 2026-12-09, at commit `77d7d89`, against that program, without a
+  fill. It is the first run of the code in which a status report carries its order's fills;
+  with no fill, every report in it went out plain.
+  - Through the client (`drv-exec-live`): a FOK order denied locally; an IOC that cannot
+    match, canceled at no cost; `rest-cancel`: a post-only bid 500 basis points under the
+    best bid, accepted 0.94 s after its submit, read back by a new client and cancelled by
+    it, the cancel answered 0.92 s after it was sent, nothing left resting.
+  - Through a `LiveNode` at its default configuration (`drv-node`): a post-only order denied
+    in `on_order_denied`; an IOC that cannot match, canceled.
+  - The wallet's token balances were the same before and after; the two transactions of
+    `rest-cancel` cost 10,800 lamports in fees.
 
 ## 0.1.3 (2026-12-06)
 

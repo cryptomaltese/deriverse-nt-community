@@ -11,7 +11,7 @@
 //! | `gate0` | none: the venue state record |
 //! | `ioc-nomatch` | LIMIT FOK BUY `LIVE_QTY` (denied locally, nothing sent), then LIMIT IOC BUY `LIVE_QTY` at best bid × 0.95 |
 //! | `ioc-fill` | LIMIT IOC BUY `LIVE_QTY` at best ask × 1.01 |
-//! | `sell-back` | MARKET SELL `--qty q`, `0.02 ≤ q ≤ 0.03` (`--qty` only here) |
+//! | `sell-back` | MARKET SELL `--qty q`, `0.02 ≤ q ≤ 0.08` (`--qty` only here) |
 //! | `rest-cancel` | LIMIT GTC post-only BUY `LIVE_QTY`, `--below-bps b` under the best bid (default 500, `200 ≤ b ≤ 800`), on the venue's price step; then its cancel. No fill is intended, and a fill fails the run |
 //! | `rest-touch` | LIMIT GTC post-only BUY `LIVE_QTY` at the best bid, on the price step; a maker fill is waited for `--wait-secs s` (default 120), then what is left is cancelled. Uses funds; a fill under the venue's minimum cannot be sold with `sell-back` |
 //!
@@ -132,7 +132,9 @@ use deriverse_nt::tx::keys::{load_signing_key, signer_pubkey};
 const INSTR: u32 = 0;
 /// Instrument 0's minimum quantity (spec §1.4).
 const LIVE_QTY: f64 = 0.02;
-const SELL_BACK_MAX_QTY: f64 = 0.03;
+/// The most `sell-back --qty` takes: the 0.06 one `drv-node rest-touch
+/// --qty` run buys at most, and a remainder under the venue's minimum.
+const SELL_BACK_MAX_QTY: f64 = 0.08;
 const MAX_NOTIONAL_USD: f64 = 4.0;
 const NOMATCH_PX_FACTOR: f64 = 0.95;
 const FILL_PX_FACTOR: f64 = 1.01;
@@ -3221,6 +3223,21 @@ mod tests {
         }
     }
 
+    #[test]
+    fn sell_back_takes_up_to_what_a_drv_node_rest_touch_buys_and_a_remainder() {
+        for (q, qty) in [("0.02", 0.02), ("0.06", 0.06), ("0.08", 0.08)] {
+            let a = args(&["sell-back", "--qty", q]).expect(q);
+            assert_eq!((a.cmd, a.qty), (Cmd::SellBack, qty));
+        }
+        for refused in [
+            &["sell-back"][..],
+            &["sell-back", "--qty", "0.019"],
+            &["sell-back", "--qty", "0.0801"],
+        ] {
+            assert!(args(refused).is_err(), "{refused:?}");
+        }
+    }
+
     fn report(cid: Option<&str>, status: &str, filled: i64) -> ReportShown {
         ReportShown {
             venue_order_id: VID.to_owned(),
@@ -4147,7 +4164,9 @@ mod tests {
             (20_000_000, "sell-back --qty 0.02"),
             (25_000_000, "sell-back --qty 0.025"),
             (30_000_000, "sell-back --qty 0.03"),
-            (30_000_001, "above what sell-back takes"),
+            (79_999_999, "sell-back --qty 0.079999999"),
+            (80_000_000, "sell-back --qty 0.08"),
+            (80_000_001, "above what sell-back takes"),
         ] {
             assert_eq!(sell_back_fact(filled, 9), says, "{filled}");
         }

@@ -1,5 +1,28 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **`drv-node rest-mass-cancel`: the example's strategy cancels its resting order with one mass
+  cancel.** It sends `rest-cancel`'s order, under the same guards and `--below-bps` bounds, and
+  on its `OrderAccepted` calls `cancel_all_orders` of the instrument with no side, which the
+  client sends as one `SpotMassCancel`. The mass cancel takes every order the wallet has
+  resting on the instrument; like the other two resting commands, it sends nothing when the
+  node already holds an open order there. It passes on what `rest-cancel` passes on. A mass
+  cancel not answered within the answer wait is followed by one more `cancel_all_orders` and
+  the wait for the order to close, and the run fails.
+- **`drv-node rest-touch --qty <q>`** (default 0.02, 0.02 to 0.06): the order's quantity, read
+  by the order, the free-balance guard and the spend cap, which stays at 4 USD. Above 0.04, a
+  fill can leave the venue's minimum resting. When the fill wait ends with the order open, the
+  run prints the node's order status, filled quantity and quantity left at that moment.
+
+### Changed
+
+- **`drv-exec-live sell-back --qty` takes up to 0.08** (was 0.03): the most one
+  `drv-node rest-touch --qty` run buys, and a remainder under the venue's minimum. Its spend cap
+  of 4 USD at the best bid still applies.
+
 ## 0.2.1 (2026-12-09)
 
 A resting order has run inside a Nautilus node on mainnet. The `drv-node` example gains the

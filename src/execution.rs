@@ -156,6 +156,17 @@
 //! difference a status report states (spec Invariant 19): a re-base's, or
 //! the report of the line that took the entry off.
 //!
+//! The client records the `FillReport` of each `OrderFilled` it emits, the
+//! newest [`FILL_REPORTS_MAX`] (spec §1.9 Fill record). Every
+//! `OrderStatusReport` it sends carries the recorded `FillReport`s of its
+//! venue order id, oldest first, as `ExecutionReport::OrderWithFills`; with
+//! none, it is `ExecutionReport::Order`. A node books a fill report whose
+//! trade id its order does not hold and skips one it holds, and refuses an
+//! `OrderFilled` its order holds by trade id, side, quantity and price: an
+//! `OrderFilled` and a later report of its order are booked once in either
+//! order, and a node may handle the report first while its clients connect.
+//! A fill the record has dropped is in no later report.
+//!
 //! # Account state (spec §1.8)
 //!
 //! A read is one `get_account_info` of the ClientPrimary account, then one per
@@ -1224,7 +1235,7 @@ pub const ACCOUNT_STATE_INTERVAL_SECS: u64 = 30;
 pub const HISTORY_SCAN_MAX: usize = 1_000;
 /// `getTransaction` reads of a hinted signature (spec §1.9 Hint, §4).
 pub const HINT_ATTEMPTS: u32 = 3;
-/// `FillReport`s kept for `generate_fill_reports`: the newest (spec §2.4,
+/// `FillReport`s the fill record keeps: the newest (spec §1.9 Fill record,
 /// §4).
 pub const FILL_REPORTS_MAX: usize = 10_000;
 
@@ -2896,7 +2907,7 @@ impl Runner {
     }
 
     /// Record the `FillReport` of an `OrderFilled` this client emits: the
-    /// newest [`FILL_REPORTS_MAX`] are kept (spec §2.4).
+    /// newest [`FILL_REPORTS_MAX`] are kept (spec §1.9 Fill record).
     fn record_fill(&self, report: FillReport) {
         let mut fills = self.fills.lock().expect("fills lock");
         if fills.len() >= FILL_REPORTS_MAX {
@@ -3025,7 +3036,7 @@ impl Runner {
             .transport
             .cached_report(account_id, key, cached, left, ts)
         {
-            Ok(report) => self.emitter.send_order_status_report(report),
+            Ok(report) => self.send_report(report),
             Err(e) => {
                 log::error!(
                     "{at}: {} is a cached order and no entry, and has no status report: \
@@ -3072,11 +3083,30 @@ impl Runner {
             stated,
             ts,
         ) {
-            Ok(report) => self.emitter.send_order_status_report(report),
+            Ok(report) => self.send_report(report),
             Err(e) => log::error!(
                 "deriverse: no OrderStatusReport of {} ({entry:?}): {e:#}",
                 venue_order_id(key)
             ),
+        }
+    }
+
+    /// Send `report` with the `FillReport` of each `OrderFilled` the fill
+    /// record holds under its venue order id, oldest first, as
+    /// `OrderWithFills`; with none, alone (spec §1.9 Fill record).
+    fn send_report(&self, report: OrderStatusReport) {
+        let fills: Vec<FillReport> = self
+            .fills
+            .lock()
+            .expect("fills lock")
+            .iter()
+            .filter(|f| f.venue_order_id == report.venue_order_id)
+            .cloned()
+            .collect();
+        if fills.is_empty() {
+            self.emitter.send_order_status_report(report);
+        } else {
+            self.emitter.send_order_with_fills(report, fills);
         }
     }
 }
@@ -3179,7 +3209,7 @@ pub struct DeriverseExecutionClient {
     /// `dispose` keep them (spec Invariant 20).
     resting: Arc<Mutex<Resting>>,
     /// One `FillReport` per emitted `OrderFilled`: the newest
-    /// [`FILL_REPORTS_MAX`], oldest first (spec §2.4).
+    /// [`FILL_REPORTS_MAX`], oldest first (spec §1.9 Fill record).
     fills: Arc<Mutex<VecDeque<FillReport>>>,
     emit_gate: Arc<Mutex<EmitGate>>,
 }

@@ -4697,14 +4697,17 @@ fn entry(side: u8, price: i64, quantity: i64, remaining: i64) -> Entry {
     }
 }
 
-/// The order-status reports already in `rx`, and its order events.
+/// The order-status reports already in `rx`, sent alone or with the fills
+/// the client recorded of the order, and its order events.
 fn drained_reports(
     rx: &mut UnboundedReceiver<ExecutionEvent>,
 ) -> (Vec<OrderStatusReport>, Vec<OrderEventAny>) {
     let (mut reports, mut orders) = (Vec::new(), Vec::new());
     for e in drain(rx) {
         match e {
-            ExecutionEvent::Report(ExecutionReport::Order(r)) => reports.push(*r),
+            ExecutionEvent::Report(
+                ExecutionReport::Order(r) | ExecutionReport::OrderWithFills(r, _),
+            ) => reports.push(*r),
             ExecutionEvent::Order(o) => orders.push(o),
             _ => {}
         }
@@ -6861,6 +6864,100 @@ async fn a_revoke_that_left_less_than_the_table_held_reports_the_fill_no_feeder_
     );
     assert!(client.table().entries.is_empty());
     assert_eq!(rpc.transaction_calls(), ["SECOND"]);
+}
+
+/// Spec §1.9 Fill record: every status report the client sends carries the
+/// `FillReport` of each `OrderFilled` the client emitted under the report's
+/// venue order id, oldest first (`ExecutionReport::OrderWithFills`); the
+/// report of an order with no recorded fill is `ExecutionReport::Order`.
+/// Bids 700, 701 and 702 of cached orders rest, 0.06 of 0.1 each. Hints fill
+/// 700 for 0.01, 701 for 0.01, then 700 for 0.02 more: three `OrderFilled`s.
+/// A mass cancel's lines each leave less than the table holds, so each
+/// order's `CANCELED` report takes its `OrderCanceled`'s place: 700's
+/// carries its two fills, 701's its one, 702's none.
+#[tokio::test]
+async fn a_status_report_carries_the_fills_recorded_under_its_venue_order_id() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let resting = [
+        (700, 0, 60_000_000, PX_RAW),
+        (701, 0, 60_000_000, PX_RAW),
+        (702, 0, 60_000_000, PX_RAW),
+    ];
+    script_order_state(&rpc, &primary_address().await, 900, 5_000, &resting);
+    let (mut client, mut rx, cache, feed) = test_client_hinted(rpc.clone());
+    for (order_id, _, _, _) in resting {
+        let id = format!("O-{order_id}");
+        cache_open(&cache, &gtc(&id, spot, OrderSide::Buy), order_id);
+    }
+    client.connect().await.expect("connect");
+    drain(&mut rx);
+    for (signature, slot, order_id, qty, seq_no) in [
+        ("A", 905, 700, 10_000_000, 5_000),
+        ("B", 906, 701, 10_000_000, 5_004),
+        ("C", 907, 700, 20_000_000, 5_008),
+    ] {
+        let logs = swap_logs(order_id, 0, qty, 56, seq_no, false);
+        landed(&rpc, signature, slot, logs.clone());
+        assert!(feed.notify(signature, slot, logs));
+        eventually(|| reads_of(&rpc, signature) == 1).await;
+        eventually(|| client.task_count() == HINTED_TASKS).await;
+    }
+    assert_eq!(
+        shape(&drained_orders(&mut rx)),
+        [
+            ("Filled", vid(700)),
+            ("Filled", vid(701)),
+            ("Filled", vid(700))
+        ]
+    );
+    let recorded = client
+        .generate_fill_reports(fill_reports(None, None, None, None))
+        .await
+        .unwrap();
+    let trade_ids: Vec<String> = recorded.iter().map(|r| r.trade_id.to_string()).collect();
+    assert_eq!(trade_ids, ["0-5001-M", "0-5005-M", "0-5009-M"]);
+
+    rpc.set_send_scripts(vec![SendScript::confirmed(
+        TX_SLOT,
+        mass_cancel_logs(&[(700, 20_000_000), (701, 40_000_000), (702, 50_000_000)]),
+    )]);
+    client.cancel_all_orders(cancel_all(spot, None)).unwrap();
+    eventually(|| rpc.sent().len() == 1 && client.task_count() == HINTED_TASKS).await;
+
+    let mut orders = Vec::new();
+    let mut reports = Vec::new();
+    for e in drain(&mut rx) {
+        match e {
+            ExecutionEvent::Order(o) => orders.push(o),
+            ExecutionEvent::Report(ExecutionReport::Order(r)) => {
+                reports.push((report_shown(&r), None));
+            }
+            ExecutionEvent::Report(ExecutionReport::OrderWithFills(r, fills)) => {
+                reports.push((report_shown(&r), Some(fills)));
+            }
+            _ => {}
+        }
+    }
+    assert!(orders.is_empty(), "no OrderCanceled: {orders:?}");
+    assert_eq!(
+        reports,
+        [
+            (
+                canceled_report(700, Some("O-700"), "0.100000000", "0.080000000"),
+                Some(vec![recorded[0].clone(), recorded[2].clone()])
+            ),
+            (
+                canceled_report(701, Some("O-701"), "0.100000000", "0.060000000"),
+                Some(vec![recorded[1].clone()])
+            ),
+            (
+                canceled_report(702, Some("O-702"), "0.100000000", "0.050000000"),
+                None
+            ),
+        ]
+    );
+    assert!(client.table().entries.is_empty());
 }
 
 /// Spec §1.9 Settle and Apply, with a read between the fill and the cancel.

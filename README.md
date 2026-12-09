@@ -567,7 +567,7 @@ fails after its order is sent asks for one mass cancel, and its verdict names
 every order that still rests with the `drv-spot-order cancel` command that
 removes it.
 
-Three gaps are measured inside a Nautilus node and not closed
+Two gaps are measured inside a Nautilus node and not closed
 (`tests/node_resting.rs` pins each):
 
 - An order whose resting entry the client drops with no event (the chain
@@ -576,11 +576,11 @@ Three gaps are measured inside a Nautilus node and not closed
 - A node that filters unclaimed external orders
   (`filter_unclaimed_external_orders`) books nothing for an order it does
   not hold: no order, and no fill of it.
-- While the node's clients connect, an `OrderFilled` and a later status
-  report of an order the node's cache already holds are handled in the other
-  order, and the fill is counted twice. The node's startup reconciliation
-  voids the duplicate, except after a report that closed the order, or with
-  reconciliation off: the excess then stays.
+
+A status report carries the fills the client has already sent of its order
+as `OrderFilled`, so the node books each fill once whichever of the two it
+handles first; a fill whose report the node handles first, as it can while
+its clients connect, reaches the strategy flagged `reconciliation = true`.
 
 An order's own fill arrives as one or more `OrderFilled` events, read
 straight out of your own confirmed transaction's logs. An IOC that matches nothing comes

@@ -99,16 +99,24 @@ order id: with `memo_tag` unset, the signed bytes of the golden transactions are
 - **Tests of resting orders inside a `LiveNode`** (`tests/node_resting.rs`): an order that
   rests, is filled as maker and is cancelled; an order found at `connect`, and one a read
   adopts, each one external order of the node with its fill counted once; a cancel that
-  carries a missed fill. They also pin three gaps as the node has them: an order whose entry
-  is dropped with no event stays `ACCEPTED` and its cancel is denied; a node that filters
-  unclaimed external orders books nothing for an order it does not hold; and an `OrderFilled`
-  with a later status report of an order the node's cache already holds, both sent while the
-  node's clients connect, are handled in the other order and the fill is counted twice, which
-  the startup reconciliation voids except after a report that closed the order or with
-  reconciliation off.
+  carries a missed fill; `OrderFilled` events and later status reports of one order, sent
+  while the node's clients connect, each fill booked once, with the startup reconciliation on
+  and off. They also pin two gaps as the node has them: an order whose entry is dropped with
+  no event stays `ACCEPTED` and its cancel is denied; and a node that filters unclaimed
+  external orders books nothing for an order it does not hold.
 - **`generate_fill_reports` serves the newest 10,000 fills** (`FILL_REPORTS_MAX`). The client
   kept one fill report per `OrderFilled` for as long as it lived; it now drops the oldest
   past that count.
+- **A status report carries the fills the client sent of its order.** Every
+  `OrderStatusReport` the client sends goes out as `ExecutionReport::OrderWithFills`, with the
+  fill report of each `OrderFilled` it emitted under that venue order id, oldest first; with
+  none, as `ExecutionReport::Order`. A node books a fill once by its trade id, whichever of the
+  event and the report it handles first. While its clients connect, a node handles a client's
+  reports before the order events sent ahead of them: such a fill is booked from the report and
+  reaches the strategy flagged `reconciliation = true`. A fill the 10,000-fill record has
+  dropped is in no later report, and is counted twice when a report overtakes it.
+  `drv-exec-live` reads such a report as the one report it is and does not count its fills
+  again.
 - **`register_external_order`.** The client records the order a node registers under a
   resting order's venue order id, and that order's events name it from then on. A resting
   order with no order of the node's (one found at `connect`, or by a read) has its

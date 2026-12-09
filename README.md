@@ -581,6 +581,9 @@ A status report carries the fills the client has already sent of its order
 as `OrderFilled`, so the node books each fill once whichever of the two it
 handles first; a fill whose report the node handles first, as it can while
 its clients connect, reaches the strategy flagged `reconciliation = true`.
+The client keeps its newest 10,000 fills for this. An older fill is in no
+later report, and is counted twice if a report overtakes its `OrderFilled`
+while the node's clients connect.
 
 An order's own fill arrives as one or more `OrderFilled` events, read
 straight out of your own confirmed transaction's logs. An IOC that matches nothing comes

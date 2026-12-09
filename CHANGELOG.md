@@ -116,7 +116,9 @@ order id: with `memo_tag` unset, the signed bytes of the golden transactions are
   reaches the strategy flagged `reconciliation = true`. A fill the 10,000-fill record has
   dropped is in no later report, and is counted twice when a report overtakes it.
   `drv-exec-live` reads such a report as the one report it is and does not count its fills
-  again.
+  again. A program that reads the client's reports itself, outside a node, takes both shapes:
+  one that matches `ExecutionReport::Order` only no longer sees the report of an order with a
+  recorded fill.
 - **`register_external_order`.** The client records the order a node registers under a
   resting order's venue order id, and that order's events name it from then on. A resting
   order with no order of the node's (one found at `connect`, or by a read) has its

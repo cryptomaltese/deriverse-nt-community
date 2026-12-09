@@ -600,6 +600,25 @@ OrderStatusReport of a cached order that is no entry (Apply):
 
 `TradeId` ≤ 36 chars (NT `model/src/identifiers/trade_id.rs:67`).
 
+**Fill record.** The `FillReport` of each `OrderFilled` this client has
+emitted since `new`, with that event's `VenueOrderId`, `ClientOrderId`,
+`trade_id`, side, `last_qty`, `last_px`, commission, `liquidity_side` and
+`ts_event`; the newest `FILL_REPORTS_MAX` are kept. Every `OrderStatusReport`
+the client sends (Table, Apply, Re-base) is sent as
+`ExecutionReport::OrderWithFills` with the record's `FillReport`s under its
+`VenueOrderId`, oldest first; with none, as `ExecutionReport::Order`. The
+node books a `FillReport` whose `trade_id` its order does not hold as an
+`OrderFilled` with `reconciliation = true`, skips one whose `trade_id` its
+order holds, and refuses an `OrderFilled` equal in `trade_id`, side,
+`last_qty` and `last_px` to one its order holds (NT
+`execution/src/reconciliation/orders.rs:840–847, 923`,
+`execution/src/engine/mod.rs:4124–4131`). While its clients connect, the node
+handles the reports a client sent before the order events that client sent
+ahead of them (NT `live/src/node/mod.rs:3537–3575`): an `OrderFilled` a
+report of its order overtakes there is booked from that report's
+`FillReport`. A fill the record has dropped is in no later report;
+overtaken by one, it is booked twice.
+
 ## 2. Interfaces
 
 ### 2.1 `rpc/`
@@ -754,7 +773,7 @@ The data client's `FeedFreshness` handle holds, per instrument, `last_slot`
 | `query_order` | no event; a `Pending` transaction's poll resolves its order (§1.6 step 7, which states the bound and what it needs of the endpoint) |
 | `query_account` | a §1.8 read |
 | `generate_order_status_reports` | one §1.9 `OrderStatusReport` per entry of the command's instrument (none for an instrument outside the directory), else per entry (`Err` when an entry's instrument is outside the directory); `generate_order_status_report`: the entry's that the command's venue order id names, else the cached order's of its client order id, else `Ok(None)` |
-| `generate_fill_reports` | the newest `FILL_REPORTS_MAX` of the `OrderFilled`s this client has emitted since `new`, as `FillReport`s, filtered per the command |
+| `generate_fill_reports` | the fill record (§1.9), filtered per the command |
 | `generate_position_status_reports` | `Ok(vec![])` |
 | `generate_mass_status` | the trait's default (`clients/execution.rs:458–468`): the three report sets above; an `Err` propagates under the default's context |
 | `retain_unresolved_submissions` | `true` (Invariant 5) |
@@ -989,7 +1008,9 @@ the adapter authenticates the venue, not the Strategy.
     states the table, never the chain ahead of it: the node infers a fill
     only from a re-base's report, from a report sent in place of a line's
     event (§1.9 Table, Apply), whose `OrderFilled` is never emitted, and
-    from the reports of its startup reconciliation.
+    from the reports of its startup reconciliation. The node books an
+    `OrderFilled` the fill record holds once, whether it handles that event
+    or a later `OrderStatusReport` of its order first (§1.9 Fill record).
 20. The table moves only by an applied report, by a `connect` with an empty
     table and by a re-base (§1.9); the held orders (§1.9 Apply) only by an
     apply. `stop`, `disconnect` and `dispose` keep both; a later `connect`
@@ -1033,7 +1054,7 @@ the adapter authenticates the venue, not the Strategy.
 | `order_state_interval_secs` default | 5 s | adapter default (§1.9 Read) |
 | `HINT_ATTEMPTS` | 3 | `getTransaction` reads of a hinted signature (§1.9 Hint) |
 | `HISTORY_SCAN_MAX` | 1 000 | entries of one scan: one `getSignaturesForAddress` page (§1.9 Scan) |
-| `FILL_REPORTS_MAX` | 10 000 | `FillReport`s kept for `generate_fill_reports` (§2.4) |
+| `FILL_REPORTS_MAX` | 10 000 | `FillReport`s the fill record keeps (§1.9) |
 | `MEMO_PROGRAM_ID` | `MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr` | SPL Memo v2 (§1.6 step 1) |
 | `MEMO_TEXT` | `drv-nt/<crate version>` | the memo of a transaction built with `memo_tag` (§1.6 step 1); it names the software that built the transaction and nothing else |
 | expiry-proof bound: a blockhash read to its transaction's `Expired` outcome | `(151 + ROOTING_MARGIN_SLOTS)·t_block + 2·signature_poll_interval_ms`, `t_block` ≤ `SLOT_TIME_MAX`: `≤ 398 800 ms` at the default `signature_poll_interval_ms` | 151 = blocks from `getLatestBlockhash` to `blockHeight > last_valid_block_height` (Solana `MAX_PROCESSING_AGE` = 150); one poll interval before the read that records `slot_A`, one before the searched read past the margin |
@@ -1085,13 +1106,7 @@ Out:
     (`NOT_FOUND_AT_VENUE`);
   - a line of an entry with no order under a node that filters unclaimed
     external orders (`filter_unclaimed_external_orders`): the node drops the
-    report, creates no order and books no fill (§1.9 Table);
-  - an `OrderFilled` and a later `OrderStatusReport` of one order, both sent
-    while the node's clients connect, for an order the node's cache already
-    holds: the node handles the report first (NT
-    `live/src/node/mod.rs:3537–3575`) and books the fill twice. Its startup
-    reconciliation voids the `OrderFilled`; after a report that closed the
-    order, or with reconciliation off, the excess stays.
+    report, creates no order and books no fill (§1.9 Table).
 - L2 depth beyond TOB in NT (the ladders are decoded; only `QuoteTick`
   is emitted).
 - RB-tree book reconstruction; candles; LP/launchpad/swap/Kamino surfaces;

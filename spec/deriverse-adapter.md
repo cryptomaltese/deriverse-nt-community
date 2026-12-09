@@ -187,7 +187,17 @@ carries one base64-encoded tag-prefixed `Pod` report
 innermost `Program <id> invoke [<depth>]` line open before it names
 `program_id` (§2.5), an invocation being open until its `Program <id>
 success` or `Program <id> failed` line. Other programs emit lines with that
-prefix: Invariant 21. Tags the adapter decodes (`log.rs` tag module):
+prefix: Invariant 21.
+
+A transaction's lines are its log lines before its first `Log truncated`
+line, its cut, and all of them when it has none; a line at or after the cut is
+no report. A transaction is truncated when it has a cut, and whole when it has
+none or when, before its cut, as many invocations of `program_id` open and
+close as it has venue instructions (§2.1); `unclosed` = its venue
+instructions minus those invocations, unknown when the instructions are not
+counted.
+
+Tags the adapter decodes (`log.rs` tag module):
 
 | Tag | Report struct | Adapter use |
 |---|---|---|
@@ -250,8 +260,8 @@ A transaction goes through, in order (reference:
    (`searchTransactionHistory: false`, recent-status cache) on an interval
    until the status' `confirmationStatus` is `confirmed` or `finalized`, at
    either `commitment` (`processed` is still in flight), then
-   `getTransaction` at `commitment` for its slot and logs (status `err` →
-   `Confirmed.err`); a poll that sees such a status and whose
+   `getTransaction` at `commitment` for its slot, logs and venue instructions
+   (§2.1; status `err` → `Confirmed.err`); a poll that sees such a status and whose
    `getTransaction` returns nothing (at `commitment = finalized`, every poll
    until the transaction is finalized) ends in neither failure nor
    `Expired`, loudly, and the next poll starts at the status read again. Absent
@@ -283,7 +293,7 @@ reply does. A `Rejected` carries `err` beside its reason: the reply's
 Each `TxRecord` pins the `last_valid_block_height` its transaction was signed
 against. In-flight states:
 `Pending` (sent; may land until expiry is proven), `Confirmed(slot, logs,
-err)` (landed; `err` = the on-chain transaction error, verbatim, when the
+err, venue_instructions)` (landed; `err` = the on-chain transaction error, verbatim, when the
 program failed), `Expired` (the only cancel-by-timeout).
 
 ### 1.7 Funding
@@ -449,7 +459,7 @@ order_id }` and goes through §1.6; every `OrderCancelRejected` and
 |---|---|---|
 | client not connected | `OrderCancelDenied(DERIVERSE_SUBMIT_ERROR: not connected)` (Invariant 6); nothing built or sent | none |
 | pre-send failure: a blockhash or build error, a signature equal to another entry's | `OrderCancelRejected(DERIVERSE_SUBMIT_ERROR: <e>)`; nothing sent | none |
-| `Confirmed{err: None}` | the transaction is applied (below): a tag-13 line that names the order is its cancel (Apply, the fifth row and the exception); with no such line, untruncated, `OrderCancelRejected(DERIVERSE_PROGRAM_ERROR: no cancel report)`; truncated or null logs: nothing, error logged | terminal; retained when truncated or null |
+| `Confirmed{err: None}` | the transaction is applied (below): a tag-13 line that names the order is its cancel (Apply, the fifth row and the exception); with no such line in a whole transaction, `OrderCancelRejected(DERIVERSE_PROGRAM_ERROR: no cancel report)`; in one not whole, or with null logs: nothing, error logged | terminal; retained when not whole or null |
 | `Rejected` or `Confirmed` whose `err` equals `{"InstructionError":[2,{"Custom":175}]}` or the same with 212 (§1.4) | `OrderCancelRejected(DERIVERSE_NOT_RESTING)`; the entry stays (Invariant 20): the settling read decides (below) | terminal |
 | any other `Rejected{reason}` | `OrderCancelRejected(reason)` | terminal |
 | any other `Confirmed{err: Some(e)}` | `OrderCancelRejected(DERIVERSE_PROGRAM_ERROR: <e>)` | terminal |
@@ -464,23 +474,24 @@ per targeted entry: each entry in the order's place, a tag-17 line in the
 tag-13 line's. `batch_cancel_orders`: one `cancel_order` per member.
 
 **Apply.** Every event of a landed transaction comes from applying it: its
-signature, slot, `err` and log lines as `getTransaction` returned them (§1.6
-step 7, §2.1). A transaction is applied once, by signature, and only with
+signature, slot, `err`, log lines and venue instructions as `getTransaction`
+returned them (§1.6 step 7, §2.1). A transaction is applied once, by signature, and only with
 `err = null`; an applied signature is kept while its slot is above the least
-`base.slot` of the instruments with a `base` or an entry. In a submit transaction of the ledger, of order `o`: `P` = the
-tag-10 line, `F` = the tag-11 lines after `P` (with no `P`: every tag-11
-line), `N` = a tag-12 line after `P` (with no `P`: any tag-12 line), `fees` =
-Σ tag-15 `fees`; logs holding a `Log truncated` line are truncated.
+`base.slot` of the instruments with a `base` or an entry. In a submit transaction of the ledger, of order `o`, among its lines
+(§1.5): `P` = the tag-10 line, `F` = the tag-11 lines after `P` (with no `P`:
+every tag-11 line), `N` = a tag-12 line after `P` (with no `P`: any tag-12
+line), `fees` = Σ tag-15 `fees`.
 
 | Lines | Effect |
 |---|---|
-| submit of `o`, untruncated: `P`, `F` × k ≥ 0 each convertible by the mapping below, and `N` iff `P.ioc = 0` and `P.qty − Σ F.qty > 0`, with `N.qty` equal to it | `OrderAccepted(P.order_id)`, then `OrderFilled` × k (taker). With `N`: the entry `{P.side, P.price, quantity = P.qty, remaining = N.qty}`; on an instrument with no `base`, `base = (slot − 1, N.seq_no)`, and on one whose `base` this row gave, no read having given it since, `base = (min(base.slot, slot − 1), min(base.head, N.seq_no))`; then `OrderUpdated(price = P.price)` iff `P.price ≠` the wire price sent. Without `N`: then `OrderCanceled` iff `Σ F.qty < P.qty` |
-| submit of `o`, untruncated, with log lines: no `P`, no `F`, no `N` | `OrderCanceled` (no venue order id) |
-| submit of `o`, any other logs: none (`meta.logMessages` null), truncated, an `N` the first row does not admit, no `N` where `P.ioc = 0` and `P.qty − Σ F.qty > 0`, `F` without `P`, an `F` the mapping cannot convert, or a `fees` total it cannot (the commission is then 0) | the anomaly row: iff `P` exists, `OrderAccepted` and one `OrderFilled` per `F` the mapping converts; no terminal event, no entry; error logged; ledger retained |
-| any transaction, untruncated: a tag-11 line with `client_id = c` naming an entry (instrument per §1.5), `F.side` the entry's and `F.qty ≤ remaining` | `OrderFilled` (maker); `remaining −= F.qty`; at 0 the entry goes |
-| any transaction, untruncated: a tag-13 or tag-14 line with `client_id = c`, or a tag-17 line under a tag-16 line with `client_id = c`, naming an entry | `OrderCanceled`; the entry goes. A line with `0 ≤ qty <` the entry's `remaining`: the entry's `OrderStatusReport` (below), CANCELED, in place of the `OrderCanceled`; with any other `qty ≠ remaining`: one `error` |
-| any transaction not of the ledger, truncated or null logs | no line is read, one `error`; the settling read decides (below) |
-| any transaction, untruncated: a tag-11 or tag-14 line with `client_id = c` whose instrument §1.5 does not give, or a tag-11 line naming an entry that the fourth row does not admit | that line yields nothing, one `error`; the other lines are read; the settling read decides |
+| submit of `o`, whole: `P`, `F` × k ≥ 0 each convertible by the mapping below, and `N` iff `P.ioc = 0` and `P.qty − Σ F.qty > 0`, with `N.qty` equal to it | `OrderAccepted(P.order_id)`, then `OrderFilled` × k (taker). With `N`: the entry `{P.side, P.price, quantity = P.qty, remaining = N.qty}`; on an instrument with no `base`, `base = (slot − 1, N.seq_no)`, and on one whose `base` this row gave, no read having given it since, `base = (min(base.slot, slot − 1), min(base.head, N.seq_no))`; then `OrderUpdated(price = P.price)` iff `P.price ≠` the wire price sent. Without `N`: then `OrderCanceled` iff `Σ F.qty < P.qty` |
+| submit of `o`, whole, with log lines: no `P`, no `F`, no `N` | `OrderCanceled` (no venue order id) |
+| submit of `o`, any other logs: none (`meta.logMessages` null), not whole, an `N` the first row does not admit, no `N` where `P.ioc = 0` and `P.qty − Σ F.qty > 0`, `F` without `P`, an `F` the mapping cannot convert, or a `fees` total it cannot (the commission is then 0) | the anomaly row: iff `P` exists, `OrderAccepted` and one `OrderFilled` per `F` the mapping converts; no terminal event, no entry; error logged; ledger retained |
+| any transaction: a tag-11 line with `client_id = c` naming an entry (instrument per §1.5), `F.side` the entry's and `F.qty ≤ remaining` | `OrderFilled` (maker); `remaining −= F.qty`; at 0 the entry goes |
+| any transaction: a tag-13 or tag-14 line with `client_id = c`, or a tag-17 line under a tag-16 line with `client_id = c`, naming an entry | `OrderCanceled`; the entry goes. A line with `0 ≤ qty <` the entry's `remaining`: the entry's `OrderStatusReport` (below), CANCELED, in place of the `OrderCanceled`; with any other `qty ≠ remaining`: one `error` |
+| any transaction not of the ledger, null logs | no line is read, one `error`; the settling read decides (below) |
+| any transaction not of the ledger, not whole | its lines are read by the rows of any transaction; one `error` naming the cut and `unclosed`; the settling read decides (below) what the cut held |
+| any transaction: a tag-11 or tag-14 line with `client_id = c` whose instrument §1.5 does not give, or a tag-11 line naming an entry that the fourth row does not admit | that line yields nothing, one `error`; the other lines are read; the settling read decides |
 
 One line may meet the first row and the fourth (an own order matched
 against an own entry). A transaction's events come in this order: the
@@ -517,8 +528,8 @@ ends by dropping the held orders of each instrument with no open submit.
 poll of each ledger entry; the hint; the scan.
 
 - Hint: the client's `logs_subscribe(program_id)` (§2.1). A notification
-  with `err = null` that holds a tag-11 or tag-14 line with `client_id = c`,
-  and whose signature is no ledger entry's: `getTransaction`, up to
+  with `err = null` that holds, among its lines (§1.5), a tag-11 or tag-14
+  line with `client_id = c`, and whose signature is no ledger entry's: `getTransaction`, up to
   `HINT_ATTEMPTS` times `signature_poll_interval_ms` apart while it returns
   nothing or fails, then Apply, unless such a line of the reply names no entry: the
   transaction then stays unapplied, for the scan. The notification's own
@@ -566,10 +577,13 @@ poll of each ledger entry; the hint; the scan.
     at `connect` (Read), and one `OrderStatusReport` of it is sent.
 
 Bound: a fill of an entry in a transaction at slot `f` is an `OrderFilled`,
-the report in its place (Table), or inside a re-base, by the settling of the
-first read at a slot ≥ `f`: `2 · order_state_interval_secs` after the
-endpoint serves `f` at `commitment`, plus the scan's reads, each bounded by
-§2.1. With the hint, a `getTransaction` of it that returns the transaction,
+the report in its place (Table), or inside a re-base's report, by the
+settling of the first read at a slot ≥ `f`: `2 · order_state_interval_secs`
+after the endpoint serves `f` at `commitment`, plus the scan's reads, each
+bounded by §2.1. Outside it: a fill whose line the client does not read (at
+or after a cut, §1.5; in a transaction the scan skips, or that a page it does
+not scan lists) of an entry that rests no more at that read, which is in no
+event (Re-base, the second bullet). With the hint, a `getTransaction` of it that returns the transaction,
 and every order the client's lines of it name an entry when it is read, it
 is one notification and up to
 `HINT_ATTEMPTS` `getTransaction` reads, `signature_poll_interval_ms` apart,
@@ -651,8 +665,13 @@ pub struct DeriverseRpcSubscriptionClient   // JSON-RPC over WS
 three.
 
 Transaction reads: `getTransaction` asks for
-`maxSupportedTransactionVersion` 1 and yields `(slot, err, logs)`; a
-transaction of a later version is an error reply. `getSignaturesForAddress`
+`maxSupportedTransactionVersion` 1 and yields `(slot, err, logs,
+venue_instructions)`; a transaction of a later version is an error reply.
+`venue_instructions` = the number of the transaction's instructions whose
+program is `program_id`, top-level (`transaction.message.instructions`) and
+inner (`meta.innerInstructions`), each program read at its `programIdIndex`
+in `accountKeys` followed by `meta.loadedAddresses` `writable` then
+`readonly`; none when `meta.innerInstructions` is null. `getSignaturesForAddress`
 yields one page of `(signature, slot, err)` entries, newest first.
 `getMultipleAccounts` yields its accounts at one `context.slot`.
 
@@ -736,7 +755,8 @@ pub struct TxBuilder { … }        // §1.6 steps 1–5, pure up to signing
 pub struct TxSender { … }         // steps 6–7
 pub fn qty_to_raw(qty: f64, decs: u32) -> i64;   // display qty -> raw wire units, rounds; Invariant 13
 pub enum TxOutcome {
-    Confirmed { slot: u64, logs: Vec<String>, err: Option<String> },  // §1.6
+    Confirmed { slot: u64, logs: Vec<String>, err: Option<String>,
+                venue_instructions: Option<u32> },                // §1.6, §2.1
     Expired,
 }
 ```
@@ -1022,8 +1042,8 @@ the adapter authenticates the venue, not the Strategy.
     keeps the held orders, and settles a table that holds an entry like any
     read (an empty table: §1.9 Read).
 21. No `Program data: ` line emitted outside an invocation of the venue
-    program is read as a report (§1.5), in a `getTransaction` reply or in a
-    `logsSubscribe` notification.
+    program, and no line at or after a cut, is read as a report (§1.5), in a
+    `getTransaction` reply or in a `logsSubscribe` notification.
 
 ## 4. Constants
 

@@ -671,7 +671,8 @@ venue_instructions)`; a transaction of a later version is an error reply.
 program is `program_id`, top-level (`transaction.message.instructions`) and
 inner (`meta.innerInstructions`), each program read at its `programIdIndex`
 in `accountKeys` followed by `meta.loadedAddresses` `writable` then
-`readonly`; none when `meta.innerInstructions` is null. `getSignaturesForAddress`
+`readonly`; none when `meta.innerInstructions` is null or an index is past
+those keys. `getSignaturesForAddress`
 yields one page of `(signature, slot, err)` entries, newest first.
 `getMultipleAccounts` yields its accounts at one `context.slot`.
 

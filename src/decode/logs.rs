@@ -21,10 +21,10 @@ use drv_models::log::{
 pub const PROGRAM_DATA_PREFIX: &str = "Program data: ";
 
 /// The line the Solana runtime writes in place of the first line that does
-/// not fit under the cap on a transaction's log bytes (spec §1.9). A later
-/// line that still fits is kept: three of eight truncated mainnet logs read
-/// 2026-12-06 carry one line after it. Lines are missing from such logs, at
-/// and after the marker.
+/// not fit under the cap on a transaction's log bytes: the cut (spec §1.5).
+/// A later line that still fits is kept: 20 of 48 truncated mainnet logs
+/// read 2026-12-09 carry lines after it. Lines are missing from such logs,
+/// at and after the marker; none before it.
 pub const LOG_TRUNCATED: &str = "Log truncated";
 
 /// Tag union over the §1.5 report structs.
@@ -113,19 +113,27 @@ fn invocation_edge(line: &str) -> Option<(&str, bool)> {
     }
 }
 
+/// A transaction's lines (spec §1.5): its log lines before its first
+/// [`LOG_TRUNCATED`] line, all of them when it has none.
+fn before_cut(logs: &[String]) -> &[String] {
+    let cut = logs.iter().position(|l| l == LOG_TRUNCATED);
+    &logs[..cut.unwrap_or(logs.len())]
+}
+
 /// The `Program data: ` lines of `logs` that the program `program_id`
-/// emitted, in log order (spec §1.5, Invariant 21): a line is the program's
-/// iff the innermost `Program <id> invoke [<depth>]` line open before it
-/// names `program_id`. An invocation is open until the `Program <id>
-/// success` or `Program <id> failed` line of its own id. A program id is
-/// base58 text: `Program log: …`, `Program data: …` and `Program return: …`
-/// lines open and close nothing, whatever text a program logs.
+/// emitted, in log order, among the transaction's lines (spec §1.5,
+/// Invariant 21): none at or after a [`LOG_TRUNCATED`] line. A line is the
+/// program's iff the innermost `Program <id> invoke [<depth>]` line open
+/// before it names `program_id`. An invocation is open until the `Program
+/// <id> success` or `Program <id> failed` line of its own id. A program id
+/// is base58 text: `Program log: …`, `Program data: …` and `Program return:
+/// …` lines open and close nothing, whatever text a program logs.
 #[must_use]
 pub fn venue_lines<'a>(logs: &'a [String], program_id: &str) -> Vec<&'a str> {
     // The ids of the invocations open, outermost first.
     let mut open: Vec<&str> = Vec::new();
     let mut out = Vec::new();
-    for line in logs {
+    for line in before_cut(logs) {
         match invocation_edge(line) {
             Some((id, true)) => open.push(id),
             Some((id, false)) => {
@@ -178,7 +186,28 @@ pub fn decode_reports(logs: &[String], program_id: &str) -> Vec<(DeriverseLogEve
         .collect()
 }
 
-/// `true` iff a line equals [`LOG_TRUNCATED`] (spec §1.9).
+/// The invocations of `program_id` that open and close among the
+/// transaction's lines (spec §1.5): a transaction with a cut is whole when
+/// they are as many as its venue instructions (spec §2.1).
+#[must_use]
+pub fn invocations_closed(logs: &[String], program_id: &str) -> usize {
+    let mut open: Vec<&str> = Vec::new();
+    let mut closed = 0;
+    for line in before_cut(logs) {
+        match invocation_edge(line) {
+            Some((id, true)) => open.push(id),
+            Some((id, false)) if open.last() == Some(&id) => {
+                open.pop();
+                closed += usize::from(id == program_id);
+            }
+            _ => {}
+        }
+    }
+    closed
+}
+
+/// `true` iff a line equals [`LOG_TRUNCATED`]: the transaction has a cut
+/// (spec §1.5).
 #[must_use]
 pub fn logs_truncated(logs: &[String]) -> bool {
     logs.iter().any(|l| l == LOG_TRUNCATED)

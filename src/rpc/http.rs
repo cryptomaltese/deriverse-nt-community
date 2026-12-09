@@ -151,6 +151,41 @@ impl DeriverseRpcClient {
         })
     }
 
+    /// The number of a `getTransaction` reply's instructions whose program
+    /// is `program_id`, top-level and inner, each program read at its
+    /// `programIdIndex` in `accountKeys` followed by `meta.loadedAddresses`
+    /// `writable` then `readonly` (spec §2.1); `None` when the reply holds
+    /// no inner instructions or an index past those keys.
+    fn venue_instructions(&self, tx: &Value) -> Option<u32> {
+        let loaded = &tx["meta"]["loadedAddresses"];
+        let keys: Vec<&str> = [
+            &tx["transaction"]["message"]["accountKeys"],
+            &loaded["writable"],
+            &loaded["readonly"],
+        ]
+        .into_iter()
+        .filter_map(Value::as_array)
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+        let inner = tx["meta"]["innerInstructions"].as_array()?;
+        let instructions = tx["transaction"]["message"]["instructions"]
+            .as_array()?
+            .iter()
+            .chain(
+                inner
+                    .iter()
+                    .filter_map(|group| group["instructions"].as_array())
+                    .flatten(),
+            );
+        let mut count = 0u32;
+        for ix in instructions {
+            let at = usize::try_from(ix["programIdIndex"].as_u64()?).ok()?;
+            count += u32::from(*keys.get(at)? == self.program_id);
+        }
+        Some(count)
+    }
+
     /// The headers of one request: the API key, when there is one.
     fn auth_headers(&self) -> Option<HashMap<String, String>> {
         self.api_key
@@ -501,7 +536,7 @@ impl SolanaRpc for DeriverseRpcClient {
                             .collect()
                     })
                     .unwrap_or_default();
-                Ok(Some((slot, err, logs, None)))
+                Ok(Some((slot, err, logs, self.venue_instructions(tx))))
             }
         }
     }

@@ -633,7 +633,7 @@ order-state read settles what the cut held. Of 1,850 successful transactions
 that invoke the venue on instrument 0's account, read on 2026-12-09, 48 had
 cut logs, all of them routes; in
 47 every venue invocation closed before the marker, in one the cut fell
-inside the venue's invocation after its reports, and none had a venue line
+inside the venue's invocation after its reports, and none had a venue report
 after it.
 
 Two gaps are measured inside a Nautilus node and not closed

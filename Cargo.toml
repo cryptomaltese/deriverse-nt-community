@@ -78,6 +78,8 @@ nautilus-trading = "0.69.0"
 [[example]]
 name = "drv-node"
 path = "examples/node.rs"
+# `cargo test` runs its unit tests.
+test = true
 
 [[bin]]
 name = "drv-capture"

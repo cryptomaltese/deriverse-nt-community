@@ -795,12 +795,14 @@ and safe to run against mainnet at any time:
 | `drv-setup` | Wallet onboarding — `keygen`, `check`, `init-deposit` (**sends transactions**) |
 | `drv-spot-order` | Attended spot order `place` / `cancel`, bypassing Nautilus; both take `--side bid\|ask`, since the venue's cancel names the side (**sends transactions**) |
 | `drv-exec-live` | Attended harness that submits a spot IOC order through the `ExecutionClient` itself — the worked reference for driving it outside a strategy. Its `rest-cancel` and `rest-touch` commands rest an order and cancel it (**sends transactions**) |
-| `drv-node` (example) | One `LiveNode` at its default config with both clients and a strategy that sends one order on the first quote — the worked reference for running the adapter in a node (**sends transactions**) |
+| `drv-node` (example) | One `LiveNode` at its default config with both clients and a strategy that sends one order on the first quote — the worked reference for running the adapter in a node. Its `rest-cancel` and `rest-touch` commands rest the order from the strategy and cancel it, as `drv-exec-live`'s do through the client (**sends transactions**) |
 
 ```sh
 cargo run --bin drv-probe -- version
 cargo run --bin drv-probe -- account --instr 0
 cargo run --example drv-node -- post-only --keypair <path>
+cargo run --example drv-node -- rest-cancel --keypair <path> [--below-bps <b>]
+cargo run --example drv-node -- rest-touch --keypair <path> [--wait-secs <s>]
 ```
 
 ## Build and test

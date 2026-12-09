@@ -1,21 +1,40 @@
 //! One `LiveNode` at its default config around the Deriverse data and
 //! execution clients, and one strategy that sends one order on the first
 //! quote. Mainnet `WSOL-USDC.DERIVERSE`; at most one order per run, and the
-//! two IOC commands spend real funds.
+//! two IOC commands and `rest-touch` spend real funds.
 //!
-//!   cargo run --release --example drv-node -- <ioc-nomatch|ioc-fill|post-only>
-//!       --keypair <path> [--rpc-url <url>] [--ws-url <url>] [--api-key-file <path>]
+//!   cargo run --release --example drv-node --
+//!       <ioc-nomatch|ioc-fill|post-only|rest-cancel|rest-touch>
+//!       --keypair <path> [--below-bps <b>] [--wait-secs <s>]
+//!       [--rpc-url <url>] [--ws-url <url>] [--api-key-file <path>]
 //!
 //! | Command | Order | Passes on |
 //! |---|---|---|
 //! | `ioc-nomatch` | LIMIT IOC BUY `QTY` at best bid × 0.95 | `Submitted`, `Canceled`, or `Submitted`, `Accepted`, `Canceled`; nothing filled |
 //! | `ioc-fill` | LIMIT IOC BUY `QTY` at best ask × 1.01 | `Submitted`, `Accepted`, `Filled` × k ≥ 1; the cached order `FILLED` for `QTY` |
 //! | `post-only` | LIMIT IOC BUY `QTY`, post-only, at best bid × 0.95 | `Denied(UNSUPPORTED_POST_ONLY)` alone, in `on_order_denied`; nothing sent |
+//! | `rest-cancel` | LIMIT GTC post-only BUY `QTY`, `--below-bps b` under the best bid (default 500, `200 ≤ b ≤ 800`), floored to the venue's price step; `cancel_order` on its `OrderAccepted` | `Submitted`, `Accepted`, (`Updated`), `Canceled`; nothing filled |
+//! | `rest-touch` | LIMIT GTC post-only BUY `QTY` at the best bid, floored to the price step; a fill is waited for `--wait-secs s` (default 120, `1 ≤ s ≤ 3600`) from its `OrderAccepted`, then what is left is cancelled | `Submitted`, `Accepted`, (`Updated`), then `Filled`, `Canceled`, `CancelRejected`, `CancelDenied` only; each `OrderFilled` a maker fill at the order's price; the order `FILLED` or `CANCELED`, its fills summing to its `filled_qty`; a refused cancel only on an order that ends `FILLED` |
 //!
 //! Each step is recorded in the strategy callback of its name. The run
 //! prints `drv-node <command>: <steps>`, whatever the node's end, then `PASS`
 //! or `FAIL: <why>`, and exits 0 iff it passed and the node stopped clean.
 //! Ctrl-C stops the node.
+//!
+//! The two resting commands send nothing when the node holds an open order on
+//! the instrument, when the bid is not under the best ask, when the order is
+//! above the spend cap, or when the free balance of the quote currency in the
+//! node's account does not cover it or is not known; a one-sided book emits no
+//! quote, and nothing is sent. Once the order is sent, the strategy bounds
+//! each wait on its own clock: the order's `OrderAccepted` and its cancel's
+//! answer `ANSWER_WAIT` each, `rest-touch`'s fill `--wait-secs`. A wait that
+//! ends with the order open sends one `cancel_all_orders` of the instrument
+//! and waits `CLEANUP_WAIT` for the order to close; the run then fails. Before
+//! its steps line, a resting command prints each fill (quantity, price,
+//! liquidity side, commission, and `reconciliation`: `true` when the node
+//! booked it from a status report, `false` from the event), the total of the
+//! fills beside the node's order, and on a failed run that sent its order the
+//! venue order id with the `drv-spot-order cancel` command that removes it.
 
 use std::cell::RefCell;
 use std::fmt;
@@ -26,24 +45,47 @@ use std::time::Duration;
 use anyhow::Context;
 use nautilus_common::actor::DataActor;
 use nautilus_common::enums::Environment;
+use nautilus_common::timer::TimeEvent;
+use nautilus_core::DurationNanos;
 use nautilus_live::node::LiveNode;
 use nautilus_model::data::QuoteTick;
-use nautilus_model::enums::{OrderSide, OrderStatus, TimeInForce};
+use nautilus_model::enums::{LiquiditySide, OrderSide, OrderStatus, TimeInForce};
 use nautilus_model::events::{
-    OrderAccepted, OrderCanceled, OrderDenied, OrderFilled, OrderRejected, OrderSubmitted,
+    OrderAccepted, OrderCancelDenied, OrderCancelRejected, OrderCanceled, OrderDenied, OrderFilled,
+    OrderRejected, OrderSubmitted, OrderUpdated,
 };
 use nautilus_model::identifiers::{AccountId, ClientOrderId, InstrumentId, StrategyId, TraderId};
+use nautilus_model::instruments::Instrument;
 use nautilus_model::orders::Order;
-use nautilus_model::types::{Price, Quantity};
+use nautilus_model::types::{Money, Price, Quantity};
 use nautilus_trading::nautilus_strategy;
 use nautilus_trading::strategy::{Strategy, StrategyConfig, StrategyCore};
 
+use deriverse_nt::common::consts::{DF, PRICE_PRECISION};
+use deriverse_nt::common::resting::{
+    bid_below_raw, REST_BELOW_BPS, REST_BELOW_BPS_MAX, REST_BELOW_BPS_MIN, TOUCH_WAIT_SECS,
+    TOUCH_WAIT_SECS_MAX,
+};
 use deriverse_nt::config::{CliArgs, DeriverseDataClientConfig, DeriverseExecClientConfig, Takes};
 use deriverse_nt::factories::{DeriverseDataClientFactory, DeriverseExecutionClientFactory};
+use deriverse_nt::tx::build::price_to_raw;
 
-const USAGE: &str = "drv-node <ioc-nomatch|ioc-fill|post-only> --keypair <path>";
-const SUBCOMMANDS: &[&str] = &["ioc-nomatch", "ioc-fill", "post-only"];
+const USAGE: &str = "drv-node <ioc-nomatch|ioc-fill|post-only|rest-cancel|rest-touch> \
+                     --keypair <path> [--below-bps <b>] [--wait-secs <s>]";
+const SUBCOMMANDS: &[&str] = &[
+    "ioc-nomatch",
+    "ioc-fill",
+    "post-only",
+    "rest-cancel",
+    "rest-touch",
+];
+const VALUE_FLAGS: &[(&str, Takes)] = &[
+    ("--keypair", Takes::Text),
+    ("--below-bps", Takes::U32),
+    ("--wait-secs", Takes::U64),
+];
 const INSTRUMENT_ID: &str = "WSOL-USDC.DERIVERSE";
+const ACCOUNT_ID: &str = "DERIVERSE-001";
 const CID: &str = "O-DRV-NODE";
 /// The instrument's minimum quantity (venue error 130 below it).
 const QTY: f64 = 0.02;
@@ -51,12 +93,35 @@ const MAX_NOTIONAL_USD: f64 = 4.0;
 /// From process start to the order's last event: connect, the first quote,
 /// and an unconfirmed transaction's expiry proof.
 const RUN_WAIT: Duration = Duration::from_secs(480);
+/// A resting order's answer: its `OrderAccepted`, its cancel's
+/// `OrderCanceled`. Longer than the spec §4 bound of 398 800 ms.
+const ANSWER_WAIT: Duration = Duration::from_secs(420);
+/// After `cancel_all_orders`: the order's close.
+const CLEANUP_WAIT: Duration = Duration::from_secs(120);
+/// The timer a resting command reads the end of its waits by, every second.
+const TICK: &str = "DRV-NODE-TICK";
+const TICK_EVERY: DurationNanos = DurationNanos::from_millis(1_000);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Rung {
     IocNomatch,
     IocFill,
     PostOnly,
+    RestCancel { below_bps: u32 },
+    RestTouch { wait_secs: u64 },
+}
+
+/// What a resting command waits for once its order is sent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Phase {
+    /// The order's `OrderAccepted`, `ANSWER_WAIT`.
+    Accept,
+    /// `rest-touch`: a fill, `--wait-secs`.
+    Touch,
+    /// The answer to its cancel, `ANSWER_WAIT`.
+    Cancel,
+    /// The order's close after `cancel_all_orders`, `CLEANUP_WAIT`.
+    CleanUp,
 }
 
 /// What the strategy saw.
@@ -68,6 +133,28 @@ struct Run {
     /// The order was not sent, and why.
     refused: Option<String>,
     done: bool,
+    /// A resting command sent its order: its waits (`Phase`) bound the run
+    /// from then on, in place of `RUN_WAIT`.
+    submitted: bool,
+    /// The cached order's price after its last event.
+    price: Option<Price>,
+    /// The venue order id of its `OrderAccepted`.
+    venue_order_id: Option<String>,
+    /// Each `OrderFilled`, in order.
+    fills: Vec<Fill>,
+    /// A resting command's `cancel_all_orders`: why, and whether it was sent.
+    cleanup: Option<String>,
+}
+
+/// One `OrderFilled` of the order.
+#[derive(Clone, Debug, PartialEq)]
+struct Fill {
+    qty: Quantity,
+    px: Price,
+    liquidity: LiquiditySide,
+    commission: Option<Money>,
+    /// The node booked it from a status report (`true`) or from the event.
+    reconciliation: bool,
 }
 
 struct OneOrder {
@@ -75,6 +162,9 @@ struct OneOrder {
     rung: Rung,
     instrument_id: InstrumentId,
     sent: bool,
+    /// A resting command, once its order is sent: what it waits for, and
+    /// the clock time its wait ends, ns.
+    phase: Option<(Phase, u64)>,
     run: Rc<RefCell<Run>>,
 }
 
@@ -83,11 +173,135 @@ impl OneOrder {
         let order = self
             .cache()
             .order(&ClientOrderId::from(CID))
-            .map(|o| (o.status(), o.filled_qty(), o.is_closed()));
+            .map(|o| (o.status(), o.filled_qty(), o.is_closed(), o.price()));
         let mut run = self.run.borrow_mut();
         run.steps.push(step);
-        run.order = order.map(|(status, filled, _)| (status, filled));
-        run.done = last || order.is_some_and(|(_, _, closed)| closed);
+        run.order = order.map(|(status, filled, ..)| (status, filled));
+        run.price = order.and_then(|(.., price)| price);
+        run.done |= last || order.is_some_and(|(_, _, closed, _)| closed);
+    }
+
+    fn refuse(&mut self, why: String) {
+        let mut run = self.run.borrow_mut();
+        run.refused = Some(why);
+        run.done = true;
+    }
+
+    /// The free balance of the instrument's quote currency in the node's
+    /// account, when the node holds one.
+    fn free_quote(&self) -> Option<Money> {
+        let currency = self
+            .cache()
+            .instrument(&self.instrument_id)?
+            .quote_currency();
+        let account = self.cache().account(&AccountId::from(ACCOUNT_ID))?;
+        account.balance(Some(currency)).map(|b| b.free)
+    }
+
+    /// `rest-cancel`, `rest-touch` on the first quote: the guards, the clock
+    /// the waits are read by, the order.
+    fn rest(&mut self, quote: &QuoteTick) -> anyhow::Result<()> {
+        let open =
+            self.cache()
+                .orders_open_count(None, Some(&self.instrument_id), None, None, None);
+        let (quantity, price) = match plan_rest(self.rung, quote, open, self.free_quote()) {
+            Ok(planned) => planned,
+            Err(why) => {
+                self.refuse(why);
+                return Ok(());
+            }
+        };
+        let tick = self
+            .clock()
+            .set_timer_ns(TICK, TICK_EVERY, None, None, None, None, None);
+        if let Err(e) = tick {
+            self.refuse(format!("no timer for the waits ({e:#}): not sent"));
+            return Ok(());
+        }
+        let order = self.order().limit(
+            self.instrument_id,
+            OrderSide::Buy,
+            quantity,
+            price,
+            Some(TimeInForce::Gtc),
+            None,
+            Some(true),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(ClientOrderId::from(CID)),
+        );
+        self.enter(Phase::Accept, ANSWER_WAIT);
+        self.run.borrow_mut().submitted = true;
+        if let Err(e) = self.submit_order(order, None, None, None) {
+            self.run.borrow_mut().submitted = false;
+            self.refuse(format!("submit_order: {e:#}"));
+        }
+        Ok(())
+    }
+
+    fn enter(&mut self, phase: Phase, wait: Duration) {
+        let now = self.clock().timestamp_ns().as_u64();
+        let wait = u64::try_from(wait.as_nanos()).unwrap_or(u64::MAX);
+        self.phase = Some((phase, now.saturating_add(wait)));
+    }
+
+    /// A resting command's `OrderAccepted` inside its wait: `rest-cancel`
+    /// cancels the order, `rest-touch` waits for a fill.
+    fn rested(&mut self, event: &OrderAccepted) {
+        self.run.borrow_mut().venue_order_id = Some(event.venue_order_id.to_string());
+        if !matches!(self.phase, Some((Phase::Accept, _))) {
+            return;
+        }
+        match self.rung {
+            Rung::RestCancel { .. } => self.cancel(),
+            Rung::RestTouch { wait_secs } => {
+                self.enter(Phase::Touch, Duration::from_secs(wait_secs));
+            }
+            Rung::IocNomatch | Rung::IocFill | Rung::PostOnly => {}
+        }
+    }
+
+    /// The cancel of what rests, and the wait for its answer.
+    fn cancel(&mut self) {
+        match self.cancel_order(ClientOrderId::from(CID), None, None) {
+            Ok(()) => self.enter(Phase::Cancel, ANSWER_WAIT),
+            Err(e) => self.clean_up(format!("cancel_order: {e:#}")),
+        }
+    }
+
+    /// After `why`: one `cancel_all_orders` of the instrument, and the wait
+    /// for the order to close.
+    fn clean_up(&mut self, why: String) {
+        let sent = match self.cancel_all_orders(self.instrument_id, None, None, false, None) {
+            Ok(()) => "cancel_all_orders sent".to_owned(),
+            Err(e) => format!("cancel_all_orders not sent ({e:#})"),
+        };
+        self.run.borrow_mut().cleanup = Some(format!("{why}: {sent}"));
+        self.enter(Phase::CleanUp, CLEANUP_WAIT);
+    }
+
+    /// The end of a resting command's wait, read every `TICK_EVERY`.
+    fn tick(&mut self) {
+        let Some((phase, ends)) = self.phase else {
+            return;
+        };
+        if self.run.borrow().done || self.clock().timestamp_ns().as_u64() < ends {
+            return;
+        }
+        match phase {
+            Phase::Accept => self.clean_up(format!("no OrderAccepted within {ANSWER_WAIT:?}")),
+            Phase::Touch => self.cancel(),
+            Phase::Cancel => {
+                self.clean_up(format!("no answer to its cancel within {ANSWER_WAIT:?}"))
+            }
+            Phase::CleanUp => self.run.borrow_mut().done = true,
+        }
     }
 }
 
@@ -100,8 +314,9 @@ nautilus_strategy!(OneOrder, {
         self.step("Submitted".to_owned(), false);
     }
 
-    fn on_order_accepted(&mut self, _event: OrderAccepted) {
+    fn on_order_accepted(&mut self, event: OrderAccepted) {
         self.step("Accepted".to_owned(), false);
+        self.rested(&event);
     }
 
     fn on_order_rejected(&mut self, event: OrderRejected) {
@@ -112,8 +327,27 @@ nautilus_strategy!(OneOrder, {
         self.step("Canceled".to_owned(), true);
     }
 
-    fn on_order_filled(&mut self, _event: &OrderFilled) {
+    fn on_order_filled(&mut self, event: &OrderFilled) {
+        self.run.borrow_mut().fills.push(Fill {
+            qty: event.last_qty,
+            px: event.last_px,
+            liquidity: event.liquidity_side,
+            commission: event.commission,
+            reconciliation: event.reconciliation,
+        });
         self.step("Filled".to_owned(), false);
+    }
+
+    fn on_order_updated(&mut self, _event: OrderUpdated) {
+        self.step("Updated".to_owned(), false);
+    }
+
+    fn on_order_cancel_rejected(&mut self, event: OrderCancelRejected) {
+        self.step(format!("CancelRejected({})", event.reason), false);
+    }
+
+    fn on_order_cancel_denied(&mut self, event: OrderCancelDenied) {
+        self.step(format!("CancelDenied({})", event.reason), false);
     }
 });
 
@@ -141,6 +375,7 @@ impl DataActor for OneOrder {
             Rung::IocFill => (quote.ask_price.as_f64() * 1.01, TimeInForce::Ioc, false),
             // Post-only rests only as LIMIT + GTC: on an IOC it is denied.
             Rung::PostOnly => (quote.bid_price.as_f64() * 0.95, TimeInForce::Ioc, true),
+            Rung::RestCancel { .. } | Rung::RestTouch { .. } => return self.rest(quote),
         };
         if QTY * px > MAX_NOTIONAL_USD {
             let mut run = self.run.borrow_mut();
@@ -183,6 +418,216 @@ impl DataActor for OneOrder {
         );
         self.submit_order(order, None, None, None)
     }
+
+    fn on_time_event(&mut self, event: &TimeEvent) -> anyhow::Result<()> {
+        if event.name.as_str() == TICK {
+            self.tick();
+        }
+        Ok(())
+    }
+}
+
+/// A resting command's order over the first quote, from what the node
+/// holds: `open` orders on the instrument, `free` the free balance of its
+/// quote currency. `QTY` at the best bid less `--below-bps` (`rest-cancel`)
+/// or at the best bid (`rest-touch`), floored to the venue's price step.
+/// `Err`: why it is not sent.
+fn plan_rest(
+    rung: Rung,
+    quote: &QuoteTick,
+    open: usize,
+    free: Option<Money>,
+) -> Result<(Quantity, Price), String> {
+    if open != 0 {
+        return Err(format!(
+            "the node holds {open} open order(s) on {INSTRUMENT_ID}: not sent"
+        ));
+    }
+    let below_bps = match rung {
+        Rung::RestCancel { below_bps } => below_bps,
+        _ => 0,
+    };
+    let ask = price_to_raw(quote.ask_price.as_f64());
+    let price_raw = bid_below_raw(price_to_raw(quote.bid_price.as_f64()), below_bps);
+    if price_raw <= 0 || price_raw >= ask {
+        return Err(format!(
+            "a bid at {price_raw} raw is not under the best ask {ask}: not sent"
+        ));
+    }
+    let px = price_raw as f64 / DF as f64;
+    if QTY * px > MAX_NOTIONAL_USD {
+        return Err(format!(
+            "{QTY} × {px} is above {MAX_NOTIONAL_USD} USD: not sent"
+        ));
+    }
+    let exponent = -(PRICE_PRECISION as i8);
+    let (Ok(quantity), Ok(price)) = (
+        Quantity::new_checked(QTY, quote.bid_size.precision),
+        Price::from_mantissa_exponent_checked(price_raw, exponent, quote.bid_price.precision),
+    ) else {
+        return Err(format!(
+            "{QTY} at {px} is no quantity and price Nautilus holds: not sent"
+        ));
+    };
+    let Some(free) = free else {
+        return Err(format!(
+            "the node holds no balance of the quote currency in {ACCOUNT_ID}: not sent"
+        ));
+    };
+    if free.as_decimal() < quantity.as_decimal() * price.as_decimal() {
+        return Err(format!(
+            "free {free} does not cover the {quantity} × {price} the order locks: not sent"
+        ));
+    }
+    Ok((quantity, price))
+}
+
+/// What the fills add up to.
+fn filled_total(fills: &[Fill]) -> Quantity {
+    fills.iter().map(|f| f.qty).sum()
+}
+
+/// `Err`: why `run`, which sent its order or found no quote, does not pass
+/// the resting command `rung` (module doc).
+fn verdict_rest(rung: Rung, run: &Run) -> Result<(), String> {
+    if !run.submitted {
+        return Err(format!(
+            "no two-sided quote within {RUN_WAIT:?}: nothing sent"
+        ));
+    }
+    let steps: Vec<&str> = run.steps.iter().map(String::as_str).collect();
+    let ended = run.order.map(|(status, _)| status);
+    let mut why = Vec::new();
+    if let Rung::RestCancel { .. } = rung {
+        let shape = matches!(
+            steps[..],
+            ["Submitted", "Accepted", "Canceled"]
+                | ["Submitted", "Accepted", "Updated", "Canceled"]
+        );
+        if !shape {
+            why.push(format!(
+                "events {steps:?}, expected [Submitted, Accepted, (Updated), Canceled]"
+            ));
+        }
+        if !run.fills.is_empty() {
+            why.push(format!(
+                "{} fill(s) of an order that was to rest and be cancelled",
+                run.fills.len()
+            ));
+        }
+    } else {
+        let tail = match steps[..] {
+            ["Submitted", "Accepted", "Updated", ref tail @ ..] => Some(tail),
+            ["Submitted", "Accepted", ref tail @ ..] => Some(tail),
+            _ => None,
+        };
+        let refusal = |s: &&str| s.starts_with("CancelRejected(") || s.starts_with("CancelDenied(");
+        let later = |s: &&str| *s == "Filled" || *s == "Canceled" || refusal(s);
+        if !tail.is_some_and(|t| t.iter().all(later)) {
+            why.push(format!(
+                "events {steps:?}, expected [Submitted, Accepted, (Updated)], then Filled, \
+                 Canceled, CancelRejected, CancelDenied only"
+            ));
+        }
+        for f in &run.fills {
+            if f.liquidity != LiquiditySide::Maker || Some(f.px) != run.price {
+                why.push(format!(
+                    "fill {} at {}, {}: expected a maker fill at the order's price {:?}",
+                    f.qty, f.px, f.liquidity, run.price
+                ));
+            }
+        }
+        if steps.iter().any(refusal) && ended != Some(OrderStatus::Filled) {
+            why.push("its cancel was refused and the order did not end FILLED".to_owned());
+        }
+        let total = filled_total(&run.fills);
+        if run.order.map(|(_, filled)| filled) != Some(total) {
+            why.push(format!(
+                "the fills sum to {total} and the node's order holds {:?}",
+                run.order
+            ));
+        }
+    }
+    let closed = match rung {
+        Rung::RestCancel { .. } => run
+            .order
+            .is_some_and(|(status, filled)| status == OrderStatus::Canceled && filled.is_zero()),
+        _ => matches!(ended, Some(OrderStatus::Filled | OrderStatus::Canceled)),
+    };
+    if !closed {
+        why.push(format!("the order ended {:?}", run.order));
+    }
+    if let Some(cleanup) = &run.cleanup {
+        why.push(format!("clean-up: {cleanup}"));
+    }
+    if !run.done {
+        why.push("the node stopped before the order's end".to_owned());
+    }
+    if why.is_empty() {
+        Ok(())
+    } else {
+        Err(why.join("; "))
+    }
+}
+
+/// The `drv-spot-order` command that takes the bid `venue_order_id`
+/// (`<instrument id>-<order id>`) off the book.
+fn remove_command(keypair: &str, venue_order_id: &str) -> Option<String> {
+    let (instr, order_id) = venue_order_id.split_once('-')?;
+    let (instr, order_id) = (instr.parse::<u32>().ok()?, order_id.parse::<i64>().ok()?);
+    Some(format!(
+        "drv-spot-order cancel --keypair {keypair} --instr {instr} --side bid --order-id {order_id}"
+    ))
+}
+
+/// What a resting command prints before its steps line: each fill, the
+/// total of the fills beside the node's order, and, on a failed run that
+/// sent its order, the venue order id and the command that removes it.
+fn rest_lines(run: &Run, keypair: &str, failed: bool) -> Vec<String> {
+    let mut lines: Vec<String> = run
+        .fills
+        .iter()
+        .enumerate()
+        .map(|(i, f)| {
+            let commission = f.commission.map_or("none".to_owned(), |c| c.to_string());
+            let booked = if f.reconciliation {
+                "booked from a status report"
+            } else {
+                "booked from the event"
+            };
+            format!(
+                "fill {}: {} at {}, {}, commission {commission}, reconciliation {} ({booked})",
+                i + 1,
+                f.qty,
+                f.px,
+                f.liquidity,
+                f.reconciliation
+            )
+        })
+        .collect();
+    let node = run.order.map_or("none".to_owned(), |(status, filled)| {
+        format!("{status}, {filled} filled")
+    });
+    lines.push(format!(
+        "filled {}; the node's order: {node}",
+        filled_total(&run.fills)
+    ));
+    if failed && run.submitted {
+        let removal = run
+            .venue_order_id
+            .as_deref()
+            .and_then(|vid| Some((vid, remove_command(keypair, vid)?)));
+        lines.push(match removal {
+            Some((vid, command)) => format!(
+                "venue order {vid}, {node} at the node; if it still rests, it is removed \
+                 with: {command}"
+            ),
+            None => "no venue order id was seen; read what the wallet has resting with \
+                     `drv-exec-live gate0`"
+                .to_owned(),
+        });
+    }
+    lines
 }
 
 /// `Err`: why `run` does not pass `rung`.
@@ -209,6 +654,7 @@ fn verdict(rung: Rung, run: &Run) -> Result<(), String> {
                 })
         }
         Rung::PostOnly => steps[..] == ["Denied(UNSUPPORTED_POST_ONLY)"],
+        Rung::RestCancel { .. } | Rung::RestTouch { .. } => return verdict_rest(rung, run),
     };
     if ok {
         Ok(())
@@ -243,7 +689,7 @@ async fn run(rung: Rung, cli: &CliArgs) -> anyhow::Result<(Run, anyhow::Result<(
         .add_exec_client(
             None,
             Box::new(DeriverseExecutionClientFactory::new(AccountId::from(
-                "DERIVERSE-001",
+                ACCOUNT_ID,
             ))),
             Box::new(exec_config),
         )?
@@ -257,6 +703,7 @@ async fn run(rung: Rung, cli: &CliArgs) -> anyhow::Result<(Run, anyhow::Result<(
         rung,
         instrument_id: InstrumentId::from(INSTRUMENT_ID),
         sent: false,
+        phase: None,
         run: seen.clone(),
     })?;
 
@@ -264,7 +711,9 @@ async fn run(rung: Rung, cli: &CliArgs) -> anyhow::Result<(Run, anyhow::Result<(
     let watch = seen.clone();
     let watchdog = async move {
         let deadline = tokio::time::Instant::now() + RUN_WAIT;
-        while !watch.borrow().done && tokio::time::Instant::now() < deadline {
+        while !watch.borrow().done
+            && (watch.borrow().submitted || tokio::time::Instant::now() < deadline)
+        {
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
         handle.stop();
@@ -281,21 +730,53 @@ async fn run(rung: Rung, cli: &CliArgs) -> anyhow::Result<(Run, anyhow::Result<(
     Ok((seen.take(), ended))
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
-    let argv: Vec<String> = std::env::args().collect();
-    let cli = match CliArgs::parse(&argv, SUBCOMMANDS, &[("--keypair", Takes::Text)], &[]) {
-        Ok(cli) => cli,
-        Err(e) => {
-            eprintln!("{e:#}\n{USAGE}");
-            return ExitCode::from(2);
-        }
-    };
+/// The command line and the rung it names; `--below-bps` and `--wait-secs`
+/// each its own command's, within its range.
+fn parse(argv: &[String]) -> anyhow::Result<(CliArgs, Rung)> {
+    let cli = CliArgs::parse(argv, SUBCOMMANDS, VALUE_FLAGS, &[])?;
+    let (below_bps, wait_secs) = (cli.u32("--below-bps"), cli.u64("--wait-secs"));
     let rung = match cli.subcommand() {
         "ioc-nomatch" => Rung::IocNomatch,
         "ioc-fill" => Rung::IocFill,
         "post-only" => Rung::PostOnly,
+        "rest-cancel" => {
+            let b = below_bps.unwrap_or(REST_BELOW_BPS);
+            anyhow::ensure!(
+                (REST_BELOW_BPS_MIN..=REST_BELOW_BPS_MAX).contains(&b),
+                "--below-bps {b}: rest-cancel takes {REST_BELOW_BPS_MIN} ≤ b ≤ {REST_BELOW_BPS_MAX}"
+            );
+            Rung::RestCancel { below_bps: b }
+        }
+        "rest-touch" => {
+            let s = wait_secs.unwrap_or(TOUCH_WAIT_SECS);
+            anyhow::ensure!(
+                (1..=TOUCH_WAIT_SECS_MAX).contains(&s),
+                "--wait-secs {s}: rest-touch takes 1 ≤ s ≤ {TOUCH_WAIT_SECS_MAX}"
+            );
+            Rung::RestTouch { wait_secs: s }
+        }
         other => unreachable!("{other}: not a subcommand CliArgs::parse admits"),
+    };
+    anyhow::ensure!(
+        below_bps.is_none() || matches!(rung, Rung::RestCancel { .. }),
+        "--below-bps is accepted by rest-cancel only"
+    );
+    anyhow::ensure!(
+        wait_secs.is_none() || matches!(rung, Rung::RestTouch { .. }),
+        "--wait-secs is accepted by rest-touch only"
+    );
+    Ok((cli, rung))
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    let argv: Vec<String> = std::env::args().collect();
+    let (cli, rung) = match parse(&argv) {
+        Ok(parsed) => parsed,
+        Err(e) => {
+            eprintln!("{e:#}\n{USAGE}");
+            return ExitCode::from(2);
+        }
     };
     let (seen, ended) = match run(rung, &cli).await {
         Ok(ran) => ran,
@@ -304,7 +785,6 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    println!("drv-node {}: {:?}", cli.subcommand(), seen.steps);
     let why: Vec<String> = [
         verdict(rung, &seen).err(),
         ended.err().map(|e| format!("{e:#}")),
@@ -312,11 +792,393 @@ async fn main() -> ExitCode {
     .into_iter()
     .flatten()
     .collect();
+    if matches!(rung, Rung::RestCancel { .. } | Rung::RestTouch { .. }) {
+        let keypair = cli.value("--keypair").unwrap_or_default();
+        for line in rest_lines(&seen, keypair, !why.is_empty()) {
+            println!("{line}");
+        }
+    }
+    println!("drv-node {}: {:?}", cli.subcommand(), seen.steps);
     if why.is_empty() {
         println!("PASS");
         ExitCode::SUCCESS
     } else {
         println!("FAIL: {}", why.join("; "));
         ExitCode::FAILURE
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use nautilus_core::UnixNanos;
+    use nautilus_model::types::Currency;
+
+    use deriverse_nt::common::symbol::token_currency;
+
+    use super::*;
+
+    const CANCEL: Rung = Rung::RestCancel { below_bps: 500 };
+    const TOUCH: Rung = Rung::RestTouch { wait_secs: 120 };
+    /// 500 bps under a best bid of 76.0, on its 0.005 step.
+    const PX: &str = "72.200000000";
+
+    fn rung(line: &[&str]) -> anyhow::Result<Rung> {
+        let argv: Vec<String> = ["drv-node"]
+            .iter()
+            .chain(line)
+            .map(|s| (*s).to_owned())
+            .collect();
+        parse(&argv).map(|(_, rung)| rung)
+    }
+
+    #[test]
+    fn each_resting_command_takes_its_own_flag_within_its_range() {
+        let keyed = |line: &[&str]| {
+            let mut line = line.to_vec();
+            line.extend(["--keypair", "/w/key.json"]);
+            rung(&line).expect("a command line drv-node takes")
+        };
+        assert_eq!(keyed(&["rest-cancel"]), CANCEL);
+        for (b, below_bps) in [("200", 200), ("800", 800)] {
+            assert_eq!(
+                keyed(&["rest-cancel", "--below-bps", b]),
+                Rung::RestCancel { below_bps }
+            );
+        }
+        assert_eq!(keyed(&["rest-touch"]), TOUCH);
+        for (s, wait_secs) in [("1", 1), ("3600", 3_600)] {
+            assert_eq!(
+                keyed(&["rest-touch", "--wait-secs", s]),
+                Rung::RestTouch { wait_secs }
+            );
+        }
+        // The three other commands read as they did.
+        assert_eq!(keyed(&["ioc-nomatch"]), Rung::IocNomatch);
+        assert_eq!(keyed(&["ioc-fill"]), Rung::IocFill);
+        assert_eq!(keyed(&["post-only"]), Rung::PostOnly);
+        for refused in [
+            &["rest-cancel", "--below-bps", "0"][..],
+            &["rest-cancel", "--below-bps", "199"],
+            &["rest-cancel", "--below-bps", "801"],
+            &["rest-cancel", "--wait-secs", "30"],
+            &["rest-touch", "--wait-secs", "0"],
+            &["rest-touch", "--wait-secs", "3601"],
+            &["rest-touch", "--below-bps", "500"],
+            &["ioc-nomatch", "--below-bps", "500"],
+            &["ioc-fill", "--wait-secs", "30"],
+            &["post-only", "--below-bps", "500"],
+            &["rest-touch", "--qty", "0.02"],
+        ] {
+            assert!(rung(refused).is_err(), "{refused:?}");
+        }
+    }
+
+    fn quote(bid: &str, ask: &str) -> QuoteTick {
+        let size = Quantity::from("1.000000000");
+        QuoteTick::new(
+            InstrumentId::from(INSTRUMENT_ID),
+            Price::from(bid),
+            Price::from(ask),
+            size,
+            size,
+            UnixNanos::default(),
+            UnixNanos::default(),
+        )
+    }
+
+    /// USDC as the client books it: NT's built-in, at precision 8.
+    fn usdc_currency() -> Currency {
+        token_currency("USDC", 6)
+    }
+
+    fn usdc(amount: f64) -> Option<Money> {
+        Some(Money::new(amount, usdc_currency()))
+    }
+
+    #[test]
+    fn a_resting_command_bids_under_the_best_bid_floored_to_the_price_step() {
+        let q = quote("76.000000000", "76.100000000");
+        assert_eq!(
+            plan_rest(CANCEL, &q, 0, usdc(5.0)),
+            Ok((Quantity::from("0.020000000"), Price::from(PX)))
+        );
+        // 333 bps under is 73.4692: floored to 73.465.
+        let under = plan_rest(Rung::RestCancel { below_bps: 333 }, &q, 0, usdc(5.0));
+        assert_eq!(under.map(|(_, px)| px), Ok(Price::from("73.465000000")));
+        // `rest-touch`: at the best bid, floored to the step.
+        let off_step = quote("76.717442637", "76.800000000");
+        let at_bid = plan_rest(TOUCH, &off_step, 0, usdc(5.0));
+        assert_eq!(at_bid.map(|(_, px)| px), Ok(Price::from("76.715000000")));
+    }
+
+    #[test]
+    fn a_resting_command_refuses_before_anything_is_sent() {
+        let q = quote("76.000000000", "76.100000000");
+        let refusal = |rung: Rung, q: &QuoteTick, open: usize, free: Option<Money>| {
+            plan_rest(rung, q, open, free).expect_err("a refusal")
+        };
+        // An order rests already: the node holds it open.
+        assert!(refusal(CANCEL, &q, 1, usdc(5.0)).contains("open order"));
+        // The free quote balance covers the 1.444 the order locks, or not.
+        assert!(plan_rest(CANCEL, &q, 0, usdc(1.444)).is_ok());
+        assert!(refusal(CANCEL, &q, 0, usdc(1.443_999)).contains("does not cover"));
+        assert!(refusal(CANCEL, &q, 0, None).contains("no balance"));
+        // Above the spend cap: 0.02 at 250 is 5.
+        let dear = quote("250.000000000", "250.500000000");
+        assert!(refusal(TOUCH, &dear, 0, usdc(50.0)).contains("above 4 USD"));
+        // A bid that is not under the best ask is no order that rests.
+        let locked = quote("76.000000000", "76.000000000");
+        assert!(refusal(TOUCH, &locked, 0, usdc(5.0)).contains("not under the best ask"));
+    }
+
+    fn fill(qty: &str, px: &str, liquidity: LiquiditySide, reconciliation: bool) -> Fill {
+        Fill {
+            qty: Quantity::from(qty),
+            px: Price::from(px),
+            liquidity,
+            commission: Some(Money::new(-0.000_056, usdc_currency())),
+            reconciliation,
+        }
+    }
+
+    /// A resting command's run that sent its order and ended with the node
+    /// holding it `status`, `filled`, at `PX`.
+    fn ran(steps: &[&str], (status, filled): (OrderStatus, &str), fills: Vec<Fill>) -> Run {
+        Run {
+            steps: steps.iter().map(|s| (*s).to_owned()).collect(),
+            order: Some((status, Quantity::from(filled))),
+            refused: None,
+            done: true,
+            submitted: true,
+            price: Some(Price::from(PX)),
+            venue_order_id: Some("0-700".to_owned()),
+            fills,
+            cleanup: None,
+        }
+    }
+
+    const NONE_FILLED: &str = "0.000000000";
+
+    #[test]
+    fn rest_cancel_passes_on_its_order_accepted_then_canceled_with_nothing_filled() {
+        let canceled = (OrderStatus::Canceled, NONE_FILLED);
+        let ok = ran(&["Submitted", "Accepted", "Canceled"], canceled, vec![]);
+        assert_eq!(verdict(CANCEL, &ok), Ok(()));
+        let updated = ran(
+            &["Submitted", "Accepted", "Updated", "Canceled"],
+            canceled,
+            vec![],
+        );
+        assert_eq!(verdict(CANCEL, &updated), Ok(()));
+
+        let fails = |run: &Run, why: &str| {
+            let got = verdict(CANCEL, run).expect_err("a failure");
+            assert!(got.contains(why), "{got}");
+        };
+        // A fill fails the run, whatever the order's end.
+        let part = fill("0.010000000", PX, LiquiditySide::Maker, false);
+        let filled = ran(
+            &["Submitted", "Accepted", "Filled", "Canceled"],
+            (OrderStatus::Canceled, "0.010000000"),
+            vec![part],
+        );
+        fails(&filled, "fill");
+        let rejected = ran(
+            &["Submitted", "Rejected(DERIVERSE_PREFLIGHT)"],
+            (OrderStatus::Rejected, NONE_FILLED),
+            vec![],
+        );
+        fails(&rejected, "events");
+        let refused = ran(
+            &[
+                "Submitted",
+                "Accepted",
+                "CancelRejected(DERIVERSE_EXPIRED)",
+                "Canceled",
+            ],
+            canceled,
+            vec![],
+        );
+        fails(&refused, "events");
+        let cleaned = Run {
+            cleanup: Some("no answer to its cancel: cancel_all_orders sent".to_owned()),
+            ..ran(&["Submitted", "Accepted", "Canceled"], canceled, vec![])
+        };
+        fails(&cleaned, "clean-up");
+        let open = ran(
+            &["Submitted", "Accepted"],
+            (OrderStatus::Accepted, NONE_FILLED),
+            vec![],
+        );
+        fails(&open, "ended");
+        // Nothing sent: no two-sided quote, or a guard.
+        fails(&Run::default(), "no two-sided quote");
+        let guarded = Run {
+            refused: Some("guard: not sent".to_owned()),
+            ..Run::default()
+        };
+        assert_eq!(verdict(CANCEL, &guarded), Err("guard: not sent".to_owned()));
+    }
+
+    #[test]
+    fn rest_touch_passes_on_maker_fills_at_its_price_that_sum_to_the_node_s_filled_qty() {
+        let none = ran(
+            &["Submitted", "Accepted", "Canceled"],
+            (OrderStatus::Canceled, NONE_FILLED),
+            vec![],
+        );
+        assert_eq!(verdict(TOUCH, &none), Ok(()));
+        // A fill by its event, one by a report's fill report, then the cancel.
+        let part = ran(
+            &["Submitted", "Accepted", "Filled", "Filled", "Canceled"],
+            (OrderStatus::Canceled, "0.015000000"),
+            vec![
+                fill("0.010000000", PX, LiquiditySide::Maker, false),
+                fill("0.005000000", PX, LiquiditySide::Maker, true),
+            ],
+        );
+        assert_eq!(verdict(TOUCH, &part), Ok(()));
+        let whole = ran(
+            &["Submitted", "Accepted", "Filled"],
+            (OrderStatus::Filled, "0.020000000"),
+            vec![fill("0.020000000", PX, LiquiditySide::Maker, false)],
+        );
+        assert_eq!(verdict(TOUCH, &whole), Ok(()));
+        // The cancel refused: a fill took the order whole first.
+        let raced = ran(
+            &[
+                "Submitted",
+                "Accepted",
+                "CancelRejected(DERIVERSE_NOT_RESTING)",
+                "Filled",
+            ],
+            (OrderStatus::Filled, "0.020000000"),
+            vec![fill("0.020000000", PX, LiquiditySide::Maker, false)],
+        );
+        assert_eq!(verdict(TOUCH, &raced), Ok(()));
+    }
+
+    #[test]
+    fn rest_touch_fails_a_fill_not_maker_at_its_price_a_sum_off_the_node_s_or_an_open_end() {
+        let canceled = |filled| (OrderStatus::Canceled, filled);
+        let steps = ["Submitted", "Accepted", "Filled", "Canceled"];
+        let one = |f: Fill| ran(&steps, canceled("0.010000000"), vec![f]);
+        let fails = |run: &Run, why: &str| {
+            let got = verdict(TOUCH, run).expect_err("a failure");
+            assert!(got.contains(why), "{got}");
+        };
+        fails(
+            &one(fill("0.010000000", PX, LiquiditySide::Taker, false)),
+            "maker",
+        );
+        // A fill the node inferred from a status report carries no
+        // liquidity side.
+        let inferred = fill("0.010000000", PX, LiquiditySide::NoLiquiditySide, true);
+        fails(&one(inferred), "maker");
+        let off = fill("0.010000000", "72.195000000", LiquiditySide::Maker, false);
+        fails(&one(off), "maker");
+        // The fills the strategy got do not sum to what the node holds.
+        let short = ran(
+            &steps,
+            canceled("0.015000000"),
+            vec![fill("0.010000000", PX, LiquiditySide::Maker, false)],
+        );
+        fails(&short, "sum");
+        let open = ran(
+            &["Submitted", "Accepted"],
+            (OrderStatus::Accepted, NONE_FILLED),
+            vec![],
+        );
+        fails(&open, "ended");
+        let refused_then_canceled = ran(
+            &[
+                "Submitted",
+                "Accepted",
+                "CancelRejected(DERIVERSE_EXPIRED)",
+                "Canceled",
+            ],
+            canceled(NONE_FILLED),
+            vec![],
+        );
+        fails(&refused_then_canceled, "refused");
+        let rejected = ran(
+            &["Submitted", "Rejected(DERIVERSE_PREFLIGHT)"],
+            (OrderStatus::Rejected, NONE_FILLED),
+            vec![],
+        );
+        fails(&rejected, "events");
+        let cleaned = Run {
+            cleanup: Some("no answer to its cancel: cancel_all_orders sent".to_owned()),
+            ..ran(
+                &["Submitted", "Accepted", "Canceled"],
+                canceled(NONE_FILLED),
+                vec![],
+            )
+        };
+        fails(&cleaned, "clean-up");
+    }
+
+    #[test]
+    fn a_resting_run_prints_its_fills_and_on_failure_the_command_that_removes_its_order() {
+        assert_eq!(
+            remove_command("/w/key.json", "0-700").as_deref(),
+            Some("drv-spot-order cancel --keypair /w/key.json --instr 0 --side bid --order-id 700")
+        );
+        assert_eq!(remove_command("/w/key.json", "700"), None);
+        assert_eq!(remove_command("/w/key.json", "0-x"), None);
+
+        let part = ran(
+            &["Submitted", "Accepted", "Filled", "Filled", "Canceled"],
+            (OrderStatus::Canceled, "0.015000000"),
+            vec![
+                fill("0.010000000", PX, LiquiditySide::Maker, false),
+                fill("0.005000000", PX, LiquiditySide::Maker, true),
+            ],
+        );
+        assert_eq!(
+            rest_lines(&part, "/w/key.json", false),
+            [
+                "fill 1: 0.010000000 at 72.200000000, MAKER, commission -0.00005600 USDC, \
+                 reconciliation false (booked from the event)",
+                "fill 2: 0.005000000 at 72.200000000, MAKER, commission -0.00005600 USDC, \
+                 reconciliation true (booked from a status report)",
+                "filled 0.015000000; the node's order: CANCELED, 0.015000000 filled",
+            ]
+        );
+        let open = ran(
+            &["Submitted", "Accepted"],
+            (OrderStatus::Accepted, NONE_FILLED),
+            vec![],
+        );
+        let lines = rest_lines(&open, "/w/key.json", true);
+        assert_eq!(
+            lines.last().map(String::as_str),
+            Some(
+                "venue order 0-700, ACCEPTED, 0.000000000 filled at the node; if it still \
+                 rests, it is removed with: drv-spot-order cancel --keypair /w/key.json \
+                 --instr 0 --side bid --order-id 700"
+            )
+        );
+        let unaccepted = Run {
+            venue_order_id: None,
+            ..ran(
+                &["Submitted"],
+                (OrderStatus::Submitted, NONE_FILLED),
+                vec![],
+            )
+        };
+        let lines = rest_lines(&unaccepted, "/w/key.json", true);
+        assert!(
+            lines
+                .last()
+                .is_some_and(|l| l.contains("drv-exec-live gate0")),
+            "{lines:?}"
+        );
+        // Nothing sent: nothing to remove.
+        let lines = rest_lines(&Run::default(), "/w/key.json", true);
+        assert!(
+            !lines.iter().any(|l| l.contains("removed with")),
+            "{lines:?}"
+        );
     }
 }

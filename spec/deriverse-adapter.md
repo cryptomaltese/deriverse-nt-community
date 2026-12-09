@@ -397,8 +397,11 @@ logs, never the NT order.
 **Table.** The client holds its resting orders, `(instr_id, order_id) →
 { side, price, quantity, remaining }` in raw units, and per instrument `base
 = (slot, head)`: the last settled order-state read (§1.8), else the one
-Apply's first row gives; for an instrument with none the scan applies
-nothing and no line is below its head. An entry's
+Apply's first row gives. An order-state pass (Read) that finds an
+instrument with no entry, no `SpotOrders` row in the ClientPrimary the
+client last read and no open submit (Apply) drops its `base` and its
+unsettled read. For an instrument with no `base` the scan applies nothing
+and no line is below its head. An entry's
 order, whose `ClientOrderId` its events carry, is the first of: the order
 of the submit whose `P` carried the entry's `order_id`, whichever made the
 entry, Apply's first row or a re-base for a submit retained on the anomaly
@@ -533,8 +536,9 @@ poll of each ledger entry; the hint; the scan.
   is not taken as the table. A read that fails at `connect` is `connect`'s
   `Err`; any other is logged at `error` and skipped.
 - Settle: a read `(s, head, R)` is settled at the next read of its
-  instrument, before that one is taken; one still unsettled when a session
-  ends is dropped at the next `connect`; one with `s ≤ base.slot` or `head <
+  instrument, before that one is taken, unless a pass drops it (Table); one
+  still unsettled when a session ends is dropped at the next `connect`; one
+  with `s ≤ base.slot` or `head <
   base.head` is dropped, one `warn`. It is compared with the table as of
   `head`: the table with every applied report of `seq_no ≥ head` undone.
   Equal, the same orders with the same `remaining`: `base = (s, head)`. Else the scan, then the comparison again; equal

@@ -334,9 +334,10 @@ pub struct Entry {
     pub remaining: i64,
 }
 
-/// The client's resting orders, and per instrument `base = (slot, head)`,
-/// the last settled order-state read (spec §1.9 Table). [`apply`] moves
-/// `entries` and `canceled` and reads `base`.
+/// The client's resting orders, and per instrument `base = (slot, head)`:
+/// the last settled order-state read, else the one an entry's submit gives
+/// (spec §1.9 Table, Apply). [`apply`] moves `entries` and `canceled` and
+/// reads `base`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct OrderTable {
     pub entries: BTreeMap<OrderKey, Entry>,
@@ -943,7 +944,7 @@ fn warn_left_out(instr_id: u32, orders: usize) {
 fn warn_behind_base(table: &OrderTable, instr_id: u32, read: &OrderState) {
     log::warn!(
         "deriverse: order-state read of instrument {instr_id} at slot {} (sequence head {}) is \
-         not past the settled read {:?}: dropped",
+         not past the instrument's base {:?}: dropped",
         read.slot,
         read.head,
         table.base.get(&instr_id)
@@ -2362,6 +2363,9 @@ impl Runner {
     /// in `anomalies`. A cancel's target that no line cancels is rejected
     /// for want of its report, after the transaction's other events.
     ///
+    /// An entry the submit's first row made, on an instrument with no
+    /// `base`, gives it `base = (slot − 1, N.seq_no)` (spec §1.9 Apply).
+    ///
     /// A submit's events name its order. An entry's name the entry's order
     /// (spec §1.9 Table); with none, the entry's `OrderStatusReport` is sent
     /// in the event's place. The cancel of an order that is no entry, in a
@@ -2450,6 +2454,13 @@ impl Runner {
         let applied = apply(&mut resting.table, c, role, logs, &t.program_id, &t.ctxs);
         resting.applied.insert(signature.to_owned(), slot);
         resting.journal.extend(applied.moves.iter().copied());
+        let table = &mut resting.table;
+        for m in &applied.moves {
+            if m.moved == Moved::Made && table.entries.contains_key(&m.key) {
+                let base = (slot.saturating_sub(1), m.seq_no);
+                table.base.entry(m.key.0).or_insert(base);
+            }
+        }
         match (&op, &applied.anomaly) {
             (Some(op), Some(reason)) => {
                 log::error!("{at}: {reason}; no terminal event, ledger entry retained");

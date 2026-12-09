@@ -1,6 +1,10 @@
 # Changelog
 
-## Unreleased
+## 0.2.1 (2026-12-09)
+
+A resting order has run inside a Nautilus node on mainnet. The `drv-node` example gains the
+two commands that did it, and the README no longer says not to rest an order from a strategy.
+The library's behaviour does not change; `common::resting` is new public API.
 
 ### Added
 
@@ -23,6 +27,34 @@
   the `drv-spot-order cancel` command that removes it. The
   price step, the bid and the two flags' bounds are in `common::resting`, which `drv-exec-live`
   uses too.
+
+### Documentation
+
+- **The README's status row and Execution section state the node run**, and the sentence "Do
+  not rest an order from a strategy on this version" goes. The two gaps inside a node that
+  `tests/node_resting.rs` pins stay as they are stated there.
+
+### Verified
+
+- 445 tests (`cargo test --locked`), after the format check and the lint, on Rust 1.100.0.
+- Read on 2026-12-09, as CONTRIBUTING asks: no `drv-models` tag is newer than `v0.2.84`,
+  `@deriverse/kit` is at `1.0.77`, and the on-chain program is as the venue last changed it
+  at slot 475,835,000 (unchanged since 0.1.0).
+- The two commands ran on Solana mainnet on 2026-12-09 at commit `a795311`, in a `LiveNode`
+  at its default configuration, a bid of 0.02 SOL each.
+  - `rest-cancel`: 500 basis points under the best bid; `Submitted`, `Accepted` 0.93 s
+    later, cancelled by the strategy on that event, `Canceled` 0.98 s after; nothing filled.
+  - `rest-touch`: at the best bid, 61.92. Another trader's transaction filled 0.002023291 of
+    it 17 s after its acceptance, and the venue removed what was left, a remainder under its
+    minimum order, in that same transaction. The strategy got one `OrderFilled` (maker,
+    trade id ending in `-M`, a rebate of 0.000001 USDC as a negative commission,
+    `reconciliation = false`), then one `OrderCanceled`; it sent no cancel. The node's order
+    ended `CANCELED` with 0.002023291 filled.
+  - The wallet moved by what the fill states, and nothing rested after either run. Three
+    transactions landed, at 5,400 lamports each.
+  - Not run on mainnet: a whole fill inside a node, a partial fill that then rests, a fill
+    the notification misses, a cancel that shows less left than the client held, a mass
+    cancel, and a fill of an order found at `connect`.
 
 ## 0.2.0 (2026-12-09)
 

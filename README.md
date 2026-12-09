@@ -160,7 +160,7 @@ Because Deriverse has no gateway, this adapter speaks Solana directly:
 | Transport substrate (`rpc/`, `decode/`, `tx/`) | **Live-proven on Solana mainnet** — golden-gated signing, live soak, live order round-trip |
 | Market-data client (`data.rs`, `factories.rs`) | **Live-proven on Solana mainnet**, wired into Nautilus |
 | Order execution **through Nautilus**, spot IOC orders | **Live-proven on Solana mainnet**. See [Execution](#execution) below |
-| Resting orders (GTC LIMIT, post-only), their cancel and mass cancel | **Run on Solana mainnet through the client, not inside a node.** The order is sent and rests, a cancel is a transaction, a fill by another trader's order is reported to the node, the order status reports state the client's table of resting orders, and a client that connects reads the orders the wallet has resting. See [Execution](#execution) below for what ran and what did not. Do not rest an order from a strategy on this version |
+| Resting orders (GTC LIMIT, post-only), their cancel and mass cancel | **Run on Solana mainnet, through the client and inside a node.** The order is sent and rests, a cancel is a transaction, a fill by another trader's order is reported to the node, the order status reports state the client's table of resting orders, and a client that connects reads the orders the wallet has resting. See [Execution](#execution) below for what ran and what did not |
 | Modify, reduce-only | **Not implemented** — denied locally, nothing sent |
 | Dropping a quote subscription (`unsubscribe_quotes`) | **Not implemented** — a subscription stays fed, and is fed again after every reconnect, until the client is reset |
 | Perpetual futures | Fixture-proven, waiting on the venue's perp launch |
@@ -322,7 +322,7 @@ Reading market data needs no wallet, no key and no venue account. Three steps.
 
 ```toml
 [dependencies]
-deriverse-nt = { git = "https://github.com/cryptomaltese/deriverse-nt-community", tag = "v0.2.0" }
+deriverse-nt = { git = "https://github.com/cryptomaltese/deriverse-nt-community", tag = "v0.2.1" }
 ```
 
 The Nautilus crates are the published `0.69.0` line (`2.0.0rc10`) from
@@ -579,8 +579,19 @@ filled whole by another trader's transaction eleven slots after it was
 placed, and the client reported one `OrderFilled`, maker, with the venue's
 rebate as a negative commission, 1.97 s after the acceptance. Not run on
 mainnet: a partial fill that then rests, a fill the notification misses, a
-cancel that shows less left than the client held, a mass cancel, a fill of
-an order found at `connect`, and a resting order inside a Nautilus node.
+cancel that shows less left than the client held, a mass cancel, and a fill
+of an order found at `connect`.
+
+Inside a Nautilus node, the same day at commit `a795311`, the strategy of the
+`drv-node` example rested that order twice. `rest-cancel`: the bid was
+accepted 0.93 s after its submit and cancelled by the strategy, with its
+`OrderCanceled` 0.98 s later. `rest-touch`: a bid at the best bid was filled
+for 0.002023291 of its 0.02 by another trader's transaction 17 s after its
+acceptance, and the venue removed what was left in that same transaction, a
+remainder under its minimum order. The strategy got one `OrderFilled`, maker,
+with the rebate, then one `OrderCanceled`, with no cancel sent, and the node's
+order ended `CANCELED` with that quantity filled. A whole fill has not run
+inside a node on mainnet.
 
 Two gaps are measured inside a Nautilus node and not closed
 (`tests/node_resting.rs` pins each):

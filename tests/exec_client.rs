@@ -6053,6 +6053,101 @@ async fn a_hinted_fill_read_before_its_submit_on_an_instrument_connect_did_not_r
     assert_eq!(client.table().entries, BTreeMap::new());
 }
 
+/// Spec §1.9 Read, Table, Apply, Settle and Scan, with no hint, on an
+/// instrument that left the read set. The entry from the read at `connect`
+/// (`base = (900, 5 000)`) goes by the client's own cancel, and the wallet
+/// holds no orders row after it: no read is due of the instrument, which
+/// has no open submit. A page of other transactions on the instrument
+/// later, a new order rests, and another party's swap fills all of it
+/// before the first order-state read after it; its notification never
+/// comes. That read holds no order: the scan of the instrument's signature
+/// page applies the swap, the order's one maker `OrderFilled`.
+#[tokio::test(start_paused = true)]
+async fn a_whole_fill_no_hint_named_after_the_instrument_left_the_read_set_is_one_order_filled() {
+    let spot = spot_id().await;
+    let primary = primary_address().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let (client, mut rx, cache) = with_a_cached_order_on_chain(&rpc).await;
+    let place = SpotPlaceOrderReport {
+        ioc: 0,
+        order_id: 701,
+        seq_no: 6_000,
+        ..place_report(QTY_RAW)
+    };
+    let new = SpotNewOrderReport {
+        seq_no: 6_001,
+        ..new_order_report(QTY_RAW)
+    };
+    let next = program_data_lines(&[bytemuck::bytes_of(&place), bytemuck::bytes_of(&new)]);
+    rpc.set_send_scripts(vec![
+        cancel_script(),
+        SendScript::confirmed(TX_SLOT + 10, next),
+    ]);
+
+    // The cancel takes the entry off; no orders row is left.
+    script_order_state(&rpc, &primary, 905, 5_001, &[]);
+    client
+        .cancel_order(cancel(spot, "O-REST", vid(700)))
+        .unwrap();
+    let events = order_events(&mut rx, 1).await;
+    assert_eq!(shape(&events), [("Canceled", vid(700))]);
+    tokio::time::sleep(3 * PASS).await;
+    assert!(client.table().entries.is_empty());
+
+    // A full page of the instrument's transactions after the base, the
+    // swap newest.
+    let mut entries = vec![("SWAP".to_owned(), TX_SLOT + 12, None)];
+    let slot = |i: usize| TX_SLOT + 10 - u64::try_from(i).expect("index");
+    entries.extend((1..HISTORY_SCAN_MAX).map(|i| (format!("OTHER{i}"), slot(i), None)));
+    rpc.set_signatures(&instr0_pubkey(), entries);
+    landed(
+        &rpc,
+        "SWAP",
+        TX_SLOT + 12,
+        swap_logs(701, 0, QTY_RAW, 56, 6_002, false),
+    );
+    let events = submit_cached(
+        &client,
+        &mut rx,
+        &cache,
+        &gtc("O-NEXT", spot, OrderSide::Buy),
+    )
+    .await;
+    assert_eq!(
+        shape(&events),
+        [("Submitted", None), ("Accepted", vid(701))]
+    );
+    // The swap took the order off; the row stays.
+    script_order_state_row_kept(&rpc, &primary, TX_SLOT + 15, 6_006, &[]);
+    capture_logs();
+    tokio::time::sleep(2 * PASS + A_LITTLE).await;
+
+    let warned: Vec<String> = captured_logs()
+        .into_iter()
+        .filter(|(level, msg)| *level == log::Level::Warn && msg.contains("scan of instrument"))
+        .map(|(_, msg)| msg)
+        .collect();
+    let events = drained_orders(&mut rx);
+    assert_eq!(
+        shape(&events),
+        [("Filled", vid(701))],
+        "signature pages read: {}, warned: {warned:?}, re-base errors: {:?}",
+        rpc.calls(Method::GetSignaturesForAddress),
+        errors_holding("re-base")
+    );
+    assert_eq!(
+        fills_shown(&events),
+        [maker_usdc(
+            "0-6003-M",
+            "0.100000000",
+            PX,
+            "-0.00005600 USDC"
+        )]
+    );
+    assert_eq!(events[0].client_order_id(), ClientOrderId::from("O-NEXT"));
+    assert!(client.table().entries.is_empty());
+}
+
 /// Spec §1.9 Apply: a transaction is applied once, by signature. One swap
 /// is applied by its hint; the scan that a second, unhinted swap brings
 /// about finds both in its window and applies the second only.

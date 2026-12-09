@@ -107,6 +107,10 @@ use nautilus_model::reports::OrderStatusReport;
 use nautilus_model::types::{Price, Quantity};
 
 use deriverse_nt::common::consts::{DF, INSTR_SNAPSHOT_LEN, PRICE_PRECISION};
+use deriverse_nt::common::resting::{
+    bid_below_raw, REST_BELOW_BPS, REST_BELOW_BPS_MAX, REST_BELOW_BPS_MIN, TOUCH_WAIT_SECS,
+    TOUCH_WAIT_SECS_MAX,
+};
 use deriverse_nt::config::{CliArgs, DeriverseExecClientConfig, Takes};
 use deriverse_nt::data::instrument_from_meta;
 use deriverse_nt::decode::client::client_spot_token_balance;
@@ -150,21 +154,6 @@ const GATE0_MIN_USDC: i128 = 5;
 const GATE0_MIN_LAMPORTS: u64 = 10_000_000;
 const CLIENT_ID: &str = "DERIVERSE";
 const STRATEGY: &str = "S-M1C-LIVE";
-/// `rest-cancel`: how far under the best bid the order rests, in bps, when
-/// `--below-bps` is not given.
-const REST_BELOW_BPS: u32 = 500;
-/// The least `--below-bps` takes: the order is to rest and not trade, and a
-/// bid a few bps under the touch is a step or two from a taker.
-const REST_BELOW_BPS_MIN: u32 = 200;
-/// The most it takes: the venue refuses a limit price outside its band of
-/// 9.375 % of a reference that is the mid or an average (spec §1.4, error
-/// 131; which, §7), so one that can sit above the best bid. 800 leaves it
-/// 1.375 % of room.
-const REST_BELOW_BPS_MAX: u32 = 800;
-/// `rest-touch`: seconds a maker fill is waited for when `--wait-secs` is
-/// not given, and the most it takes.
-const TOUCH_WAIT_SECS: u64 = 120;
-const TOUCH_WAIT_SECS_MAX: u64 = 3_600;
 /// After a resting order's `OrderAccepted`, and after its first fill: the
 /// events of the same transaction follow at once; any other is waited for
 /// this long.
@@ -944,26 +933,6 @@ struct Rested<'a> {
 
 // ── Resting rungs: the order, its verdicts (pure) ────────────────────────────
 
-/// The venue's spot price step at `price_raw`, raw (kit `engine/utils.ts`
-/// `getSpotPriceStep`, for an instrument without the `SimilarAssets` flag):
-/// a 1-2-5 ladder. A price up to 0.00002 steps by 1e-9; each bound of 2, 5,
-/// 10 × the one before takes the next step of 1, 2, 5 ×, up to a step of
-/// 200 at 5 000 000; past it the step is 500.
-fn spot_price_step_raw(price_raw: i64) -> i64 {
-    const MANTISSA: [i64; 3] = [1, 2, 5];
-    let rung = |k: u32| MANTISSA[(k % 3) as usize] * 10_i64.pow(k / 3);
-    (0..35)
-        .find(|k| price_raw <= 10_000 * rung(k + 1))
-        .map_or(rung(35), rung)
-}
-
-/// The price a bid sent at `price_raw` rests at: floored to its step (spec
-/// §1.4).
-fn bid_on_step(price_raw: i64) -> i64 {
-    let step = spot_price_step_raw(price_raw);
-    price_raw / step * step
-}
-
 /// The guards of a resting rung over the pre-state, and its order: a bid of
 /// `qty_raw` at the best bid less `below_bps`, floored to the venue's price
 /// step. `Err`: why the rung refuses, with nothing sent.
@@ -982,9 +951,7 @@ fn plan_rest(pre: &State, pair: Pair, qty_raw: i64, below_bps: u32) -> Result<Re
             "guard: instr {INSTR}'s tokens are not in the state"
         ));
     };
-    let kept = i128::from(10_000_u32.saturating_sub(below_bps));
-    let lowered = i64::try_from(i128::from(bid) * kept / 10_000).unwrap_or(0);
-    let price_raw = bid_on_step(lowered);
+    let price_raw = bid_below_raw(bid, below_bps);
     if price_raw <= 0 || price_raw >= ask {
         return Err(format!(
             "guard: a bid at {price_raw} raw is not under the best ask {ask}"
@@ -3138,34 +3105,6 @@ mod tests {
             qty_raw: QTY,
             cost_raw: 1_444_000,
         }
-    }
-
-    #[test]
-    fn the_price_step_is_the_kit_s_ladder_and_a_bid_floors_to_it() {
-        // (price, step), raw `DF` units: a bound belongs to the step below.
-        for (price, step) in [
-            (1, 1),
-            (20_000, 1),
-            (20_001, 2),
-            (50_000, 2),
-            (100_000, 5),
-            (1_000_000_000, 50_000),
-            (20_000_000_000, 1_000_000),
-            (50_000_000_000, 2_000_000),
-            (76_717_442_637, 5_000_000),
-            (100_000_000_000, 5_000_000),
-            (100_000_000_001, 10_000_000),
-            (200_000_000_000, 10_000_000),
-            (5_000_000_000_000_000, 200_000_000_000),
-            (5_000_000_000_000_001, 500_000_000_000),
-            (i64::MAX, 500_000_000_000),
-        ] {
-            assert_eq!(spot_price_step_raw(price), step, "{price}");
-        }
-        // Spec §1.4: on instrument 0 a bid at 100.123456789 is placed at 100.12.
-        assert_eq!(bid_on_step(100_123_456_789), 100_120_000_000);
-        assert_eq!(bid_on_step(76_717_442_637), 76_715_000_000);
-        assert_eq!(bid_on_step(76_715_000_000), 76_715_000_000);
     }
 
     #[test]

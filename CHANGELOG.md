@@ -210,6 +210,14 @@ below). An IOC is sent and resolved as in 0.1.3, under a new form of venue order
   defaults, not `398 300`: the read that records the proof's slot and the searched read past
   the margin each wait for a poll. This corrects the spec released with 0.1.3; no code
   changes, and `drv-exec-live`'s 420 s wait is longer than both.
+- **The spec states four behaviours of the code it had left open or misstated:** a
+  `CurrencyPair` is built with no quantity, notional or price limit; a currency code
+  registered once keeps its precision for every token that resolves to it;
+  `drv-spot-order cancel` keeps no ledger entry; and a cancel's `no cancel report` rejection
+  brings no account read of its own. One invariant no longer contradicts the section it
+  cites (a later `connect` with an empty table), and two sentences that restated another are
+  cut. The README's sentence on an instrument's first quote says when it is the socket's. No
+  behaviour changes.
 
 ### Verified
 

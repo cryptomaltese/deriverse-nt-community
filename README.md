@@ -383,10 +383,11 @@ Every field is optional and defaults to Deriverse mainnet:
 | `reconcile_interval_secs` | — | How often to re-fetch every instrument's snapshot and check it against the live feed, in seconds. 0 is read as 1; a value past the clock's range (about 2^63) is refused |
 | `staleness_threshold_slots` | — | A slot heartbeat silent for this many slots, at 600 ms each, flags every subscription's feed degraded. 0 is refused |
 
-An instrument's first quote is a snapshot read. It is made when the
-instrument is subscribed, or at `connect` for one subscribed while the client
-was disconnected, and once more at every later `connect`. After that a quote
-comes from the socket, which notifies on a change only, or from a snapshot
+An instrument's first quote is a snapshot read when that read finds a book
+with both sides; when it does not, the first quote is the socket's. The read
+is made when the instrument is subscribed, or at `connect` for one subscribed
+while the client was disconnected, and once more at every later `connect`.
+After that a quote comes from the socket, which notifies on a change only, or from a snapshot
 check that found a top price the last quote did not have. The checks compare
 top prices, not sizes, and never with a quote from before the last `connect`.
 

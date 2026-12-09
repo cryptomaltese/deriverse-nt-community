@@ -355,10 +355,11 @@ The unit of `perp_funding_rate`: Invariant 9; the emitted unit: §6.
   with no ClientPrimary emits no `AccountState` and logs once at `warn`,
   naming the account. Read and emitted (`reported = true`) at connect, after
   each `Confirmed` outcome of a poll and its §1.9 events, after the §1.9
-  events of each other applied transaction that has any, on `query_account`,
+  events of each other applied transaction that has any beside a cancel's
+  `no cancel report` rejection (§1.9 Cancel), on `query_account`,
   and every `ACCOUNT_STATE_INTERVAL_SECS`; a read is emitted only at a slot ≥
   the last emitted read's slot and ≥ the highest slot of a poll's `Confirmed`
-  outcome or of a transaction whose §1.9 events are emitted. A read that fails (an RPC error, a failed decode) at `connect`
+  outcome or of a transaction with such an event. A read that fails (an RPC error, a failed decode) at `connect`
   is `connect`'s `Err`: the client is not connected and has started no
   task. Any other read that fails is logged at `error`.
 
@@ -370,7 +371,8 @@ decimals — it carries no ticker names. An `Instr` account over a token the
 registry does not hold is skipped, one `warn`; a registry with no token, and a
 directory with no instrument, are `connect`'s `Err`. Price precision 9, from `DF`, and
 `price_increment` = `1/DF`; size precision `min(asset_token_decs_count, 9)`
-and `size_increment` = one unit of it. Symbol grammar: `Symbol` =
+and `size_increment` = one unit of it; no quantity, notional or price limit
+is set. Symbol grammar: `Symbol` =
 `{ASSET}-{CRNCY}` (mainnet instr_id 0 ⇒ `WSOL-USDC`); `InstrumentId` =
 `{symbol}.DERIVERSE`;
 tickers resolve via a curated mint→ticker table (WSOL, USDC, USDT, cbBTC),
@@ -378,7 +380,8 @@ else `MINT` + the mint's first four base58 characters; the directory drops
 every instrument whose `InstrumentId` another instrument also builds, one
 warning per drop naming both instruments and their mints; a ticker with an
 NT built-in `Currency` uses it (USDC and USDT), any other registers at
-`min(decimals, 9)` (WSOL: 9, cbBTC: 8).
+`min(decimals, 9)` (WSOL: 9, cbBTC: 8); a code registered once keeps that
+precision for every token that resolves to it.
 
 ### 1.9 Spot order events
 
@@ -856,7 +859,7 @@ field and no part of the value. A transport's constructor given an `http` or a
 a file holding one API key: visible ASCII, surrounding whitespace ignored, and
 not a JSON byte array (the keypair file's format); `ApiKey::load` reads it. A
 config builds a transport with the key iff it sets that transport's URL:
-`rpc_client()` iff `rpc_url`, `subscription_client()` iff `ws_url`. A transport on a default endpoint is built without the key, and
+`rpc_client()` iff `rpc_url`, `subscription_client()` iff `ws_url`;
 `api_key_path` with neither URL set is `Err` from every builder. The key is
 sent as the `x-api-key` header of every HTTP request and every websocket
 handshake of a transport built with it, and held nowhere but the `ApiKey`
@@ -938,7 +941,7 @@ the adapter authenticates the venue, not the Strategy.
    (`retain_unresolved_submissions`, §2.4). The proof's soundness and its
    residual assumption: [`expiry-proof.md`](expiry-proof.md).
 6. Every §1.4 DENIED row is synchronous, builds no transaction and emits no
-   `OrderSubmitted`; its reason's leading token is an `OrderDeniedCode`;
+   `OrderSubmitted`;
    every §1.9 `OrderRejected` carries `due_post_only = false`; no flag or TIF
    is dropped to admit an order, MARKET's TIF excepted (§1.4); every
    `OrderRejected` reason constant (`DERIVERSE_NO_QUOTE`,
@@ -965,8 +968,8 @@ the adapter authenticates the venue, not the Strategy.
     The HTTP client sends the header to `rpc_url`'s origin only: a redirect
     to another origin ends the request.
 11. A session-local ledger entry, the `TxRecord` of one submit, one cancel
-    or one mass cancel, is inserted before send; an order has one submit
-    entry at most. On a §1.9 row marked terminal it stays, terminal and
+    or one mass cancel, is inserted before send (`drv-spot-order cancel`
+    keeps none); an order has one submit entry at most. On a §1.9 row marked terminal it stays, terminal and
     never re-polled, until a block-height read shows the height past its
     `last_valid_block_height`; on a row marked pruned it goes; every other
     outcome, `Pending` included, retains it. A transaction whose signature
@@ -1011,7 +1014,8 @@ the adapter authenticates the venue, not the Strategy.
 20. The table moves only by an applied report, by a `connect` with an empty
     table and by a re-base (§1.9); the held orders (§1.9 Apply) only by an
     apply. `stop`, `disconnect` and `dispose` keep both; a later `connect`
-    keeps the held orders and settles the table like any read.
+    keeps the held orders, and settles a table that holds an entry like any
+    read (an empty table: §1.9 Read).
 21. No `Program data: ` line emitted outside an invocation of the venue
     program is read as a report (§1.5), in a `getTransaction` reply or in a
     `logsSubscribe` notification.

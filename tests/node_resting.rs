@@ -54,6 +54,7 @@ use nautilus_trading::strategy::{Strategy, StrategyConfig, StrategyCore};
 use deriverse_nt::common::consts::{PROGRAM_ID, PROGRAM_VERSION};
 use deriverse_nt::config::DeriverseExecClientConfig;
 use deriverse_nt::data::instrument_from_meta;
+use deriverse_nt::decode::logs::LOG_TRUNCATED;
 use deriverse_nt::execution::{venue_order_id, DeriverseExecutionClient};
 use deriverse_nt::factories::DeriverseExecutionClientFactory;
 use deriverse_nt::tx::accounts::{resolve_directory, VenueContext};
@@ -66,8 +67,8 @@ use drv_models::new_types::client::ClientId as VenueClientId;
 use drv_models::new_types::instrument::InstrId;
 
 use common::{
-    account_id, instr0_pubkey, program_data_lines, script_order_state, signing_key, trader_id,
-    HintFeed, Method, Resting, ScriptedRpc, SendScript, Seq,
+    account_id, instr0_pubkey, program_data_lines, script_order_state, script_order_state_holding,
+    signing_key, trader_id, HintFeed, Method, Resting, ScriptedRpc, SendScript, Seq,
 };
 
 /// The strategy's one order: a LIMIT GTC BUY of `QTY` at `PX`.
@@ -219,6 +220,64 @@ fn revoke_logs(order_id: i64, left: i64, seq_no: i64) -> Vec<String> {
         ..Default::default()
     };
     program_data_lines(&[bytemuck::bytes_of(&head), bytemuck::bytes_of(&line)])
+}
+
+/// The logs of another trader's routed swap that fills `qty` of our bid
+/// `order_id` at `PX_RAW` and pays it `REBATE_RAW`, in the shape of mainnet
+/// transaction `2vEEPXtx…` (slot 479 556 617, 2026-12-09), which filled an
+/// ask of this client whole: a router's invocation, and inside it the venue
+/// program's, opened and closed, with the swap's head at `seq_no`, a fill of
+/// client 13's order, our fill, a pool fill and the taker's fees; then the
+/// router's next leg, which the runtime's cap on a transaction's log bytes
+/// cuts: `Log truncated` is the last line.
+fn routed_swap_logs_cut(order_id: i64, qty: i64, seq_no: i64) -> Vec<String> {
+    const ROUTER: &str = "proVF4pMXVaYqmy4NjniPh4pqKNfMmsihgd4wdkCX3u";
+    const NEXT_LEG: &str = "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA";
+    let head = PlaceSwapOrderReport {
+        tag: log_type::SWAP_ORDER,
+        side: 1,
+        instr_id: InstrId(0),
+        seq_no,
+        ..Default::default()
+    };
+    let fill = |client: u32, order_id: i64, qty: i64, price: i64, rebates: i64, after: i64| {
+        SpotFillOrderReport {
+            tag: log_type::SPOT_FILL_ORDER,
+            side: 0,
+            client_id: VenueClientId(client),
+            order_id,
+            qty,
+            price,
+            rebates,
+            seq_no: seq_no + after,
+            ..Default::default()
+        }
+    };
+    let theirs = fill(13, order_id - 33, 2_018_477_000, PX_RAW, 1_393, 1);
+    let ours = fill(65, order_id, qty, PX_RAW, REBATE_RAW, 2);
+    let pool = fill(0, 0, 294_614_648, 76_717_345_678, 0, 3);
+    let fees = SpotFeesReport {
+        tag: log_type::SPOT_FEES,
+        fees: 450,
+        seq_no: seq_no + 4,
+        ..Default::default()
+    };
+    let mut venue = program_data_lines(&[
+        bytemuck::bytes_of(&head),
+        bytemuck::bytes_of(&theirs),
+        bytemuck::bytes_of(&ours),
+        bytemuck::bytes_of(&pool),
+        bytemuck::bytes_of(&fees),
+    ]);
+    venue[0] = format!("Program {PROGRAM_ID} invoke [2]");
+    let mut logs = vec![format!("Program {ROUTER} invoke [1]")];
+    logs.extend(venue);
+    logs.extend([
+        format!("Program {NEXT_LEG} invoke [2]"),
+        "Program log: Instruction: Swap".to_owned(),
+        LOG_TRUNCATED.to_owned(),
+    ]);
+    logs
 }
 
 // ── The node ──
@@ -928,6 +987,64 @@ async fn a_whole_fill_no_hint_named_on_an_instrument_connect_did_not_read_is_one
         venue.reads_of("SWAP")
     );
     assert_eq!(fills(&seen, CID), [maker("0-5003-M", QTY, PX)]);
+    assert_eq!(
+        held(&cache),
+        [held_as(CID, STRATEGY, 700, OrderStatus::Filled, QTY, QTY)]
+    );
+    ran.expect("node run");
+    node.dispose();
+}
+
+/// Spec §1.9 Apply, Hint, Settle: another trader's routed swap fills the
+/// order whole, and the runtime's cap on log bytes cuts the swap's logs after
+/// the venue program's invocation has closed, so the fill's line stands
+/// before `Log truncated`. As on mainnet on 2026-12-09 (transaction
+/// `2vEEPXtx…`, slot 479 556 617, an ask of 0.02 WSOL at 61.96): the order
+/// rests and a read finds it, its crncy locked in the row; the swap's
+/// notification names the signature, the client reads the transaction, the
+/// scan's page lists it, and the next read holds no order, the row's tokens
+/// moved by the fill (the crncy out of `in_orders_crncy_tokens`, the WSOL and
+/// the rebate into `avail_*`, no own transaction having followed). The node
+/// holds the order `FILLED` for its quantity, by the line's one maker
+/// `OrderFilled` at the order's price.
+#[tokio::test(start_paused = true)]
+async fn a_whole_fill_in_a_swap_whose_logs_are_cut_after_its_line_is_one_order_filled() {
+    /// 0.1 WSOL at 76.72, in raw USDC.
+    const LOCKED_RAW: i64 = 7_672_000;
+    let _one_node = ONE_NODE.lock().await;
+    let setup = Setup {
+        plan: Plan::Rest,
+        sends: vec![SendScript::confirmed(905, resting_logs(700, 5_000))],
+        ..Default::default()
+    };
+    let Staged {
+        mut node,
+        venue,
+        seen,
+        notes: _,
+        cache,
+    } = stage(setup).await;
+    let ran = play(&mut node, async {
+        until(|| kinds(&seen, CID).contains(&"Accepted")).await;
+        let resting = [(700, 0, QTY_RAW, PX_RAW)];
+        let (rpc, primary) = (&venue.rpc, &venue.primary);
+        script_order_state_holding(rpc, primary, 910, 5_002, &resting, [0, 0, 0, LOCKED_RAW]);
+        tokio::time::sleep(TWO_PASSES).await;
+        let swap = routed_swap_logs_cut(700, QTY_RAW, 5_002);
+        venue.lands("SWAP", 915, &swap);
+        rpc.set_signatures(&instr0_pubkey(), vec![("SWAP".to_owned(), 915, None)]);
+        script_order_state_holding(rpc, primary, 920, 5_007, &[], [QTY_RAW, REBATE_RAW, 0, 0]);
+        venue.hints("SWAP", 915, &swap);
+        tokio::time::sleep(2 * TWO_PASSES).await;
+    })
+    .await;
+
+    assert_eq!(venue.reads_of("SWAP"), 1, "the client read the swap");
+    assert_eq!(
+        kinds(&seen, CID),
+        ["Initialized", "Submitted", "Accepted", "Filled"]
+    );
+    assert_eq!(fills(&seen, CID), [maker("0-5004-M", QTY, PX)]);
     assert_eq!(
         held(&cache),
         [held_as(CID, STRATEGY, 700, OrderStatus::Filled, QTY, QTY)]

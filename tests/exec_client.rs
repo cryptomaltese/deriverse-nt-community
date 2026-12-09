@@ -6213,6 +6213,121 @@ async fn a_whole_fill_no_hint_named_after_the_instrument_left_the_read_set_is_on
     }
 }
 
+/// The logs of our resting bid `order_id` of `qty` at `PX`: its place
+/// report at `seq_no` and its new-order report at `seq_no + 1`.
+fn resting_at(order_id: i64, qty: i64, seq_no: i64) -> Vec<String> {
+    let place = SpotPlaceOrderReport {
+        ioc: 0,
+        order_id,
+        seq_no,
+        ..place_report(qty)
+    };
+    let new = SpotNewOrderReport {
+        seq_no: seq_no + 1,
+        ..new_order_report(qty)
+    };
+    program_data_lines(&[bytemuck::bytes_of(&place), bytemuck::bytes_of(&new)])
+}
+
+/// Spec §1.9 Apply, Hint, Settle and Scan, with two submits applied out of
+/// chain order on an instrument with no `base` and no entry. Bid A (`O-A`,
+/// venue order 700, 0.1) lands at slot 905 with its `N` at 50; bid B
+/// (`O-B`, 701, 0.2) at 907 with its `N` at 60; B's poll resolves first, A's
+/// two seconds later. Another party's transaction at slot 906, between the
+/// two on chain, takes all of A off the book: in the first two cases a swap
+/// that fills it (`seq_no` 55), named by its hint, or by no hint and found
+/// by the scan; in the third a program revoke (`seq_no` 55), named by its
+/// hint. Each is A's one `OrderFilled`, maker, or its `OrderCanceled`, and
+/// B rests untouched.
+#[tokio::test(start_paused = true)]
+async fn a_line_of_the_earlier_of_two_orders_applied_out_of_chain_order_is_its_event() {
+    let spot = spot_id().await;
+    let primary = primary_address().await;
+    for case in ["fill by hint", "fill by scan", "revoke by hint"] {
+        let rpc = Arc::new(ScriptedRpc::mainnet());
+        script_order_state(&rpc, &primary, 900, 5_000, &[]);
+        let mut a = SendScript::confirmed(905, resting_at(700, QTY_RAW, 49));
+        a.status = Seq::of([None, None, None, None, Some(confirmed_status(905, None))]);
+        let b = SendScript::confirmed(907, resting_at(701, 2 * QTY_RAW, 59));
+        rpc.set_send_scripts(vec![a, b]);
+        let (mut client, mut rx, cache, feed) = test_client_hinted(rpc.clone());
+        client.connect().await.expect("connect");
+        drain(&mut rx);
+        capture_logs();
+        submit(&client, &cache, &gtc("O-A", spot, OrderSide::Buy));
+        eventually(|| rpc.sent().len() == 1).await;
+        let qty = Quantity::from("0.200000000");
+        let order = limit("O-B", spot, OrderSide::Buy, qty, TimeInForce::Gtc, NO_FLAGS);
+        submit(&client, &cache, &order);
+        eventually(|| rpc.sent().len() == 2).await;
+        tokio::time::sleep(Duration::from_millis(3_000)).await;
+        assert_eq!(
+            shape(&drained_orders(&mut rx)),
+            [
+                ("Submitted", None),
+                ("Submitted", None),
+                ("Accepted", vid(701)),
+                ("Accepted", vid(700))
+            ],
+            "{case}: B applied first"
+        );
+
+        let head = PlaceSwapOrderReport {
+            tag: log_type::SWAP_ORDER,
+            instr_id: InstrId(0),
+            seq_no: 54,
+            ..Default::default()
+        };
+        let revoke = SpotOrderRevokeReport {
+            tag: log_type::SPOT_ORDER_REVOKE,
+            client_id: ClientId(65),
+            order_id: 700,
+            qty: QTY_RAW,
+            seq_no: 55,
+            ..Default::default()
+        };
+        let logs = match case {
+            "revoke by hint" => {
+                program_data_lines(&[bytemuck::bytes_of(&head), bytemuck::bytes_of(&revoke)])
+            }
+            _ => swap_logs(700, 0, QTY_RAW, 56, 54, false),
+        };
+        landed(&rpc, "TAKER", 906, logs.clone());
+        page(&rpc, &[("TAKER", 906)]);
+        script_order_state(&rpc, &primary, 910, 61, &[(701, 0, 2 * QTY_RAW, PX_RAW)]);
+        if case != "fill by scan" {
+            assert!(feed.notify("TAKER", 906, logs));
+        }
+        tokio::time::sleep(2 * PASS + A_LITTLE).await;
+
+        let (reports, events) = drained_reports(&mut rx);
+        let expected = match case {
+            "revoke by hint" => "Canceled",
+            _ => "Filled",
+        };
+        assert_eq!(
+            shape(&events),
+            [(expected, vid(700))],
+            "{case}: signature pages read: {}, base: {:?}, reports: {reports:?}, re-base errors: \
+             {:?}",
+            rpc.calls(Method::GetSignaturesForAddress),
+            client.table().base,
+            errors_holding("re-base")
+        );
+        assert_eq!(events[0].client_order_id(), ClientOrderId::from("O-A"));
+        if expected == "Filled" {
+            assert_eq!(
+                fills_shown(&events),
+                [maker_usdc("0-55-M", "0.100000000", PX, "-0.00005600 USDC")]
+            );
+        }
+        assert!(reports.is_empty(), "{case}: {reports:?}");
+        let left: Vec<_> = client.table().entries.into_keys().collect();
+        assert_eq!(left, [(0, 701)], "{case}");
+        client.disconnect().await.unwrap();
+    }
+}
+
 /// Spec §1.9 Apply: a transaction is applied once, by signature. One swap
 /// is applied by its hint; the scan that a second, unhinted swap brings
 /// about finds both in its window and applies the second only.

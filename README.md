@@ -198,7 +198,8 @@ not changed, and release 0.1.1 was run against it without a fill. On
 2026-12-04 it still had not changed, and release 0.1.2 was run against it the
 same way. On 2026-12-06 it still had not changed, and release 0.1.3 was run
 against it the same way. On 2026-12-09 it still had not changed, and release
-0.2.0 was run against it, again without a fill.
+0.2.0 was run against it, again without a fill. Release 0.2.1 was run against
+it the same day, the same way.
 
 The account, log and instruction layouts are `drv-models` `v0.2.84`
 (2026-11-25), read against `v0.2.74` on 2026-12-04: no struct, account type,
@@ -633,7 +634,8 @@ through the client and through a `LiveNode`: the denials, and the IOC that
 cannot match. Release 0.1.2 repeated them on 2026-12-04 at commit `8265b7b`. Release 0.1.3
 repeated them on 2026-12-06 at commit `934bc92`, on the `0.69.0` crates. Release 0.2.0
 repeated them on 2026-12-09 at commit `77d7d89`, and rested and cancelled one order through
-the client.
+the client. Release 0.2.1 repeated them the same day at commit `7af7aed`, and rested and
+cancelled one order from a strategy inside a node.
 
 #### 4. Set up your wallet
 

@@ -396,8 +396,9 @@ logs, never the NT order.
 
 **Table.** The client holds its resting orders, `(instr_id, order_id) →
 { side, price, quantity, remaining }` in raw units, and per instrument `base
-= (slot, head)`, the last settled order-state read (§1.8); for an instrument
-with none the scan applies nothing and no line is below its head. An entry's
+= (slot, head)`: the last settled order-state read (§1.8), else the one
+Apply's first row gives; for an instrument with none the scan applies
+nothing and no line is below its head. An entry's
 order, whose `ClientOrderId` its events carry, is the first of: the order
 of the submit whose `P` carried the entry's `order_id`, whichever made the
 entry, Apply's first row or a re-base for a submit retained on the anomaly
@@ -470,7 +471,7 @@ line), `N` = a tag-12 line after `P` (with no `P`: any tag-12 line), `fees` =
 
 | Lines | Effect |
 |---|---|
-| submit of `o`, untruncated: `P`, `F` × k ≥ 0 each convertible by the mapping below, and `N` iff `P.ioc = 0` and `P.qty − Σ F.qty > 0`, with `N.qty` equal to it | `OrderAccepted(P.order_id)`, then `OrderFilled` × k (taker). With `N`: the entry `{P.side, P.price, quantity = P.qty, remaining = N.qty}`, then `OrderUpdated(price = P.price)` iff `P.price ≠` the wire price sent. Without `N`: then `OrderCanceled` iff `Σ F.qty < P.qty` |
+| submit of `o`, untruncated: `P`, `F` × k ≥ 0 each convertible by the mapping below, and `N` iff `P.ioc = 0` and `P.qty − Σ F.qty > 0`, with `N.qty` equal to it | `OrderAccepted(P.order_id)`, then `OrderFilled` × k (taker). With `N`: the entry `{P.side, P.price, quantity = P.qty, remaining = N.qty}`, and on an instrument with no `base`, `base = (slot − 1, N.seq_no)`; then `OrderUpdated(price = P.price)` iff `P.price ≠` the wire price sent. Without `N`: then `OrderCanceled` iff `Σ F.qty < P.qty` |
 | submit of `o`, untruncated, with log lines: no `P`, no `F`, no `N` | `OrderCanceled` (no venue order id) |
 | submit of `o`, any other logs: none (`meta.logMessages` null), truncated, an `N` the first row does not admit, no `N` where `P.ioc = 0` and `P.qty − Σ F.qty > 0`, `F` without `P`, an `F` the mapping cannot convert, or a `fees` total it cannot (the commission is then 0) | the anomaly row: iff `P` exists, `OrderAccepted` and one `OrderFilled` per `F` the mapping converts; no terminal event, no entry; error logged; ledger retained |
 | any transaction, untruncated: a tag-11 line with `client_id = c` naming an entry (instrument per §1.5), `F.side` the entry's and `F.qty ≤ remaining` | `OrderFilled` (maker); `remaining −= F.qty`; at 0 the entry goes |

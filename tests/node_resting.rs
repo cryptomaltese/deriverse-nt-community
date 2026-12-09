@@ -64,10 +64,11 @@ use drv_models::log::{
 };
 use drv_models::new_types::client::ClientId as VenueClientId;
 use drv_models::new_types::instrument::InstrId;
+use drv_models::state::types::{AssetRecord, AssetType};
 
 use common::{
-    account_id, program_data_lines, script_order_state, signing_key, trader_id, HintFeed, Method,
-    Resting, ScriptedRpc, SendScript, Seq,
+    account_id, client_primary_bytes, instr0_pubkey, program_data_lines, script_order_state,
+    signing_key, trader_id, HintFeed, Method, Resting, ScriptedRpc, SendScript, Seq, USDC_TOKEN_ID,
 };
 
 /// The strategy's one order: a LIMIT GTC BUY of `QTY` at `PX`.
@@ -882,6 +883,66 @@ async fn a_resting_order_is_filled_as_maker_by_its_hint_and_then_canceled() {
     );
     assert_eq!(positions(&cache), ["0.030000000"]);
     assert_eq!(venue.reads_of("SWAP"), 1);
+    ran.expect("node run");
+    node.dispose();
+}
+
+/// Spec §1.9 Read, Settle, Scan, with no hint, on an instrument `connect`
+/// read no order state of: the wallet rests nothing there and its
+/// ClientPrimary holds no `SpotOrders` row for it. The order rests, and
+/// another trader's swap fills all of it two slots later, before the first
+/// order-state read; its notification never comes. The read then holds no
+/// order and the table holds the entry: the scan of the instrument's
+/// signature page, which lists the swap, applies it, and its line is the
+/// order's one maker `OrderFilled`. The node holds the order `FILLED`.
+#[tokio::test(start_paused = true)]
+async fn a_whole_fill_no_hint_named_on_an_instrument_connect_did_not_read_is_one_order_filled() {
+    let _one_node = ONE_NODE.lock().await;
+    let setup = Setup {
+        plan: Plan::Rest,
+        sends: vec![SendScript::confirmed(905, resting_logs(700, 5_000))],
+        ..Default::default()
+    };
+    let Staged {
+        mut node,
+        venue,
+        seen,
+        notes: _,
+        cache,
+    } = stage(setup).await;
+    // At connect: the wallet's USDC, and no orders row.
+    let usdc = AssetRecord {
+        asset_id: AssetType::Token as u32 | USDC_TOKEN_ID,
+        temp_id: 0,
+        value: 12_340_000,
+    };
+    venue
+        .rpc
+        .set_account(&venue.primary, &[900], client_primary_bytes(&[usdc]));
+
+    let ran = play(&mut node, async {
+        until(|| kinds(&seen, CID).contains(&"Accepted")).await;
+        let swap = swap_logs(700, PX_RAW, QTY_RAW, 5_002);
+        venue.lands("SWAP", 907, &swap);
+        let page = vec![("SWAP".to_owned(), 907, None)];
+        venue.rpc.set_signatures(&instr0_pubkey(), page);
+        venue.rests(910, 5_005, &[]);
+        tokio::time::sleep(2 * TWO_PASSES).await;
+    })
+    .await;
+
+    let scans = venue.rpc.calls(Method::GetSignaturesForAddress);
+    assert_eq!(
+        kinds(&seen, CID),
+        ["Initialized", "Submitted", "Accepted", "Filled"],
+        "signature pages read: {scans}, reads of the swap: {}",
+        venue.reads_of("SWAP")
+    );
+    assert_eq!(fills(&seen, CID), [maker("0-5003-M", QTY, PX)]);
+    assert_eq!(
+        held(&cache),
+        [held_as(CID, STRATEGY, 700, OrderStatus::Filled, QTY, QTY)]
+    );
     ran.expect("node run");
     node.dispose();
 }

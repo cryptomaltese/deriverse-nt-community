@@ -58,7 +58,7 @@
 //! |---|---|---|
 //! | not connected | `OrderCancelDenied(DERIVERSE_SUBMIT_ERROR: not connected)`; nothing sent | none |
 //! | pre-send failure: a blockhash or build error, a signature equal to another entry's | `OrderCancelRejected(DERIVERSE_SUBMIT_ERROR: <e>)`; nothing sent | none |
-//! | `Confirmed{err: None}` | `OrderCanceled` per tag-13 or tag-17 line, or the entry's `CANCELED` report in its place when the line left less than the table held; a target with no such line, `OrderCancelRejected(DERIVERSE_PROGRAM_ERROR: no cancel report)`; truncated or null logs: nothing, error logged | terminal; retained when truncated or null |
+//! | `Confirmed{err: None}` | `OrderCanceled` per tag-13 or tag-17 line, or the entry's `CANCELED` report in its place when the line left less than the table held; a target with no such line in a whole transaction, `OrderCancelRejected(DERIVERSE_PROGRAM_ERROR: no cancel report)`; in one not whole (spec §1.5), or with null logs: nothing, error logged | terminal; retained when not whole or null |
 //! | `Rejected{err}` or `Confirmed{err}`, `err` = one of [`NOT_RESTING_CODES`] at index [`FIRST_VENUE_IX`] | `OrderCancelRejected(DERIVERSE_NOT_RESTING)` | terminal |
 //! | any other `Rejected{reason}` | `OrderCancelRejected(reason)` | terminal |
 //! | any other `Confirmed{err: Some(e)}` | `OrderCancelRejected(DERIVERSE_PROGRAM_ERROR: <e>)` | terminal |
@@ -274,7 +274,7 @@ use crate::decode::client::{
     client_spot_token_balance, decode_client_primary, spot_orders_records,
 };
 use crate::decode::instr::decode_instr_account;
-use crate::decode::logs::{decode_reports, logs_truncated, DeriverseLogEvent};
+use crate::decode::logs::{decode_reports, invocations_closed, DeriverseLogEvent, LOG_TRUNCATED};
 use crate::decode::spot::{client_orders, spot_client_info, spot_client_info_end, RestingOrder};
 use crate::rpc::ws::{DeriverseRpcSubscriptionClient, LogsNotification};
 use crate::rpc::{endpoint_text, SolanaRpc, ENDPOINT_TEXT_CHARS};
@@ -632,8 +632,9 @@ pub struct Applied {
     pub placed: Option<(OrderKey, i64)>,
     /// How the table moved, in order.
     pub moves: Vec<Move>,
-    /// A submit's anomaly row, or truncated or null logs of any other
-    /// transaction: why. One `error` record; a ledger entry is retained.
+    /// A submit's anomaly row, or the null logs or the cut of any other
+    /// transaction that is not whole (spec §1.5): why. One `error` record; a
+    /// ledger entry is retained.
     pub anomaly: Option<String>,
     /// One per line that yields nothing (spec §1.9 Apply, last row): one
     /// `error` record each.
@@ -641,7 +642,8 @@ pub struct Applied {
 }
 
 /// Apply one landed transaction with `err = null` (spec §1.9 Apply): `logs`
-/// as `getTransaction` returned them, `role` what the ledger holds it as,
+/// and `venue_instructions` as `getTransaction` returned them, `role` what
+/// the ledger holds it as,
 /// `c` the ClientPrimary id (`None`: not read yet, so no line is ours by its
 /// `client_id`), `program_id` the venue program (a line is a report only
 /// inside its invocation, spec §1.5), `ctxs` the directory's instruments by
@@ -651,19 +653,23 @@ pub struct Applied {
 /// (every tag-11 line when there is no `P`); `N` = a tag-12 line after `P`
 /// (any tag-12 line when there is no `P`); `fees` = Σ tag-15 `fees`. A fill
 /// is the submit's by its position after `P`: its `client_id` and `order_id`
-/// name the matched resting order or the pool (spec §1.5). Logs holding a
-/// `Log truncated` line are truncated; no line at all is null logs.
+/// name the matched resting order or the pool (spec §1.5). Every line read
+/// is one of the transaction's lines: before its first `Log truncated` line,
+/// its cut. A transaction is whole with no cut, or when as many venue
+/// invocations open and close before its cut as `venue_instructions`
+/// counts; no line at all is null logs.
 ///
 /// | Lines | Effects |
 /// |---|---|
-/// | submit, untruncated: `P`, `F` × k ≥ 0 each convertible, and `N` iff `P.ioc = 0` and `P.qty − Σ F.qty > 0`, with `N.qty` equal to it | `Accepted`, `Filled` × k. With `N`: the entry `{P.side, P.price, P.qty, N.qty}`, and `Updated` iff `P.price ≠` the wire price. Without: `Canceled` iff `Σ F.qty < P.qty` |
-/// | submit, untruncated, with log lines: no `P`, no `F`, no `N` | `Canceled(None)` |
-/// | submit, any other logs (null, truncated, an `N` the first row does not admit or one it wants and does not find, `F` without `P`, an `F` not convertible) | `anomaly`: `Accepted` and one `Filled` per convertible `F` iff `P`; no terminal effect, no entry |
-/// | any transaction, untruncated: a tag-11 line of `c` naming an entry, on the entry's side, `F.qty ≤ remaining` | `EntryFilled`; `remaining −= F.qty`; at 0 the entry goes |
-/// | any transaction, untruncated: a tag-13 or tag-14 line of `c`, or a tag-17 line under a tag-16 line of `c`, naming an entry | `EntryCanceled`; the entry goes. A line whose `qty` is below the entry's `remaining`: `EntryCanceledShort` in its place; above it: one text in `errors` |
-/// | a cancel of the ledger, untruncated: each tag-13 line, and each tag-17 line under a tag-16 line | the row above for the entry it names, whatever its `seq_no`; for an order that is no entry, `NoEntryCanceled` with the line's `qty`, and the order goes to `table.canceled` with it |
-/// | no submit, truncated or null logs | `anomaly`; no line is read |
-/// | any transaction, untruncated: a tag-11 or tag-14 line of `c` with no instrument (spec §1.5), or a tag-11 line naming an entry that does not admit it | one text in `errors`; the other lines are read |
+/// | submit, whole: `P`, `F` × k ≥ 0 each convertible, and `N` iff `P.ioc = 0` and `P.qty − Σ F.qty > 0`, with `N.qty` equal to it | `Accepted`, `Filled` × k. With `N`: the entry `{P.side, P.price, P.qty, N.qty}`, and `Updated` iff `P.price ≠` the wire price. Without: `Canceled` iff `Σ F.qty < P.qty` |
+/// | submit, whole, with log lines: no `P`, no `F`, no `N` | `Canceled(None)` |
+/// | submit, any other logs (null, not whole, an `N` the first row does not admit or one it wants and does not find, `F` without `P`, an `F` not convertible) | `anomaly`: `Accepted` and one `Filled` per convertible `F` iff `P`; no terminal effect, no entry |
+/// | any transaction: a tag-11 line of `c` naming an entry, on the entry's side, `F.qty ≤ remaining` | `EntryFilled`; `remaining −= F.qty`; at 0 the entry goes |
+/// | any transaction: a tag-13 or tag-14 line of `c`, or a tag-17 line under a tag-16 line of `c`, naming an entry | `EntryCanceled`; the entry goes. A line whose `qty` is below the entry's `remaining`: `EntryCanceledShort` in its place; above it: one text in `errors` |
+/// | a cancel of the ledger: each tag-13 line, and each tag-17 line under a tag-16 line | the row above for the entry it names, whatever its `seq_no`; for an order that is no entry, `NoEntryCanceled` with the line's `qty`, and the order goes to `table.canceled` with it |
+/// | no submit, null logs | `anomaly`; no line is read |
+/// | no submit, not whole | `anomaly`, naming the cut and the venue invocations that do not close before it; its lines are read by the rows of any transaction |
+/// | any transaction: a tag-11 or tag-14 line of `c` with no instrument (spec §1.5), or a tag-11 line naming an entry that does not admit it | one text in `errors`; the other lines are read |
 ///
 /// The fourth and fifth rows do not read a line whose `seq_no` is below its
 /// instrument's `base.head`. The caller applies a transaction once, by
@@ -684,27 +690,25 @@ pub fn apply(
     c: Option<u32>,
     role: Role,
     logs: &[String],
-    _venue_instructions: Option<u32>,
+    venue_instructions: Option<u32>,
     program_id: &str,
     ctxs: &HashMap<u32, InstrCtx>,
 ) -> Applied {
     let mut out = Applied::default();
     let unread = if logs.is_empty() {
-        Some("no log messages (meta.logMessages null)")
-    } else if logs_truncated(logs) {
-        Some("logs truncated")
+        Some("no log messages (meta.logMessages null): no line is read".to_owned())
     } else {
-        None
+        not_whole(logs, venue_instructions, program_id)
     };
     let submit = matches!(role, Role::Submit { .. });
-    if !submit && unread.is_some() {
-        out.anomaly = unread.map(str::to_owned);
+    if !submit && logs.is_empty() {
+        out.anomaly = unread;
         return out;
     }
     let reports = decode_reports(logs, program_id);
 
     // The submit's own lines, and whether they are its first row's.
-    let mut anomalies: Vec<String> = unread.map(str::to_owned).into_iter().collect();
+    let mut anomalies: Vec<String> = unread.clone().into_iter().collect();
     let place_at = reports
         .iter()
         .position(|(e, _)| submit && matches!(e, DeriverseLogEvent::SpotPlaceOrder(_)));
@@ -770,8 +774,6 @@ pub fn apply(
 
     out.effects.extend(own_key.map(Effect::Accepted));
     out.placed = place.map(|p| ((p.instr_id.0, p.order_id), p.qty));
-    // The fourth to seventh rows read an untruncated transaction.
-    let read = unread.is_none();
     let of_ledger = role == Role::Cancel;
     // The tag-16 line the lines below it are under: its client and instrument.
     let mut mass = None;
@@ -784,33 +786,29 @@ pub fn apply(
                         out.effects.push(Effect::Filled(key, fill));
                     }
                 }
-                if read && c == Some(f.client_id.0) {
+                if c == Some(f.client_id.0) {
                     maker_fill(table, f, *instr, ctxs, &mut out);
                 }
             }
             DeriverseLogEvent::SpotOrderCancel(r) => {
                 mass = None;
-                if read {
-                    let (key, ours) = ((r.instr_id.0, r.order_id), c == Some(r.client_id.0));
-                    cancel_line(table, key, (r.qty, r.seq_no), of_ledger, ours, &mut out);
-                }
+                let (key, ours) = ((r.instr_id.0, r.order_id), c == Some(r.client_id.0));
+                cancel_line(table, key, (r.qty, r.seq_no), of_ledger, ours, &mut out);
             }
-            DeriverseLogEvent::SpotOrderRevoke(r) if read && c == Some(r.client_id.0) => {
-                match instr {
-                    Some(instr_id) => {
-                        let key = (*instr_id, r.order_id);
-                        cancel_line(table, key, (r.qty, r.seq_no), false, true, &mut out);
-                    }
-                    None => out.errors.push(format!(
-                        "SpotOrderRevoke of our order {} (seq_no {}) has no instrument",
-                        r.order_id, r.seq_no
-                    )),
+            DeriverseLogEvent::SpotOrderRevoke(r) if c == Some(r.client_id.0) => match instr {
+                Some(instr_id) => {
+                    let key = (*instr_id, r.order_id);
+                    cancel_line(table, key, (r.qty, r.seq_no), false, true, &mut out);
                 }
-            }
+                None => out.errors.push(format!(
+                    "SpotOrderRevoke of our order {} (seq_no {}) has no instrument",
+                    r.order_id, r.seq_no
+                )),
+            },
             DeriverseLogEvent::SpotPlaceMassCancel(h) => {
                 mass = Some((h.client_id.0, h.instr_id.0));
             }
-            DeriverseLogEvent::SpotMassCancel(r) if read => {
+            DeriverseLogEvent::SpotMassCancel(r) => {
                 if let Some((client, instr_id)) = mass {
                     let (key, ours) = ((instr_id, r.order_id), c == Some(client));
                     cancel_line(table, key, (r.qty, r.seq_no), of_ledger, ours, &mut out);
@@ -821,6 +819,7 @@ pub fn apply(
     }
 
     let Role::Submit { wire_price } = role else {
+        out.anomaly = unread;
         return out;
     };
     // A cancel of the ledger, applied before this submit, took its order off.
@@ -911,6 +910,34 @@ pub fn apply(
         (None, _, _) => out.effects.push(Effect::Canceled(None)),
     }
     out
+}
+
+/// Why a transaction with a cut is not whole (spec §1.5), naming the cut
+/// and the venue invocations that do not close before it; `None` for one
+/// with no cut, or with as many venue invocations closed before its cut as
+/// `venue_instructions` counts.
+fn not_whole(logs: &[String], venue_instructions: Option<u32>, program_id: &str) -> Option<String> {
+    let cut = logs.iter().position(|l| l == LOG_TRUNCATED)?;
+    let at = format!("logs truncated at line {} of {}", cut + 1, logs.len());
+    let closed = invocations_closed(logs, program_id);
+    let Some(counted) = venue_instructions else {
+        return Some(format!(
+            "{at}: its venue instructions are not counted (meta.innerInstructions null); \
+             its lines before the cut are read"
+        ));
+    };
+    let counted = usize::try_from(counted).unwrap_or(usize::MAX);
+    match counted.checked_sub(closed) {
+        Some(0) => None,
+        Some(unclosed) => Some(format!(
+            "{at}: {unclosed} of {counted} venue invocations do not close before the cut; its \
+             lines before the cut are read"
+        )),
+        None => Some(format!(
+            "{at}: {closed} venue invocations close before the cut and {counted} are counted; \
+             its lines before the cut are read"
+        )),
+    }
 }
 
 impl OrderTable {
@@ -2505,7 +2532,7 @@ impl Runner {
             }
             (Some(op), None) => self.ledger.mark_terminal(op),
             (None, Some(reason)) => {
-                log::error!("{at}: {reason}: no line is read; the settling read decides");
+                log::error!("{at}: {reason}; the settling read decides");
             }
             (None, None) => {}
         }

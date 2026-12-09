@@ -1,13 +1,13 @@
 # Changelog
 
-## Unreleased
+## 0.2.0 (2026-12-09)
 
-Resting orders, built and not run on mainnet yet: a `LIMIT` + `GTC` order is sent and rests, a
-cancel is a transaction, a fill of a resting order by another trader's order is reported, the
-order status reports state the client's table of resting orders, and a client that connects
-reads the orders the wallet has resting. Not there yet: a run on mainnet, and the README's
-sections on resting orders. An IOC is sent and resolved as in 0.1.3, under a new form of venue
-order id: with `memo_tag` unset, the signed bytes of the golden transactions are identical.
+Resting orders: a `LIMIT` + `GTC` order is sent and rests, a cancel is a transaction, a fill of
+a resting order by another trader's order is reported, the order status reports state the
+client's table of resting orders, and a client that connects reads the orders the wallet has
+resting. They have run on Solana mainnet through the client, and not inside a node (Verified,
+below). An IOC is sent and resolved as in 0.1.3, under a new form of venue order id: with
+`memo_tag` unset, the signed bytes of the golden transactions are identical.
 
 ### Added
 
@@ -81,7 +81,7 @@ order id: with `memo_tag` unset, the signed bytes of the golden transactions are
   `generate_order_status_report` is the one the venue order id names, else the cached order's.
   Neither reads the endpoint, and both are an error while the client is not connected.
 - **Two operator commands that rest an order: `drv-exec-live rest-cancel` and `rest-touch`.**
-  Built and tested offline, not run on mainnet yet. `rest-cancel` rests a post-only bid of the
+  `rest-cancel` rests a post-only bid of the
   minimum quantity under the best bid (`--below-bps`, default 500, 200 to 800) on the venue's
   price step, checks the client's order status reports and the venue, connects a new client as
   a restarted process would, and cancels the order from it. No fill is intended, and a fill
@@ -210,6 +210,29 @@ order id: with `memo_tag` unset, the signed bytes of the golden transactions are
   defaults, not `398 300`: the read that records the proof's slot and the searched read past
   the margin each wait for a poll. This corrects the spec released with 0.1.3; no code
   changes, and `drv-exec-live`'s 420 s wait is longer than both.
+
+### Verified
+
+- 437 tests (`cargo test --locked`), after the format check and the lint, on Rust 1.100.0.
+- Read on 2026-12-09, as CONTRIBUTING asks: no `drv-models` tag is newer than `v0.2.84`,
+  `@deriverse/kit` is at `1.0.77`, and the on-chain program is as the venue last changed it
+  at slot 475,835,000 (unchanged since 0.1.0).
+- Resting orders ran on Solana mainnet on 2026-12-09 at commit `caea721`, the commit before
+  a status report was given its order's recorded fills, through the client
+  (`drv-exec-live`), 0.02 SOL an order.
+  - `rest-cancel`: a post-only bid 500 basis points under the best bid was accepted and
+    rested; a new client read it back at `connect` and cancelled it, and the cancel came back
+    as the order's `CANCELED` status report.
+  - `rest-touch`: two bids at the best bid rested for 120 s and for 900 s with no fill, and
+    were cancelled as `OrderCanceled`. A third was filled whole by another trader's
+    transaction eleven slots after it was placed: one `OrderFilled`, maker, 0.02 at 60.555,
+    the venue's rebate as a commission of −0.000013 USDC, 1.97 s after the acceptance. No
+    cancel was sent.
+  - `sell-back` sold the 0.02 as taker. The wallet ended with the SOL it started with; eight
+    transactions landed, at 5,400 lamports each.
+  - Not run on mainnet: a partial fill that then rests, a fill the notification misses, a
+    cancel that shows less left than the client held, a mass cancel, a fill of an order found
+    at `connect`, and a resting order inside a `LiveNode`.
 
 ## 0.1.3 (2026-12-06)
 

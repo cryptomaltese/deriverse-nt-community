@@ -15,7 +15,7 @@
 //! | `rest-cancel` | LIMIT GTC post-only BUY `LIVE_QTY`, `--below-bps b` under the best bid (default 500, `200 ≤ b ≤ 800`), on the venue's price step; then its cancel. No fill is intended, and a fill fails the run |
 //! | `rest-touch` | LIMIT GTC post-only BUY `LIVE_QTY` at the best bid, on the price step; a maker fill is waited for `--wait-secs s` (default 120), then what is left is cancelled. Uses funds; a fill under the venue's minimum cannot be sold with `sell-back` |
 //!
-//! The two resting rungs have not run on mainnet. `rest-cancel`: the order
+//! The two resting rungs. `rest-cancel`: the order
 //! is accepted and rests (the client's order status reports and a direct
 //! read of the venue: 1 bid, 0 asks); the client is stopped and a new one
 //! connected, as a restarted process: its reports state the same venue

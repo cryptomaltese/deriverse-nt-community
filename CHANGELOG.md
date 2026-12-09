@@ -1,5 +1,36 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **A fill of a resting order inside another party's transaction whose logs the runtime cut
+  was lost (0.2.0, 0.2.1, 0.2.2).** Solana keeps at most 10,000 bytes of a transaction's logs
+  and writes `Log truncated` in place of the first line over that cap; aggregator routes that
+  pass through the venue reach it. The client read no line of such a transaction when it was
+  not one of its own, though every line before the marker is whole. A fill whose line stood
+  before the marker was not applied; the next order-state read no longer held the order, the
+  re-base dropped the entry with no event, the node's order stayed `ACCEPTED`, and a cancel of
+  it was denied. The client now reads every transaction it applies, its own included, up to
+  its first `Log truncated` line, and never a line at or after it: that fill is the order's
+  maker `OrderFilled`, with its trade id and rebate. A transaction whose venue invocations do
+  not all close before the marker (the count of venue instructions below) is read up to the
+  marker, with one error naming the cut; the next order-state read settles what the cut held,
+  as before. A fill whose line stands at or after the marker, of an order that rests no more,
+  still reaches the node in no event. 0.1.x rested no order; there, an IOC of the client's own
+  whose logs were cut took the anomaly row, as it still does when its invocation is cut.
+
+### Changed
+
+- **`getTransaction` counts the venue program's instructions**, top-level and inner, each
+  program read through the message's account keys and `meta.loadedAddresses`; none when the
+  reply holds no inner instructions.
+- **For code that builds on this crate's types:** `rpc::TransactionRead` has a fourth member,
+  `venue_instructions: Option<u32>`; `TxOutcome::Confirmed`, `SubmitOutcome::Confirmed` carry
+  it; `execution::apply` takes it after the logs. `decode::logs::venue_lines` and
+  `decode_reports` stop at the first `Log truncated` line; `decode::logs::invocations_closed`
+  is new.
+
 ## 0.2.2 (2026-12-09)
 
 A fix for resting orders: the first order a process rested on an instrument could lose its fill

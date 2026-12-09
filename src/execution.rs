@@ -351,6 +351,9 @@ pub struct OrderTable {
     /// submit that placed the order. That submit, applied, takes its order
     /// from here and is canceled in place of becoming an entry.
     pub canceled: BTreeMap<OrderKey, (i64, i64)>,
+    /// The instruments whose `base` Apply's first row gave, no read having
+    /// given it since: a submit applied later lowers it to its own.
+    pub base_from_apply: BTreeSet<u32>,
 }
 
 /// What the ledger holds an applied transaction as (spec §1.9 Apply).
@@ -617,6 +620,7 @@ pub fn settle_to(
     read: &OrderState,
 ) {
     table.base.insert(instr_id, (read.slot, read.head));
+    table.base_from_apply.remove(&instr_id);
     journal.retain(|m| m.key.0 != instr_id || m.seq_no >= read.head);
 }
 
@@ -1783,6 +1787,7 @@ impl Resting {
     fn take_as_table(&mut self, instr_id: u32, read: &OrderState, open_submit: bool) {
         self.journal.retain(|m| m.key.0 != instr_id);
         self.table.base.insert(instr_id, (read.slot, read.head));
+        self.table.base_from_apply.remove(&instr_id);
         if open_submit {
             if !read.orders.is_empty() {
                 warn_left_out(instr_id, read.orders.len());
@@ -2372,7 +2377,9 @@ impl Runner {
     /// for want of its report, after the transaction's other events.
     ///
     /// An entry the submit's first row made, on an instrument with no
-    /// `base`, gives it `base = (slot − 1, N.seq_no)` (spec §1.9 Apply).
+    /// `base`, gives it `base = (slot − 1, N.seq_no)`; on one whose `base`
+    /// that row gave, no read having given it since, it lowers `base` to
+    /// the least of each (spec §1.9 Apply).
     ///
     /// A submit's events name its order. An entry's name the entry's order
     /// (spec §1.9 Table); with none, the entry's `OrderStatusReport` is sent
@@ -2464,10 +2471,17 @@ impl Runner {
         resting.journal.extend(applied.moves.iter().copied());
         let table = &mut resting.table;
         for m in &applied.moves {
-            if m.moved == Moved::Made && table.entries.contains_key(&m.key) {
-                let base = (slot.saturating_sub(1), m.seq_no);
-                table.base.entry(m.key.0).or_insert(base);
+            if m.moved != Moved::Made || !table.entries.contains_key(&m.key) {
+                continue;
             }
+            let (i, own) = (m.key.0, (slot.saturating_sub(1), m.seq_no));
+            let base = match table.base.get(&i) {
+                None => own,
+                Some(&(s, h)) if table.base_from_apply.contains(&i) => (s.min(own.0), h.min(own.1)),
+                Some(_) => continue,
+            };
+            table.base.insert(i, base);
+            table.base_from_apply.insert(i);
         }
         match (&op, &applied.anomaly) {
             (Some(op), Some(reason)) => {
@@ -2621,6 +2635,7 @@ impl Runner {
             .collect();
         for i in left {
             resting.table.base.remove(&i);
+            resting.table.base_from_apply.remove(&i);
             resting.reads.remove(&i);
             resting.journal.retain(|m| m.key.0 != i);
         }

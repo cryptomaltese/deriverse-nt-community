@@ -14,7 +14,7 @@
 mod common;
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::mem::offset_of;
 use std::rc::Rc;
 use std::str::FromStr;
@@ -3484,10 +3484,12 @@ async fn with_resting_order(
 
 /// The table once the entry `with_resting_order` leaves has gone: no entry,
 /// and the `base` its submit gave instrument 0, the slot before the
-/// submit's and its `N`'s `seq_no` (spec §1.9 Apply).
+/// submit's and its `N`'s `seq_no`, no read having given it since (spec
+/// §1.9 Apply).
 fn the_resting_entry_gone() -> OrderTable {
     OrderTable {
         base: BTreeMap::from([(0, (TX_SLOT - 1, 12))]),
+        base_from_apply: BTreeSet::from([0]),
         ..OrderTable::default()
     }
 }

@@ -531,9 +531,17 @@ poll of each ledger entry; the hint; the scan.
   with `err = null` that holds, among its lines (§1.5), a tag-11 or tag-14
   line with `client_id = c`, and whose signature is no ledger entry's: `getTransaction`, up to
   `HINT_ATTEMPTS` times `signature_poll_interval_ms` apart while it returns
-  nothing or fails, then Apply, unless such a line of the reply names no entry: the
-  transaction then stays unapplied, for the scan. The notification's own
-  lines yield nothing (Invariant 4).
+  nothing or fails, then the hint hands over the reply when its `err` is
+  null. A transaction the hint hands over is applied when each such line of
+  it names an entry. Else it stays unapplied: kept, with its slot, log lines
+  and venue instructions, when each such line that names no entry has an
+  instrument (§1.5) with an open submit (Apply); else left for the scan.
+  After each submit's outcome (Submit) the hint hands over each kept
+  transaction again. A kept transaction leaves the kept ones when it is
+  applied or left for the scan. They are `HINT_KEPT_MAX` at most: one more
+  takes the place of the oldest, which is left for the scan. `stop`,
+  `disconnect` and `dispose` empty them. The notification's own lines yield
+  nothing (Invariant 4).
 - Read: at `connect`, after its account-state read (§1.8), then every
   `order_state_interval_secs`, an order-state read (§1.8) of each directory
   instrument that has an entry, or a `SpotOrders` row in the ClientPrimary
@@ -587,7 +595,8 @@ event (Re-base, the second bullet). With the hint, a `getTransaction` of it that
 and every order the client's lines of it name an entry when it is read, it
 is one notification and up to
 `HINT_ATTEMPTS` `getTransaction` reads, `signature_poll_interval_ms` apart,
-after that slot.
+after that slot; kept instead (Hint), it is the first submit outcome after
+which every such order is an entry, while it stays kept.
 
 ```
 OrderFilled, taker, per F of a submit:
@@ -1080,6 +1089,7 @@ the adapter authenticates the venue, not the Strategy.
 | `ACCOUNT_STATE_INTERVAL_SECS` | 30 s | adapter default (§1.8) |
 | `order_state_interval_secs` default | 5 s | adapter default (§1.9 Read) |
 | `HINT_ATTEMPTS` | 3 | `getTransaction` reads of a hinted signature (§1.9 Hint) |
+| `HINT_KEPT_MAX` | 64 | transactions the hint keeps (§1.9 Hint) |
 | `HISTORY_SCAN_MAX` | 1 000 | entries of one scan: one `getSignaturesForAddress` page (§1.9 Scan) |
 | `FILL_REPORTS_MAX` | 10 000 | `FillReport`s the fill record keeps (§1.9) |
 | `MEMO_PROGRAM_ID` | `MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr` | SPL Memo v2 (§1.6 step 1) |

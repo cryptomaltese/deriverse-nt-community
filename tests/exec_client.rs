@@ -5553,10 +5553,10 @@ async fn a_whole_fill_one_slot_past_a_read_ahead_of_its_slot_is_one_order_filled
     assert!(drained_orders(&mut rx).is_empty());
     let table = client.table();
     assert!(table.entries.contains_key(&(0, 700)));
-    assert_eq!(table.base[&0], (900, 5_000));
-    assert!(
-        table.base[&0].1 <= 5_001,
-        "the fill's line is not below the head"
+    assert_eq!(
+        table.base[&0],
+        (900, 5_000),
+        "the head stays below the fill's line, 5 001"
     );
     assert_eq!(drops_holding("0-700").len(), 1);
     assert_eq!(
@@ -5590,12 +5590,15 @@ async fn a_whole_fill_one_slot_past_a_read_ahead_of_its_slot_is_one_order_filled
 /// fills all of our resting bid; the read after it holds no order, and its
 /// scan finds nothing to apply: the read is dropped. The page lists the swap
 /// by the next read's scan, which applies it: the order's one maker
-/// `OrderFilled`, and no entry is dropped with no event.
+/// `OrderFilled`, and no entry is dropped with no event. That read agrees
+/// after its scan, which unmarks the instrument: the read after it, which
+/// lacks a new entry, is dropped in turn, not acted on.
 #[tokio::test(start_paused = true)]
 async fn a_fill_the_page_lists_only_at_the_next_scan_is_one_order_filled() {
+    let spot = spot_id().await;
     let primary = primary_address().await;
     let rpc = Arc::new(ScriptedRpc::mainnet());
-    let (client, mut rx, _cache) = with_a_cached_order_on_chain(&rpc).await;
+    let (client, mut rx, cache) = with_a_cached_order_on_chain(&rpc).await;
     capture_logs();
     landed(
         &rpc,
@@ -5611,6 +5614,18 @@ async fn a_fill_the_page_lists_only_at_the_next_scan_is_one_order_filled() {
     assert_eq!(drops_holding("0-700").len(), 1);
 
     page(&rpc, &[("SWAP", 905)]);
+    // A new order rests, its `N` at 5 011; the read after the next lacks it.
+    rpc.set_send_scripts(vec![SendScript::confirmed(
+        912,
+        resting_at(701, QTY_RAW, 5_010),
+    )]);
+    submit(&client, &cache, &gtc("O-NEXT", spot, OrderSide::Buy));
+    eventually(|| client.table().entries.contains_key(&(0, 701))).await;
+    assert_eq!(
+        shape(&drained_orders(&mut rx)),
+        [("Submitted", None), ("Accepted", vid(701))]
+    );
+    script_order_state_row_kept(&rpc, &primary, 912, 5_012, &[]);
     tokio::time::sleep(PASS).await;
     let (reports, events) = drained_reports(&mut rx);
     assert!(reports.is_empty(), "{reports:?}");
@@ -5624,9 +5639,23 @@ async fn a_fill_the_page_lists_only_at_the_next_scan_is_one_order_filled() {
             "-0.00005600 USDC"
         )]
     );
-    assert!(client.table().entries.is_empty());
-    assert_eq!(client.table().base[&0], (911, 5_004));
+    let table = client.table();
+    assert_eq!(table.entries.keys().collect::<Vec<_>>(), [&(0, 701)]);
+    assert_eq!(table.base[&0], (911, 5_004));
     assert_eq!(errors_holding("0-700"), Vec::<String>::new());
+
+    // The read that lacks the new entry is dropped, not acted on.
+    tokio::time::sleep(PASS).await;
+    let (reports, events) = drained_reports(&mut rx);
+    assert!(
+        reports.is_empty() && events.is_empty(),
+        "{reports:?} {events:?}"
+    );
+    let table = client.table();
+    assert!(table.entries.contains_key(&(0, 701)));
+    assert_eq!(table.base[&0], (911, 5_004));
+    assert_eq!(drops_holding("0-701").len(), 1);
+    assert_eq!(errors_holding("0-701"), Vec::<String>::new());
 }
 
 /// Spec §1.9 Settle: the mark lasts until a read settles. A read without
@@ -7821,7 +7850,8 @@ async fn an_entry_a_submit_makes_on_an_instrument_with_no_base_is_scanned_from_t
 /// holds an order that came: it is dropped whole, one `warn`, so neither
 /// the entry goes nor the order is taken. The read after it shows the same:
 /// the entry goes, with one error, and the order becomes an entry and is
-/// reported.
+/// reported. That re-base unmarks the instrument: the read after it, which
+/// lacks the new entry, is dropped in turn, not acted on.
 #[tokio::test(start_paused = true)]
 async fn a_connect_with_a_table_settles_it_at_the_next_pass() {
     let primary = primary_address().await;
@@ -7848,6 +7878,8 @@ async fn a_connect_with_a_table_settles_it_at_the_next_pass() {
     assert_eq!(table.base[&0], (900, 5_000));
     assert_eq!(drops_holding("0-700").len(), 1);
     assert_eq!(errors_holding("0-700"), Vec::<String>::new());
+    // The read after the next one holds no order.
+    script_order_state_row_kept(&rpc, &primary, 952, 5_100, &[]);
 
     tokio::time::sleep(PASS).await;
     let (reports, orders) = drained_reports(&mut rx);
@@ -7858,6 +7890,19 @@ async fn a_connect_with_a_table_settles_it_at_the_next_pass() {
     assert_eq!(table.entries.keys().collect::<Vec<_>>(), [&(0, 705)]);
     assert_eq!(table.base[&0], (951, 5_100));
     assert_eq!(errors_holding("0-700").len(), 1);
+
+    // The read that lacks the new entry is dropped, not acted on.
+    tokio::time::sleep(PASS).await;
+    let (reports, orders) = drained_reports(&mut rx);
+    assert!(
+        orders.is_empty() && reports.is_empty(),
+        "{orders:?} {reports:?}"
+    );
+    let table = client.table();
+    assert_eq!(table.entries.keys().collect::<Vec<_>>(), [&(0, 705)]);
+    assert_eq!(table.base[&0], (951, 5_100));
+    assert_eq!(drops_holding("0-705").len(), 1);
+    assert_eq!(errors_holding("0-705"), Vec::<String>::new());
 }
 
 /// The calls a client makes in one minute, by method, from `since`.

@@ -139,7 +139,11 @@
 //!   `base` never moves back. Else it is compared with the table as of its
 //!   head ([`as_of`]: every applied report of `seq_no ≥ head` undone). Agreeing, `base` is
 //!   the read. Else the scan, the comparison again, and the re-base when
-//!   they still differ.
+//!   they still differ, unless the re-base would take an entry off and the
+//!   instrument is not marked: the read is then dropped, one `warn`, and
+//!   the instrument is marked. A read settled equal, a re-base, a pass that
+//!   drops the `base`, a `connect` that takes a read as the table, and
+//!   `stop`, `disconnect` and `dispose` unmark it.
 //! - Scan of `(base.slot, s]`: one `getSignaturesForAddress` page of the
 //!   instrument account ([`HISTORY_SCAN_MAX`]). A full page whose oldest
 //!   entry is past `base.slot` is not scanned. Else each entry with `err =
@@ -603,16 +607,24 @@ pub fn rebase(
             }
         }
     }
-    for key in held.keys() {
-        if read.orders.iter().any(|o| o.order_id == key.1) {
-            continue;
-        }
-        if let Some(entry) = table.entries.remove(key) {
-            out.gone.push((*key, entry));
+    for key in going(table, &held, read) {
+        if let Some(entry) = table.entries.remove(&key) {
+            out.gone.push((key, entry));
         }
     }
     settle_to(table, journal, instr_id, read);
     out
+}
+
+/// The entries a re-base on `read` takes off (spec §1.9 Re-base, the
+/// second bullet): each that `held`, the table as of the read's head,
+/// holds and the read does not, and that the table still holds.
+fn going(table: &OrderTable, held: &BTreeMap<OrderKey, Entry>, read: &OrderState) -> Vec<OrderKey> {
+    held.keys()
+        .filter(|key| !read.orders.iter().any(|o| o.order_id == key.1))
+        .filter(|key| table.entries.contains_key(key))
+        .copied()
+        .collect()
 }
 
 /// `base = (s, head)` of a read that is settled (spec §1.9 Settle); the
@@ -1770,6 +1782,10 @@ struct Resting {
     /// The transactions the hint keeps for a submit's outcome, oldest
     /// first: [`HINT_KEPT_MAX`] at most (spec §1.9 Hint).
     kept: VecDeque<Kept>,
+    /// The marked instruments: the last read of each that Settle came to
+    /// was dropped for an entry the re-base would take off (spec §1.9
+    /// Settle).
+    marked: BTreeSet<u32>,
 }
 
 /// A transaction the hint keeps (spec §1.9 Hint): as `getTransaction`
@@ -1865,14 +1881,15 @@ impl Resting {
     }
 
     /// The read at a `connect` that found the table empty is the table
-    /// (spec §1.9 Read): each order of `R` an entry, `base = (s, head)`.
-    /// `open_submit`: the instrument has one, which may have placed any of
-    /// these orders: they are left out, to that submit's own apply and to
-    /// the re-base of a later settle.
+    /// (spec §1.9 Read): each order of `R` an entry, `base = (s, head)`,
+    /// the instrument unmarked. `open_submit`: the instrument has one,
+    /// which may have placed any of these orders: they are left out, to
+    /// that submit's own apply and to the re-base of a later settle.
     fn take_as_table(&mut self, instr_id: u32, read: &OrderState, open_submit: bool) {
         self.journal.retain(|m| m.key.0 != instr_id);
         self.table.base.insert(instr_id, (read.slot, read.head));
         self.table.base_from_apply.remove(&instr_id);
+        self.marked.remove(&instr_id);
         if open_submit {
             if !read.orders.is_empty() {
                 warn_left_out(instr_id, read.orders.len());
@@ -2757,7 +2774,8 @@ impl Runner {
     }
 
     /// Each instrument with no read due and no open submit loses its `base`,
-    /// its unsettled read and its journal (spec §1.9 Table).
+    /// its unsettled read and its journal, and is unmarked (spec §1.9
+    /// Table).
     fn drop_unread(&self) {
         let mut resting = self.reader.resting.lock().expect("resting lock");
         let left: Vec<u32> = resting
@@ -2773,6 +2791,7 @@ impl Runner {
             resting.table.base_from_apply.remove(&i);
             resting.reads.remove(&i);
             resting.journal.retain(|m| m.key.0 != i);
+            resting.marked.remove(&i);
         }
     }
 
@@ -2859,8 +2878,7 @@ impl Runner {
     /// Settle `read` of instrument `meta` (spec §1.9 Settle). A read that is
     /// not past `base` is dropped, one `warn`. Else it is compared with the
     /// table as of its head; when they differ, the scan, then the comparison
-    /// again, and the re-base when they still differ; `base` is the read
-    /// either way.
+    /// again, and [`Self::settle_or_rebase`].
     async fn settle(&self, meta: &InstrMeta, read: &OrderState) {
         {
             let resting = self.reader.resting.lock().expect("resting lock");
@@ -2885,6 +2903,7 @@ impl Runner {
             return false;
         }
         settle_to(table, journal, instr_id, read);
+        resting.marked.remove(&instr_id);
         resting.prune_applied();
         true
     }
@@ -3035,7 +3054,10 @@ impl Runner {
     /// The comparison after the scan (spec §1.9 Settle); when `read` still
     /// differs from the table as of its head, the re-base on it ([`rebase`]):
     /// one `OrderStatusReport` per entry it moved or made, one `error` per
-    /// entry it dropped. `base` is the read either way.
+    /// entry it dropped; `base` is the read, and the instrument is unmarked.
+    /// A read on which the re-base would take an entry off, of an
+    /// instrument not marked, is dropped instead, one `warn` naming each
+    /// such entry: nothing moves, and the instrument is marked.
     fn settle_or_rebase(&self, instr_id: u32, read: &OrderState) {
         let mut resting = self.reader.resting.lock().expect("resting lock");
         let open = self.open_submit(&resting.submits, instr_id);
@@ -3045,13 +3067,33 @@ impl Runner {
             placed,
             registered,
             cached,
+            marked,
             ..
         } = &mut *resting;
-        if agrees(&as_of(table, journal, instr_id, read.head), instr_id, read) {
+        let held = as_of(table, journal, instr_id, read.head);
+        if agrees(&held, instr_id, read) {
             settle_to(table, journal, instr_id, read);
+            marked.remove(&instr_id);
             resting.prune_applied();
             return;
         }
+        let going = going(table, &held, read);
+        if !going.is_empty() && marked.insert(instr_id) {
+            let entries: Vec<String> = going
+                .iter()
+                .map(|key| format!("{} ({:?})", venue_order_id(*key), held[key]))
+                .collect();
+            log::warn!(
+                "deriverse: order-state read of instrument {instr_id} at slot {} (sequence head \
+                 {}) does not hold {}, which the table holds as of that head and no report read \
+                 took off: the read is dropped, and the next read of the instrument decides",
+                read.slot,
+                read.head,
+                entries.join(", ")
+            );
+            return;
+        }
+        marked.remove(&instr_id);
         let at = format!(
             "deriverse: re-base of instrument {instr_id} on the read at slot {} (sequence head \
              {})",
@@ -3940,14 +3982,19 @@ impl DeriverseExecutionClient {
     }
 
     /// Abort and drain the task registry, end the websocket client, empty
-    /// the kept transactions (spec §1.9 Hint), drop the transport (spec
-    /// Invariant 17). Idempotent.
+    /// the kept transactions (spec §1.9 Hint), unmark every instrument
+    /// (spec §1.9 Settle), drop the transport (spec Invariant 17).
+    /// Idempotent.
     fn teardown(&mut self) {
         self.tasks.abort_all();
         if let Some(ws) = self.ws.take() {
             ws.disconnect();
         }
-        self.resting.lock().expect("resting lock").kept.clear();
+        {
+            let mut resting = self.resting.lock().expect("resting lock");
+            resting.kept.clear();
+            resting.marked.clear();
+        }
         self.transport = None;
         self.core.set_disconnected();
     }

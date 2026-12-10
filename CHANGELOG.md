@@ -1,6 +1,21 @@
 # Changelog
 
-## Unreleased
+## 0.3.0 (2026-12-11)
+
+Six fixes for resting orders and the transactions that carry them, and one for the account
+state. Six were found by running a strategy that quotes both sides through a `LiveNode` on
+mainnet, and the README's Execution section says what ran; the seventh, an order-state read
+of two moments that could count a fill twice, was found in the code and not observed. On
+0.2.x a maker's fill is lost when it stands in a route whose logs the runtime cut, reaches the
+node seconds late when the order is taken right after it lands, and reaches it with no trade
+id and no commission when a cancel of the order is confirmed first; an order can leave the
+client's table on one order-state read that is not of one moment; an order is rejected when
+the node that preflights it does not hold its blockhash, and a transaction that does not land
+is never sent again; an `AccountState` can show a balance off by a resting order's quantity
+until the next read. If you rest orders on 0.2.x, upgrade.
+Code that builds on `rpc::TransactionRead`, `TxOutcome`, `SubmitOutcome`, `execution::apply`,
+`SolanaRpc`, `TxSender::submit_and_confirm` or `TxLedger::insert_before_send` needs a change
+(the second entry of Fixed, and Changed, below).
 
 ### Fixed
 
@@ -76,7 +91,10 @@
   read. The first round whose ClientPrimary rows are those rows is the read, every account of it
   decoded from that one reply, its slot the reply's `context.slot`. Rows that change between
   every two of `execution::ACCOUNT_STATE_ROUNDS` (3) rounds are an `Err`. While its rows hold
-  still, a read with no orders row is one call and one with any is two.
+  still, a read with no orders row is one call and one with any is two. A reply that is itself
+  not of one moment (the last entry here) still gives such a balance for one read: once in an
+  hour of two-sided quoting on mainnet, where the read of several calls gave about eight
+  ([#50](https://github.com/cryptomaltese/deriverse-nt-community/issues/50)).
 - **A fill of a resting order inside another party's transaction whose logs the runtime cut
   was lost (0.2.0, 0.2.1, 0.2.2).** Solana keeps at most 10,000 bytes of a transaction's logs
   and writes `Log truncated` in place of the first line over that cap; aggregator routes that

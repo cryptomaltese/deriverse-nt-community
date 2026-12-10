@@ -5179,6 +5179,18 @@ fn errors_holding(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// The warn records this thread logged of an order-state read dropped by
+/// Settle that hold `text`.
+fn drops_holding(text: &str) -> Vec<String> {
+    captured_logs()
+        .into_iter()
+        .filter(|(level, msg)| {
+            *level == log::Level::Warn && msg.contains("the read is dropped") && msg.contains(text)
+        })
+        .map(|(_, msg)| msg)
+        .collect()
+}
+
 /// A connected client whose table holds bid 700 of the cached order
 /// `O-REST` (0.1 at `PX`, 0.06 remaining), with `base = (900, 5 000)`.
 async fn with_a_cached_order_on_chain(
@@ -5379,9 +5391,11 @@ async fn a_window_the_page_does_not_cover_is_re_based_not_scanned() {
     }
 }
 
-/// Spec §1.9 Re-base: an entry the read does not hold, with no report of
-/// its leaving found by the scan, goes with no event and one `error` that
-/// names it.
+/// Spec §1.9 Settle and Re-base: an entry two consecutive reads do not
+/// hold, with no report of its leaving found by either read's scan. The
+/// first read is dropped, one `warn` naming the entry, and the instrument
+/// is marked; at the second the entry goes with no event and one `error`
+/// that names it.
 #[tokio::test(start_paused = true)]
 async fn an_entry_gone_with_no_report_gives_no_event_and_one_error() {
     let primary = primary_address().await;
@@ -5397,15 +5411,317 @@ async fn an_entry_gone_with_no_report_gives_no_event_and_one_error() {
         "{orders:?} {reports:?}"
     );
     let table = client.table();
+    assert!(
+        table.entries.contains_key(&(0, 700)),
+        "the first read is dropped"
+    );
+    assert_eq!(table.base[&0], (900, 5_000));
+    assert_eq!(drops_holding("0-700").len(), 1);
+    assert_eq!(errors_holding("0-700"), Vec::<String>::new());
+
+    tokio::time::sleep(PASS).await;
+    let (reports, orders) = drained_reports(&mut rx);
+    assert!(
+        orders.is_empty() && reports.is_empty(),
+        "{orders:?} {reports:?}"
+    );
+    let table = client.table();
     assert!(table.entries.is_empty());
-    assert_eq!(table.base[&0], (910, 5_003));
+    assert_eq!(table.base[&0], (911, 5_003));
     assert_eq!(
         rpc.calls(Method::GetSignaturesForAddress),
-        1,
-        "scanned first"
+        2,
+        "scanned first, at each read"
     );
     let errors = errors_holding("0-700");
     assert_eq!(errors.len(), 1, "{errors:?}");
+    assert_eq!(drops_holding("0-700").len(), 1);
+}
+
+/// Spec §1.9 Settle: one reply that is not of one moment. The order rests,
+/// its submit's `N` at 5 001; the next reply's instrument header is past
+/// that `N` (head 5 002) and its order accounts do not hold the order. After
+/// the scan the read still lacks the entry, and the instrument is not
+/// marked: the read is dropped, one `warn` naming the entry, no `error`, no
+/// event, and `base` stays. Between that read and the next, a cancel of the
+/// order is sent to the venue, not denied, and another party's fill of it,
+/// hinted, is its maker `OrderFilled`. The next read holds the order: it
+/// agrees, and `base` is that read.
+#[tokio::test(start_paused = true)]
+async fn a_read_whose_header_is_past_an_order_its_order_accounts_lack_is_dropped_once() {
+    let spot = spot_id().await;
+    let primary = primary_address().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    script_order_state_row_kept(&rpc, &primary, 900, 5_000, &[]);
+    rpc.set_send_scripts(vec![
+        SendScript::confirmed(905, resting_at(700, QTY_RAW, 5_000)),
+        pending_script(),
+    ]);
+    let (mut client, mut rx, cache, feed) = test_client_hinted(rpc.clone());
+    client.connect().await.expect("connect");
+    drain(&mut rx);
+    submit(&client, &cache, &gtc("O-A", spot, OrderSide::Buy));
+    eventually(|| client.table().entries.contains_key(&(0, 700))).await;
+    assert_eq!(
+        shape(&drained_orders(&mut rx)),
+        [("Submitted", None), ("Accepted", vid(700))]
+    );
+    capture_logs();
+    // The torn reply: the header past the order's `N`, the order accounts
+    // without the order.
+    script_order_state_row_kept(&rpc, &primary, 906, 5_002, &[]);
+    tokio::time::sleep(PASS + A_LITTLE).await;
+    // The next reply holds the order, with what the fill below left.
+    script_order_state(&rpc, &primary, 908, 5_006, &[(700, 0, 60_000_000, PX_RAW)]);
+    tokio::time::sleep(PASS).await;
+
+    let (reports, events) = drained_reports(&mut rx);
+    assert!(
+        reports.is_empty() && events.is_empty(),
+        "{reports:?} {events:?}"
+    );
+    let table = client.table();
+    assert_eq!(table.entries[&(0, 700)], entry(0, PX_RAW, QTY_RAW, QTY_RAW));
+    assert_eq!(table.base[&0], (900, 5_000), "base stays");
+    let dropped = drops_holding("0-700");
+    assert_eq!(dropped.len(), 1, "{dropped:?}");
+    assert!(
+        dropped[0].contains("slot 906 (sequence head 5002)"),
+        "{dropped:?}"
+    );
+    assert_eq!(errors_holding("0-700"), Vec::<String>::new());
+
+    // Between the two reads: the cancel is sent, the fill applied.
+    client.cancel_order(cancel(spot, "O-A", vid(700))).unwrap();
+    eventually(|| rpc.sent().len() == 2).await;
+    let swap = swap_logs(700, 0, 40_000_000, 56, 5_002, false);
+    landed(&rpc, "SWAP", 907, swap.clone());
+    assert!(feed.notify("SWAP", 907, swap));
+    tokio::time::sleep(A_LITTLE).await;
+    let events = drained_orders(&mut rx);
+    assert_eq!(shape(&events), [("Filled", vid(700))], "no cancel denied");
+    assert_eq!(
+        fills_shown(&events),
+        [maker_usdc(
+            "0-5003-M",
+            "0.040000000",
+            PX,
+            "-0.00005600 USDC"
+        )]
+    );
+
+    // The next read agrees.
+    tokio::time::sleep(PASS).await;
+    let (reports, events) = drained_reports(&mut rx);
+    assert!(
+        reports.is_empty() && events.is_empty(),
+        "{reports:?} {events:?}"
+    );
+    let table = client.table();
+    assert_eq!(table.entries[&(0, 700)].remaining, 60_000_000);
+    assert_eq!(table.base[&0], (908, 5_006));
+    assert_eq!(drops_holding("0-700").len(), 1);
+    assert_eq!(errors_holding("0-700"), Vec::<String>::new());
+}
+
+/// Spec §1.9 Settle, Scan, Apply: a reply one slot ahead of its
+/// `context.slot`. Another party's swap fills all of our resting bid at
+/// slot 906, and no hint is applied. The read answered at `context.slot`
+/// 905 holds the instrument as of 906: its head past the swap, no order.
+/// Its scan of `(900, 905]` does not reach the swap, and the read is
+/// dropped: `base` stays at head 5 000, below the fill's line. The next
+/// read's scan of `(900, 907]` applies the swap: the order's one maker
+/// `OrderFilled`, and the entry goes.
+#[tokio::test(start_paused = true)]
+async fn a_whole_fill_one_slot_past_a_read_ahead_of_its_slot_is_one_order_filled() {
+    let primary = primary_address().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let (client, mut rx, _cache) = with_a_cached_order_on_chain(&rpc).await;
+    capture_logs();
+    landed(
+        &rpc,
+        "SWAP",
+        906,
+        swap_logs(700, 0, 60_000_000, 56, 5_000, false),
+    );
+    page(&rpc, &[("SWAP", 906)]);
+    script_order_state_row_kept(&rpc, &primary, 905, 5_004, &[]);
+    tokio::time::sleep(PASS + A_LITTLE).await;
+    script_order_state_row_kept(&rpc, &primary, 907, 5_004, &[]);
+    tokio::time::sleep(PASS).await;
+
+    assert!(drained_orders(&mut rx).is_empty());
+    let table = client.table();
+    assert!(table.entries.contains_key(&(0, 700)));
+    assert_eq!(table.base[&0], (900, 5_000));
+    assert!(
+        table.base[&0].1 <= 5_001,
+        "the fill's line is not below the head"
+    );
+    assert_eq!(drops_holding("0-700").len(), 1);
+    assert_eq!(
+        rpc.transaction_calls(),
+        Vec::<String>::new(),
+        "not in the window"
+    );
+
+    tokio::time::sleep(PASS).await;
+    let (reports, events) = drained_reports(&mut rx);
+    assert!(reports.is_empty(), "{reports:?}");
+    assert_eq!(shape(&events), [("Filled", vid(700))]);
+    assert_eq!(
+        fills_shown(&events),
+        [maker_usdc(
+            "0-5001-M",
+            "0.060000000",
+            PX,
+            "-0.00005600 USDC"
+        )]
+    );
+    let table = client.table();
+    assert!(table.entries.is_empty());
+    assert_eq!(table.base[&0], (907, 5_004));
+    assert_eq!(rpc.transaction_calls(), ["SWAP"]);
+    assert_eq!(errors_holding("0-700"), Vec::<String>::new());
+}
+
+/// Spec §1.9 Settle, Scan: the fill's transaction is not on the
+/// instrument's signature page yet at the first scan. Another party's swap
+/// fills all of our resting bid; the read after it holds no order, and its
+/// scan finds nothing to apply: the read is dropped. The page lists the swap
+/// by the next read's scan, which applies it: the order's one maker
+/// `OrderFilled`, and no entry is dropped with no event.
+#[tokio::test(start_paused = true)]
+async fn a_fill_the_page_lists_only_at_the_next_scan_is_one_order_filled() {
+    let primary = primary_address().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let (client, mut rx, _cache) = with_a_cached_order_on_chain(&rpc).await;
+    capture_logs();
+    landed(
+        &rpc,
+        "SWAP",
+        905,
+        swap_logs(700, 0, 60_000_000, 56, 5_000, false),
+    );
+    script_order_state_row_kept(&rpc, &primary, 910, 5_004, &[]);
+    tokio::time::sleep(2 * PASS + A_LITTLE).await;
+    assert_eq!(rpc.calls(Method::GetSignaturesForAddress), 1);
+    assert!(drained_orders(&mut rx).is_empty());
+    assert!(client.table().entries.contains_key(&(0, 700)));
+    assert_eq!(drops_holding("0-700").len(), 1);
+
+    page(&rpc, &[("SWAP", 905)]);
+    tokio::time::sleep(PASS).await;
+    let (reports, events) = drained_reports(&mut rx);
+    assert!(reports.is_empty(), "{reports:?}");
+    assert_eq!(shape(&events), [("Filled", vid(700))]);
+    assert_eq!(
+        fills_shown(&events),
+        [maker_usdc(
+            "0-5001-M",
+            "0.060000000",
+            PX,
+            "-0.00005600 USDC"
+        )]
+    );
+    assert!(client.table().entries.is_empty());
+    assert_eq!(client.table().base[&0], (911, 5_004));
+    assert_eq!(errors_holding("0-700"), Vec::<String>::new());
+}
+
+/// Spec §1.9 Settle: the mark lasts until a read settles. A read without
+/// the entry is dropped and marks the instrument; the next read holds the
+/// entry and agrees, which unmarks it; a later read without the entry is
+/// dropped again, not acted on, and the entry stays; the read after it
+/// holds the entry again and agrees.
+#[tokio::test(start_paused = true)]
+async fn a_read_that_agrees_unmarks_its_instrument() {
+    let primary = primary_address().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let (client, mut rx, _cache) = with_a_cached_order_on_chain(&rpc).await;
+    capture_logs();
+    let resting = [(700, 0, 60_000_000, PX_RAW)];
+    // The reads at 5, 10, 15 and 20 s: without, with, without, with.
+    script_order_state_row_kept(&rpc, &primary, 905, 5_000, &[]);
+    tokio::time::sleep(PASS + A_LITTLE).await;
+    script_order_state(&rpc, &primary, 906, 5_000, &resting);
+    tokio::time::sleep(PASS).await;
+    script_order_state_row_kept(&rpc, &primary, 907, 5_000, &[]);
+    tokio::time::sleep(PASS).await;
+    assert_eq!(drops_holding("0-700").len(), 1);
+    assert_eq!(
+        client.table().base[&0],
+        (906, 5_000),
+        "the second read agreed"
+    );
+    script_order_state(&rpc, &primary, 908, 5_000, &resting);
+    tokio::time::sleep(PASS).await;
+    assert_eq!(drops_holding("0-700").len(), 2, "dropped again");
+    assert_eq!(
+        client.table().entries[&(0, 700)],
+        entry(0, PX_RAW, QTY_RAW, 60_000_000)
+    );
+    assert_eq!(errors_holding("0-700"), Vec::<String>::new());
+
+    tokio::time::sleep(PASS).await;
+    assert_eq!(
+        client.table().base[&0],
+        (908, 5_000),
+        "the fourth read agreed"
+    );
+    assert!(drain(&mut rx)
+        .iter()
+        .all(|e| matches!(e, ExecutionEvent::Account(_))));
+}
+
+/// Spec §1.9 Settle, Re-base, Hint: a read that holds an order the table
+/// does not, and lacks no entry, is re-based on at once. An order of
+/// another origin rests at one read and is filled before the next: the
+/// re-base on the first makes it an entry and reports it, `ACCEPTED`; at the
+/// settle of the next, which no longer holds it, the scan applies the
+/// hinted fill, left to it, and the entry's report, `FILLED`, takes its
+/// event's place.
+#[tokio::test(start_paused = true)]
+async fn an_order_a_re_base_adopts_and_that_is_filled_before_the_next_read_is_reported_filled() {
+    let primary = primary_address().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    script_order_state_row_kept(&rpc, &primary, 900, 5_000, &[]);
+    let (mut client, mut rx, _cache, feed) = test_client_hinted(rpc.clone());
+    client.connect().await.expect("connect");
+    drain(&mut rx);
+    let other = (705, 1, 40_000_000, 77_000_000_000);
+    script_order_state(&rpc, &primary, 905, 5_003, &[other]);
+    tokio::time::sleep(PASS + A_LITTLE).await;
+    let swap = swap_logs(705, 1, 40_000_000, 56, 5_004, false);
+    landed(&rpc, "SWAP", 907, swap.clone());
+    page(&rpc, &[("SWAP", 907)]);
+    script_order_state_row_kept(&rpc, &primary, 908, 5_008, &[]);
+    assert!(feed.notify("SWAP", 907, swap));
+    tokio::time::sleep(2 * PASS).await;
+
+    let (reports, orders) = drained_reports(&mut rx);
+    assert!(orders.is_empty(), "{orders:?}");
+    let shown: Vec<_> = reports.iter().map(report_shown).collect();
+    assert_eq!(
+        shown,
+        [
+            (
+                "0-705".to_string(),
+                None,
+                OrderStatus::Accepted,
+                "0.040000000".to_string(),
+                "0.000000000".to_string()
+            ),
+            (
+                "0-705".to_string(),
+                None,
+                OrderStatus::Filled,
+                "0.040000000".to_string(),
+                "0.040000000".to_string()
+            ),
+        ]
+    );
+    assert!(client.table().entries.is_empty());
 }
 
 /// Spec §1.9 Re-base: an order of the read that the table does not hold
@@ -5576,8 +5892,9 @@ async fn a_maker_fill_read_before_its_order_s_submit_is_applied_reaches_the_node
 /// runs because the read holds an order of another origin, 705, which is
 /// left to the open submit.) The submit, applied after it, makes an entry
 /// of an order that rests no more. The next settle finds the read without
-/// it: the entry goes, with no event and one `error` (what closes the
-/// node's order is open, spec §7).
+/// it and drops that read, one `warn`; the settle after it finds the same:
+/// the entry goes, with no event and one `error` (what closes the node's
+/// order is open, spec §7), and the order of another origin is taken.
 #[tokio::test(start_paused = true)]
 async fn a_revoke_read_before_its_order_s_submit_is_applied_ends_in_the_entry_going() {
     let primary = primary_address().await;
@@ -5607,6 +5924,18 @@ async fn a_revoke_read_before_its_order_s_submit_is_applied_ends_in_the_entry_go
     tokio::time::sleep(PASS).await;
     let (reports, orders) = drained_reports(&mut rx);
     assert_eq!(shape(&orders), [("Accepted", vid(700))]);
+    assert!(reports.is_empty(), "{reports:?}");
+    assert_eq!(
+        client.table().entries.keys().collect::<Vec<_>>(),
+        [&(0, 700)],
+        "the read without it is dropped"
+    );
+    assert_eq!(drops_holding("0-700").len(), 1);
+    assert_eq!(errors_holding("0-700"), Vec::<String>::new());
+
+    tokio::time::sleep(PASS).await;
+    let (reports, orders) = drained_reports(&mut rx);
+    assert!(orders.is_empty(), "{orders:?}");
     // The order of another origin is taken now that no submit is open.
     assert_eq!(reports.len(), 1, "{reports:?}");
     assert_eq!(reports[0].venue_order_id, vid(705).unwrap());
@@ -7035,10 +7364,11 @@ async fn a_cut_inside_the_venue_s_invocation_after_our_fill_still_reports_the_fi
     assert_eq!(rpc.transaction_calls(), ["SWAP"]);
 }
 
-/// Spec §1.5, §1.9 Apply, Re-base: the reply counts one venue instruction,
-/// and the venue's leg comes after the cut: no line of it is read. One
-/// `error` names the cut; the next read holds no order, and the re-base
-/// drops the entry with no event and one `error` that names it.
+/// Spec §1.5, §1.9 Apply, Settle, Re-base: the reply counts one venue
+/// instruction, and the venue's leg comes after the cut: no line of it is
+/// read. One `error` names the cut; the next read holds no order and is
+/// dropped, one `warn`; the read after it holds none either, and the
+/// re-base drops the entry with no event and one `error` that names it.
 #[tokio::test(start_paused = true)]
 async fn a_venue_leg_after_the_cut_reads_nothing_and_the_re_base_drops_the_entry() {
     let primary = primary_address().await;
@@ -7055,13 +7385,27 @@ async fn a_venue_leg_after_the_cut_reads_nothing_and_the_re_base_drops_the_entry
         reports.is_empty() && events.is_empty(),
         "{reports:?} {events:?}"
     );
-    assert!(client.table().entries.is_empty());
     let cut = errors_holding("tx SWAP");
     assert_eq!(cut.len(), 1, "{cut:?}");
     assert!(
         cut[0].contains("1 of 1 venue invocations do not close before the cut"),
         "{cut:?}"
     );
+    assert!(
+        client.table().entries.contains_key(&(0, 700)),
+        "dropped read"
+    );
+    assert_eq!(drops_holding("0-700").len(), 1);
+    assert_eq!(errors_holding("0-700"), Vec::<String>::new());
+
+    tokio::time::sleep(PASS).await;
+    let (reports, events) = drained_reports(&mut rx);
+    assert!(
+        reports.is_empty() && events.is_empty(),
+        "{reports:?} {events:?}"
+    );
+    assert!(client.table().entries.is_empty());
+    assert_eq!(errors_holding("tx SWAP").len(), 1, "applied once");
     let gone = errors_holding("0-700");
     assert_eq!(gone.len(), 1, "{gone:?}");
     assert!(gone[0].contains("rests no more"), "{gone:?}");
@@ -7072,7 +7416,8 @@ async fn a_venue_leg_after_the_cut_reads_nothing_and_the_re_base_drops_the_entry
 /// fill's line. That line is no report: the notification does not name
 /// the signature, and when the scan reads the transaction its one line of
 /// ours yields nothing. One `error` names the cut and the venue invocation
-/// that does not close before it.
+/// that does not close before it. That read is dropped, the entry still in
+/// the table; the next read lacks the order too, and the entry goes.
 #[tokio::test(start_paused = true)]
 async fn a_line_of_ours_after_the_cut_is_never_read() {
     let primary = primary_address().await;
@@ -7111,6 +7456,19 @@ async fn a_line_of_ours_after_the_cut_is_never_read() {
         cut[0].contains("1 of 2 venue invocations do not close before the cut"),
         "{cut:?}"
     );
+    assert!(
+        client.table().entries.contains_key(&(0, 700)),
+        "dropped read"
+    );
+    assert_eq!(drops_holding("0-700").len(), 1);
+
+    tokio::time::sleep(PASS).await;
+    let (reports, events) = drained_reports(&mut rx);
+    assert!(
+        reports.is_empty() && events.is_empty(),
+        "{reports:?} {events:?}"
+    );
+    assert_eq!(rpc.transaction_calls(), ["SWAP"], "read once");
     assert!(client.table().entries.is_empty());
 }
 
@@ -7457,10 +7815,13 @@ async fn an_entry_a_submit_makes_on_an_instrument_with_no_base_is_scanned_from_t
     assert_eq!(table.base[&0], (TX_SLOT + 5, 5_004));
 }
 
-/// Spec Invariant 20: a `connect` with a table settles it like any read.
-/// The read taken at `connect` is settled at the first pass after it: the
-/// entry that left while the client was away goes, with one error, and the
-/// order that came becomes an entry and is reported.
+/// Spec Invariant 20, §1.9 Settle: a `connect` with a table settles it
+/// like any read. The read taken at `connect` is settled at the first pass
+/// after it. It lacks the entry that left while the client was away and
+/// holds an order that came: it is dropped whole, one `warn`, so neither
+/// the entry goes nor the order is taken. The read after it shows the same:
+/// the entry goes, with one error, and the order becomes an entry and is
+/// reported.
 #[tokio::test(start_paused = true)]
 async fn a_connect_with_a_table_settles_it_at_the_next_pass() {
     let primary = primary_address().await;
@@ -7478,12 +7839,24 @@ async fn a_connect_with_a_table_settles_it_at_the_next_pass() {
     tokio::time::sleep(PASS + A_LITTLE).await;
 
     let (reports, orders) = drained_reports(&mut rx);
+    assert!(
+        orders.is_empty() && reports.is_empty(),
+        "{orders:?} {reports:?}"
+    );
+    let table = client.table();
+    assert_eq!(table.entries.keys().collect::<Vec<_>>(), [&(0, 700)]);
+    assert_eq!(table.base[&0], (900, 5_000));
+    assert_eq!(drops_holding("0-700").len(), 1);
+    assert_eq!(errors_holding("0-700"), Vec::<String>::new());
+
+    tokio::time::sleep(PASS).await;
+    let (reports, orders) = drained_reports(&mut rx);
     assert!(orders.is_empty(), "{orders:?}");
     assert_eq!(reports.len(), 1);
     assert_eq!(reports[0].venue_order_id, vid(705).unwrap());
     let table = client.table();
     assert_eq!(table.entries.keys().collect::<Vec<_>>(), [&(0, 705)]);
-    assert_eq!(table.base[&0], (950, 5_100));
+    assert_eq!(table.base[&0], (951, 5_100));
     assert_eq!(errors_holding("0-700").len(), 1);
 }
 

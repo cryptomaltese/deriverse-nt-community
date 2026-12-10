@@ -1143,7 +1143,7 @@ async fn a_whole_fill_hinted_before_its_submit_is_applied_is_one_order_filled_af
         until(|| kinds(&seen, CID).contains(&"Filled")).await;
         *at_fill.borrow_mut() = Some((
             sent_at.elapsed(),
-            venue.rpc.calls(Method::GetMultipleAccounts),
+            venue.rpc.order_state_reads(),
             venue.rpc.calls(Method::GetSignaturesForAddress),
         ));
         tokio::time::sleep(TWO_PASSES).await;
@@ -1197,11 +1197,11 @@ async fn a_torn_read_leaves_the_order_open_and_its_fill_and_cancel_reach_the_nod
     } = stage(setup).await;
     let ran = play(&mut node, async {
         until(|| kinds(&seen, CID).contains(&"Accepted")).await;
-        let reads = venue.rpc.calls(Method::GetMultipleAccounts);
+        let reads = venue.rpc.order_state_reads();
         let (rpc, primary) = (&venue.rpc, &venue.primary);
         // The torn reply: the header past the order's `N`, no order.
         script_order_state_holding(rpc, primary, 906, 5_002, &[], [0; 4]);
-        until(|| venue.rpc.calls(Method::GetMultipleAccounts) > reads).await;
+        until(|| venue.rpc.order_state_reads() > reads).await;
         // The replies after it hold the order whole.
         venue.rests(908, 5_002, &[(700, 0, QTY_RAW, PX_RAW)]);
         // The torn read is settled.

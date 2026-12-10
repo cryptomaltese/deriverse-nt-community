@@ -66,9 +66,9 @@ use deriverse_nt::decode::logs::{LOG_TRUNCATED, PROGRAM_DATA_PREFIX};
 use deriverse_nt::decode::spot::spot_client_info;
 use deriverse_nt::execution::{
     venue_order_id, DeriverseExecutionClient, Entry, OrderTable, ACCOUNT_STATE_INTERVAL_SECS,
-    DERIVERSE_EXPIRED, DERIVERSE_NOT_RESTING, DERIVERSE_NO_MODIFY, DERIVERSE_NO_QUOTE,
-    DERIVERSE_PROGRAM_ERROR, DERIVERSE_SUBMIT_ERROR, FILL_REPORTS_MAX, HINT_ATTEMPTS,
-    HINT_KEPT_MAX, HISTORY_SCAN_MAX,
+    ACCOUNT_STATE_ROUNDS, DERIVERSE_EXPIRED, DERIVERSE_NOT_RESTING, DERIVERSE_NO_MODIFY,
+    DERIVERSE_NO_QUOTE, DERIVERSE_PROGRAM_ERROR, DERIVERSE_SUBMIT_ERROR, FILL_REPORTS_MAX,
+    HINT_ATTEMPTS, HINT_KEPT_MAX, HISTORY_SCAN_MAX,
 };
 use deriverse_nt::factories::DeriverseExecutionClientFactory;
 use deriverse_nt::rpc::http::definitive_reject;
@@ -695,13 +695,10 @@ async fn connect_skips_a_spot_orders_row_outside_the_directory() {
     let (mut client, mut rx, _cache) = test_client(rpc.clone());
     client.connect().await.expect("connect");
     assert!(client.is_connected());
+    assert_eq!(rpc.account_calls(), [(meta.lut_address.to_string(), None)]);
     assert_eq!(
-        rpc.account_calls(),
-        vec![
-            (meta.lut_address.to_string(), None),
-            (primary, None),
-            (infos, Some((0, 24 + 64 * 2))),
-        ]
+        rpc.account_state_calls(),
+        [vec![primary.clone()], vec![primary, infos]]
     );
     assert_eq!(account_states(&drain(&mut rx)).len(), 1);
     let warns: Vec<String> = captured_logs()
@@ -745,13 +742,12 @@ async fn connect_resolves_directory_and_emits_account_state() {
     client.connect().await.expect("connect");
     assert!(client.is_connected());
     assert_eq!(rpc.calls(Method::GetProgramAccounts), 2);
+    assert_eq!(rpc.account_calls(), [(meta.lut_address.to_string(), None)]);
+    // The ClientPrimary account alone, then with the SpotClientInfos
+    // account its row names.
     assert_eq!(
-        rpc.account_calls(),
-        vec![
-            (meta.lut_address.to_string(), None),
-            (primary, None),
-            (infos, Some((0, 24 + 64 * 2))),
-        ]
+        rpc.account_state_calls(),
+        [vec![primary.clone()], vec![primary, infos]]
     );
 
     let states = account_states(&drain(&mut rx));
@@ -778,8 +774,9 @@ async fn connect_resolves_directory_and_emits_account_state() {
         ),
         (8, 9)
     );
-    let last_answer = *rpc.answer_times(Method::GetAccountInfo).last().unwrap();
-    assert!(s.ts_event.as_u64() >= last_answer);
+    // The account-state read's second reply; the order-state read follows.
+    let read_answer = rpc.answer_times(Method::GetMultipleAccounts)[1];
+    assert!(s.ts_event.as_u64() >= read_answer);
     assert_eq!(client.last_read_slot(), 200);
     assert_eq!(client.task_count(), IDLE_TASKS, "the two intervals only");
 }
@@ -819,18 +816,24 @@ async fn connect_rpc_failure_is_err() {
     assert_eq!(client.task_count(), 0);
     assert!(drain(&mut rx).is_empty());
 
-    // A SpotClientInfo row of another client (spec §1.8).
+    // A SpotClientInfo row of another client (spec §1.8), in the reply
+    // whose ClientPrimary rows name it.
+    let infos = spot_client_infos_address(&ctx.dir, &ctx.dir.instruments[&0]).to_string();
     let rpc = Arc::new(ScriptedRpc::mainnet());
     rpc.set_account(&primary, &[10], client_primary_bytes(&[spot_orders_row(0)]));
     let mut theirs = our_row((1, 1), (0, 0));
     theirs.client = ClientId(66);
-    rpc.set_account(
-        &spot_client_infos_address(&ctx.dir, &ctx.dir.instruments[&0]).to_string(),
-        &[10],
-        infos_with(0, theirs),
+    rpc.set_account(&infos, &[10], infos_with(0, theirs));
+    let (mut client, mut rx, _cache) = test_client(rpc.clone());
+    let err = client.connect().await.unwrap_err();
+    assert!(
+        format!("{err:#}").contains("SpotClientInfo of instr 0 belongs to client 66, not 65"),
+        "{err:#}"
     );
-    let (mut client, mut rx, _cache) = test_client(rpc);
-    assert!(client.connect().await.is_err());
+    assert_eq!(
+        rpc.multi_calls(),
+        [vec![primary.clone()], vec![primary.clone(), infos]]
+    );
     assert!(!client.is_connected());
     assert!(drain(&mut rx).is_empty());
 
@@ -914,27 +917,184 @@ async fn no_client_is_built_at_an_order_state_interval_past_the_clock_s_range() 
     }
 }
 
+/// Spec §1.8: a read's accounts are whole accounts of one reply, and its
+/// slot is that reply's `context.slot`: here the second round's, the first
+/// having asked for the ClientPrimary account alone at an earlier slot.
 #[tokio::test]
-async fn account_read_slices_and_least_slot() {
+async fn account_read_is_whole_accounts_of_one_reply_at_its_slot() {
     let ctx = venue_ctx().await;
     let primary = ctx.client_primary.to_string();
     let infos = spot_client_infos_address(&ctx.dir, &ctx.dir.instruments[&0]).to_string();
     let rpc = Arc::new(ScriptedRpc::mainnet());
     rpc.set_account(
         &primary,
-        &[105],
+        &[105, 107],
         client_primary_bytes(&[token_row(USDC_TOKEN_ID, 1_000_000), spot_orders_row(3)]),
     );
-    rpc.set_account(&infos, &[101], infos_with(3, our_row((0, 0), (0, 0))));
+    rpc.set_account(&infos, &[107], infos_with(3, our_row((0, 0), (0, 0))));
 
     let (mut client, mut rx, _cache) = test_client(rpc.clone());
     client.connect().await.expect("connect");
     assert_eq!(
-        rpc.account_calls()[1..],
-        [(primary, None), (infos, Some((0, 280)))]
+        rpc.account_state_calls(),
+        [vec![primary.clone()], vec![primary, infos]]
     );
+    assert_eq!(rpc.account_calls().len(), 1, "the LUT's only");
     assert_eq!(account_states(&drain(&mut rx)).len(), 1);
-    assert_eq!(client.last_read_slot(), 101);
+    assert_eq!(client.last_read_slot(), 107);
+}
+
+/// Spec §1.8, §4: a read whose ClientPrimary rows change between every two
+/// of its rounds fails after `ACCOUNT_STATE_ROUNDS` replies, here
+/// `connect`'s `Err`. The control: rows that change one round less settle at
+/// the last round.
+#[tokio::test]
+async fn an_account_state_read_whose_rows_never_settle_fails_after_its_rounds() {
+    let ctx = venue_ctx().await;
+    let primary = ctx.client_primary.to_string();
+    let infos = spot_client_infos_address(&ctx.dir, &ctx.dir.instruments[&0]).to_string();
+    let primary_at = |temp_id| client_primary_bytes(&[spot_orders_row(temp_id)]);
+    let ours = our_row((0, 0), (0, 0));
+    for (changes, settles) in [
+        (ACCOUNT_STATE_ROUNDS - 1, false),
+        (ACCOUNT_STATE_ROUNDS - 2, true),
+    ] {
+        let rpc = Arc::new(ScriptedRpc::mainnet());
+        rpc.set_account(&primary, &[200], primary_at(1));
+        rpc.set_account(
+            &infos,
+            &[200],
+            spot_client_infos_bytes(&[SpotClientInfo::zeroed(), ours, ours, ours]),
+        );
+        // After each reply, the row moves to the next temp_id.
+        rpc.land_after_reads_of(
+            &primary,
+            (2..2 + changes)
+                .map(|temp_id| vec![(primary.clone(), primary_at(temp_id))])
+                .collect(),
+        );
+        let (mut client, mut rx, _cache) = test_client(rpc.clone());
+        let connected = client.connect().await;
+        assert_eq!(
+            rpc.account_state_calls().len(),
+            ACCOUNT_STATE_ROUNDS as usize,
+            "{settles}"
+        );
+        if settles {
+            connected.expect("settles at the last round");
+            assert_eq!(account_states(&drain(&mut rx)).len(), 1);
+        } else {
+            let err = connected.expect_err("never settles");
+            let text = format!("rows changed between every two of {ACCOUNT_STATE_ROUNDS}");
+            assert!(format!("{err:#}").contains(&text), "{err:#}");
+            assert!(!client.is_connected());
+            assert!(drain(&mut rx).is_empty());
+        }
+    }
+}
+
+/// Spec §1.8: the accounts of a read are of one chain state. A transaction
+/// of ours lands after the read's first reply: the cancel of our resting
+/// ask of 0.15 WSOL, whose tokens go from the orders row's in-orders back
+/// to the ClientPrimary Token row, or the placement of that ask, the
+/// reverse. The `AccountState` holds the WSOL of the state before the
+/// transaction or of the state after it, 1.15 in total either way.
+#[tokio::test]
+async fn an_account_state_is_of_one_chain_state_when_a_transaction_of_ours_lands_during_its_read() {
+    let ctx = venue_ctx().await;
+    let primary = ctx.client_primary.to_string();
+    let infos = spot_client_infos_address(&ctx.dir, &ctx.dir.instruments[&0]).to_string();
+    // The WSOL Token row and the orders row's in-orders WSOL, raw, and WSOL's
+    // (total, locked, free): the ask resting, and the ask canceled.
+    let resting = ((1_000_000_000, 150_000_000), (1.15, 0.15, 1.0));
+    let canceled = ((1_150_000_000, 0), (1.15, 0.0, 1.15));
+    let accounts = |(token, in_orders): (i64, i64)| {
+        vec![
+            (
+                primary.clone(),
+                client_primary_bytes(&[token_row(WSOL_TOKEN_ID, token), spot_orders_row(1)]),
+            ),
+            (
+                infos.clone(),
+                infos_with(1, our_row((0, 0), (in_orders, 0))),
+            ),
+        ]
+    };
+    for (case, before, after) in [
+        ("cancel", resting, canceled),
+        ("placement", canceled, resting),
+    ] {
+        let rpc = Arc::new(ScriptedRpc::mainnet());
+        for (account, bytes) in accounts(before.0) {
+            rpc.set_account(&account, &[200], bytes);
+        }
+        rpc.land_after_reads_of(&primary, vec![accounts(after.0)]);
+        let (mut client, mut rx, _cache) = test_client(rpc.clone());
+        client.connect().await.expect(case);
+        let states = account_states(&drain(&mut rx));
+        assert_eq!(states.len(), 1, "{case}");
+        let wsol = states[0]
+            .balances
+            .iter()
+            .find(|b| b.currency.code.as_str() == "WSOL")
+            .expect("a WSOL balance");
+        let money = |(total, locked, free): (f64, f64, f64)| {
+            let m = |v| Money::new(v, wsol.currency);
+            (m(total), m(locked), m(free))
+        };
+        let got = (wsol.total, wsol.locked, wsol.free);
+        assert!(
+            [money(before.1), money(after.1)].contains(&got),
+            "{case}: WSOL (total, locked, free) = {got:?} is of neither chain state"
+        );
+    }
+}
+
+/// Spec §1.8: a read whose ClientPrimary rows changed between two of its
+/// rounds goes again. A transaction of ours lands after the first round
+/// and releases the wallet's orders row of instrument 0, its tokens back in
+/// the Token row: the second round's ClientPrimary account holds no orders
+/// row, and the third round, the ClientPrimary account alone, is the read.
+#[tokio::test]
+async fn an_account_state_read_whose_rows_changed_between_rounds_settles_at_the_next_round() {
+    let ctx = venue_ctx().await;
+    let primary = ctx.client_primary.to_string();
+    let infos = spot_client_infos_address(&ctx.dir, &ctx.dir.instruments[&0]).to_string();
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    rpc.set_account(
+        &primary,
+        &[200],
+        client_primary_bytes(&[token_row(WSOL_TOKEN_ID, 1_000_000_000), spot_orders_row(1)]),
+    );
+    rpc.set_account(
+        &infos,
+        &[200],
+        infos_with(1, our_row((0, 0), (150_000_000, 0))),
+    );
+    rpc.land_after_reads_of(
+        &primary,
+        vec![vec![
+            (
+                primary.clone(),
+                client_primary_bytes(&[token_row(WSOL_TOKEN_ID, 1_150_000_000)]),
+            ),
+            (infos.clone(), infos_with(1, SpotClientInfo::zeroed())),
+        ]],
+    );
+    let (mut client, mut rx, _cache) = test_client(rpc.clone());
+    client.connect().await.expect("connect");
+    assert_eq!(
+        rpc.multi_calls(),
+        [
+            vec![primary.clone()],
+            vec![primary.clone(), infos],
+            vec![primary]
+        ]
+    );
+    let states = account_states(&drain(&mut rx));
+    assert_eq!(states.len(), 1);
+    // USDC, then WSOL: 1.15, all free.
+    assert_balance(&states[0].balances[1], 1.15, 0.0, 1.15);
 }
 
 #[tokio::test]
@@ -953,12 +1113,7 @@ async fn lower_slot_read_is_not_emitted() {
 
     client.query_account(query()).unwrap();
     eventually(|| client.task_count() == IDLE_TASKS).await;
-    let primary_reads = rpc
-        .account_calls()
-        .iter()
-        .filter(|(p, _)| *p == primary)
-        .count();
-    assert_eq!(primary_reads, 2);
+    assert_eq!(rpc.account_state_calls(), vec![vec![primary.clone()]; 2]);
     assert!(drain(&mut rx).is_empty(), "the slot-90 read is not emitted");
     assert_eq!(client.last_read_slot(), 100);
 }
@@ -977,7 +1132,7 @@ async fn query_account_emits_a_read() {
     // Not connected: no read.
     client.query_account(query()).unwrap();
     assert_eq!(client.task_count(), 0);
-    assert!(rpc.account_calls().is_empty());
+    assert_eq!(rpc.total_calls(), 0);
 
     client.connect().await.expect("connect");
     assert_eq!(account_states(&drain(&mut rx)).len(), 1);
@@ -1017,12 +1172,7 @@ async fn interval_read_emits_every_30_s() {
             .expect("open channel");
         assert!(matches!(event, ExecutionEvent::Account(_)), "{event:?}");
     }
-    let primary_reads = rpc
-        .account_calls()
-        .iter()
-        .filter(|(p, _)| *p == primary)
-        .count();
-    assert_eq!(primary_reads, 3);
+    assert_eq!(rpc.account_state_calls(), vec![vec![primary]; 3]);
 }
 
 #[tokio::test]
@@ -2676,7 +2826,10 @@ async fn post_confirm_account_state_follows_the_order_events() {
     assert!(state.ts_event >= last_fill.ts_event());
     assert_eq!(client.last_read_slot(), TX_SLOT);
     // The read follows the confirmation.
-    let read_at = *rpc.answer_times(Method::GetAccountInfo).last().unwrap();
+    let read_at = *rpc
+        .answer_times(Method::GetMultipleAccounts)
+        .last()
+        .unwrap();
     assert!(read_at >= rpc.answer_times(Method::GetTransaction)[0]);
 }
 
@@ -2700,12 +2853,7 @@ async fn post_confirm_read_below_confirmed_slot_is_not_emitted() {
     assert_eq!(client.last_read_slot(), 100);
     submit(&client, &cache, &ioc_buy("O-BELOW", spot, qty()));
     eventually(|| client.task_count() == IDLE_TASKS).await;
-    let primary_reads = || {
-        rpc.account_calls()
-            .iter()
-            .filter(|(p, _)| *p == primary)
-            .count()
-    };
+    let primary_reads = || rpc.account_state_calls().len();
     assert_eq!(primary_reads(), 2, "the post-confirm read ran");
     let events = drain(&mut rx);
     assert!(account_states(&events).is_empty(), "{events:?}");
@@ -4778,7 +4926,13 @@ async fn a_connect_with_an_empty_table_takes_the_orders_on_chain_as_its_table() 
     cache_open(&cache, &gtc("O-702", spot, OrderSide::Sell), 702);
     client.connect().await.expect("connect");
 
-    assert_eq!(rpc.multi_calls(), [order_state_accounts().await]);
+    // The account-state read's two rounds, then the order-state read.
+    let accounts = order_state_accounts().await;
+    let (primary, infos) = (accounts[0].clone(), accounts[2].clone());
+    assert_eq!(
+        rpc.multi_calls(),
+        [vec![primary.clone()], vec![primary, infos], accounts]
+    );
     let table = client.table();
     assert_eq!(
         table.entries,
@@ -4809,7 +4963,8 @@ async fn an_order_state_read_that_fails_at_connect_is_connect_s_err() {
     for (case, break_it) in [
         (
             "rpc",
-            &(|rpc: &ScriptedRpc| rpc.fail_multiple_accounts(true)) as &dyn Fn(&ScriptedRpc),
+            &(|rpc: &ScriptedRpc| rpc.set_account_info_failure(&instr0_pubkey(), true))
+                as &dyn Fn(&ScriptedRpc),
         ),
         ("walk", &|rpc: &ScriptedRpc| {
             rpc.set_account(&bids, &[900], vec![0; 24]);
@@ -4822,7 +4977,7 @@ async fn an_order_state_read_that_fails_at_connect_is_connect_s_err() {
         assert!(!client.is_connected(), "{case}: {err:#}");
         assert_eq!(client.task_count(), 0, "{case}");
         assert_eq!(client.table(), OrderTable::default(), "{case}");
-        assert_eq!(rpc.calls(Method::GetMultipleAccounts), 1, "{case}");
+        assert_eq!(rpc.order_state_reads(), 1, "{case}");
         // The account-state read came first, and was emitted.
         assert_eq!(account_states(&drain(&mut rx)).len(), 1, "{case}");
     }
@@ -4840,7 +4995,7 @@ async fn connect_reads_no_order_state_without_an_entry_or_a_spot_orders_row() {
     // No ClientPrimary account.
     let rpc = Arc::new(ScriptedRpc::mainnet());
     let (_client, _rx, _cache) = connected(rpc.clone()).await;
-    assert_eq!(rpc.calls(Method::GetMultipleAccounts), 0);
+    assert_eq!(rpc.order_state_reads(), 0);
     // An account with a token row only.
     let rpc = Arc::new(ScriptedRpc::mainnet());
     rpc.set_account(
@@ -4849,7 +5004,7 @@ async fn connect_reads_no_order_state_without_an_entry_or_a_spot_orders_row() {
         client_primary_bytes(&[token_row(USDC_TOKEN_ID, 12_340_000)]),
     );
     let (client, _rx, _cache) = connected(rpc.clone()).await;
-    assert_eq!(rpc.calls(Method::GetMultipleAccounts), 0);
+    assert_eq!(rpc.order_state_reads(), 0);
     assert_eq!(client.table(), OrderTable::default());
 }
 
@@ -4869,8 +5024,8 @@ async fn the_order_state_is_read_every_interval() {
         };
         let (mut client, _rx, _cache) = test_client_with(rpc.clone(), config);
         client.connect().await.expect("connect");
-        assert_eq!(rpc.calls(Method::GetMultipleAccounts), 1, "connect's read");
-        let reads = || rpc.calls(Method::GetMultipleAccounts);
+        assert_eq!(rpc.order_state_reads(), 1, "connect's read");
+        let reads = || rpc.order_state_reads();
         tokio::time::sleep(Duration::from_millis(period * 1_000 - 100)).await;
         assert_eq!(reads(), 1, "none before the interval ({secs})");
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -4915,7 +5070,7 @@ async fn a_connect_with_a_table_keeps_it() {
     // The chain moved on while the client was away.
     script_order_state(&rpc, &primary, 950, 5_100, &[(705, 1, QTY_RAW, PX_RAW)]);
     client.connect().await.expect("reconnect");
-    assert_eq!(rpc.calls(Method::GetMultipleAccounts), 2, "read at connect");
+    assert_eq!(rpc.order_state_reads(), 2, "read at connect");
     assert_eq!(client.table(), table, "settled like any read, not replaced");
 }
 
@@ -6398,7 +6553,7 @@ async fn a_hinted_fill_read_before_its_submit_on_an_instrument_connect_did_not_r
     let (mut client, mut rx, cache, feed) = test_client_hinted(rpc.clone());
     client.connect().await.expect("connect");
     drain(&mut rx);
-    assert_eq!(rpc.calls(Method::GetMultipleAccounts), 0, "no order state");
+    assert_eq!(rpc.order_state_reads(), 0, "no order state");
 
     submit(&client, &cache, &gtc("O-LATE", spot, OrderSide::Buy));
     eventually(|| rpc.sent().len() == 1).await;
@@ -6438,7 +6593,7 @@ async fn a_hinted_fill_read_before_its_submit_on_an_instrument_connect_did_not_r
     assert_eq!(client.table().entries, BTreeMap::new());
     assert_eq!(
         (
-            rpc.calls(Method::GetMultipleAccounts),
+            rpc.order_state_reads(),
             rpc.calls(Method::GetSignaturesForAddress)
         ),
         (0, 0)
@@ -6524,7 +6679,7 @@ async fn a_whole_fill_no_hint_named_after_the_instrument_left_the_read_set_is_on
         tokio::time::sleep(3 * PASS).await;
         assert!(client.table().entries.is_empty());
         let reads = 1 + u64::from(read_left);
-        assert_eq!(rpc.calls(Method::GetMultipleAccounts), reads, "{read_left}");
+        assert_eq!(rpc.order_state_reads(), reads, "{read_left}");
 
         // A full page of the instrument's transactions after the base, the
         // swap newest.
@@ -6861,21 +7016,15 @@ async fn a_partial_fill_and_its_removal_hinted_before_the_submit_is_applied_foll
     let rpc = Arc::new(ScriptedRpc::mainnet());
     // The submit's own poll sees it confirmed a second in.
     let (client, mut rx, _cache, feed) = hinted_with_a_submit_confirmed_late(&rpc, &[], 2).await;
-    let primary_reads = || {
-        let calls = rpc.account_calls();
-        calls
-            .iter()
-            .filter(|(account, _)| *account == primary)
-            .count()
-    };
-    let order_state_reads = rpc.calls(Method::GetMultipleAccounts);
+    let infos = order_state_accounts().await[2].clone();
+    let order_state_reads = rpc.order_state_reads();
     let swap = swap_logs_leaving(700, 0, QTY_RAW - 10, 56, 5_002, Some(10));
     landed(&rpc, "SWAP", 905, swap.clone());
     assert!(feed.notify("SWAP", 905, swap));
     tokio::time::sleep(A_LITTLE).await;
     assert_eq!(reads_of(&rpc, "SWAP"), 1, "read by its hint");
     assert!(drained_orders(&mut rx).is_empty(), "and not applied");
-    let reads_before = primary_reads();
+    let reads_before = rpc.account_state_calls().len();
 
     tokio::time::sleep(Duration::from_millis(1_500)).await;
     let events = drained_orders(&mut rx);
@@ -6900,8 +7049,12 @@ async fn a_partial_fill_and_its_removal_hinted_before_the_submit_is_applied_foll
         .iter()
         .all(|e| e.client_order_id() == ClientOrderId::from("O-LATE")));
     assert!(client.table().entries.is_empty());
-    assert_eq!(primary_reads() - reads_before, 1, "one account-state read");
-    assert_eq!(rpc.calls(Method::GetMultipleAccounts), order_state_reads);
+    assert_eq!(
+        rpc.account_state_calls()[reads_before..],
+        [vec![primary.clone()], vec![primary, infos]],
+        "one account-state read, its two rounds"
+    );
+    assert_eq!(rpc.order_state_reads(), order_state_reads);
     assert_eq!(rpc.calls(Method::GetSignaturesForAddress), 0);
     assert_eq!(reads_of(&rpc, "SWAP"), 1);
 }
@@ -7924,8 +8077,9 @@ const COUNTED: [Method; 5] = [
 /// What a resting order costs the endpoint (spec §1.8, §1.9, §4), counted
 /// over one minute of the default config with one order resting. Nothing
 /// happening: twelve order-state reads (one `getMultipleAccounts` every 5 s)
-/// and two account-state reads (the ClientPrimary account and one orders
-/// row each, every 30 s): 16 calls. A fill every ten seconds, each named by
+/// and two account-state reads (every 30 s, two `getMultipleAccounts` each:
+/// the ClientPrimary account, then it and the orders row's `SpotClientInfos`
+/// account): 16 calls. A fill every ten seconds, each named by
 /// its hint: one `getTransaction` and one account-state read more per fill,
 /// 34 calls; the reads agree with the table, so no page is asked.
 #[tokio::test(start_paused = true)]
@@ -7940,8 +8094,8 @@ async fn the_calls_a_resting_order_costs_the_endpoint_in_a_minute() {
     assert_eq!(
         calls_since(&rpc, &before),
         [
-            (Method::GetMultipleAccounts, 12),
-            (Method::GetAccountInfo, 4),
+            (Method::GetMultipleAccounts, 12 + 4),
+            (Method::GetAccountInfo, 0),
             (Method::GetTransaction, 0),
             (Method::GetSignaturesForAddress, 0),
             (Method::GetSignatureStatus, 0),
@@ -7972,8 +8126,8 @@ async fn the_calls_a_resting_order_costs_the_endpoint_in_a_minute() {
     assert_eq!(
         calls_since(&rpc, &before),
         [
-            (Method::GetMultipleAccounts, 12),
-            (Method::GetAccountInfo, 4 + 2 * 6),
+            (Method::GetMultipleAccounts, 12 + 4 + 2 * 6),
+            (Method::GetAccountInfo, 0),
             (Method::GetTransaction, 6),
             (Method::GetSignaturesForAddress, 0),
             (Method::GetSignatureStatus, 0),

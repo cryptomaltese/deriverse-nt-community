@@ -179,13 +179,17 @@
 //!
 //! # Account state (spec §1.8)
 //!
-//! A read is one `get_account_info` of the ClientPrimary account, then one per
-//! `SpotOrders` row `(i, temp_id)` with `i` in the directory, of `i`'s `SpotClientInfos`
-//! account at `data_slice = (0, 24 + 64·(temp_id + 1))`. Its slot is the least
-//! `context.slot` of its calls, an answer that carries none counting as 0. An
-//! absent ClientPrimary emits no `AccountState` and logs once at `warn`,
-//! naming the account. The balances are [`spot_balances`]. A read that finds
-//! the account also gives `c`, the client id [`apply`] reads lines by.
+//! A read is rounds of one `get_multiple_accounts` each, at most
+//! [`ACCOUNT_STATE_ROUNDS`]: a round asks for the ClientPrimary account and,
+//! per `SpotOrders` row `(i, temp_id)` of the round before with `i` in the
+//! directory, `i`'s whole `SpotClientInfos` account; the first round asks for
+//! the ClientPrimary account alone. The read is the first round whose
+//! ClientPrimary rows are the rows its accounts were asked by, every account
+//! decoded from that one reply; its slot is the reply's `context.slot`. No
+//! such round is `Err`. An absent ClientPrimary emits no `AccountState` and
+//! logs once at `warn`, naming the account. The balances are
+//! [`spot_balances`]. A read that finds the account also gives `c`, the
+//! client id [`apply`] reads lines by.
 //!
 //! A read is emitted (`reported = true`) iff its slot is ≥ the last emitted
 //! read's slot and ≥ the highest slot of a transaction whose spec §1.9
@@ -283,7 +287,7 @@ use crate::decode::client::{
 };
 use crate::decode::instr::decode_instr_account;
 use crate::decode::logs::{decode_reports, invocations_closed, DeriverseLogEvent, LOG_TRUNCATED};
-use crate::decode::spot::{client_orders, spot_client_info, spot_client_info_end, RestingOrder};
+use crate::decode::spot::{client_orders, spot_client_info, RestingOrder};
 use crate::rpc::ws::{DeriverseRpcSubscriptionClient, LogsNotification};
 use crate::rpc::{endpoint_text, SolanaRpc, ENDPOINT_TEXT_CHARS};
 use crate::tx::accounts::{
@@ -1281,6 +1285,9 @@ pub fn market_price_raw(
 
 /// Seconds between periodic spec §1.8 account-state reads (spec §4).
 pub const ACCOUNT_STATE_INTERVAL_SECS: u64 = 30;
+/// `getMultipleAccounts` rounds of one spec §1.8 account-state read at the
+/// most (spec §4).
+pub const ACCOUNT_STATE_ROUNDS: u32 = 3;
 /// Entries of one scan: one `getSignaturesForAddress` page (spec §1.9 Scan,
 /// §4).
 pub const HISTORY_SCAN_MAX: usize = 1_000;
@@ -1348,7 +1355,7 @@ fn venue_side(side: OrderSide) -> u8 {
 /// One spec §1.8 account-state read.
 #[derive(Clone)]
 pub struct SpotState {
-    /// The least `context.slot` of the read's calls.
+    /// The `context.slot` of the reply every account is decoded from.
     pub slot: u64,
     /// The ClientPrimary account's `id`: `c` (spec §1.9).
     pub client_id: u32,
@@ -1356,68 +1363,93 @@ pub struct SpotState {
     pub records: Vec<AssetRecord>,
     /// `(instr_id, row)` per read `SpotOrders` row.
     pub infos: Vec<(u32, SpotClientInfo)>,
-    /// Wall-clock time at which the read's last response arrived.
+    /// Wall-clock time at which that reply arrived.
     pub ts: UnixNanos,
 }
 
-/// Read the spot account state (spec §1.8): the ClientPrimary account, then
-/// the `SpotClientInfo` row of each `SpotOrders` row. `Ok(None)`: no
-/// ClientPrimary account, logged once at warn. A
-/// `SpotOrders` row whose instrument is outside the venue directory is
-/// skipped with a warn. A row owned by another client than the header's
-/// `id` is `Err`.
+/// Read the spot account state (spec §1.8): rounds of one
+/// `getMultipleAccounts` each, at most [`ACCOUNT_STATE_ROUNDS`]. A round asks
+/// for the ClientPrimary account and the `SpotClientInfos` account of each
+/// `SpotOrders` row, of an instrument inside the venue directory, that the
+/// round before read (the first round: none). The read is the first round
+/// whose ClientPrimary rows are those rows, decoded wholly from its reply.
+/// `Ok(None)`: no ClientPrimary account, logged once at warn. A `SpotOrders`
+/// row whose instrument is outside the venue directory is skipped with a
+/// warn. `Err`: no such round, a row owned by another client than the
+/// header's `id`, an RPC failure, a failed decode.
 pub async fn read_spot_state(
     rpc: &dyn SolanaRpc,
     ctx: &VenueContext,
     clock: &AtomicTime,
 ) -> anyhow::Result<Option<SpotState>> {
     let version = ctx.dir.version;
-    let primary = ctx.client_primary.to_string();
-    let Some((mut slot, bytes)) = rpc.get_account_info(&primary, None).await? else {
-        log::warn!(
-            "deriverse: no ClientPrimary account {primary}: no AccountState (run drv-setup)"
-        );
-        return Ok(None);
-    };
-    let mut ts = clock.get_time_ns();
-    let (header, records) = decode_client_primary(&bytes, version)?;
-    let mut infos = Vec::new();
-    for (instr_id, temp_id) in spot_orders_records(&records) {
-        let Some(meta) = ctx.dir.instruments.get(&instr_id) else {
+    let mut rows: Vec<(u32, u32)> = Vec::new();
+    for _ in 0..ACCOUNT_STATE_ROUNDS {
+        let asked: Vec<(u32, u32, Pubkey)> = rows
+            .iter()
+            .filter_map(|&(instr_id, temp_id)| {
+                let meta = ctx.dir.instruments.get(&instr_id)?;
+                Some((instr_id, temp_id, spot_client_infos_address(&ctx.dir, meta)))
+            })
+            .collect();
+        let keys: Vec<String> = std::iter::once(ctx.client_primary)
+            .chain(asked.iter().map(|(_, _, address)| *address))
+            .map(|k| k.to_string())
+            .collect();
+        let (slot, accounts) = rpc.get_multiple_accounts(&keys).await?;
+        let ts = clock.get_time_ns();
+        let Some(primary) = accounts.first().and_then(Option::as_deref) else {
             log::warn!(
-                "deriverse: SpotOrders row of instr {instr_id} (temp_id {temp_id}) is outside \
-                 the venue directory: skipped; its available and in-orders tokens are not in \
-                 the AccountState, nor its resting orders in the status reports \
-                 [log:outside-row-skip]"
+                "deriverse: no ClientPrimary account {}: no AccountState (run drv-setup)",
+                keys[0]
             );
-            continue;
+            return Ok(None);
         };
-        let address = spot_client_infos_address(&ctx.dir, meta);
-        let (info_slot, info_bytes) = rpc
-            .get_account_info(
-                &address.to_string(),
-                Some((0, spot_client_info_end(temp_id))),
-            )
-            .await?
-            .with_context(|| format!("no SpotClientInfos account {address} (instr {instr_id})"))?;
-        ts = clock.get_time_ns();
-        slot = slot.min(info_slot);
-        let info = spot_client_info(&info_bytes, version, instr_id, temp_id)?;
-        anyhow::ensure!(
-            info.client.0 == header.id.0,
-            "SpotClientInfo of instr {instr_id} belongs to client {}, not {}",
-            info.client.0,
-            header.id.0
-        );
-        infos.push((instr_id, info));
+        let (header, records) = decode_client_primary(primary, version)?;
+        let read = spot_orders_records(&records);
+        if read != rows {
+            rows = read;
+            continue;
+        }
+        for (instr_id, temp_id) in &rows {
+            if !ctx.dir.instruments.contains_key(instr_id) {
+                log::warn!(
+                    "deriverse: SpotOrders row of instr {instr_id} (temp_id {temp_id}) is \
+                     outside the venue directory: skipped; its available and in-orders tokens \
+                     are not in the AccountState, nor its resting orders in the status reports \
+                     [log:outside-row-skip]"
+                );
+            }
+        }
+        let mut infos = Vec::new();
+        for (at, (instr_id, temp_id, address)) in asked.into_iter().enumerate() {
+            let bytes = accounts
+                .get(at + 1)
+                .and_then(Option::as_deref)
+                .with_context(|| {
+                    format!("no SpotClientInfos account {address} (instr {instr_id})")
+                })?;
+            let info = spot_client_info(bytes, version, instr_id, temp_id)?;
+            anyhow::ensure!(
+                info.client.0 == header.id.0,
+                "SpotClientInfo of instr {instr_id} belongs to client {}, not {}",
+                info.client.0,
+                header.id.0
+            );
+            infos.push((instr_id, info));
+        }
+        return Ok(Some(SpotState {
+            slot,
+            client_id: header.id.0,
+            records,
+            infos,
+            ts,
+        }));
     }
-    Ok(Some(SpotState {
-        slot,
-        client_id: header.id.0,
-        records,
-        infos,
-        ts,
-    }))
+    anyhow::bail!(
+        "the ClientPrimary account's SpotOrders rows changed between every two of \
+         {ACCOUNT_STATE_ROUNDS} getMultipleAccounts rounds: no AccountState"
+    )
 }
 
 /// One spec §1.8 order-state read of an instrument.

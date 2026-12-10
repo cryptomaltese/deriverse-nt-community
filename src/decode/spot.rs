@@ -55,8 +55,7 @@ const _: () = assert!(offset_of!(Order, cl_next) == 56);
 const _: () = assert!(size_of::<PxOrders>() == PX_ORDERS_LEN);
 const _: () = assert!(offset_of!(PxOrders, price) == 0);
 
-/// The length of the `SpotClientInfos` prefix that ends with row `temp_id`:
-/// the `data_slice = (0, spot_client_info_end(temp_id))` read of that row.
+/// The length of the `SpotClientInfos` prefix that ends with row `temp_id`.
 #[must_use]
 pub fn spot_client_info_end(temp_id: u32) -> u64 {
     SPOT_TRADE_HEADER_LEN as u64 + SPOT_CLIENT_INFO_LEN as u64 * (u64::from(temp_id) + 1)
@@ -314,7 +313,7 @@ mod tests {
         assert!(spot_client_info(&good, 1, 3, u32::MAX).is_err());
         assert!(spot_client_info(&good[..good.len() - 1], 1, 3, 1).is_err());
         assert!(spot_client_info(&good[..SPOT_TRADE_HEADER_LEN - 1], 1, 3, 0).is_err());
-        // The data_slice (0, 24 + 64·(temp_id + 1)) holds exactly the row.
+        // The prefix that ends with the row is enough.
         let slice = &good[..SPOT_TRADE_HEADER_LEN + 64 * 2];
         assert_eq!(
             spot_client_info(slice, 1, 3, 1).unwrap().client,

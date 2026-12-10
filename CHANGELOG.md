@@ -4,6 +4,20 @@
 
 ### Fixed
 
+- **An `AccountState` could mix two chain states (0.1.0 to 0.2.2).** The account-state read
+  took the ClientPrimary account (the Token rows and the `SpotOrders` rows) in one
+  `getAccountInfo`, then each orders row's `SpotClientInfo` (available and in-orders tokens) in
+  one more each. A transaction of the wallet that landed between two of those calls put them in
+  different chain states: after a cancel, a token's total was short by the canceled order's
+  quantity, after a placement over by it, until the next read; and when the transaction released
+  the wallet's orders row, the read failed with `SpotClientInfo of instr 0 belongs to client 0,
+  not 65` (logged at `error`; at `connect`, `connect`'s `Err`). No order event or fill was
+  affected. The read is now rounds of one `getMultipleAccounts` each: the ClientPrimary account
+  alone, then it and the whole `SpotClientInfos` account of each orders row the round before
+  read. The first round whose ClientPrimary rows are those rows is the read, every account of it
+  decoded from that one reply, its slot the reply's `context.slot`. Rows that change between
+  every two of `execution::ACCOUNT_STATE_ROUNDS` (3) rounds are an `Err`. While its rows hold
+  still, a read with no orders row is one call and one with any is two.
 - **A fill of a resting order inside another party's transaction whose logs the runtime cut
   was lost (0.2.0, 0.2.1, 0.2.2).** Solana keeps at most 10,000 bytes of a transaction's logs
   and writes `Log truncated` in place of the first line over that cap; aggregator routes that

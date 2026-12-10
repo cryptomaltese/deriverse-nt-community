@@ -13,9 +13,14 @@
 //! (`SpotBidOrders`, `SpotAskOrders`, `SpotLines`) are served empty;
 //! `script_order_state` writes a client's resting orders into them.
 //!
-//! `get_multiple_accounts` answers from the same accounts, all at one slot:
-//! `SLOT_A` at first or the slot `set_multi_slot` gives, and one slot on
-//! with every reply, as a chain's reads are. `get_transaction` reads
+//! `get_multiple_accounts` answers from the same accounts, all at one slot.
+//! A reply that asks for an instrument account (an order-state read) answers
+//! at `SLOT_A` at first or the slot `set_multi_slot` gives, and one slot on
+//! with every such reply, as a chain's reads are; any other reply (an
+//! account-state read) at the least next slot of the accounts it asks, each
+//! account's slots moving on as at `get_account_info`. A change
+//! `land_after_reads_of` scripts lands after a reply, between two reads.
+//! `get_transaction` reads
 //! the confirm script of a signature the mock was sent, else the
 //! transaction `set_transaction` scripted under it, else `None`.
 //! `get_signatures_for_address` serves the page `set_signatures` scripted.
@@ -211,6 +216,10 @@ impl Default for SendScript {
     }
 }
 
+/// What a transaction leaves the accounts it writes holding: `(account,
+/// bytes)` each.
+pub type Change = Vec<(String, Vec<u8>)>;
+
 struct Account {
     slots: Seq<u64>,
     bytes: Vec<u8>,
@@ -235,8 +244,9 @@ struct State {
     /// The signature of every `get_signature_status` call, in order.
     status_calls: Vec<String>,
     answers: Vec<(Method, u64)>,
-    /// `get_multiple_accounts`: the `context.slot` of the next reply (`None`:
-    /// `SLOT_A`), whether it fails, and the accounts each call asked.
+    /// `get_multiple_accounts`: the `context.slot` of the next order-state
+    /// reply (`None`: `SLOT_A`), whether it fails, and the accounts each call
+    /// asked.
     multi_slot: Option<u64>,
     multi_fails: bool,
     multi_calls: Vec<Vec<String>>,
@@ -248,9 +258,29 @@ struct State {
     signatures_fail: bool,
     /// The signature of every `get_transaction` call, in order.
     transaction_calls: Vec<String>,
+    /// `land_after_reads_of`: the account whose replies the changes follow,
+    /// and the changes left.
+    landings: Option<(String, VecDeque<Change>)>,
 }
 
 impl State {
+    /// After a reply that held the accounts `read`: the next change
+    /// `land_after_reads_of` scripted, when `read` holds its account.
+    fn land_after(&mut self, read: &[String]) {
+        let Some((pubkey, changes)) = self.landings.as_mut() else {
+            return;
+        };
+        if !read.contains(pubkey) {
+            return;
+        }
+        for (account, bytes) in changes.pop_front().unwrap_or_default() {
+            self.accounts
+                .get_mut(&account)
+                .expect("a change lands on an account the mock serves")
+                .bytes = bytes;
+        }
+    }
+
     fn template(&self, index: usize) -> SendScript {
         self.templates
             .get(index)
@@ -373,8 +403,9 @@ impl ScriptedRpc {
         self.state.lock().expect("scripted rpc lock")
     }
 
-    /// Serve `bytes` at `pubkey`; call `i` answers at `slots[i]` (the last
-    /// slot repeats). Replaces any earlier account at `pubkey`.
+    /// Serve `bytes` at `pubkey`; read `i` of it (a `get_account_info`, or
+    /// an account-state `get_multiple_accounts`) answers at `slots[i]` (the
+    /// last slot repeats). Replaces any earlier account at `pubkey`.
     pub fn set_account(&self, pubkey: &str, slots: &[u64], bytes: Vec<u8>) {
         self.st().accounts.insert(
             pubkey.to_string(),
@@ -385,7 +416,8 @@ impl ScriptedRpc {
         );
     }
 
-    /// `get_account_info(pubkey)` returns `Err` while `failing`.
+    /// `get_account_info(pubkey)` returns `Err` while `failing`, and so does
+    /// a `get_multiple_accounts` that asks for `pubkey`.
     pub fn set_account_info_failure(&self, pubkey: &str, failing: bool) {
         let mut st = self.st();
         st.failing_accounts.retain(|p| p != pubkey);
@@ -481,10 +513,19 @@ impl ScriptedRpc {
         self.st().sent.clone()
     }
 
-    /// The `context.slot` of the next `get_multiple_accounts` reply; each
-    /// reply after it is one slot on.
+    /// The `context.slot` of the next order-state `get_multiple_accounts`
+    /// reply; each such reply after it is one slot on.
     pub fn set_multi_slot(&self, slot: u64) {
         self.st().multi_slot = Some(slot);
+    }
+
+    /// Transactions that land between two reads: after each of the next
+    /// replies that hold `pubkey` (a `get_account_info` of it, a
+    /// `get_multiple_accounts` that asks for it), the next of `changes`
+    /// lands, each `(account, bytes)` of it served from then on at that
+    /// account's slots.
+    pub fn land_after_reads_of(&self, pubkey: &str, changes: Vec<Change>) {
+        self.st().landings = Some((pubkey.to_string(), changes.into()));
     }
 
     /// `get_multiple_accounts` returns `Err` while `failing`.
@@ -496,6 +537,32 @@ impl ScriptedRpc {
     #[must_use]
     pub fn multi_calls(&self) -> Vec<Vec<String>> {
         self.st().multi_calls.clone()
+    }
+
+    /// The order-state reads of instrument 0: the `get_multiple_accounts`
+    /// calls that asked for its account.
+    #[must_use]
+    pub fn order_state_reads(&self) -> u64 {
+        let instr = instr0_pubkey();
+        self.st()
+            .multi_calls
+            .iter()
+            .filter(|keys| keys.contains(&instr))
+            .count() as u64
+    }
+
+    /// The accounts each `get_multiple_accounts` call of an account-state
+    /// read asked, in order: the calls that asked for no instrument-0
+    /// account.
+    #[must_use]
+    pub fn account_state_calls(&self) -> Vec<Vec<String>> {
+        let instr = instr0_pubkey();
+        self.st()
+            .multi_calls
+            .iter()
+            .filter(|keys| !keys.contains(&instr))
+            .cloned()
+            .collect()
     }
 
     /// A transaction of the chain that this mock was not sent:
@@ -545,10 +612,12 @@ impl SolanaRpc for ScriptedRpc {
                 "scripted getAccountInfo failure for {pubkey}"
             ))
         } else {
-            Ok(st
+            let read = st
                 .accounts
                 .get_mut(pubkey)
-                .map(|a| (a.slots.next(), slice(&a.bytes, data_slice))))
+                .map(|a| (a.slots.next(), slice(&a.bytes, data_slice)));
+            st.land_after(&[pubkey.to_string()]);
+            Ok(read)
         };
         st.answered(Method::GetAccountInfo);
         answer
@@ -663,12 +732,31 @@ impl SolanaRpc for ScriptedRpc {
         st.multi_calls.push(pubkeys.to_vec());
         st.answered(Method::GetMultipleAccounts);
         anyhow::ensure!(!st.multi_fails, "scripted getMultipleAccounts failure");
-        let slot = st.multi_slot.unwrap_or(SLOT_A);
-        st.multi_slot = Some(slot + 1);
+        if let Some(p) = pubkeys.iter().find(|p| st.failing_accounts.contains(p)) {
+            anyhow::bail!("scripted getMultipleAccounts failure for {p}");
+        }
+        let instr_tag = (AccountType::Instr as u32).to_le_bytes();
+        let order_state = pubkeys.iter().any(|p| {
+            st.accounts
+                .get(p)
+                .is_some_and(|a| a.bytes.starts_with(&instr_tag))
+        });
+        let slot = if order_state {
+            let slot = st.multi_slot.unwrap_or(SLOT_A);
+            st.multi_slot = Some(slot + 1);
+            slot
+        } else {
+            pubkeys
+                .iter()
+                .filter_map(|p| st.accounts.get_mut(p).map(|a| a.slots.next()))
+                .min()
+                .unwrap_or(SLOT_A)
+        };
         let accounts = pubkeys
             .iter()
             .map(|p| st.accounts.get(p).map(|a| a.bytes.clone()))
             .collect();
+        st.land_after(pubkeys);
         Ok((slot, accounts))
     }
 
@@ -995,7 +1083,7 @@ pub type Resting = (i64, u8, i64, i64);
 /// order on the instrument, a record of asset id 0 in the row's place,
 /// `temp_id` 1, value `slot`), that row with each side's head and count, the
 /// two orders accounts (a side's orders chained by `cl_next` in the order
-/// given) and the lines account (one line per order); the next
+/// given) and the lines account (one line per order); the next order-state
 /// `get_multiple_accounts` answers at `slot`, and each one after it one slot
 /// on.
 pub fn script_order_state(

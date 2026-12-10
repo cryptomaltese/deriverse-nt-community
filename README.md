@@ -478,7 +478,8 @@ reads). A node without history answers both with `TransactionHistoryNotAvailable
 whose transaction passes preflight never reaches a terminal event. The
 execution client also asks for `logsSubscribe` (the logs that mention the
 venue program), `getMultipleAccounts` and `getSignaturesForAddress`: how it
-learns of a resting order's fill. The default endpoint is Deriverse's own, and
+learns of a resting order's fill; `getMultipleAccounts` also reads the
+account state. The default endpoint is Deriverse's own, and
 it serves the first four. Against it the client has used `logsSubscribe`,
 `getMultipleAccounts` and `getSignaturesForAddress` on mainnet (2026-12-09).
 The execution client's

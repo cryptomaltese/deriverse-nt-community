@@ -324,8 +324,7 @@ The unit of `perp_funding_rate`: Invariant 9; the emitted unit: §6.
   `temp_id` (offset `24 + 64·temp_id`) of instrument `i`'s
   `SpotClientInfos` account (`AccountType` 12; instrument PDA, §1.4),
   one per ClientPrimary `SpotOrders` row (`asset_id_value = i`, `temp_id`;
-  kit `client-queries.ts:78–93, 154–200`), read at `data_slice = (0, 24 +
-  64·(temp_id + 1))`; `client ≠` header `id` ⇒ `Err`.
+  kit `client-queries.ts:78–93, 154–200`); `client ≠` header `id` ⇒ `Err`.
   Bid / ask order count = the high u16 of `bids_entry` / `asks_entry`
   (`client-queries.ts:182–185`).
 - Order-state read of instrument `i`: one `getMultipleAccounts` at
@@ -358,18 +357,22 @@ The unit of `perp_funding_rate`: Invariant 9; the emitted unit: §6.
   One `AccountBalance` per token, in ascending token id: two tokens whose
   tickers resolve to one currency code are two balances of that currency in
   the one `AccountState`, and the read logs a `warn` naming both.
-  A read = one `get_account_info` of ClientPrimary, then one
-  `SpotClientInfo` read per `SpotOrders` row inside the directory (a row
-  outside it is skipped, one `warn`); its slot = the least
-  `context.slot` over its calls, an answer that carries none counting as 0. A read
-  with no ClientPrimary emits no `AccountState` and logs once at `warn`,
-  naming the account. Read and emitted (`reported = true`) at connect, after
+  A read = rounds `k = 1, 2, …`, at most `ACCOUNT_STATE_ROUNDS`, each one
+  `getMultipleAccounts` at `commitment` of ClientPrimary and the whole
+  `SpotClientInfos` account of `i` per row `(i, temp_id) ∈ rows_{k−1}` with
+  `i` inside the directory; `rows_0 = ∅`, `rows_k` = the `SpotOrders` rows
+  of round `k`'s ClientPrimary. The read is the first round with `rows_k =
+  rows_{k−1}`: every account it decodes is of that one reply, and its slot
+  is the reply's `context.slot`; no such round ⇒ `Err`. A row outside the
+  directory is skipped, one `warn`. A read with no ClientPrimary emits no
+  `AccountState` and logs once at `warn`, naming the account. Read and
+  emitted (`reported = true`) at connect, after
   each `Confirmed` outcome of a poll and its §1.9 events, after the §1.9
   events of each other applied transaction that has any beside a cancel's
   `no cancel report` rejection (§1.9 Cancel), on `query_account`,
   and every `ACCOUNT_STATE_INTERVAL_SECS`; a read is emitted only at a slot ≥
   the last emitted read's slot and ≥ the highest slot of a poll's `Confirmed`
-  outcome or of a transaction with such an event. A read that fails (an RPC error, a failed decode) at `connect`
+  outcome or of a transaction with such an event. A read that fails at `connect`
   is `connect`'s `Err`: the client is not connected and has started no
   task. Any other read that fails is logged at `error`.
 
@@ -1094,6 +1097,7 @@ the adapter authenticates the venue, not the Strategy.
 | `UNSERVED_AFTER` | 2 | `contradictions` at which a subscription is unserved (Invariant 2) |
 | `market_slippage_bps` default | 50 bps | adapter default |
 | `ACCOUNT_STATE_INTERVAL_SECS` | 30 s | adapter default (§1.8) |
+| `ACCOUNT_STATE_ROUNDS` | 3 | `getMultipleAccounts` rounds of one account-state read at the most (§1.8) |
 | `order_state_interval_secs` default | 5 s | adapter default (§1.9 Read) |
 | `HINT_ATTEMPTS` | 3 | `getTransaction` reads of a hinted signature (§1.9 Hint) |
 | `HINT_KEPT_MAX` | 64 | transactions the hint keeps (§1.9 Hint) |

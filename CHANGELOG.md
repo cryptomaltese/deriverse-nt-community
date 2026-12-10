@@ -15,8 +15,8 @@
   its first `Log truncated` line, and never a line at or after it: that fill is the order's
   maker `OrderFilled`, with its trade id and rebate. A transaction whose venue invocations do
   not all close before the marker (the count of venue instructions below) is read up to the
-  marker, with one error naming the cut; the next order-state read settles what the cut held,
-  as before. A fill whose line stands at or after the marker, of an order that rests no more,
+  marker, with one error naming the cut; the order-state reads that follow settle what the cut
+  held, as before. A fill whose line stands at or after the marker, of an order that rests no more,
   still reaches the node in no event. 0.1.x rested no order; there, an IOC of the client's own
   whose logs were cut took the anomaly row, as it still does when its invocation is cut.
 - **A fill read before the client applied its order's own submit reached the node late
@@ -34,8 +34,27 @@
   the instrument settles past the fill's line before the submit's outcome, the line is not
   read, as when the transaction was left to the scan. At most
   `execution::HINT_KEPT_MAX` (64) are kept; `stop`, `disconnect` and `dispose` drop them.
+- **A resting order left the client's table on the word of one order-state read (0.2.0, 0.2.1,
+  0.2.2).** One `getMultipleAccounts` reply is not always of one moment: the instrument's header
+  can be newer than its order accounts, or the whole reply a slot ahead of its `context.slot`;
+  and the transaction that took an order off the book can be missing from the signature page
+  when the scan reads it. When such a read lacked an order the table held and the scan found no
+  report of its leaving, the re-base dropped the entry with an error and no event. A cancel of
+  the order was then denied until a later read brought the entry back, and a fill of it whose
+  line stood below that read's head, or whose transaction the page listed only later, reached
+  the node in no event. A read on which the re-base would take an entry off is now dropped
+  once, with one warning, and the next read of the instrument decides: its scan covers both
+  intervals, a fill it finds is the order's maker `OrderFilled`, and an entry that read lacks
+  too goes as before. A read that only holds an order the table does not, or a lower
+  `remaining`, is acted on at once, as before; one that also lacks an entry waits with it.
 
 ### Changed
+
+- **An entry the chain no longer holds, with no report of its leaving that the client can read,
+  goes one order-state read later**: at the second consecutive read that lacks it, with the
+  same error. A fill of an entry reaches the node by the settling of the first read at or past
+  its slot, or of the read after it when that one is dropped: up to three
+  `order_state_interval_secs` after its slot, from two.
 
 - **`getTransaction` counts the venue program's instructions**, top-level and inner, each
   program read through the message's account keys and `meta.loadedAddresses`; none when the

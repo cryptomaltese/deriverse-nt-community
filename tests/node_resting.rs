@@ -12,7 +12,8 @@
 //! The tests named `pinned_…` state what a NautilusTrader 0.69.0 node does
 //! at the two points the spec's §7 carries open: a node that filters
 //! unclaimed external orders, and the node's order of an entry a re-base
-//! removes with no event. They assert what happens, not what should. Those
+//! removes with no event; and with a re-base's report of an order it holds
+//! closed. They assert what happens, not what should. Those
 //! marked KNOWN BAD end with a fill booked nowhere, or an order that stays
 //! open at the node.
 
@@ -1167,6 +1168,193 @@ async fn a_whole_fill_hinted_before_its_submit_is_applied_is_one_order_filled_af
     node.dispose();
 }
 
+/// Spec §1.9 Settle, Hint: one order-state reply that is not of one moment.
+/// The order rests, its `N` at 5 001; the next reply's instrument header is
+/// past it (head 5 002) and its order accounts do not hold it. The read is
+/// dropped, and the client keeps the entry. Another trader's swap then
+/// fills 0.03 of the order and its notification is fed: one maker
+/// `OrderFilled`, and the strategy cancels at the fill; the client sends the
+/// cancel, which takes the order off. No cancel is denied. The node holds
+/// the order `PARTIALLY_FILLED` at the fill and `CANCELED` with 0.03 filled
+/// at the end. The read after the dropped one holds the order and agrees.
+#[tokio::test(start_paused = true)]
+async fn a_torn_read_leaves_the_order_open_and_its_fill_and_cancel_reach_the_node() {
+    let _one_node = ONE_NODE.lock().await;
+    let setup = Setup {
+        plan: Plan::RestCancelAtFill,
+        sends: vec![
+            SendScript::confirmed(905, resting_logs(700, 5_000)),
+            SendScript::confirmed(925, cancel_logs(700, 70_000_000, 5_005)),
+        ],
+        ..Default::default()
+    };
+    let Staged {
+        mut node,
+        venue,
+        seen,
+        notes,
+        cache,
+    } = stage(setup).await;
+    let ran = play(&mut node, async {
+        until(|| kinds(&seen, CID).contains(&"Accepted")).await;
+        let reads = venue.rpc.calls(Method::GetMultipleAccounts);
+        let (rpc, primary) = (&venue.rpc, &venue.primary);
+        // The torn reply: the header past the order's `N`, no order.
+        script_order_state_holding(rpc, primary, 906, 5_002, &[], [0; 4]);
+        until(|| venue.rpc.calls(Method::GetMultipleAccounts) > reads).await;
+        // The replies after it hold the order whole.
+        venue.rests(908, 5_002, &[(700, 0, QTY_RAW, PX_RAW)]);
+        // The torn read is settled.
+        until(|| venue.rpc.calls(Method::GetSignaturesForAddress) == 1).await;
+        let swap = swap_logs(700, PX_RAW, 30_000_000, 5_002);
+        venue.lands("SWAP", 915, &swap);
+        venue.hints("SWAP", 915, &swap);
+        until(|| kinds(&seen, CID).contains(&"Canceled")).await;
+        venue.rests(930, 5_006, &[]);
+        tokio::time::sleep(TWO_PASSES).await;
+    })
+    .await;
+
+    assert_eq!(
+        kinds(&seen, CID),
+        [
+            "Initialized",
+            "Submitted",
+            "Accepted",
+            "Filled",
+            "PendingCancel",
+            "Canceled"
+        ]
+    );
+    assert_eq!(fills(&seen, CID), [maker("0-5003-M", "0.030000000", PX)]);
+    assert_eq!(*notes.borrow(), ["started", "PARTIALLY_FILLED 0.030000000"]);
+    assert_eq!(
+        held(&cache),
+        [held_as(
+            CID,
+            STRATEGY,
+            700,
+            OrderStatus::Canceled,
+            QTY,
+            "0.030000000"
+        )]
+    );
+    assert_eq!(positions(&cache), ["0.030000000"]);
+    assert_eq!(venue.rpc.sent().len(), 2, "the cancel was sent");
+    assert_eq!(venue.reads_of("SWAP"), 1);
+    ran.expect("node run");
+    node.dispose();
+}
+
+/// What a node held, in the scripts below, of an order it holds closed when
+/// a read with a stale order account holds it again.
+struct Readopted {
+    /// Every order of the node's cache once the re-base's report is sent.
+    at_report: Vec<Held>,
+    /// The same at the end, the reads after it holding no order.
+    at_end: Vec<Held>,
+    /// The kinds of every order event the node published, in order.
+    kinds: Vec<&'static str>,
+}
+
+/// The strategy's order rests, then leaves the book: by its cancel
+/// (`fill = false`) or by another trader's swap that fills it whole, named
+/// by its notification (`fill = true`). The node holds it `CANCELED` or
+/// `FILLED`. The next read's header is past that leaving and its order
+/// accounts still hold the order whole (a stale order account): the table
+/// as of that head holds no entry and no entry would go, so the re-base runs
+/// at once, makes the order an entry and sends its `OrderStatusReport`,
+/// `ACCEPTED` (spec §1.9 Re-base). The reads after it hold no order.
+async fn stale_after_closing(fill: bool) -> Readopted {
+    let _one_node = ONE_NODE.lock().await;
+    let mut sends = vec![SendScript::confirmed(905, resting_logs(700, 5_000))];
+    if !fill {
+        sends.push(SendScript::confirmed(915, cancel_logs(700, QTY_RAW, 5_002)));
+    }
+    let setup = Setup {
+        plan: Plan::Rest,
+        sends,
+        ..Default::default()
+    };
+    let Staged {
+        mut node,
+        venue,
+        seen,
+        notes: _,
+        cache,
+    } = stage(setup).await;
+    let at_report = RefCell::new(Vec::new());
+    let ran = play(&mut node, async {
+        until(|| kinds(&seen, CID).contains(&"Accepted")).await;
+        // The stale reply, read once the order has left.
+        let head = if fill { 5_005 } else { 5_003 };
+        venue.rests(920, head, &[(700, 0, QTY_RAW, PX_RAW)]);
+        if fill {
+            let swap = swap_logs(700, PX_RAW, QTY_RAW, 5_002);
+            venue.lands("SWAP", 915, &swap);
+            venue.hints("SWAP", 915, &swap);
+            until(|| kinds(&seen, CID).contains(&"Filled")).await;
+        } else {
+            strategy_cancels();
+            until(|| kinds(&seen, CID).contains(&"Canceled")).await;
+        }
+        until(|| venue.rpc.calls(Method::GetSignaturesForAddress) == 1).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        *at_report.borrow_mut() = held(&cache);
+        venue.rests(930, head, &[]);
+        tokio::time::sleep(2 * TWO_PASSES).await;
+    })
+    .await;
+    let kinds = seen.borrow().iter().map(kind).collect();
+    let readopted = Readopted {
+        at_report: at_report.into_inner(),
+        at_end: held(&cache),
+        kinds,
+    };
+    ran.expect("node run");
+    node.dispose();
+    readopted
+}
+
+/// Pinned, as NautilusTrader 0.69.0 does it: a re-base's `ACCEPTED` report
+/// of an order the node holds `CANCELED` is ignored. No event, the order
+/// stays `CANCELED` with nothing filled, and no other order is created; the
+/// node logs nothing of it at `info` or above.
+#[tokio::test(start_paused = true)]
+async fn pinned_a_re_base_report_of_an_order_the_node_holds_canceled_is_ignored() {
+    let node = stale_after_closing(false).await;
+    let canceled = unfilled(OrderStatus::Canceled);
+    assert_eq!(node.at_report, canceled);
+    assert_eq!(node.at_end, canceled);
+    assert_eq!(
+        node.kinds,
+        [
+            "Initialized",
+            "Submitted",
+            "Accepted",
+            "PendingCancel",
+            "Canceled"
+        ]
+    );
+}
+
+/// Pinned, as NautilusTrader 0.69.0 does it: a re-base's `ACCEPTED` report
+/// of an order the node holds `FILLED` is ignored, with one node `warn`
+/// (`Ignoring fill decrease without explicit void evidence for O-REST:
+/// cached=0.100000000, venue=0.000000000`). No event, the order stays
+/// `FILLED`, and no other order is created.
+#[tokio::test(start_paused = true)]
+async fn pinned_a_re_base_report_of_an_order_the_node_holds_filled_is_ignored() {
+    let node = stale_after_closing(true).await;
+    let filled = [held_as(CID, STRATEGY, 700, OrderStatus::Filled, QTY, QTY)];
+    assert_eq!(node.at_report, filled);
+    assert_eq!(node.at_end, filled);
+    assert_eq!(
+        node.kinds,
+        ["Initialized", "Submitted", "Accepted", "Filled"]
+    );
+}
+
 // ── Spec §1.9 Table, §2.4: an order the node has none for ──
 
 /// What a node held of the wallet's order in the two scripts below: once
@@ -1790,7 +1978,8 @@ struct Removed {
 
 /// The strategy's order rests, then rests no more, and no transaction on
 /// the instrument's signature page says why: the settling read's scan finds
-/// nothing and its re-base drops the entry with no event (spec §1.9
+/// nothing and the read is dropped; the next read's scan finds nothing
+/// either, and its re-base drops the entry with no event (spec §1.9 Settle,
 /// Re-base). `then`: what follows, on the node's clock.
 async fn removed_by_a_re_base<F: Future<Output = ()>>(
     exec_engine: LiveExecutionEngineConfig,
@@ -1815,7 +2004,8 @@ async fn removed_by_a_re_base<F: Future<Output = ()>>(
     let ran = play(&mut node, async {
         until(|| kinds(&seen, CID).contains(&"Accepted")).await;
         venue.rests(910, 5_004, &[]);
-        until(|| venue.rpc.calls(Method::GetSignaturesForAddress) == 1).await;
+        // The first scan's read is dropped; the second's is re-based on.
+        until(|| venue.rpc.calls(Method::GetSignaturesForAddress) == 2).await;
         // More passes: the reads agree with the table, which holds nothing.
         tokio::time::sleep(TWO_PASSES).await;
         *after_re_base.borrow_mut() = held(&cache);
@@ -1874,7 +2064,7 @@ async fn pinned_an_entry_a_re_base_removes_leaves_the_node_s_order_open_and_its_
         ]
     );
     assert_eq!(node.at_end, unfilled(OrderStatus::Accepted));
-    assert_eq!((node.scans, node.sent), (1, 1), "no cancel was sent");
+    assert_eq!((node.scans, node.sent), (2, 1), "no cancel was sent");
 }
 
 /// The same with the node's open-order check on
@@ -1907,6 +2097,6 @@ async fn pinned_the_node_s_open_order_check_and_an_order_whose_entry_a_re_base_r
         assert_eq!(node.at_end, unfilled(status), "open only: {open_only}");
         let reasons: Vec<&str> = node.rejected.iter().map(String::as_str).collect();
         assert_eq!(reasons, closed_as.into_iter().collect::<Vec<_>>());
-        assert_eq!((node.scans, node.sent), (1, 1));
+        assert_eq!((node.scans, node.sent), (2, 1));
     }
 }

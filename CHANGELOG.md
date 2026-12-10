@@ -42,19 +42,24 @@
   report of its leaving, the re-base dropped the entry with an error and no event. A cancel of
   the order was then denied until a later read brought the entry back, and a fill of it whose
   line stood below that read's head, or whose transaction the page listed only later, reached
-  the node in no event. A read on which the re-base would take an entry off is now dropped
-  once, with one warning, and the next read of the instrument decides: its scan covers both
-  intervals, a fill it finds is the order's maker `OrderFilled`, and an entry that read lacks
-  too goes as before. A read that only holds an order the table does not, or a lower
-  `remaining`, is acted on at once, as before; one that also lacks an entry waits with it.
+  the node in no event. A read on which the re-base would take an entry off is now dropped,
+  with one warning, when its instrument is not marked, and the instrument is marked; the scan
+  of the read after it covers both intervals, and a fill it finds is the order's maker
+  `OrderFilled`. At such a read of a marked instrument the re-base runs as before, and an entry
+  the read lacks goes with the error. A read that agrees with the table, and a re-base, unmark
+  the instrument. A read that only holds an order the table does not, or a lower `remaining`,
+  is acted on at once, as before.
 
 ### Changed
 
 - **An entry the chain no longer holds, with no report of its leaving that the client can read,
-  goes one order-state read later**: at the second consecutive read that lacks it, with the
-  same error. A fill of an entry reaches the node by the settling of the first read at or past
-  its slot, or of the read after it when that one is dropped: up to three
-  `order_state_interval_secs` after its slot, from two.
+  goes one order-state read later**: at a read that lacks it while its instrument is marked,
+  with the same error, the first such read of an unmarked instrument being dropped. A read that
+  lacks an entry and also holds an order the table does not is dropped whole: that order is
+  adopted one read later, and a fill of it before then is in no event. A fill of an entry
+  reaches the node by the settling of the first read at or past its slot, or of the read after
+  it when that one is dropped: up to three `order_state_interval_secs` after its slot, from
+  two.
 
 - **`getTransaction` counts the venue program's instructions**, top-level and inner, each
   program read through the message's account keys and `meta.loadedAddresses`; none when the

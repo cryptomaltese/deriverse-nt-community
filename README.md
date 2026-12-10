@@ -639,9 +639,11 @@ after it.
 Two gaps are measured inside a Nautilus node and not closed
 (`tests/node_resting.rs` pins each):
 
-- An order whose resting entry the client drops with no event (two
-  consecutive order-state reads of the instrument hold it no more, and no
-  line the client reads says why: the line stands at
+- An order whose resting entry the client drops with no event (an
+  order-state read no longer holds it while the instrument is marked: the
+  first read that lacks an entry of an unmarked instrument is dropped and
+  marks it, and a read that agrees with the table, or a re-base, unmarks it;
+  and no line the client reads says why: the line stands at
   or after a transaction's `Log truncated` marker, or in a transaction the
   scan cannot read or does not reach, or an order-state read of the instrument
   settled past the line before the order's own submit was applied) stays
@@ -742,8 +744,8 @@ from the instrument's order accounts, 5 by default and 1 at the least: it sets
 both the HTTP calls a resting order costs, one `getMultipleAccounts` per
 instrument each time, and how late a fill can reach the node when no log
 notification named it, two of these intervals, or three when the first read
-after the fill no longer holds the order and its scan does not find the
-fill),
+after the fill is dropped: a read that lacks any entry the table holds, after
+its scan, is dropped when its instrument is not marked),
 `market_slippage_bps` (there is no native MARKET order on Deriverse — every
 MARKET order is actually sent as an IOC limit order, priced at a bound away
 from the top of book; this field sets how far, in basis points from 0 to

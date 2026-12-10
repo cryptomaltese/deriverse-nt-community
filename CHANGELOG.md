@@ -19,6 +19,19 @@
   as before. A fill whose line stands at or after the marker, of an order that rests no more,
   still reaches the node in no event. 0.1.x rested no order; there, an IOC of the client's own
   whose logs were cut took the anomaly row, as it still does when its invocation is cut.
+- **A fill read before the client applied its order's own submit reached the node late
+  (0.2.0, 0.2.1, 0.2.2).** A resting order can be taken in the slot of its submit or the next
+  one, and the taker's log notification can reach the client before the submit's own poll has
+  applied the submit. The client read the taker's transaction, found that its line named no
+  order it held, and left the transaction to the scan of the next settled order-state read: the
+  fill reached the node up to two `order_state_interval_secs` later, and meanwhile the node held
+  the order `ACCEPTED` and the venue refused each cancel of it
+  (`OrderCancelRejected(DERIVERSE_NOT_RESTING)`). The client now keeps such a transaction while
+  the instrument of each such line has a submit in flight, and hands it to the hint again after
+  each submit's outcome: the fill is the order's maker `OrderFilled`, with its trade id and
+  rebate, right after its `OrderAccepted`. A transaction whose order no submit makes an entry
+  is left to the scan when no submit is left in flight, as before. At most
+  `execution::HINT_KEPT_MAX` (64) are kept; `stop`, `disconnect` and `dispose` drop them.
 
 ### Changed
 

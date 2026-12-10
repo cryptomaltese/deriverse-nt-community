@@ -642,8 +642,9 @@ Two gaps are measured inside a Nautilus node and not closed
 - An order whose resting entry the client drops with no event (the chain
   holds it no more, and no line the client reads says why: the line stands at
   or after a transaction's `Log truncated` marker, or in a transaction the
-  scan cannot read or does not reach) stays `ACCEPTED` in the node, and a
-  cancel of it is denied.
+  scan cannot read or does not reach, or an order-state read of the instrument
+  settled past the line before the order's own submit was applied) stays
+  `ACCEPTED` in the node, and a cancel of it is denied.
 - A node that filters unclaimed external orders
   (`filter_unclaimed_external_orders`) books nothing for an order it does
   not hold: no order, and no fill of it.

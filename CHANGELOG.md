@@ -30,7 +30,9 @@
   the instrument of each such line has a submit in flight, and hands it to the hint again after
   each submit's outcome: the fill is the order's maker `OrderFilled`, with its trade id and
   rebate, right after its `OrderAccepted`. A transaction whose order no submit makes an entry
-  is left to the scan when no submit is left in flight, as before. At most
+  is left to the scan when no submit is left in flight, as before. When an order-state read of
+  the instrument settles past the fill's line before the submit's outcome, the line is not
+  read, as when the transaction was left to the scan. At most
   `execution::HINT_KEPT_MAX` (64) are kept; `stop`, `disconnect` and `dispose` drop them.
 
 ### Changed

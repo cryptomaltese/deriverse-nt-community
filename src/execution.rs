@@ -118,8 +118,12 @@
 //!   names a signature: `getTransaction`, up to [`HINT_ATTEMPTS`] times
 //!   `signature_poll_interval_ms` apart while it returns nothing, then
 //!   Apply, unless such a line of the reply names no entry: the transaction
-//!   then stays unapplied, for the scan. The notification's own lines yield
-//!   nothing.
+//!   then stays unapplied, kept when the instrument of each such line has an
+//!   open submit, else left for the scan. After each submit's outcome every
+//!   kept transaction is handed over again the same way; at most
+//!   [`HINT_KEPT_MAX`] are kept, the oldest giving way, and `stop`,
+//!   `disconnect` and `dispose` empty them. The notification's own lines
+//!   yield nothing.
 //! - Read: at `connect`, after its account-state read, then every
 //!   `order_state_interval_secs`, one [`read_order_state`] of each
 //!   directory instrument that has an entry, or a `SpotOrders` row in the
@@ -1763,6 +1767,19 @@ struct Resting {
     /// The table's movements by applied reports, in the order applied:
     /// those a settle may still undo ([`as_of`]).
     journal: Vec<Move>,
+    /// The transactions the hint keeps for a submit's outcome, oldest
+    /// first: [`HINT_KEPT_MAX`] at most (spec §1.9 Hint).
+    kept: VecDeque<Kept>,
+}
+
+/// A transaction the hint keeps (spec §1.9 Hint): as `getTransaction`
+/// returned it.
+#[derive(Clone)]
+struct Kept {
+    signature: String,
+    slot: u64,
+    logs: Vec<String>,
+    venue_instructions: Option<u32>,
 }
 
 impl Resting {
@@ -1807,6 +1824,44 @@ impl Resting {
             .min()
             .unwrap_or(0);
         self.applied.retain(|_, slot| *slot > floor);
+    }
+
+    /// Keep a hinted transaction a line of ours in which names no entry, on
+    /// an instrument with an open submit (spec §1.9 Hint); one kept already
+    /// stays where it is. One more than [`HINT_KEPT_MAX`] takes the place
+    /// of the oldest, which is left for the scan.
+    fn keep(&mut self, tx: Kept) {
+        if self.kept.iter().any(|k| k.signature == tx.signature) {
+            return;
+        }
+        log::info!(
+            "deriverse: hinted tx {} at slot {} holds a line of ours that names no entry, on \
+             an instrument with an open submit: kept for the submit's outcome",
+            tx.signature,
+            tx.slot
+        );
+        self.kept.push_back(tx);
+        if self.kept.len() > HINT_KEPT_MAX {
+            if let Some(oldest) = self.kept.pop_front() {
+                log::info!(
+                    "deriverse: hinted tx {} at slot {}: {HINT_KEPT_MAX} transactions kept after \
+                     it: left unapplied, for the scan",
+                    oldest.signature,
+                    oldest.slot
+                );
+            }
+        }
+    }
+
+    /// Leave a hinted transaction a line of ours in which names no entry for
+    /// the scan, kept or not: that line's instrument has no open submit, or
+    /// the line none (spec §1.9 Hint).
+    fn leave(&mut self, signature: &str, slot: u64) {
+        self.kept.retain(|k| k.signature != signature);
+        log::info!(
+            "deriverse: hinted tx {signature} at slot {slot} holds a line of ours that names no \
+             entry: left unapplied, for the scan"
+        );
     }
 
     /// The read at a `connect` that found the table empty is the table
@@ -2296,9 +2351,33 @@ impl Runner {
             let mut resting = self.reader.resting.lock().expect("resting lock");
             resting.submits.remove(&order.client_order_id());
         }
-        if confirmed {
+        let handed_over = self.hand_over_kept(ts);
+        if confirmed || handed_over {
             self.reader.read_and_emit_logged().await;
         }
+    }
+
+    /// After a submit's outcome, the hint hands over each kept transaction
+    /// again, oldest first (spec §1.9 Hint); its events carry `ts`. `true`:
+    /// one was applied and gave an event.
+    fn hand_over_kept(&self, ts: UnixNanos) -> bool {
+        let kept: Vec<Kept> = {
+            let resting = self.reader.resting.lock().expect("resting lock");
+            resting.kept.iter().cloned().collect()
+        };
+        let mut gave = false;
+        for k in &kept {
+            let applied = self.apply_tx(
+                &k.signature,
+                k.slot,
+                &k.logs,
+                k.venue_instructions,
+                Feeder::Hint,
+                ts,
+            );
+            gave |= applied.is_some_and(|a| !a.effects.is_empty());
+        }
+        gave
     }
 
     /// The spec §1.9 Cancel row of a sent cancel's or mass cancel's outcome:
@@ -2398,10 +2477,12 @@ impl Runner {
     }
 
     /// Apply the landed transaction `signature` (spec §1.9 Apply), once, as
-    /// what the ledger holds it as, and emit its events at `ts`. `None`: it
-    /// was applied before, and nothing is done; or the hint handed it over
-    /// and a tag-11 or tag-14 line of ours in it names no entry: it stays
-    /// unapplied, for the scan (spec §1.9 Hint).
+    /// what the ledger holds it as, and emit its events at `ts`; applied, it
+    /// is kept no more. `None`: it was applied before, and nothing is done;
+    /// or the hint handed it over and a tag-11 or tag-14 line of ours in it
+    /// names no entry: it stays unapplied, kept while the instrument of each
+    /// such line has an open submit ([`Self::open_submit`]), else left for
+    /// the scan (spec §1.9 Hint).
     ///
     /// A transaction of the ledger: before its events its entry is marked
     /// terminal, or, on an anomaly, logged at error, retained and recorded
@@ -2448,17 +2529,29 @@ impl Runner {
             }
             let c = resting.client;
             let entries = &resting.table.entries;
-            let names_none = decode_reports(logs, &t.program_id)
+            // The instrument of each line of ours that names no entry.
+            let unnamed: Vec<Option<u32>> = decode_reports(logs, &t.program_id)
                 .iter()
                 .filter_map(|(event, instr)| ours(event, c).map(|order_id| (*instr, order_id)))
-                .any(|(instr, order_id)| {
-                    !instr.is_some_and(|instr_id| entries.contains_key(&(instr_id, order_id)))
-                });
-            if names_none {
-                log::info!(
-                    "deriverse: hinted tx {signature} at slot {slot} holds a line of ours that \
-                     names no entry: left unapplied, for the scan"
-                );
+                .filter(|(instr, order_id)| {
+                    !instr.is_some_and(|instr_id| entries.contains_key(&(instr_id, *order_id)))
+                })
+                .map(|(instr, _)| instr)
+                .collect();
+            if !unnamed.is_empty() {
+                let open = |instr: &Option<u32>| {
+                    instr.is_some_and(|instr_id| self.open_submit(&resting.submits, instr_id))
+                };
+                if unnamed.iter().all(open) {
+                    resting.keep(Kept {
+                        signature: signature.to_owned(),
+                        slot,
+                        logs: logs.to_vec(),
+                        venue_instructions,
+                    });
+                } else {
+                    resting.leave(signature, slot);
+                }
                 return None;
             }
         }
@@ -2509,6 +2602,7 @@ impl Runner {
             &t.ctxs,
         );
         resting.applied.insert(signature.to_owned(), slot);
+        resting.kept.retain(|k| k.signature != signature);
         resting.journal.extend(applied.moves.iter().copied());
         let table = &mut resting.table;
         for m in &applied.moves {
@@ -3845,13 +3939,15 @@ impl DeriverseExecutionClient {
             .collect()
     }
 
-    /// Abort and drain the task registry, end the websocket client, drop
-    /// the transport (spec Invariant 17). Idempotent.
+    /// Abort and drain the task registry, end the websocket client, empty
+    /// the kept transactions (spec §1.9 Hint), drop the transport (spec
+    /// Invariant 17). Idempotent.
     fn teardown(&mut self) {
         self.tasks.abort_all();
         if let Some(ws) = self.ws.take() {
             ws.disconnect();
         }
+        self.resting.lock().expect("resting lock").kept.clear();
         self.transport = None;
         self.core.set_disconnected();
     }

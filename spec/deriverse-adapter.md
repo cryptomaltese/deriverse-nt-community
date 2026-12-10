@@ -589,9 +589,10 @@ the report in its place (Table), or inside a re-base's report, by the
 settling of the first read at a slot ≥ `f`: `2 · order_state_interval_secs`
 after the endpoint serves `f` at `commitment`, plus the scan's reads, each
 bounded by §2.1. Outside it: a fill whose line the client does not read (at
-or after a cut, §1.5; in a transaction the scan skips, or that a page it does
-not scan lists) of an entry that rests no more at that read, which is in no
-event (Re-base, the second bullet). With the hint, a `getTransaction` of it that returns the transaction,
+or after a cut, §1.5; below its instrument's `base.head`, Apply; in a
+transaction the scan skips, or that a page it does not scan lists) of an entry
+that rests no more at that read, which is in no event (Re-base, the second
+bullet). With the hint, a `getTransaction` of it that returns the transaction,
 and every order the client's lines of it name an entry when it is read, it
 is one notification and up to
 `HINT_ATTEMPTS` `getTransaction` reads, `signature_poll_interval_ms` apart,

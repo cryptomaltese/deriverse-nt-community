@@ -68,7 +68,7 @@ use deriverse_nt::execution::{
     venue_order_id, DeriverseExecutionClient, Entry, OrderTable, ACCOUNT_STATE_INTERVAL_SECS,
     DERIVERSE_EXPIRED, DERIVERSE_NOT_RESTING, DERIVERSE_NO_MODIFY, DERIVERSE_NO_QUOTE,
     DERIVERSE_PROGRAM_ERROR, DERIVERSE_SUBMIT_ERROR, FILL_REPORTS_MAX, HINT_ATTEMPTS,
-    HISTORY_SCAN_MAX,
+    HINT_KEPT_MAX, HISTORY_SCAN_MAX,
 };
 use deriverse_nt::factories::DeriverseExecutionClientFactory;
 use deriverse_nt::rpc::http::definitive_reject;
@@ -5894,13 +5894,15 @@ async fn a_hinted_signature_is_read_up_to_hint_attempts_times() {
     }
 }
 
-/// Spec §1.9 Hint and Scan: a hinted fill of an order whose submit is not
-/// applied yet names no entry, so its transaction stays unapplied. At the
-/// settle the scan applies the submit's transaction, then the fill's,
+/// Spec §1.9 Hint, Scan and Apply: a hinted fill of an order whose submit is
+/// not applied yet names no entry, and the instrument has that open submit:
+/// the transaction stays unapplied, kept. The submit's own poll is late. At
+/// the settle the scan applies the submit's transaction, then the fill's,
 /// oldest first: the order's `OrderAccepted`, then its one maker
-/// `OrderFilled`.
+/// `OrderFilled`. The submit's outcome then hands the kept transaction over
+/// again, and it is applied already: nothing more, and no read of it.
 #[tokio::test(start_paused = true)]
-async fn a_hinted_fill_of_an_order_not_applied_yet_is_left_to_the_scan() {
+async fn a_hinted_fill_kept_for_a_submit_the_scan_applies_first_is_one_order_filled() {
     let primary = primary_address().await;
     let rpc = Arc::new(ScriptedRpc::mainnet());
     // The submit's own poll sees it confirmed 15 s in.
@@ -5953,17 +5955,19 @@ async fn a_hinted_fill_of_an_order_not_applied_yet_is_left_to_the_scan() {
         "{events:?} {reports:?}"
     );
     assert_eq!(client.task_count(), HINTED_TASKS, "the poll ended");
+    assert_eq!(reads_of(&rpc, "SWAP"), 2, "by the hint and by the scan");
 }
 
-/// The same hinted transaction when the scan's page does not reach
-/// `base.slot` (spec §1.9 Scan, Re-base): nothing is scanned, the order is
-/// left to its open submit, and `base` moves to the read. Once the submit is
-/// applied its entry holds more than rests; the next settle re-bases on the
-/// read, and the entry does not differ from it past that: its `remaining`
-/// is the read's, one `OrderStatusReport` says so, and no `OrderFilled` is
-/// emitted.
+/// The same hinted transaction, kept, when the scan's page does not reach
+/// `base.slot` (spec §1.9 Hint, Scan, Re-base): nothing is scanned, the
+/// order is left to its open submit, and `base` moves to the read, whose
+/// head is past the swap's line. Once the submit is applied its entry holds
+/// more than rests, and the kept swap, handed over again, gives nothing: its
+/// line is below the head. The next settle re-bases on the read, and the
+/// entry does not differ from it past that: its `remaining` is the read's,
+/// one `OrderStatusReport` says so, and no `OrderFilled` is emitted.
 #[tokio::test(start_paused = true)]
-async fn a_hinted_fill_left_to_a_scan_that_cannot_reach_it_ends_in_the_re_base() {
+async fn a_hinted_fill_kept_past_a_settle_that_holds_its_line_ends_in_the_re_base() {
     let primary = primary_address().await;
     let rpc = Arc::new(ScriptedRpc::mainnet());
     // The submit's own poll sees it confirmed 12 s in.
@@ -6013,16 +6017,17 @@ async fn a_hinted_fill_left_to_a_scan_that_cannot_reach_it_ends_in_the_re_base()
     );
 }
 
-/// Spec §1.9 Hint, Read, Settle and Scan, on an instrument `connect` read
-/// no order state of: the wallet rests nothing there and its ClientPrimary
-/// holds no `SpotOrders` row. Another party's swap fills all of the order
-/// the client just sent, and the swap's notification is read before the
-/// submit's own poll applies the submit: its line names no entry, and the
-/// swap stays unapplied. The poll then applies the submit. The first read
-/// holds no order; at its settle the scan applies the swap: the order's one
-/// maker `OrderFilled`, and the entry goes.
+/// Spec §1.9 Hint and Apply, on an instrument `connect` read no order state
+/// of: the wallet rests nothing there and its ClientPrimary holds no
+/// `SpotOrders` row. Another party's swap fills all of the order the client
+/// just sent, and the swap's notification is read before the submit's own
+/// poll applies the submit: its line names no entry while the instrument has
+/// that open submit, and the swap stays unapplied, kept. The poll then
+/// applies the submit, which gives the instrument its `base`, and the kept
+/// swap after it: the order's one maker `OrderFilled`, and the entry goes,
+/// with no order-state read and no scan.
 #[tokio::test(start_paused = true)]
-async fn a_hinted_fill_read_before_its_submit_on_an_instrument_connect_did_not_read_is_found_by_the_scan(
+async fn a_hinted_fill_read_before_its_submit_on_an_instrument_connect_did_not_read_is_applied_after_the_submit(
 ) {
     let primary = primary_address().await;
     let rpc = Arc::new(ScriptedRpc::mainnet());
@@ -6048,9 +6053,8 @@ async fn a_hinted_fill_read_before_its_submit_on_an_instrument_connect_did_not_r
     assert_eq!(rpc.transaction_calls(), ["SWAP"], "read once, by the hint");
     assert_eq!(client.table().entries, BTreeMap::new(), "and not applied");
 
-    eventually(|| client.table().entries.contains_key(&(0, 700))).await;
-    script_order_state(&rpc, &primary, 910, 5_006, &[]);
-    tokio::time::sleep(2 * PASS + A_LITTLE).await;
+    // A second in, the poll's third status read: the submit, then the swap.
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
     let (reports, events) = drained_reports(&mut rx);
     assert_eq!(
         shape(&events),
@@ -6074,6 +6078,23 @@ async fn a_hinted_fill_read_before_its_submit_on_an_instrument_connect_did_not_r
     assert_eq!(events[2].client_order_id(), ClientOrderId::from("O-LATE"));
     assert!(reports.is_empty(), "{reports:?}");
     assert_eq!(client.table().entries, BTreeMap::new());
+    assert_eq!(
+        (
+            rpc.calls(Method::GetMultipleAccounts),
+            rpc.calls(Method::GetSignaturesForAddress)
+        ),
+        (0, 0)
+    );
+
+    // Nothing rests and no row is left: no read is due, nothing more.
+    script_order_state(&rpc, &primary, 910, 5_006, &[]);
+    tokio::time::sleep(2 * PASS + A_LITTLE).await;
+    let (reports, events) = drained_reports(&mut rx);
+    assert!(
+        events.is_empty() && reports.is_empty(),
+        "{events:?} {reports:?}"
+    );
+    assert_eq!(reads_of(&rpc, "SWAP"), 1);
 }
 
 /// Spec §1.9 Read, Table, Apply, Settle and Scan, with no hint, on an
@@ -6389,12 +6410,14 @@ async fn the_same_transaction_by_hint_and_by_scan_gives_one_fill() {
 /// (spec §1.9 Apply). The mass cancel of the ledger is applied first and
 /// names order 700, which is no entry yet: it is held, with the 0.06 its
 /// line says was left of it. Another party's swap had filled 0.04 of 700
-/// before that cancel; its hint finds no entry and leaves it. The submit,
-/// applied last, placed 0.1 and left 0.1 resting: more than the cancel's
-/// line left. `OrderAccepted`, then the order's report, `CANCELED` with
-/// 0.04 filled, in the `OrderCanceled`'s place, and no entry: the node
-/// books the fill from that report, once. The table then agrees with the
-/// read, no scan runs, and nothing reports the fill again.
+/// before that cancel; its hint finds no entry and keeps it, the submit
+/// being open. The submit, applied last, placed 0.1 and left 0.1 resting:
+/// more than the cancel's line left. `OrderAccepted`, then the order's
+/// report, `CANCELED` with 0.04 filled, in the `OrderCanceled`'s place, and
+/// no entry: the node books the fill from that report, once. The kept swap,
+/// handed over again, still names no entry, and no submit is open: it is
+/// left for the scan. The table then agrees with the read, no scan runs, and
+/// nothing reports the fill again.
 #[tokio::test(start_paused = true)]
 async fn a_fill_of_a_held_order_reaches_the_node_by_the_report_of_its_cancel() {
     let spot = spot_id().await;
@@ -6463,6 +6486,401 @@ async fn a_fill_of_a_held_order_reaches_the_node_by_the_report_of_its_cancel() {
         .await
         .unwrap();
     assert!(fills.is_empty(), "{fills:?}");
+}
+
+/// Spec §1.9 Hint and Apply: another party's swap fills all but 10 raw units
+/// of the order the client just sent, and the venue removes what is left in
+/// the same transaction (its tag-14 line). The swap's notification is read
+/// before the submit's own poll applies the submit: its lines name no entry
+/// while the instrument has that open submit, and the swap is kept. The poll
+/// applies the submit, and the kept swap after it: `OrderAccepted`, the
+/// line's maker `OrderFilled` with its trade id and rebate, then
+/// `OrderCanceled`, and no entry. One account-state read follows the
+/// events; no order-state read and no scan.
+#[tokio::test(start_paused = true)]
+async fn a_partial_fill_and_its_removal_hinted_before_the_submit_is_applied_follow_the_accept() {
+    let primary = primary_address().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    // The submit's own poll sees it confirmed a second in.
+    let (client, mut rx, _cache, feed) = hinted_with_a_submit_confirmed_late(&rpc, &[], 2).await;
+    let primary_reads = || {
+        let calls = rpc.account_calls();
+        calls
+            .iter()
+            .filter(|(account, _)| *account == primary)
+            .count()
+    };
+    let order_state_reads = rpc.calls(Method::GetMultipleAccounts);
+    let swap = swap_logs_leaving(700, 0, QTY_RAW - 10, 56, 5_002, Some(10));
+    landed(&rpc, "SWAP", 905, swap.clone());
+    assert!(feed.notify("SWAP", 905, swap));
+    tokio::time::sleep(A_LITTLE).await;
+    assert_eq!(reads_of(&rpc, "SWAP"), 1, "read by its hint");
+    assert!(drained_orders(&mut rx).is_empty(), "and not applied");
+    let reads_before = primary_reads();
+
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    let events = drained_orders(&mut rx);
+    assert_eq!(
+        shape(&events),
+        [
+            ("Accepted", vid(700)),
+            ("Filled", vid(700)),
+            ("Canceled", vid(700))
+        ]
+    );
+    assert_eq!(
+        fills_shown(&events),
+        [maker_usdc(
+            "0-5003-M",
+            "0.099999990",
+            PX,
+            "-0.00005600 USDC"
+        )]
+    );
+    assert!(events
+        .iter()
+        .all(|e| e.client_order_id() == ClientOrderId::from("O-LATE")));
+    assert!(client.table().entries.is_empty());
+    assert_eq!(primary_reads() - reads_before, 1, "one account-state read");
+    assert_eq!(rpc.calls(Method::GetMultipleAccounts), order_state_reads);
+    assert_eq!(rpc.calls(Method::GetSignaturesForAddress), 0);
+    assert_eq!(reads_of(&rpc, "SWAP"), 1);
+}
+
+/// Spec §1.9 Hint and Apply, with two submits in flight on an instrument with
+/// no `base` and no entry, as a strategy quoting a bid and an ask sends them:
+/// A (`O-A`, venue order 700, 0.1) lands at slot 905 with its `N` at 50, B
+/// (`O-B`, 701, 0.2) at 906 with its `N` at 60. Another party's swap fills
+/// 0.04 of A: after B on chain, or in A's slot between the two. Its
+/// notification is read while both submits are open: kept. B's poll applies
+/// B first, `base = (905, 60)`, and the swap stays kept: A is open. A's poll
+/// applies A, which lowers `base` to `(904, 50)`, and the swap after it: A's
+/// one maker `OrderFilled`, whichever side of B's `N` its line stands. A
+/// later settle, brought about by an unhinted fill of B, scans: it applies
+/// that fill, and not the swap again.
+#[tokio::test(start_paused = true)]
+async fn a_hinted_fill_of_the_earlier_of_two_submits_in_flight_is_applied_after_that_submit() {
+    let spot = spot_id().await;
+    let primary = primary_address().await;
+    for (case, slot, seq_no) in [("after both", 907, 70), ("between, in A's slot", 905, 54)] {
+        let rpc = Arc::new(ScriptedRpc::mainnet());
+        script_order_state(&rpc, &primary, 900, 5_000, &[]);
+        let mut a = SendScript::confirmed(905, resting_at(700, QTY_RAW, 49));
+        a.status = Seq::of([None, None, None, None, Some(confirmed_status(905, None))]);
+        let mut b = SendScript::confirmed(906, resting_at(701, 2 * QTY_RAW, 59));
+        b.status = Seq::of([None, Some(confirmed_status(906, None))]);
+        rpc.set_send_scripts(vec![a, b]);
+        let (mut client, mut rx, cache, feed) = test_client_hinted(rpc.clone());
+        client.connect().await.expect("connect");
+        drain(&mut rx);
+        submit(&client, &cache, &gtc("O-A", spot, OrderSide::Buy));
+        eventually(|| rpc.sent().len() == 1).await;
+        let qty = Quantity::from("0.200000000");
+        let order = limit("O-B", spot, OrderSide::Buy, qty, TimeInForce::Gtc, NO_FLAGS);
+        submit(&client, &cache, &order);
+        eventually(|| rpc.sent().len() == 2).await;
+        let swap = swap_logs(700, 0, 40_000_000, 56, seq_no, false);
+        landed(&rpc, "SWAP", slot, swap.clone());
+        assert!(feed.notify("SWAP", slot, swap));
+
+        // Half a second in, B's poll applies B.
+        tokio::time::sleep(Duration::from_millis(1_000)).await;
+        assert_eq!(
+            shape(&drained_orders(&mut rx)),
+            [
+                ("Submitted", None),
+                ("Submitted", None),
+                ("Accepted", vid(701))
+            ],
+            "{case}"
+        );
+        assert_eq!(client.table().base[&0], (905, 60), "{case}");
+
+        // Two seconds in, A's poll applies A, then the kept swap.
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
+        let events = drained_orders(&mut rx);
+        assert_eq!(
+            shape(&events),
+            [("Accepted", vid(700)), ("Filled", vid(700))],
+            "{case}"
+        );
+        let trade_id = format!("0-{}-M", seq_no + 1);
+        assert_eq!(
+            fills_shown(&events),
+            [maker_usdc(&trade_id, "0.040000000", PX, "-0.00005600 USDC")],
+            "{case}"
+        );
+        assert_eq!(events[1].client_order_id(), ClientOrderId::from("O-A"));
+        let table = client.table();
+        assert_eq!(table.base[&0], (904, 50), "{case}");
+        assert_eq!(
+            table.entries[&(0, 700)],
+            entry(0, PX_RAW, QTY_RAW, 60_000_000),
+            "{case}"
+        );
+        assert_eq!(rpc.calls(Method::GetSignaturesForAddress), 0, "{case}");
+
+        // An unhinted fill of B, then a read that differs from the table.
+        let (a_sig, b_sig) = (tx_signature(&rpc.sent()[0]), tx_signature(&rpc.sent()[1]));
+        landed(
+            &rpc,
+            "OTHER",
+            908,
+            swap_logs(701, 0, 50_000_000, 56, 80, false),
+        );
+        let mut listed = [
+            ("OTHER", 908),
+            ("SWAP", slot),
+            (b_sig.as_str(), 906),
+            (a_sig.as_str(), 905),
+        ];
+        listed.sort_by_key(|(_, slot)| std::cmp::Reverse(*slot));
+        page(&rpc, &listed);
+        let resting = [(700, 0, 60_000_000, PX_RAW), (701, 0, 150_000_000, PX_RAW)];
+        script_order_state(&rpc, &primary, 910, 90, &resting);
+        tokio::time::sleep(2 * PASS + A_LITTLE).await;
+        let events = drained_orders(&mut rx);
+        assert_eq!(
+            fills_shown(&events),
+            [maker_usdc("0-81-M", "0.050000000", PX, "-0.00005600 USDC")],
+            "{case}"
+        );
+        assert_eq!(rpc.calls(Method::GetSignaturesForAddress), 1, "{case}");
+        assert_eq!(reads_of(&rpc, "SWAP"), 1, "{case}: read by its hint alone");
+        assert_eq!(client.table().base[&0], (910, 90), "{case}");
+        client.disconnect().await.unwrap();
+    }
+}
+
+/// Spec §1.9 Hint and Apply: one swap fills our resting bid 699 and the
+/// order 700 the client just sent, whose submit is not applied yet. Its line
+/// of 700 names no entry while the instrument has that open submit: the
+/// whole swap is kept, its line of 699 with it. The poll applies the submit,
+/// and the swap after it: 699's maker `OrderFilled`, then 700's, in log
+/// order.
+#[tokio::test(start_paused = true)]
+async fn a_swap_filling_a_resting_order_and_one_in_flight_is_applied_whole_after_the_submit() {
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let resting = [(699, 0, QTY_RAW, PX_RAW)];
+    // The submit of 700 is confirmed a second in.
+    let (client, mut rx, _cache, feed) =
+        hinted_with_a_submit_confirmed_late(&rpc, &resting, 2).await;
+    let head = PlaceSwapOrderReport {
+        tag: log_type::SWAP_ORDER,
+        instr_id: InstrId(0),
+        seq_no: 5_002,
+        ..Default::default()
+    };
+    let fill = |order_id: i64, qty: i64, seq_no: i64| SpotFillOrderReport {
+        tag: log_type::SPOT_FILL_ORDER,
+        side: 0,
+        client_id: ClientId(65),
+        order_id,
+        qty,
+        price: PX_RAW,
+        rebates: 56,
+        seq_no,
+        ..Default::default()
+    };
+    let (of_699, of_700) = (fill(699, 30_000_000, 5_003), fill(700, 20_000_000, 5_004));
+    let logs = program_data_lines(&[
+        bytemuck::bytes_of(&head),
+        bytemuck::bytes_of(&of_699),
+        bytemuck::bytes_of(&of_700),
+    ]);
+    landed(&rpc, "SWAP", 906, logs.clone());
+    assert!(feed.notify("SWAP", 906, logs));
+    tokio::time::sleep(A_LITTLE).await;
+    assert_eq!(reads_of(&rpc, "SWAP"), 1, "read by its hint");
+    assert!(drained_orders(&mut rx).is_empty(), "kept whole");
+    assert_eq!(client.table().entries[&(0, 699)].remaining, QTY_RAW);
+
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    let events = drained_orders(&mut rx);
+    assert_eq!(
+        shape(&events),
+        [
+            ("Accepted", vid(700)),
+            ("Filled", vid(699)),
+            ("Filled", vid(700))
+        ]
+    );
+    assert_eq!(
+        fills_shown(&events),
+        [
+            maker_usdc("0-5003-M", "0.030000000", PX, "-0.00005600 USDC"),
+            maker_usdc("0-5004-M", "0.020000000", PX, "-0.00005600 USDC"),
+        ]
+    );
+    assert_eq!(
+        (events[1].client_order_id(), events[2].client_order_id()),
+        (ClientOrderId::from("O-699"), ClientOrderId::from("O-LATE"))
+    );
+    let table = client.table();
+    assert_eq!(table.entries[&(0, 699)].remaining, 70_000_000);
+    assert_eq!(table.entries[&(0, 700)].remaining, 80_000_000);
+    assert_eq!(rpc.calls(Method::GetSignaturesForAddress), 0);
+}
+
+/// Spec §1.9 Hint, Apply, Settle and Scan: a hinted fill of an order whose
+/// submit then makes no entry. The swap is read while the submit is open:
+/// kept, nothing left for the scan yet. The submit's outcome makes no entry:
+/// the anomaly row (its `N` is not what its `P` left), or `Expired`. No
+/// submit is open on the instrument after it: the swap is left for the scan
+/// then, and the outcome is the one the client had with no hint. On the
+/// anomaly row the next settle's scan reads and applies the swap, whose line
+/// names no entry, and the re-base makes the order an entry for what rests:
+/// its one status report, 0.04 filled. Expired, the order is canceled with
+/// no venue order id, and nothing else is emitted.
+#[tokio::test(start_paused = true)]
+async fn a_hinted_fill_kept_for_a_submit_that_makes_no_entry_is_left_for_the_scan_at_its_outcome() {
+    let spot = spot_id().await;
+    let primary = primary_address().await;
+    for case in ["anomaly", "expired"] {
+        let rpc = Arc::new(ScriptedRpc::mainnet());
+        script_order_state_row_kept(&rpc, &primary, 900, 5_000, &[]);
+        // Each outcome a second in.
+        let late = if case == "anomaly" {
+            let place = SpotPlaceOrderReport {
+                ioc: 0,
+                ..place_report(QTY_RAW)
+            };
+            let new = new_order_report(QTY_RAW / 2);
+            let logs = program_data_lines(&[bytemuck::bytes_of(&place), bytemuck::bytes_of(&new)]);
+            let mut late = SendScript::confirmed(905, logs);
+            late.status = Seq::of([None, None, Some(confirmed_status(905, None))]);
+            late
+        } else {
+            let height = |past| (SLOT_A, BLOCKHASH_LVBH + past);
+            SendScript {
+                epoch: Seq::of([height(0), height(0), height(1)]),
+                ..SendScript::expires()
+            }
+        };
+        rpc.set_send_scripts(vec![late]);
+        let (mut client, mut rx, cache, feed) = test_client_hinted(rpc.clone());
+        client.connect().await.expect("connect");
+        drain(&mut rx);
+        capture_logs();
+        submit(&client, &cache, &gtc("O-LATE", spot, OrderSide::Buy));
+        eventually(|| rpc.sent().len() == 1).await;
+        let submit_signature = tx_signature(&rpc.sent()[0]);
+        let swap = swap_logs(700, 0, 40_000_000, 56, 5_002, false);
+        landed(&rpc, "SWAP", 906, swap.clone());
+        assert!(feed.notify("SWAP", 906, swap));
+        let left_for_the_scan = || {
+            let logs = captured_logs();
+            let left = logs.iter().filter(|(level, msg)| {
+                *level == log::Level::Info && msg.contains("SWAP") && msg.contains("for the scan")
+            });
+            left.count()
+        };
+        tokio::time::sleep(A_LITTLE).await;
+        assert_eq!(reads_of(&rpc, "SWAP"), 1, "{case}: read by its hint");
+        assert_eq!(
+            left_for_the_scan(),
+            0,
+            "{case}: kept while the submit is open"
+        );
+
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
+        let expected = match case {
+            "anomaly" => ("Accepted", vid(700)),
+            _ => ("Canceled", None),
+        };
+        assert_eq!(
+            shape(&drained_orders(&mut rx)),
+            [("Submitted", None), expected],
+            "{case}"
+        );
+        assert_eq!(left_for_the_scan(), 1, "{case}: left at the outcome");
+        assert!(client.table().entries.is_empty(), "{case}");
+
+        if case == "anomaly" {
+            page(&rpc, &[("SWAP", 906), (&submit_signature, 905)]);
+            let resting = [(700, 0, 60_000_000, PX_RAW)];
+            script_order_state(&rpc, &primary, 910, 5_006, &resting);
+        }
+        tokio::time::sleep(2 * PASS + A_LITTLE).await;
+        let (reports, events) = drained_reports(&mut rx);
+        assert!(events.is_empty(), "{case}: {events:?}");
+        if case == "anomaly" {
+            assert_eq!(reports.len(), 1, "{reports:?}");
+            assert_eq!(
+                report_shown(&reports[0]),
+                (
+                    "0-700".to_string(),
+                    Some("O-LATE".to_string()),
+                    OrderStatus::PartiallyFilled,
+                    "0.100000000".to_string(),
+                    "0.040000000".to_string()
+                )
+            );
+            assert_eq!(reads_of(&rpc, "SWAP"), 2, "by its hint, then by the scan");
+        } else {
+            assert!(reports.is_empty(), "{reports:?}");
+            assert_eq!(reads_of(&rpc, "SWAP"), 1);
+            // Named again with no submit open: left for the scan at once.
+            let again = swap_logs(700, 0, 40_000_000, 56, 5_002, false);
+            assert!(feed.notify("SWAP", 906, again));
+            tokio::time::sleep(A_LITTLE).await;
+            assert_eq!(reads_of(&rpc, "SWAP"), 2);
+            assert_eq!(left_for_the_scan(), 2, "{case}: left at its read");
+        }
+        client.disconnect().await.unwrap();
+    }
+}
+
+/// Spec §1.9 Hint, §4: the hint keeps `HINT_KEPT_MAX` transactions at most.
+/// One more fill than that of the order the client just sent is read before
+/// its submit is applied, each in its own transaction: the last one kept
+/// takes the place of the first, which is left for the scan. The submit's
+/// poll applies the submit, and the kept fills after it, in the order they
+/// were kept: one maker `OrderFilled` each, and none of the first.
+#[tokio::test(start_paused = true)]
+async fn the_hint_keeps_hint_kept_max_transactions_at_most() {
+    assert_eq!(HINT_KEPT_MAX, 64);
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    // The submit's own poll sees it confirmed two seconds in.
+    let (client, mut rx, _cache, feed) = hinted_with_a_submit_confirmed_late(&rpc, &[], 4).await;
+    capture_logs();
+    let each = 1_000_000;
+    let seq_no = |i: usize| 5_002 + 4 * i64::try_from(i).expect("index");
+    for i in 0..=HINT_KEPT_MAX {
+        let (signature, slot) = (format!("SWAP{i}"), 906 + u64::try_from(i).expect("index"));
+        let swap = swap_logs(700, 0, each, 56, seq_no(i), false);
+        landed(&rpc, &signature, slot, swap.clone());
+        assert!(feed.notify(&signature, slot, swap));
+    }
+    tokio::time::sleep(A_LITTLE).await;
+    assert_eq!(
+        rpc.transaction_calls().len(),
+        HINT_KEPT_MAX + 1,
+        "each read once"
+    );
+    assert!(drained_orders(&mut rx).is_empty(), "none applied");
+    let left: Vec<String> = captured_logs()
+        .into_iter()
+        .filter(|(level, msg)| *level == log::Level::Info && msg.contains("for the scan"))
+        .map(|(_, msg)| msg)
+        .collect();
+    assert_eq!(left.len(), 1, "{left:?}");
+    assert!(left[0].contains("SWAP0 "), "{left:?}");
+
+    tokio::time::sleep(Duration::from_millis(2_500)).await;
+    let events = drained_orders(&mut rx);
+    assert_eq!(shape(&events[..1]), [("Accepted", vid(700))]);
+    let filled: Vec<String> = fills_shown(&events).into_iter().map(|f| f.0).collect();
+    let kept: Vec<String> = (1..=HINT_KEPT_MAX)
+        .map(|i| format!("0-{}-M", seq_no(i) + 1))
+        .collect();
+    assert_eq!(filled, kept);
+    let applied = each * i64::try_from(HINT_KEPT_MAX).expect("bound");
+    assert_eq!(
+        client.table().entries[&(0, 700)].remaining,
+        QTY_RAW - applied
+    );
 }
 
 /// Spec Invariant 17: the task that reads the notifications and each

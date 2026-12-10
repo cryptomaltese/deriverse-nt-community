@@ -1270,6 +1270,8 @@ pub const ACCOUNT_STATE_INTERVAL_SECS: u64 = 30;
 pub const HISTORY_SCAN_MAX: usize = 1_000;
 /// `getTransaction` reads of a hinted signature (spec §1.9 Hint, §4).
 pub const HINT_ATTEMPTS: u32 = 3;
+/// Transactions the hint keeps for a submit's outcome (spec §1.9 Hint, §4).
+pub const HINT_KEPT_MAX: usize = 64;
 /// `FillReport`s the fill record keeps: the newest (spec §1.9 Fill record,
 /// §4).
 pub const FILL_REPORTS_MAX: usize = 10_000;

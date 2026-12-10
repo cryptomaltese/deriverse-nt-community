@@ -67,9 +67,9 @@ use drv_models::new_types::client::ClientId as VenueClientId;
 use drv_models::new_types::instrument::InstrId;
 
 use common::{
-    account_id, instr0_pubkey, program_data_lines, script_order_state, script_order_state_holding,
-    signing_key, trader_id, venue_invocations, HintFeed, Method, Resting, ScriptedRpc, SendScript,
-    Seq,
+    account_id, confirmed_status, instr0_pubkey, program_data_lines, script_order_state,
+    script_order_state_holding, signing_key, trader_id, venue_invocations, HintFeed, Method,
+    Resting, ScriptedRpc, SendScript, Seq,
 };
 
 /// The strategy's one order: a LIMIT GTC BUY of `QTY` at `PX`.
@@ -1099,6 +1099,70 @@ async fn a_whole_fill_in_a_swap_whose_logs_are_cut_after_its_line_is_found_by_th
         held(&cache),
         [held_as(CID, STRATEGY, 700, OrderStatus::Filled, QTY, QTY)]
     );
+    ran.expect("node run");
+    node.dispose();
+}
+
+/// Spec §1.9 Hint, Apply: another trader's swap fills the order whole in the
+/// slot of its submit, and the swap's notification reaches the client before
+/// the submit's own poll has applied the submit. The swap's line names no
+/// entry while the instrument has an open submit: the client keeps the
+/// transaction. The poll applies the submit, and the kept transaction is
+/// applied after it: the node holds the order `FILLED` by the line's one
+/// maker `OrderFilled`, with its trade id and rebate, before the first
+/// order-state interval has passed, with no order-state read and no
+/// signature page read.
+#[tokio::test(start_paused = true)]
+async fn a_whole_fill_hinted_before_its_submit_is_applied_is_one_order_filled_after_the_accept() {
+    let _one_node = ONE_NODE.lock().await;
+    // The submit's poll sees it confirmed at its fourth status read.
+    let mut late = SendScript::confirmed(905, resting_logs(700, 5_000));
+    late.status = Seq::of([None, None, None, Some(confirmed_status(905, None))]);
+    let setup = Setup {
+        plan: Plan::Rest,
+        sends: vec![late],
+        ..Default::default()
+    };
+    let Staged {
+        mut node,
+        venue,
+        seen,
+        notes: _,
+        cache,
+    } = stage(setup).await;
+    let interval =
+        Duration::from_secs(DeriverseExecClientConfig::default().order_state_interval_secs);
+    let at_fill = RefCell::new(None);
+    let ran = play(&mut node, async {
+        until(|| venue.rpc.sent().len() == 1).await;
+        let sent_at = tokio::time::Instant::now();
+        let swap = swap_logs(700, PX_RAW, QTY_RAW, 5_002);
+        venue.lands("SWAP", 905, &swap);
+        venue.hints("SWAP", 905, &swap);
+        until(|| kinds(&seen, CID).contains(&"Filled")).await;
+        *at_fill.borrow_mut() = Some((
+            sent_at.elapsed(),
+            venue.rpc.calls(Method::GetMultipleAccounts),
+            venue.rpc.calls(Method::GetSignaturesForAddress),
+        ));
+        tokio::time::sleep(TWO_PASSES).await;
+    })
+    .await;
+
+    assert_eq!(
+        kinds(&seen, CID),
+        ["Initialized", "Submitted", "Accepted", "Filled"]
+    );
+    assert_eq!(fills(&seen, CID), [maker("0-5003-M", QTY, PX)]);
+    let (elapsed, order_state_reads, scans) = at_fill.into_inner().expect("filled");
+    assert!(elapsed < interval, "filled {elapsed:?} after the send");
+    assert_eq!((order_state_reads, scans), (0, 0));
+    assert_eq!(
+        held(&cache),
+        [held_as(CID, STRATEGY, 700, OrderStatus::Filled, QTY, QTY)]
+    );
+    assert_eq!(venue.reads_of("SWAP"), 1, "read by its hint");
+    assert_eq!(venue.rpc.calls(Method::GetSignaturesForAddress), 0);
     ran.expect("node run");
     node.dispose();
 }

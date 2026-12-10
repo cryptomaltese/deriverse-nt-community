@@ -407,10 +407,10 @@ logs, never the NT order.
 **Table.** The client holds its resting orders, `(instr_id, order_id) →
 { side, price, quantity, remaining }` in raw units, and per instrument `base
 = (slot, head)`: the last settled order-state read (§1.8), else the one
-Apply's first row gives. An order-state pass (Read) that finds an
-instrument with no entry, no `SpotOrders` row in the ClientPrimary the
-client last read and no open submit (Apply) drops its `base` and its
-unsettled read. For an instrument with no `base` the scan applies nothing
+Apply's first row gives, and whether it is marked (Settle). An order-state
+pass (Read) that finds an instrument with no entry, no `SpotOrders` row in
+the ClientPrimary the client last read and no open submit (Apply) drops its
+`base` and its unsettled read, and unmarks it. For an instrument with no `base` the scan applies nothing
 and no line is below its head. An entry's
 order, whose `ClientOrderId` its events carry, is the first of: the order
 of the submit whose `P` carried the entry's `order_id`, whichever made the
@@ -551,7 +551,8 @@ poll of each ledger entry; the hint; the scan.
   `quantity` = the `P.qty` of the submit that placed it, else the quantity
   of the cache's order under its `VenueOrderId` at the last cache read
   (Table), when that is ≥ `remaining`; else `remaining`; `base = (s, head)`,
-  for an instrument whose orders are left out too. A read Settle would drop
+  for an instrument whose orders are left out too, and the instrument is
+  unmarked. A read Settle would drop
   is not taken as the table. A read that fails at `connect` is `connect`'s
   `Err`; any other is logged at `error` and skipped.
 - Settle: a read `(s, head, R)` is settled at the next read of its
@@ -561,7 +562,12 @@ poll of each ledger entry; the hint; the scan.
   base.head` is dropped, one `warn`. It is compared with the table as of
   `head`: the table with every applied report of `seq_no ≥ head` undone.
   Equal, the same orders with the same `remaining`: `base = (s, head)`. Else the scan, then the comparison again; equal
-  now: `base = (s, head)`; else the re-base.
+  now: `base = (s, head)`. Else, when an entry would go by the re-base (its
+  second bullet) and the instrument is not marked, the read is dropped, one
+  `warn` naming the instrument, `s`, `head` and each such entry, and the
+  instrument is marked; else the re-base. A read settled equal and a
+  re-base unmark the instrument; `stop`, `disconnect` and `dispose` unmark
+  every instrument.
 - Scan of `(base.slot, s]`: one `getSignaturesForAddress` page of the
   `Instr` account, its newest `HISTORY_SCAN_MAX` entries. A page of
   `HISTORY_SCAN_MAX` entries whose oldest is at a slot > `base.slot` is not
@@ -586,13 +592,13 @@ poll of each ledger entry; the hint; the scan.
 
 Bound: a fill of an entry in a transaction at slot `f` is an `OrderFilled`,
 the report in its place (Table), or inside a re-base's report, by the
-settling of the first read at a slot ≥ `f`: `2 · order_state_interval_secs`
-after the endpoint serves `f` at `commitment`, plus the scan's reads, each
-bounded by §2.1. Outside it: a fill whose line the client does not read (at
-or after a cut, §1.5; below its instrument's `base.head`, Apply; in a
-transaction the scan skips, or that a page it does not scan lists) of an entry
-that rests no more at that read, which is in no event (Re-base, the second
-bullet). With the hint, a `getTransaction` of it that returns the transaction,
+settling of the first read at a slot ≥ `f`, or of the read after it when
+Settle drops that one: `3 · order_state_interval_secs` after the endpoint
+serves `f` at `commitment`, plus the scan's reads, each bounded by §2.1.
+Outside it: a fill whose line the client does not read (at or after a cut,
+§1.5; below its instrument's `base.head`, Apply; in a transaction the scan
+skips, or that a page it does not scan lists) of an entry that rests no
+more at those reads, which is in no event (Re-base, the second bullet). With the hint, a `getTransaction` of it that returns the transaction,
 and every order the client's lines of it name an entry when it is read, it
 is one notification and up to
 `HINT_ATTEMPTS` `getTransaction` reads, `signature_poll_interval_ms` apart,
@@ -967,7 +973,7 @@ the adapter authenticates the venue, not the Strategy.
 4. A transaction's truth is its `getTransaction` reply; an order's, the
    order-state read. `logsSubscribe` never creates an order event by itself:
    a notification names a signature to read (§1.9 Hint). With no
-   notification the table settles to every order-state read all the same
+   notification the table settles to the order-state reads all the same
    (§1.9 Settle); a notification moves a fill's event earlier, and makes it
    an applied line (§1.9 Table) where the scan does not apply its
    transaction and the re-base would report it.

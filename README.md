@@ -337,7 +337,7 @@ Reading market data needs no wallet, no key and no venue account. Three steps.
 
 ```toml
 [dependencies]
-deriverse-nt = { git = "https://github.com/cryptomaltese/deriverse-nt-community", tag = "v0.2.2" }
+deriverse-nt = { git = "https://github.com/cryptomaltese/deriverse-nt-community", tag = "v0.3.0" }
 ```
 
 The Nautilus crates are the published `0.69.0` line (`2.0.0rc10`) from
@@ -620,9 +620,9 @@ filled whole by another trader's transaction eleven slots after it was
 placed, and the client reported one `OrderFilled`, maker, with the venue's
 rebate as a negative commission, 1.97 s after the acceptance. Not run
 through the client directly: a partial fill that then rests, a fill the
-notification misses and a mass cancel, which ran inside a node (below); a
-cancel that shows less left than the client held and a fill of an order found
-at `connect`, which have not run on mainnet.
+notification misses, a mass cancel and a cancel that shows less left than the
+client held, which ran inside a node (below); a fill of an order found at
+`connect`, which has not run on mainnet.
 
 Inside a Nautilus node, the same day at commit `a795311`, the strategy of the
 `drv-node` example rested that order twice. `rest-cancel`: the bid was
@@ -657,10 +657,7 @@ cancel was denied. That is the defect 0.2.2 fixes
 read, and the venue removed what was left: the strategy got one `OrderFilled`,
 maker, with its trade id and the rebate, then `OrderCanceled`, 7.6 s after the
 notification was withheld. In that run the scan also met another party's
-transaction with truncated logs, and logged one error for it. Not run inside a
-node on mainnet: a cancel that shows less left than the client held, a fill
-of an order found at `connect`, and a fill in a transaction whose logs are
-truncated.
+transaction with truncated logs, and logged one error for it.
 
 Solana keeps at most 10,000 bytes of a transaction's logs and writes `Log
 truncated` in place of the first line over that cap; aggregator routes that
@@ -675,6 +672,79 @@ cut logs, all of them routes; in
 47 every venue invocation closed before the marker, in one the cut fell
 inside the venue's invocation after its reports, and none had a venue report
 after it.
+
+A strategy that quotes both sides ran inside a node on 2026-12-09 and
+2026-12-10 (it is not part of this repository): post-only bids and asks of
+0.02 WSOL, replaced as the price moved, with single cancels and mass
+cancels. On 0.2.2 the run ended after three fills. The third, of an ask,
+stood in a route whose logs were cut 81 lines after it, and the client read
+no line of that transaction: the node's order stayed `ACCEPTED` and its
+cancels were denied. With the client reading up to the cut (the change
+merged as `a44e4d5`) it ran 15 minutes: 37 fills, each one `OrderFilled`,
+maker, with its trade id and rebate. Three of them stood in transactions
+with cut logs, 12 to 54 lines before the marker; all 1,994 successful
+transactions on the instrument in the run's window were read and each fill
+matched to its line. At commit `a44e4d5` it ran four hours: 3,111 orders,
+2,656 cancels, 51 mass cancels and 733 fills, each one `OrderFilled`, maker,
+and the fills summed to the change of the venue account's WSOL to the unit.
+Two things seen in that run are two more defects 0.3.0 fixes
+([CHANGELOG.md](CHANGELOG.md)): 25 of the fills reached the node 6 to 11 s
+late, each read before its order's own submit was applied; and once the
+client dropped an order that still rested, on an order-state read whose
+header was past its order accounts, and took it back at the next read. At
+commit `227f4a9` it ran one hour: 765 orders and 154 fills, each one
+`OrderFilled`, maker. Five were read before their order's submit was
+applied, and each followed its `OrderAccepted` at once. With bids and asks
+of 0.15 WSOL at the same commit it ran four hours: 4,797 orders and 1,370
+fills, every one maker, and the fills summed to the change of the venue
+account's WSOL to the unit; 116 were read before their order's submit was
+applied. Nine of the fills reached the node from a cancel's report, not as
+the client's `OrderFilled`: a cancel of the order landed just after the fill
+and was applied before the fill's notification, it left less than the client
+held, and the node booked the difference as the fill, with its quantity and
+price, no venue trade id and no rebate
+([#48](https://github.com/cryptomaltese/deriverse-nt-community/issues/48)),
+which 0.3.0 fixes too.
+The endpoint reset the WebSocket three times; the client reconnected in
+250 ms each time and the sum above covers those minutes. Two orders'
+transactions never landed, and each was `OrderCanceled` 141 s after its
+submit. About eight times an hour an `AccountState` held a total off by a
+resting order's quantity for one read, another defect 0.3.0 fixes. At
+commit `340a19a` it ran one more hour, 799 orders and 173 fills: one
+`AccountState` was off that way, its accounts read in one reply that was
+not of one moment
+([#50](https://github.com/cryptomaltese/deriverse-nt-community/issues/50)).
+
+At commit `bcde7dd`, with a take-off that leaves less than the client holds
+made to wait, an unseen transaction sent again, and `BlockhashNotFound` at
+preflight left pending, it ran four more hours: 3,747 orders and 826 fills,
+every one `OrderFilled`, maker, with its trade id, and the fills summed to
+the change of the venue account's WSOL to the unit. Three transactions
+would have taken an order off with less left than the client held, two
+cancels and one revoke by the venue: each waited, the earlier fill's
+transaction was read 0.14 to 0.56 s into the wait, and no fill reached the
+node from a report. Seven transactions were not seen 2 s after their send;
+each was sent again, once or twice, and all seven landed, 12 to 27 slots
+after their blockhash was read. Whether a resend or the endpoint's own
+forwarding landed them is not known. No order was refused at preflight,
+none waited out its expiry proof, and no `AccountState` was off. The
+endpoint reset the WebSocket twice. One fill landed while the socket was
+down: no notification named it, and it was `OrderFilled` about 6 s later,
+when the next settled order-state read ran the scan; three cancels of the
+order were answered `DERIVERSE_NOT_RESTING` meanwhile
+([#56](https://github.com/cryptomaltese/deriverse-nt-community/issues/56)).
+
+A `getMultipleAccounts` reply of this endpoint is not always of one moment.
+An `AccountState` read from such a reply can hold a total off by a resting
+order's quantity until the next read
+([#50](https://github.com/cryptomaltese/deriverse-nt-community/issues/50)).
+Beside that run, one such read every 200 ms for 4.25 hours, 75,582 replies,
+held none.
+
+No order-state read was dropped in any of these runs: an order kept past
+one read that lacks it has not run on mainnet. Nor has a re-base on a read
+of two moments, whose two conditions tests alone show, nor, inside a node,
+a fill of an order found at `connect`.
 
 Two gaps are measured inside a Nautilus node and not closed
 (`tests/node_resting.rs` pins each):

@@ -145,7 +145,8 @@ its own preflight simulation (Invariant 15):
 | `SpotQuotesReplace` with `bail_on_order_not_found = 1`, a quote's `old_id` not resting on its side | `NodeWasNotFound` (175); the instruction fails whole |
 | `SpotQuotesReplace` whose new orders the client's free balance does not cover, each old order's funds freed first | `InsufficientFunds` (132); the instruction fails whole |
 | `SpotQuotesReplace`, each quote | its old order goes; a new order, of a new `order_id`, is placed as a `NewSpotOrder` with `ioc = 0` and the instruction's `order_type`; its tag-10 line carries `order_type = 0` whatever the instruction's |
-| `SpotQuotesReplace`, its lines | one tag-13 line per quote, in quote order; then per quote its tag-10 line, the tag-11 and tag-15 lines of what it trades, and a tag-12 line when some of it rests: the quotes of side 0 first, then those of side 1, each side in quote order |
+| `SpotQuotesReplace` whose least ask price is not above its greatest bid price | `CrossQuotesParams` (323, `errors.rs:838`); the instruction fails whole |
+| `SpotQuotesReplace`, its lines | one tag-13 line per quote, in quote order; then one group per quote: its tag-10 line; when it trades, its tag-11 lines and one tag-15 line after the last of them; a tag-12 line when some of it rests. The groups are read as side 0's first, then side 1's, each side in quote order (§1.9 Apply) |
 
 Quantities are `CappedI64`; scaling splits per instruction:
 order `amount`/`qty` fields scale by `10^asset_token_decs_count` (kit
@@ -629,7 +630,7 @@ lines, in log order, are the members' sorted by side (a member's side: its
 | Lines | Effect |
 |---|---|
 | replace, whole: each `C_i` names an entry; `n` tag-10 lines; each `P_i` with `ioc = 0` on its member's side; each `F_i` convertible by the mapping below; `N_i` iff `P_i.qty − Σ F_i.qty > 0`, with `N_i.qty` equal to it; each `fees_i` convertible | at `C_i`, the entry `o_i` goes: with `0 ≤ C_i.qty <` its `remaining`, its `OrderStatusReport` (below) with `remaining = C_i.qty`; with `C_i.qty` above it, one `error`. At `P_i`, the member's `OrderUpdated`. Per `F_i`, the member's taker `OrderFilled`. At `N_i`, the entry `{P_i.side, P_i.price, carried_i + P_i.qty, N_i.qty}`, its `base` as the first row's; for a held order, the submit's held arm in its place, of quantity `carried_i + P_i.qty` |
-| replace, any other logs: none (no line is read), not whole, a `C_i` missing or naming no entry, a tag-10 count other than `n`, `P_i.ioc ≠ 0`, a group not on its member's side (no member's), an `N` the first row does not admit or one missing, an `F` or a `fees_i` the mapping cannot convert | each `C_i` read as above; each member with its `P_i`, its `OrderUpdated` and one `OrderFilled` per `F_i` the mapping converts; no entry; error logged; ledger retained |
+| replace, any other logs: none (no line is read), not whole, a `C_i` missing or naming no entry, a tag-10 count other than `n`, `P_i.ioc ≠ 0`, a group not on its member's side (no member's), an `N` the first row does not admit or one missing, an `F` or a `fees_i` the mapping cannot convert | each `C_i` read as above; each member with its `P_i`, its `OrderUpdated` and one `OrderFilled` per `F_i` the mapping converts; a member without its `P_i`, no event; no entry; error logged; ledger retained |
 
 A replace's `C_i` lines are read whatever their `seq_no` and `client_id`,
 by these rows and not the fifth. A member's `OrderUpdated`:

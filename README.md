@@ -825,7 +825,11 @@ id as an alias of the order. A replace that fails is one
 id: `DERIVERSE_NOT_RESTING` when one of the orders no longer rests (the
 whole batch fails, so the strategy re-issues the survivors), the venue's
 reason when it refuses the transaction (132: the balance does not cover the
-new orders), `DERIVERSE_EXPIRED` when it never lands.
+new orders), `DERIVERSE_EXPIRED` when it never lands. A replace that lands
+with logs the client cannot read whole (cut by the runtime, or missing)
+gives no event to an order whose new order's line it did not read: the
+node's in-flight time-out restores that order, and its new venue order
+comes back to the node as an external order.
 
 What to know before quoting with it:
 
@@ -854,6 +858,16 @@ What to know before quoting with it:
   returns the order to its status. The replace can still land after that,
   until its blockhash expires, and its `OrderUpdated` then still moves the
   order. Treat that rejection as "not known yet", not as "failed".
+  `drv-node rest-replace` prints FAIL, and cancels what it rested, when that
+  time-out comes before the update.
+- **A `cancel_order` sent while the order's replace is not resolved** names
+  the old venue order: when the replace lands first, the cancel is
+  `OrderCancelRejected(DERIVERSE_NOT_RESTING)` while the order rests under
+  its new venue order id. Wait for the `OrderUpdated` before cancelling, or
+  use `cancel_all_orders`, which takes the new order.
+- **A `modify_orders` whose new bid is at or above its new ask is refused
+  whole by the venue** (error 323, at preflight): every order gets
+  `OrderModifyRejected` with the venue's reason, and nothing is sent.
 
 #### 4. Set up your wallet
 

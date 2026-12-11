@@ -4,6 +4,22 @@
 
 ### Fixed
 
+- **A fill just before a cancel or a revoke reached the node without its trade id and
+  commission (0.2.0, 0.2.1, 0.2.2).** A cancel, a mass cancel and the venue's revoke of a
+  remainder each say what was left of the order when it left the book. When the transaction of
+  a fill before it reached the client after it (the fill's log notification a few hundred
+  milliseconds behind the cancel's confirmation), the line left less than the client held: the
+  client sent the order's `CANCELED` status report in place of `OrderCanceled`, the node booked
+  the difference as a fill it inferred, with no venue trade id and no commission, and the
+  fill's own transaction, read just after, named no order any more. Such a transaction, handed
+  over by a cancel's or a mass cancel's poll or by a notification, is now not applied at once:
+  it is handed over again `signature_poll_interval_ms` later, `execution::HINT_ATTEMPTS` (3)
+  hand-overs in all. A fill whose transaction arrives meanwhile is the order's maker
+  `OrderFilled`, with its trade id and rebate, followed by `OrderCanceled`. `OrderCanceled` for
+  such a cancel, and every other event of its transaction, can come up to
+  (`HINT_ATTEMPTS` − 1) × `signature_poll_interval_ms` later (1 s at the defaults); with no fill
+  in that time, the last hand-over sends the status report as before. Each hand-over that waits,
+  and the one that ends the wait, is logged at `info` with `[log:take-off-wait]`.
 - **An `AccountState` could mix two chain states (0.1.0 to 0.2.2).** The account-state read
   took the ClientPrimary account (the Token rows and the `SpotOrders` rows) in one
   `getAccountInfo`, then each orders row's `SpotClientInfo` (available and in-orders tokens) in

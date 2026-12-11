@@ -58,7 +58,7 @@
 //! |---|---|---|
 //! | not connected | `OrderCancelDenied(DERIVERSE_SUBMIT_ERROR: not connected)`; nothing sent | none |
 //! | pre-send failure: a blockhash or build error, a signature equal to another entry's | `OrderCancelRejected(DERIVERSE_SUBMIT_ERROR: <e>)`; nothing sent | none |
-//! | `Confirmed{err: None}` | `OrderCanceled` per tag-13 or tag-17 line, or the entry's `CANCELED` report in its place when the line left less than the table held; a target with no such line in a whole transaction, `OrderCancelRejected(DERIVERSE_PROGRAM_ERROR: no cancel report)`; in one not whole (spec §1.5), or with null logs: nothing, error logged | terminal; retained when not whole or null |
+//! | `Confirmed{err: None}` | after the take-off wait (Fill path): `OrderCanceled` per tag-13 or tag-17 line, or the entry's `CANCELED` report in its place when the line left less than the table held; a target with no such line in a whole transaction, `OrderCancelRejected(DERIVERSE_PROGRAM_ERROR: no cancel report)`; in one not whole (spec §1.5), or with null logs: nothing, error logged | terminal; retained when not whole or null |
 //! | `Rejected{err}` or `Confirmed{err}`, `err` = one of [`NOT_RESTING_CODES`] at index [`FIRST_VENUE_IX`] | `OrderCancelRejected(DERIVERSE_NOT_RESTING)` | terminal |
 //! | any other `Rejected{reason}` | `OrderCancelRejected(reason)` | terminal |
 //! | any other `Confirmed{err: Some(e)}` | `OrderCancelRejected(DERIVERSE_PROGRAM_ERROR: <e>)` | terminal |
@@ -117,9 +117,10 @@
 //!   tag-11 or tag-14 line of ours, whose signature is no ledger entry's,
 //!   names a signature: `getTransaction`, up to [`HINT_ATTEMPTS`] times
 //!   `signature_poll_interval_ms` apart while it returns nothing, then
-//!   Apply, unless such a line of the reply names no entry: the transaction
-//!   then stays unapplied, kept when the instrument of each such line has an
-//!   open submit, else left for the scan. After each submit's outcome every
+//!   Apply after the take-off wait (below), unless such a line of the reply
+//!   names no entry: the transaction then stays unapplied, kept when the
+//!   instrument of each such line has an open submit, else left for the
+//!   scan. After each submit's outcome every
 //!   kept transaction is handed over again the same way; at most
 //!   [`HINT_KEPT_MAX`] are kept, the oldest giving way, and `stop`,
 //!   `disconnect` and `dispose` empty them. The notification's own lines
@@ -155,10 +156,18 @@
 //!   once its instrument has no open submit.
 //!
 //! A line that takes an entry off (tag 13, 14, 17) says what it left of the
-//! order. Less than the table held: a fill no feeder applied came before
-//! it, and the entry's `CANCELED` report, with that fill, takes the
-//! `OrderCanceled`'s place. The same for a held order, against what its
-//! own submit left.
+//! order. Less than the table holds: a fill no feeder has applied came
+//! before it. The take-off wait: a transaction that the poll of a cancel or
+//! of a mass cancel, or the hint, hands over, and whose apply to the table
+//! as it is would take an entry off with less left than the table holds, is
+//! not applied; it is handed over again `signature_poll_interval_ms` later,
+//! [`HINT_ATTEMPTS`] hand-overs in all, and a later hand-over's events carry
+//! its own time. A fill applied meanwhile is the entry's `OrderFilled`. The
+//! last hand-over applies the transaction as it is: a line that still
+//! leaves less sends the entry's `CANCELED` report, with that fill, in the
+//! `OrderCanceled`'s place. The scan, a kept transaction's hand-over and a
+//! submit's poll apply at once. A held order whose cancel's line left less
+//! than its own submit did gets that report too, at the submit's apply.
 //!
 //! A fill reaches the node once: as the `OrderFilled` of one applied line
 //! (a transaction is applied once, and a line below its instrument's
@@ -239,6 +248,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::future::Future;
+use std::ops::ControlFlow;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -2393,7 +2403,9 @@ impl Runner {
                 err: None,
                 venue_instructions,
             } => {
-                self.apply_tx(signature, slot, &logs, venue_instructions, Feeder::Poll, ts);
+                let tx = (signature, slot, &logs[..], venue_instructions);
+                // A submit's own poll applies at once (spec §1.9 Apply).
+                let _ = self.apply_tx(tx, Feeder::Poll, false, ts);
             }
         }
         {
@@ -2416,15 +2428,9 @@ impl Runner {
         };
         let mut gave = false;
         for k in &kept {
-            let applied = self.apply_tx(
-                &k.signature,
-                k.slot,
-                &k.logs,
-                k.venue_instructions,
-                Feeder::Hint,
-                ts,
-            );
-            gave |= applied.is_some_and(|a| !a.effects.is_empty());
+            let tx = (&k.signature[..], k.slot, &k.logs[..], k.venue_instructions);
+            let applied = self.apply_tx(tx, Feeder::Hint, false, ts);
+            gave |= matches!(applied, ControlFlow::Break(Some(a)) if !a.effects.is_empty());
         }
         gave
     }
@@ -2467,11 +2473,83 @@ impl Runner {
                 err: None,
                 venue_instructions,
             } => {
-                self.apply_tx(signature, slot, &logs, venue_instructions, Feeder::Poll, ts);
+                let tx = (signature, slot, &logs[..], venue_instructions);
+                self.hand_over(tx, Feeder::Poll, ts).await;
             }
         }
         if confirmed {
             self.reader.read_and_emit_logged().await;
+        }
+    }
+
+    /// Hand a landed transaction to Apply from the poll of a cancel or of a
+    /// mass cancel, or from the hint (spec §1.9 Apply, the take-off wait).
+    /// While applying it to the table as it is would take an entry off with
+    /// less left than the table holds ([`Effect::EntryCanceledShort`]), it
+    /// is not applied, and is handed over again `signature_poll_interval_ms`
+    /// later, [`HINT_ATTEMPTS`] hand-overs in all; the last applies it as it
+    /// is. The first hand-over's events carry `ts`, a later one's the time
+    /// it is made. What the applying hand-over gave; `None` as
+    /// [`Self::apply_tx`].
+    async fn hand_over(
+        &self,
+        tx: (&str, u64, &[String], Option<u32>),
+        feeder: Feeder,
+        mut ts: UnixNanos,
+    ) -> Option<Applied> {
+        let (signature, slot, _, _) = tx;
+        let pause_ms = self.transport.sender.poll_interval_ms.max(1);
+        let mut n = 1;
+        loop {
+            match self.apply_tx(tx, feeder, n < HINT_ATTEMPTS, ts) {
+                ControlFlow::Continue(dry) => {
+                    let short: Vec<String> = dry
+                        .effects
+                        .iter()
+                        .filter_map(|e| match e {
+                            Effect::EntryCanceledShort(key, left) => Some(format!(
+                                "{} with {} left",
+                                venue_order_id(*key),
+                                left.remaining
+                            )),
+                            _ => None,
+                        })
+                        .collect();
+                    log::info!(
+                        "deriverse: tx {signature} at slot {slot} would take {} off, less than \
+                         the table holds: not applied, handed over again in {pause_ms} ms \
+                         (hand-over {n} of {HINT_ATTEMPTS}) [log:take-off-wait]",
+                        short.join(", ")
+                    );
+                }
+                ControlFlow::Break(applied) => {
+                    if n > 1 {
+                        let short = applied.as_ref().map(|a| {
+                            a.effects
+                                .iter()
+                                .any(|e| matches!(e, Effect::EntryCanceledShort(..)))
+                        });
+                        let how = match short {
+                            Some(true) => {
+                                "applied as it is: a take-off still leaves less than the table \
+                                 holds"
+                            }
+                            Some(false) => "applied: no take-off leaves less than the table holds",
+                            None => {
+                                "not applied by it: applied before, or kept or left by the hint"
+                            }
+                        };
+                        log::info!(
+                            "deriverse: tx {signature} at slot {slot}, hand-over {n} of \
+                             {HINT_ATTEMPTS}: {how} [log:take-off-wait]"
+                        );
+                    }
+                    return applied;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(pause_ms)).await;
+            ts = self.clock.get_time_ns();
+            n += 1;
         }
     }
 
@@ -2525,13 +2603,18 @@ impl Runner {
         })
     }
 
-    /// Apply the landed transaction `signature` (spec §1.9 Apply), once, as
-    /// what the ledger holds it as, and emit its events at `ts`; applied, it
-    /// is kept no more. `None`: it was applied before, and nothing is done;
-    /// or the hint handed it over and a tag-11 or tag-14 line of ours in it
-    /// names no entry: it stays unapplied, kept while the instrument of each
-    /// such line has an open submit ([`Self::open_submit`]), else left for
-    /// the scan (spec §1.9 Hint).
+    /// Apply the landed transaction `(signature, slot, logs,
+    /// venue_instructions)` (spec §1.9 Apply), once, as what the ledger holds
+    /// it as, and emit its events at `ts`; applied, it is kept no more:
+    /// `Break(Some(applied))`. `Break(None)`: it was applied before, and
+    /// nothing is done; or the hint handed it over and a tag-11 or tag-14
+    /// line of ours in it names no entry: it stays unapplied, kept while the
+    /// instrument of each such line has an open submit
+    /// ([`Self::open_submit`]), else left for the scan (spec §1.9 Hint).
+    /// `Continue(dry)`, with `wait` only: applying it to the table as it is
+    /// would take an entry off with less left than the table holds
+    /// ([`Effect::EntryCanceledShort`]); nothing is done, and `dry` is what
+    /// [`apply`] gives on a copy of the table, under the same lock.
     ///
     /// A transaction of the ledger: before its events its entry is marked
     /// terminal, or, on an anomaly, logged at error, retained and recorded
@@ -2559,22 +2642,20 @@ impl Runner {
     /// instrument with no open submit.
     fn apply_tx(
         &self,
-        signature: &str,
-        slot: u64,
-        logs: &[String],
-        venue_instructions: Option<u32>,
+        (signature, slot, logs, venue_instructions): (&str, u64, &[String], Option<u32>),
         feeder: Feeder,
+        wait: bool,
         ts: UnixNanos,
-    ) -> Option<Applied> {
+    ) -> ControlFlow<Option<Applied>, Applied> {
         let t = &self.transport;
         let mut resting = self.reader.resting.lock().expect("resting lock");
         if resting.applied.contains_key(signature) {
-            return None;
+            return ControlFlow::Break(None);
         }
         if feeder == Feeder::Hint {
             // A ledger entry's transaction is its own poll's, and the scan's.
             if self.ledger.holds_signature(signature) {
-                return None;
+                return ControlFlow::Break(None);
             }
             let c = resting.client;
             let entries = &resting.table.entries;
@@ -2601,7 +2682,7 @@ impl Runner {
                 } else {
                     resting.leave(signature, slot);
                 }
-                return None;
+                return ControlFlow::Break(None);
             }
         }
         let op = self
@@ -2613,7 +2694,7 @@ impl Runner {
         if let Some(op) = &op {
             // Retained on its anomaly: applied, by this signature.
             if self.anomalies.lock().expect("anomalies lock").contains(op) {
-                return None;
+                return ControlFlow::Break(None);
             }
         }
         let own = match &op {
@@ -2623,7 +2704,7 @@ impl Runner {
                         "deriverse: tx {signature} is {id}'s submit and its order is not held: \
                          not applied"
                     );
-                    return None;
+                    return ControlFlow::Break(None);
                 };
                 Some(order.clone())
             }
@@ -2641,15 +2722,29 @@ impl Runner {
             None => format!("deriverse: tx {signature} at slot {slot}"),
         };
         let c = resting.client;
-        let applied = apply(
-            &mut resting.table,
-            c,
-            role,
-            logs,
-            venue_instructions,
-            &t.program_id,
-            &t.ctxs,
-        );
+        let apply_to = |table: &mut OrderTable| {
+            apply(
+                table,
+                c,
+                role,
+                logs,
+                venue_instructions,
+                &t.program_id,
+                &t.ctxs,
+            )
+        };
+        if wait {
+            // The same apply, on a copy of the table, under the same lock.
+            let dry = apply_to(&mut resting.table.clone());
+            if dry
+                .effects
+                .iter()
+                .any(|e| matches!(e, Effect::EntryCanceledShort(..)))
+            {
+                return ControlFlow::Continue(dry);
+            }
+        }
+        let applied = apply_to(&mut resting.table);
         resting.applied.insert(signature.to_owned(), slot);
         resting.kept.retain(|k| k.signature != signature);
         resting.journal.extend(applied.moves.iter().copied());
@@ -2788,7 +2883,7 @@ impl Runner {
         } = &mut *resting;
         placed.retain(|key, p| p.anomaly || table.entries.contains_key(key));
         registered.retain(|key, _| table.entries.contains_key(key));
-        Some(applied)
+        ControlFlow::Break(Some(applied))
     }
 
     /// The directory instruments an order-state read is due of (spec §1.9
@@ -3040,8 +3135,9 @@ impl Runner {
 
     /// Read a hinted signature (spec §1.9 Hint): `getTransaction`, up to
     /// [`HINT_ATTEMPTS`] times `signature_poll_interval_ms` apart while it
-    /// returns nothing, then Apply. A transaction not read by then is left
-    /// to the scan.
+    /// returns nothing, then the reply's hand-over to Apply
+    /// ([`Self::hand_over`]), and one spec §1.8 read when it gave an event.
+    /// A transaction not read by then is left to the scan.
     async fn read_hint(&self, signature: &str) {
         let t = &self.transport;
         let wait = Duration::from_millis(t.sender.poll_interval_ms.max(1));
@@ -3055,7 +3151,10 @@ impl Runner {
                     if err.is_none() {
                         let ts = self.clock.get_time_ns();
                         let tx = (signature, slot, &logs[..], venue_instructions);
-                        self.apply_and_read(tx, Feeder::Hint, ts).await;
+                        let applied = self.hand_over(tx, Feeder::Hint, ts).await;
+                        if applied.is_some_and(|a| !a.effects.is_empty()) {
+                            self.reader.read_and_emit_logged().await;
+                        }
                     }
                     return;
                 }
@@ -3069,16 +3168,16 @@ impl Runner {
         );
     }
 
-    /// [`Self::apply_tx`] of a transaction no poll of the ledger handed
-    /// over, then one spec §1.8 read when it gave an event.
+    /// [`Self::apply_tx`] of a transaction the scan handed over, at once,
+    /// then one spec §1.8 read when it gave an event.
     async fn apply_and_read(
         &self,
-        (signature, slot, logs, venue_instructions): (&str, u64, &[String], Option<u32>),
+        tx: (&str, u64, &[String], Option<u32>),
         feeder: Feeder,
         ts: UnixNanos,
     ) {
-        let applied = self.apply_tx(signature, slot, logs, venue_instructions, feeder, ts);
-        if applied.is_some_and(|a| !a.effects.is_empty()) {
+        let applied = self.apply_tx(tx, feeder, false, ts);
+        if matches!(applied, ControlFlow::Break(Some(a)) if !a.effects.is_empty()) {
             self.reader.read_and_emit_logged().await;
         }
     }

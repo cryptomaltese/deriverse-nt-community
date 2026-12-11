@@ -404,8 +404,9 @@ below reads a line by `client_id = c`. `VenueOrderId` =
 `{instr_id}-{order_id}`.
 `ts_event` of every event below and of every §1.8 `AccountState` = wall-clock
 time (`UnixNanos`) at which the response resolving it arrives; for a pre-send
-failure, the failure's time. Prices and quantities of an event come from the
-logs, never the NT order.
+failure, the failure's time; for a transaction applied at a later hand-over
+of a take-off wait (Apply), that hand-over's time. Prices and quantities of
+an event come from the logs, never the NT order.
 
 **Table.** The client holds its resting orders, `(instr_id, order_id) →
 { side, price, quantity, remaining }` in raw units, and per instrument `base
@@ -462,7 +463,7 @@ order_id }` and goes through §1.6; every `OrderCancelRejected` and
 |---|---|---|
 | client not connected | `OrderCancelDenied(DERIVERSE_SUBMIT_ERROR: not connected)` (Invariant 6); nothing built or sent | none |
 | pre-send failure: a blockhash or build error, a signature equal to another entry's | `OrderCancelRejected(DERIVERSE_SUBMIT_ERROR: <e>)`; nothing sent | none |
-| `Confirmed{err: None}` | the transaction is applied (below): a tag-13 line that names the order is its cancel (Apply, the fifth row and the exception); with no such line in a whole transaction, `OrderCancelRejected(DERIVERSE_PROGRAM_ERROR: no cancel report)`; in one not whole, or with null logs: nothing, error logged | terminal; retained when not whole or null |
+| `Confirmed{err: None}` | the transaction is applied (below), after its take-off wait: a tag-13 line that names the order is its cancel (Apply, the fifth row and the exception); with no such line in a whole transaction, `OrderCancelRejected(DERIVERSE_PROGRAM_ERROR: no cancel report)`; in one not whole, or with null logs: nothing, error logged | terminal; retained when not whole or null |
 | `Rejected` or `Confirmed` whose `err` equals `{"InstructionError":[2,{"Custom":175}]}` or the same with 212 (§1.4) | `OrderCancelRejected(DERIVERSE_NOT_RESTING)`; the entry stays (Invariant 20): the settling read decides (below) | terminal |
 | any other `Rejected{reason}` | `OrderCancelRejected(reason)` | terminal |
 | any other `Confirmed{err: Some(e)}` | `OrderCancelRejected(DERIVERSE_PROGRAM_ERROR: <e>)` | terminal |
@@ -527,6 +528,14 @@ P.qty, N.qty}` from `N.seq_no` to the held line's `seq_no`; the anomaly
 row's is none. Every apply
 ends by dropping the held orders of each instrument with no open submit.
 
+Take-off wait: a transaction that the poll of a cancel or a mass cancel of
+the ledger, or the hint (Fill path), hands over, and whose apply to the
+table at that hand-over gives a fifth-row line naming an entry with `0 ≤
+qty <` its `remaining`, is not applied; it is handed over again
+`signature_poll_interval_ms` later, up to `HINT_ATTEMPTS` hand-overs in all,
+the last applying it as it is. The scan, the hint's hand-over of a kept
+transaction and a submit's poll apply at their hand-over.
+
 **Fill path.** Three feeders hand transactions to Apply: the §1.6 step-7
 poll of each ledger entry; the hint; the scan.
 
@@ -535,8 +544,8 @@ poll of each ledger entry; the hint; the scan.
   line with `client_id = c`, and whose signature is no ledger entry's: `getTransaction`, up to
   `HINT_ATTEMPTS` times `signature_poll_interval_ms` apart while it returns
   nothing or fails, then the hint hands over the reply when its `err` is
-  null. A transaction the hint hands over is applied when each such line of
-  it names an entry. Else it stays unapplied: kept, with its slot, log lines
+  null. A transaction the hint hands over is applied (Apply, the take-off
+  wait) when each such line of it names an entry. Else it stays unapplied: kept, with its slot, log lines
   and venue instructions, when each such line that names no entry has an
   instrument (§1.5) with an open submit (Apply); else left for the scan.
   After each submit's outcome (Submit) the hint hands over each kept
@@ -605,7 +614,8 @@ more at those reads, which is in no event (Re-base, the second bullet). With the
 and every order the client's lines of it name an entry when it is read, it
 is one notification and up to
 `HINT_ATTEMPTS` `getTransaction` reads, `signature_poll_interval_ms` apart,
-after that slot; kept instead (Hint), it is the first submit outcome after
+after that slot, and `(HINT_ATTEMPTS − 1) · signature_poll_interval_ms` more
+in a take-off wait (Apply); kept instead (Hint), it is the first submit outcome after
 which every such order is an entry, while it stays kept.
 
 ```
@@ -1104,7 +1114,7 @@ the adapter authenticates the venue, not the Strategy.
 | `ACCOUNT_STATE_INTERVAL_SECS` | 30 s | adapter default (§1.8) |
 | `ACCOUNT_STATE_ROUNDS` | 3 | `getMultipleAccounts` rounds of one account-state read at the most (§1.8) |
 | `order_state_interval_secs` default | 5 s | adapter default (§1.9 Read) |
-| `HINT_ATTEMPTS` | 3 | `getTransaction` reads of a hinted signature (§1.9 Hint) |
+| `HINT_ATTEMPTS` | 3 | `getTransaction` reads of a hinted signature (§1.9 Hint); hand-overs of a transaction in a take-off wait (§1.9 Apply) |
 | `HINT_KEPT_MAX` | 64 | transactions the hint keeps (§1.9 Hint) |
 | `HISTORY_SCAN_MAX` | 1 000 | entries of one scan: one `getSignaturesForAddress` page (§1.9 Scan) |
 | `FILL_REPORTS_MAX` | 10 000 | `FillReport`s the fill record keeps (§1.9) |

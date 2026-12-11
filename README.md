@@ -559,9 +559,12 @@ is an `OrderCancelDenied`, and one the venue refuses or that expires is an
 `OrderFilled` with `liquidity_side = MAKER`, read from that trader's
 transaction; where the client could not read the transaction, the node gets
 an `OrderStatusReport` of the order in its place and books the fill from it.
-That report also takes the place of `OrderCanceled` when the cancel's own
-report shows less left of the order than the client held: it is `CANCELED`
-and carries the fill.
+When the cancel's own report shows less left of the order than the client
+holds, the client holds the cancel back and checks it again every
+`signature_poll_interval_ms`, twice at most (1 s at the default): a fill
+read meanwhile is the order's `OrderFilled`, followed by `OrderCanceled`.
+With no fill by then, that report takes the place of `OrderCanceled`: it is
+`CANCELED` and carries the fill.
 The client's order status reports state its table, and `connect` reads the
 wallet's resting orders from the chain.
 

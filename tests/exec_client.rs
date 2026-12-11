@@ -8363,6 +8363,126 @@ async fn a_cancel_that_left_less_than_the_table_held_reports_the_fill_no_feeder_
     assert!(fills.is_empty(), "{fills:?}");
 }
 
+/// `signature_poll_interval_ms` at its default: the pause between two
+/// hand-overs of a transaction that waits (spec §1.9 Apply, the take-off
+/// wait).
+fn hand_over_pause() -> Duration {
+    Duration::from_millis(DeriverseExecClientConfig::default().signature_poll_interval_ms)
+}
+
+/// The info records this thread logged of the take-off wait.
+fn take_off_waits() -> Vec<String> {
+    captured_logs()
+        .into_iter()
+        .filter(|(level, msg)| *level == log::Level::Info && msg.contains("[log:take-off-wait]"))
+        .map(|(_, msg)| msg)
+        .collect()
+}
+
+/// Spec §1.9 Apply, the take-off wait: the same fill and cancel, the fill's
+/// notification coming just after the cancel's confirmation. The cancel's
+/// transaction, whose line leaves 0.05 where the table holds 0.06, is not
+/// applied at its poll's hand-over. The fill's hint applies the fill to the
+/// entry: the order's maker `OrderFilled`, with its trade id and rebate. At
+/// the next hand-over the line leaves what the table holds:
+/// `OrderCanceled`. No status report.
+#[tokio::test(start_paused = true)]
+async fn a_cancel_that_left_less_than_the_table_held_waits_for_the_fill_its_hint_names() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let (client, mut rx, _cache, feed) = hinted_with_an_order_on_chain(&rpc).await;
+    let fill = swap_logs(700, 0, 10_000_000, 56, 5_000, false);
+    landed(&rpc, "FILL", 905, fill.clone());
+    rpc.set_send_scripts(vec![cancel_leaving(907, 50_000_000, 5_004)]);
+    capture_logs();
+    client
+        .cancel_order(cancel(spot, "O-REST", vid(700)))
+        .unwrap();
+    // The cancel is confirmed: its poll reads its transaction and hands it
+    // over.
+    eventually(|| rpc.calls(Method::GetTransaction) == 1).await;
+    let (reports, orders) = drained_reports(&mut rx);
+    assert!(
+        reports.is_empty() && orders.is_empty(),
+        "{reports:?} {orders:?}"
+    );
+    assert_eq!(client.in_flight(), 1, "not applied yet");
+
+    assert!(feed.notify("FILL", 905, fill));
+    eventually(|| client.in_flight() == 0 && client.task_count() == HINTED_TASKS).await;
+    let (reports, orders) = drained_reports(&mut rx);
+    assert!(reports.is_empty(), "{reports:?}");
+    assert_eq!(
+        shape(&orders),
+        [("Filled", vid(700)), ("Canceled", vid(700))]
+    );
+    assert_eq!(
+        fills_shown(&orders),
+        [maker_usdc(
+            "0-5001-M",
+            "0.010000000",
+            PX,
+            "-0.00005600 USDC"
+        )]
+    );
+    for o in &orders {
+        assert_eq!(o.client_order_id(), ClientOrderId::from("O-REST"));
+    }
+    assert!(client.table().entries.is_empty());
+    assert_eq!(reads_of(&rpc, "FILL"), 1);
+    let waits = take_off_waits();
+    assert_eq!(waits.len(), 2, "held once, then applied: {waits:?}");
+}
+
+/// Spec §1.9 Apply, the take-off wait, with no fill arriving: the cancel's
+/// transaction is handed over `HINT_ATTEMPTS` times,
+/// `signature_poll_interval_ms` apart, and is applied at the last hand-over,
+/// not before, as it is: the entry's `CANCELED` report in the
+/// `OrderCanceled`'s place. Its reply is handed over again, not read again.
+#[tokio::test(start_paused = true)]
+async fn a_cancel_that_left_less_than_the_table_held_is_reported_at_its_last_hand_over() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let (client, mut rx, _cache) = with_a_cached_order_on_chain(&rpc).await;
+    rpc.set_send_scripts(vec![cancel_leaving(907, 50_000_000, 5_004)]);
+    capture_logs();
+    let confirmed = tokio::time::Instant::now();
+    client
+        .cancel_order(cancel(spot, "O-REST", vid(700)))
+        .unwrap();
+    let last = confirmed + hand_over_pause() * (HINT_ATTEMPTS - 1);
+
+    tokio::time::sleep_until(last - A_LITTLE).await;
+    let (reports, orders) = drained_reports(&mut rx);
+    assert!(
+        reports.is_empty() && orders.is_empty(),
+        "{reports:?} {orders:?}"
+    );
+    assert_eq!(client.table().entries.len(), 1, "not applied yet");
+    assert_eq!(client.in_flight(), 1);
+
+    tokio::time::sleep_until(last + A_LITTLE).await;
+    let (reports, orders) = drained_reports(&mut rx);
+    assert!(orders.is_empty(), "{orders:?}");
+    let shown: Vec<_> = reports.iter().map(report_shown).collect();
+    assert_eq!(
+        shown,
+        [canceled_report(
+            700,
+            Some("O-REST"),
+            "0.100000000",
+            "0.050000000"
+        )]
+    );
+    assert!(client.table().entries.is_empty());
+    assert_eq!(client.in_flight(), 0, "terminal");
+    let signature = tx_signature(&rpc.sent()[0]);
+    assert_eq!(reads_of(&rpc, &signature), 1);
+    let waits = take_off_waits();
+    assert_eq!(waits.len(), HINT_ATTEMPTS as usize, "{waits:?}");
+    assert!(waits.iter().all(|w| w.contains(&signature)), "{waits:?}");
+}
+
 /// The same by a mass cancel (tag 17), for an entry with a known order and
 /// for one with none: each line that left less than the table held sends
 /// its entry's `CANCELED` report with what the line left.
@@ -8393,6 +8513,65 @@ async fn a_mass_cancel_reports_each_entry_its_line_left_less_of() {
     assert!(client.table().entries.is_empty());
     assert_eq!(errors_naming_sent(&rpc, 0), Vec::<String>::new());
     assert_eq!(client.in_flight(), 0, "terminal");
+}
+
+/// The take-off wait of a mass cancel: its line for bid 700 leaves what the
+/// table holds, its line for bid 701 leaves 0.05 where the table holds
+/// 0.06. The whole transaction waits, the exact line with it. A fill of 701
+/// by another party, notified during the wait, is 701's maker
+/// `OrderFilled`; the next hand-over applies the mass cancel: each order's
+/// `OrderCanceled`, in line order. No status report.
+#[tokio::test(start_paused = true)]
+async fn a_mass_cancel_with_a_line_that_left_less_than_the_table_held_waits_whole() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let resting = [(700, 0, 60_000_000, PX_RAW), (701, 0, 60_000_000, PX_RAW)];
+    script_order_state(&rpc, &primary_address().await, 900, 5_000, &resting);
+    let (mut client, mut rx, cache, feed) = test_client_hinted(rpc.clone());
+    for (order_id, _, _, _) in resting {
+        let id = format!("O-{order_id}");
+        cache_open(&cache, &gtc(&id, spot, OrderSide::Buy), order_id);
+    }
+    client.connect().await.expect("connect");
+    drain(&mut rx);
+    let fill = swap_logs(701, 0, 10_000_000, 56, 5_000, false);
+    landed(&rpc, "FILL", 905, fill.clone());
+    rpc.set_send_scripts(vec![SendScript::confirmed(
+        907,
+        mass_cancel_logs_from(5_004, &[(700, 60_000_000), (701, 50_000_000)]),
+    )]);
+    client.cancel_all_orders(cancel_all(spot, None)).unwrap();
+    eventually(|| rpc.calls(Method::GetTransaction) == 1).await;
+    let (reports, orders) = drained_reports(&mut rx);
+    assert!(
+        reports.is_empty() && orders.is_empty(),
+        "the exact line waits too: {reports:?} {orders:?}"
+    );
+
+    assert!(feed.notify("FILL", 905, fill));
+    eventually(|| client.in_flight() == 0 && client.task_count() == HINTED_TASKS).await;
+    let (reports, orders) = drained_reports(&mut rx);
+    assert!(reports.is_empty(), "{reports:?}");
+    assert_eq!(
+        shape(&orders),
+        [
+            ("Filled", vid(701)),
+            ("Canceled", vid(700)),
+            ("Canceled", vid(701))
+        ]
+    );
+    assert_eq!(
+        fills_shown(&orders),
+        [maker_usdc(
+            "0-5001-M",
+            "0.010000000",
+            PX,
+            "-0.00005600 USDC"
+        )]
+    );
+    let named: Vec<ClientOrderId> = orders.iter().map(OrderEventAny::client_order_id).collect();
+    assert_eq!(named, ["O-701", "O-700", "O-701"].map(ClientOrderId::from));
+    assert!(client.table().entries.is_empty());
 }
 
 /// The same by the program's revoke in another party's transaction (tag
@@ -8436,6 +8615,51 @@ async fn a_revoke_that_left_less_than_the_table_held_reports_the_fill_no_feeder_
     );
     assert!(client.table().entries.is_empty());
     assert_eq!(rpc.transaction_calls(), ["SECOND"]);
+}
+
+/// The take-off wait of a revoke: the same two swaps, both notified, SECOND
+/// first. SECOND fills 0.04999999 and its revoke leaves 10 raw units where
+/// the table would then hold 0.01000001: it is not applied. FIRST, notified
+/// during the wait, is the order's maker `OrderFilled` of 0.01. SECOND's
+/// next hand-over is its own `OrderFilled`, then `OrderCanceled`: each fill
+/// with its trade id and rebate, in ledger order, and no status report.
+#[tokio::test(start_paused = true)]
+async fn a_revoke_that_left_less_than_the_table_held_waits_for_the_earlier_fill_its_hint_names() {
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let (client, mut rx, _cache, feed) = hinted_with_an_order_on_chain(&rpc).await;
+    let first = swap_logs(700, 0, 10_000_000, 56, 5_000, false);
+    landed(&rpc, "FIRST", 905, first.clone());
+    let second = swap_logs_leaving(700, 0, 49_999_990, 56, 5_004, Some(10));
+    landed(&rpc, "SECOND", 906, second.clone());
+    assert!(feed.notify("SECOND", 906, second));
+    eventually(|| reads_of(&rpc, "SECOND") == 1).await;
+    let (reports, orders) = drained_reports(&mut rx);
+    assert!(
+        reports.is_empty() && orders.is_empty(),
+        "{reports:?} {orders:?}"
+    );
+
+    assert!(feed.notify("FIRST", 905, first));
+    eventually(|| reads_of(&rpc, "FIRST") == 1 && client.task_count() == HINTED_TASKS).await;
+    let (reports, orders) = drained_reports(&mut rx);
+    assert!(reports.is_empty(), "{reports:?}");
+    assert_eq!(
+        shape(&orders),
+        [
+            ("Filled", vid(700)),
+            ("Filled", vid(700)),
+            ("Canceled", vid(700))
+        ]
+    );
+    assert_eq!(
+        fills_shown(&orders),
+        [
+            maker_usdc("0-5001-M", "0.010000000", PX, "-0.00005600 USDC"),
+            maker_usdc("0-5005-M", "0.049999990", PX, "-0.00005600 USDC"),
+        ]
+    );
+    assert!(client.table().entries.is_empty());
+    assert_eq!(rpc.transaction_calls(), ["SECOND", "FIRST"]);
 }
 
 /// Spec §1.9 Fill record: every status report the client sends carries the
@@ -8598,6 +8822,160 @@ async fn a_read_between_a_fill_no_feeder_applied_and_its_cancel_reports_nothing_
         .await
         .unwrap();
     assert!(fills.is_empty(), "{fills:?}");
+}
+
+/// The take-off wait with a read settled inside it. The fill of 0.01 is not
+/// applied and no notification names it; the read at 5 s (slot 910,
+/// sequence head 5 004) holds 0.05. The cancel, confirmed at 9.6 s, leaves
+/// 0.05 where the table holds 0.06: it waits. The pass at 10 s settles the
+/// read: it differs from the table, the scan of (900, 910] applies the fill
+/// to the entry, which is the order's maker `OrderFilled`, and the read then
+/// agrees. The cancel's next hand-over, at 10.1 s, leaves what the table
+/// holds: `OrderCanceled`. No status report.
+#[tokio::test(start_paused = true)]
+async fn a_read_settled_while_a_cancel_waits_has_its_scan_apply_the_fill_to_the_entry() {
+    let spot = spot_id().await;
+    let primary = primary_address().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let (client, mut rx, _cache) = with_a_cached_order_on_chain(&rpc).await;
+    let connected = tokio::time::Instant::now();
+    landed(
+        &rpc,
+        "FILL",
+        905,
+        swap_logs(700, 0, 10_000_000, 56, 5_000, false),
+    );
+    page(&rpc, &[("FILL", 905)]);
+    script_order_state(&rpc, &primary, 910, 5_004, &[(700, 0, 50_000_000, PX_RAW)]);
+    tokio::time::sleep_until(connected + PASS + A_LITTLE).await;
+    assert!(drain(&mut rx).is_empty(), "the read is taken, not settled");
+
+    tokio::time::sleep_until(connected + 2 * PASS - 4 * A_LITTLE).await;
+    rpc.set_send_scripts(vec![cancel_leaving(912, 50_000_000, 5_004)]);
+    client
+        .cancel_order(cancel(spot, "O-REST", vid(700)))
+        .unwrap();
+    eventually(|| rpc.calls(Method::GetTransaction) == 1).await;
+    let (reports, orders) = drained_reports(&mut rx);
+    assert!(
+        reports.is_empty() && orders.is_empty(),
+        "{reports:?} {orders:?}"
+    );
+
+    // 10 s: the settle's scan applies the fill to the entry.
+    tokio::time::sleep_until(connected + 2 * PASS + A_LITTLE / 2).await;
+    let (reports, orders) = drained_reports(&mut rx);
+    assert!(reports.is_empty(), "{reports:?}");
+    assert_eq!(shape(&orders), [("Filled", vid(700))]);
+    assert_eq!(
+        fills_shown(&orders),
+        [maker_usdc(
+            "0-5001-M",
+            "0.010000000",
+            PX,
+            "-0.00005600 USDC"
+        )]
+    );
+    assert_eq!(rpc.calls(Method::GetSignaturesForAddress), 1);
+    let table = client.table();
+    assert_eq!(table.entries[&(0, 700)].remaining, 50_000_000);
+    assert_eq!(table.base[&0], (910, 5_004));
+    assert_eq!(client.in_flight(), 1, "the cancel still waits");
+
+    // 10.1 s: the cancel's next hand-over.
+    tokio::time::sleep_until(connected + 2 * PASS + 2 * A_LITTLE).await;
+    let (reports, orders) = drained_reports(&mut rx);
+    assert!(reports.is_empty(), "{reports:?}");
+    assert_eq!(shape(&orders), [("Canceled", vid(700))]);
+    assert!(client.table().entries.is_empty());
+    assert_eq!(client.in_flight(), 0, "terminal");
+}
+
+/// The take-off wait, with a read past the cancel settled inside it: the
+/// scan applies the waiting transaction first. The cancel, sent at 0.1 s,
+/// landed at slot 907; its status reads as unknown until 9.6 s, and its line
+/// leaves 0.05 where the table holds 0.06: it waits. The read at 5 s (slot
+/// 910, sequence head 5 005) holds no order. The pass at 10 s settles it:
+/// the scan of (900, 910] applies the fill, the order's maker
+/// `OrderFilled`, then the cancel's own transaction as the ledger's cancel:
+/// `OrderCanceled`. The cancel's next hand-over, at 10.1 s, finds it
+/// applied and applies nothing: one `OrderCanceled`, no
+/// `OrderCancelRejected`, no status report, no error.
+#[tokio::test(start_paused = true)]
+async fn a_waiting_cancel_whose_transaction_the_scan_applies_first_is_applied_once() {
+    let spot = spot_id().await;
+    let primary = primary_address().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let (client, mut rx, _cache) = with_a_cached_order_on_chain(&rpc).await;
+    let connected = tokio::time::Instant::now();
+    landed(
+        &rpc,
+        "FILL",
+        905,
+        swap_logs(700, 0, 10_000_000, 56, 5_000, false),
+    );
+    script_order_state_row_kept(&rpc, &primary, 910, 5_005, &[]);
+    let mut late = cancel_leaving(907, 50_000_000, 5_004);
+    let mut status = vec![None; 19];
+    status.push(Some(confirmed_status(907, None)));
+    late.status = Seq::of(status);
+    rpc.set_send_scripts(vec![late]);
+    tokio::time::sleep_until(connected + A_LITTLE).await;
+    capture_logs();
+    client
+        .cancel_order(cancel(spot, "O-REST", vid(700)))
+        .unwrap();
+    eventually(|| rpc.sent().len() == 1).await;
+    let signature = tx_signature(&rpc.sent()[0]);
+    page(&rpc, &[(&signature, 907), ("FILL", 905)]);
+
+    // 9.6 s: the cancel is confirmed, and waits.
+    tokio::time::sleep_until(connected + 2 * PASS - 3 * A_LITTLE).await;
+    assert_eq!(reads_of(&rpc, &signature), 1);
+    let (reports, orders) = drained_reports(&mut rx);
+    assert!(
+        reports.is_empty() && orders.is_empty(),
+        "{reports:?} {orders:?}"
+    );
+
+    // 10 s: the settle's scan applies the fill, then the cancel.
+    tokio::time::sleep_until(connected + 2 * PASS + A_LITTLE / 2).await;
+    let (reports, orders) = drained_reports(&mut rx);
+    assert!(reports.is_empty(), "{reports:?}");
+    assert_eq!(
+        shape(&orders),
+        [("Filled", vid(700)), ("Canceled", vid(700))]
+    );
+    assert_eq!(
+        fills_shown(&orders),
+        [maker_usdc(
+            "0-5001-M",
+            "0.010000000",
+            PX,
+            "-0.00005600 USDC"
+        )]
+    );
+    assert_eq!(
+        reads_of(&rpc, &signature),
+        2,
+        "its poll's read, and the scan's"
+    );
+    assert_eq!(client.in_flight(), 0, "terminal");
+
+    // 10.1 s: the cancel's next hand-over applies nothing.
+    tokio::time::sleep_until(connected + 2 * PASS + 3 * A_LITTLE).await;
+    let (reports, orders) = drained_reports(&mut rx);
+    assert!(
+        reports.is_empty() && orders.is_empty(),
+        "{reports:?} {orders:?}"
+    );
+    assert_eq!(client.task_count(), IDLE_TASKS);
+    let table = client.table();
+    assert!(table.entries.is_empty());
+    assert_eq!(table.base[&0], (910, 5_005));
+    assert_eq!(errors_naming_sent(&rpc, 0), Vec::<String>::new());
+    let waits = take_off_waits();
+    assert_eq!(waits.len(), 2, "held once, then ended: {waits:?}");
 }
 
 /// Spec §1.9 Apply, the fifth row: a line that left more than the table

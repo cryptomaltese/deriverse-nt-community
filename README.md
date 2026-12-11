@@ -199,7 +199,8 @@ not changed, and release 0.1.1 was run against it without a fill. On
 same way. On 2026-12-06 it still had not changed, and release 0.1.3 was run
 against it the same way. On 2026-12-09 it still had not changed, and release
 0.2.0 was run against it, again without a fill. Releases 0.2.1 and 0.2.2 were
-run against it the same day, the same way.
+run against it the same day, the same way. On 2026-12-11 it still had not
+changed, and release 0.3.0 was run against it the same way.
 
 The account, log and instruction layouts are `drv-models` `v0.2.84`
 (2026-11-25), read against `v0.2.74` on 2026-12-04: no struct, account type,
@@ -796,6 +797,7 @@ repeated them on 2026-12-09 at commit `77d7d89`, and rested and cancelled one or
 the client. Release 0.2.1 repeated them the same day at commit `7af7aed`, and rested and
 cancelled one order from a strategy inside a node. Release 0.2.2 repeated them the same day at
 commit `5ebd214`, and rested two orders from a strategy, one cancelled by a mass cancel.
+Release 0.3.0 repeated them on 2026-12-11 at commit `6a9ca04`, the same way.
 
 #### 4. Set up your wallet
 

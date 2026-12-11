@@ -202,6 +202,82 @@ Code that builds on `rpc::TransactionRead`, `TxOutcome`, `SubmitOutcome`, `execu
   `decode_reports` stop at the first `Log truncated` line; `decode::logs::invocations_closed`
   is new.
 
+### Verified
+
+- 520 tests (`cargo test --locked`), after the format check and the lint, on Rust 1.100.0.
+- Read on 2026-12-11, as CONTRIBUTING asks: no `drv-models` tag is newer than `v0.2.84`,
+  `@deriverse/kit` is at `1.0.77`, and the on-chain program is as the venue last changed it
+  at slot 475,835,000 (unchanged since 0.1.0).
+- A strategy that quotes both sides ran on Solana mainnet from 2026-12-09 to 2026-12-11, in a
+  `LiveNode` at its default configuration: post-only bids and asks of 0.02 WSOL on WSOL/USDC,
+  later of 0.15 WSOL, replaced as the price moved, with single cancels and mass cancels. It is
+  not part of this repository.
+  - On 0.2.2 (`bb0a07f`): three fills, then the run ended. The third, of an ask, stood in a
+    route whose logs were cut 81 lines after it; no event reached the node, its order stayed
+    `ACCEPTED` and its cancels were denied (the cut-logs fix above).
+  - With the client reading up to the cut (the change merged as `a44e4d5`), 15 minutes: 244
+    orders and 37 fills, each one `OrderFilled`, maker, with its trade id and rebate. Three
+    stood in transactions with cut logs, 12 to 54 lines before the marker: all 1,994
+    successful transactions on the instrument in the run's window were read and each fill
+    matched to its line.
+  - At commit `a44e4d5`, four hours: 3,111 orders, 2,656 cancels, 51 mass cancels and 733
+    fills, each one `OrderFilled`, maker; the fills summed to the change of the venue
+    account's WSOL to the unit. 25 fills reached the node 6 to 11 s late, each read before
+    its order's own submit was applied; and once the client dropped an order that still
+    rested, on an order-state read whose header was past its order accounts (the late-fill
+    and the order-state fixes above).
+  - At commit `227f4a9`, one hour: 765 orders and 154 fills, each one `OrderFilled`, maker;
+    the fills summed to the change of the venue account's WSOL to the unit. Five fills were
+    read before their order's submit was applied, and each followed its `OrderAccepted` at
+    once. No order-state read was dropped.
+  - At commit `227f4a9`, with bids and asks of 0.15 WSOL, four hours: 4,797 orders and 1,370
+    fills, every one maker; the fills summed to the change of the venue account's WSOL to the
+    unit. 116 fills were read before their order's submit was applied. Nine reached the node
+    from a cancel's report, with their quantity and price, no venue trade id and no rebate
+    ([#48](https://github.com/cryptomaltese/deriverse-nt-community/issues/48); the first fix
+    above). The endpoint reset the WebSocket three times and the client reconnected in 250 ms
+    each time. Two orders' transactions never landed, and each was `OrderCanceled` 141 s after
+    its submit (the second fix above sends such a transaction again).
+    About eight times an hour an `AccountState` held a total off by a resting order's quantity
+    for one read (the account-state fix above).
+  - At commit `340a19a`, the same sizes, one hour: 799 orders and 173 fills, every one maker;
+    the fills summed to the change of the venue account's WSOL to the unit. One `AccountState`
+    was off that way, its accounts read in one reply that was not of one moment
+    ([#50](https://github.com/cryptomaltese/deriverse-nt-community/issues/50)). Three fills
+    reached the node from a cancel's report.
+  - At commit `bcde7dd`, the same sizes, four hours: 3,747 orders and 826 fills, every one
+    `OrderFilled`, maker, with its trade id; the fills summed to the change of the venue
+    account's WSOL to the unit. Three take-offs that left less than the client held (two
+    cancels, one revoke by the venue) waited, and each earlier fill was read 0.14 to 0.56 s
+    into the wait: no fill reached the node from a report. Seven transactions not seen 2 s
+    after their send were sent again, once or twice, and all landed, 12 to 27 slots after
+    their blockhash was read. No order was refused at preflight, none waited out its expiry
+    proof, and no `AccountState` was off. The endpoint reset the WebSocket twice; one fill
+    landed while the socket was down and was `OrderFilled` about 6 s later, by the scan of the
+    next settled order-state read
+    ([#56](https://github.com/cryptomaltese/deriverse-nt-community/issues/56)).
+  - At commit `c2cf6e0`, the same sizes, one hour: 1,065 orders and 281 fills, every one
+    `OrderFilled`, maker, with its trade id; the fills summed to the change of the venue
+    account's WSOL to the unit. One cancel that left less than the client held waited, and
+    the earlier fill was read 0.07 s into the wait. Three orders not seen 2 s after their
+    send were sent again and accepted about 3 s after it. One order was refused at preflight
+    with `BlockhashNotFound`, sent again at the first status read and accepted 0.8 s after
+    its send. No `AccountState` was off. The endpoint reset the WebSocket twice, and no
+    fill was left to the scan.
+  - Not run on mainnet: an order kept past one order-state read that lacks it; a re-base on a
+    read of two moments. Not run inside a node on mainnet: a fill of an order found at
+    `connect`.
+- Live on Solana mainnet on 2026-12-11, at commit `6a9ca04`, against that program, without a
+  fill.
+  - Through the client (`drv-exec-live`): a FOK order denied locally; an IOC that cannot
+    match, canceled at no cost.
+  - Through a `LiveNode` at its default configuration (`drv-node`): a post-only order denied
+    in `on_order_denied`; an IOC that cannot match, canceled; `rest-cancel` and
+    `rest-mass-cancel`: a post-only bid 500 basis points under the best bid each, accepted,
+    one cancelled by the strategy's `cancel_order` and one by its mass cancel, nothing left
+    resting.
+  - The wallet's token balances were the same before and after.
+
 ## 0.2.2 (2026-12-09)
 
 A fix for resting orders: the first order a process rested on an instrument could lose its fill

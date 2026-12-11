@@ -280,6 +280,19 @@ impl<K: Eq + Hash + Clone> TxLedger<K> {
             .collect()
     }
 
+    /// Every record, terminal or not, with whether it is marked terminal, in
+    /// no particular order.
+    #[must_use]
+    pub fn records(&self) -> Vec<(K, TxRecord, bool)> {
+        self.inner
+            .lock()
+            .expect("ledger lock")
+            .by_key
+            .iter()
+            .map(|(k, (r, terminal))| (k.clone(), r.clone(), *terminal))
+            .collect()
+    }
+
     #[must_use]
     pub fn len(&self) -> usize {
         self.inner.lock().expect("ledger lock").by_key.len()

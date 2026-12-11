@@ -30,7 +30,7 @@ use nautilus_common::clock::VirtualClock;
 use nautilus_common::factories::ExecutionClientFactory;
 use nautilus_common::live::runner::replace_exec_event_sender;
 use nautilus_common::messages::execution::{
-    BatchCancelOrders, CancelAllOrders, CancelOrder, GenerateFillReports,
+    BatchCancelOrders, BatchModifyOrders, CancelAllOrders, CancelOrder, GenerateFillReports,
     GenerateOrderStatusReport, GenerateOrderStatusReports, GeneratePositionStatusReports,
     ModifyOrder, QueryAccount, QueryOrder, SubmitOrder, SubmitOrderList,
 };
@@ -40,7 +40,9 @@ use nautilus_model::enums::{
     AccountType, AssetClass, LiquiditySide, OmsType, OrderSide, OrderStatus, TimeInForce,
     TriggerType,
 };
-use nautilus_model::events::{AccountState, OrderAccepted, OrderEventAny, OrderSubmitted};
+use nautilus_model::events::{
+    AccountState, OrderAccepted, OrderCanceled, OrderEventAny, OrderPendingUpdate, OrderSubmitted,
+};
 use nautilus_model::identifiers::{
     ClientId as NtClientId, ClientOrderId, InstrumentId, OrderListId, StrategyId, Symbol,
     VenueOrderId,
@@ -66,9 +68,9 @@ use deriverse_nt::decode::logs::{LOG_TRUNCATED, PROGRAM_DATA_PREFIX};
 use deriverse_nt::decode::spot::spot_client_info;
 use deriverse_nt::execution::{
     venue_order_id, DeriverseExecutionClient, Entry, OrderTable, ACCOUNT_STATE_INTERVAL_SECS,
-    ACCOUNT_STATE_ROUNDS, DERIVERSE_EXPIRED, DERIVERSE_NOT_RESTING, DERIVERSE_NO_MODIFY,
-    DERIVERSE_NO_QUOTE, DERIVERSE_PROGRAM_ERROR, DERIVERSE_SUBMIT_ERROR, FILL_REPORTS_MAX,
-    HINT_ATTEMPTS, HINT_KEPT_MAX, HISTORY_SCAN_MAX,
+    ACCOUNT_STATE_ROUNDS, DERIVERSE_EXPIRED, DERIVERSE_MODIFY_IN_FLIGHT, DERIVERSE_NOT_RESTING,
+    DERIVERSE_NO_MODIFY, DERIVERSE_NO_QUOTE, DERIVERSE_PROGRAM_ERROR, DERIVERSE_SUBMIT_ERROR,
+    FILL_REPORTS_MAX, HINT_ATTEMPTS, HINT_KEPT_MAX, HISTORY_SCAN_MAX,
 };
 use deriverse_nt::factories::DeriverseExecutionClientFactory;
 use deriverse_nt::rpc::http::definitive_reject;
@@ -81,7 +83,9 @@ use deriverse_nt::tx::keys::signer_pubkey;
 use deriverse_nt::tx::send::{SubmitOutcome, TxSender, ROOTING_MARGIN_SLOTS};
 
 use bytemuck::Zeroable;
-use drv_models::instruction_data::{SpotMassCancelData, SpotOrderCancelData};
+use drv_models::instruction_data::{
+    SpotMassCancelData, SpotOrderCancelData, SpotQuotesReplaceData,
+};
 use drv_models::log::{
     log_type, PlaceSwapOrderReport, SpotFeesReport, SpotFillOrderReport, SpotMassCancelReport,
     SpotNewOrderReport, SpotOrderCancelReport, SpotOrderRevokeReport, SpotPlaceMassCancelReport,
@@ -92,6 +96,7 @@ use drv_models::new_types::instrument::InstrId;
 use drv_models::state::instrument::InstrAccountHeader;
 use drv_models::state::spots::spot_infos::SpotClientInfo;
 use drv_models::state::types::account_type::AccountType as DrvAccountType;
+use drv_models::state::types::quote_status::QuoteOrder;
 use drv_models::state::types::{AssetRecord, AssetType, CappedI64};
 
 use common::{
@@ -3343,43 +3348,6 @@ fn pending_script() -> SendScript {
 /// A Deriverse perp id outside the spot instrument map.
 fn perp_id() -> InstrumentId {
     InstrumentId::from("WSOL-USDC-PERP.DERIVERSE")
-}
-
-#[tokio::test]
-async fn modify_is_modify_denied_no_rpc() {
-    let spot = spot_id().await;
-    let rpc = Arc::new(ScriptedRpc::mainnet());
-    let (client, mut rx, cache) = connected(rpc.clone()).await;
-    cache_open(&cache, &ioc_buy("O-MOD", spot, qty()), 701);
-    let calls = rpc.total_calls();
-    let modify = |cid: &str| {
-        ModifyOrder::new(
-            trader_id(),
-            Some(exec_client_id()),
-            strategy_id(),
-            spot,
-            ClientOrderId::from(cid),
-            None,
-            Some(Quantity::from("0.200000000")),
-            Some(Price::from("77.000000000")),
-            None,
-            UUID4::new(),
-            UnixNanos::default(),
-            None,
-            None,
-        )
-    };
-    client.modify_order(modify("O-MOD")).unwrap();
-    // Not cached: the raw-field event.
-    client.modify_order(modify("O-GONE")).unwrap();
-    assert_eq!(
-        denials(&drained_orders(&mut rx), spot),
-        [
-            denial("ModifyDenied", "O-MOD", vid(701), DERIVERSE_NO_MODIFY),
-            denial("ModifyDenied", "O-GONE", None, DERIVERSE_NO_MODIFY),
-        ]
-    );
-    assert_eq!(rpc.total_calls(), calls, "no RPC");
 }
 
 /// A cancel whose venue order id names no entry of the table is denied
@@ -9392,7 +9360,7 @@ async fn a_waiting_hinted_transaction_the_scan_applies_first_is_kept_or_left_and
             reports.is_empty() && orders.is_empty(),
             "open submit {open_submit}: {reports:?} {orders:?}"
         );
-        let kept = hinted_second("kept for the submit's outcome");
+        let kept = hinted_second("kept for the placement's outcome");
         let left = hinted_second("left unapplied, for the scan");
         assert_eq!(
             (kept, left),
@@ -10157,4 +10125,1064 @@ async fn a_read_between_that_holds_a_held_order_with_less_reports_nothing_twice(
         .unwrap();
     assert!(fills.is_empty(), "{fills:?}");
     assert_eq!(errors_logged(), Vec::<String>::new());
+}
+
+// ── Client: modify as the venue's quote replace (spec §1.9 Replace) ──
+
+/// A `ModifyOrder` of `cid` by `strategy_id()`.
+fn modify(
+    instrument_id: InstrumentId,
+    cid: &str,
+    venue_order_id: Option<VenueOrderId>,
+    quantity: Option<&str>,
+    price: Option<&str>,
+) -> ModifyOrder {
+    ModifyOrder::new(
+        trader_id(),
+        Some(exec_client_id()),
+        strategy_id(),
+        instrument_id,
+        ClientOrderId::from(cid),
+        venue_order_id,
+        quantity.map(Quantity::from),
+        price.map(Price::from),
+        None,
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+        None,
+    )
+}
+
+fn batch_modify(instrument_id: InstrumentId, modifies: Vec<ModifyOrder>) -> BatchModifyOrders {
+    BatchModifyOrders::new(
+        trader_id(),
+        Some(exec_client_id()),
+        strategy_id(),
+        instrument_id,
+        modifies,
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+        None,
+    )
+}
+
+/// The `SpotQuotesReplace` of sent transaction `index`: its head, and each
+/// quote's `(new_price, new_qty, old_id)`.
+fn sent_replace(rpc: &ScriptedRpc, index: usize) -> (SpotQuotesReplaceData, Vec<(i64, i64, i64)>) {
+    let data = sent_venue_data(rpc, index);
+    let head: SpotQuotesReplaceData = bytemuck::pod_read_unaligned(&data[..16]);
+    let quotes = data[16..]
+        .chunks(24)
+        .map(|q| {
+            let q: QuoteOrder = bytemuck::pod_read_unaligned(q);
+            (q.new_price, q.new_qty.value, q.old_id)
+        })
+        .collect();
+    (head, quotes)
+}
+
+/// Tag 13 of our replace: the take-off of `order_id` on `side`, which left
+/// `qty` of it.
+fn take_off_report(order_id: i64, side: u8, qty: i64, seq_no: i64) -> SpotOrderCancelReport {
+    SpotOrderCancelReport {
+        side,
+        seq_no,
+        ..cancel_report(order_id, qty)
+    }
+}
+
+/// Tag 10 of a replace's quote: our new order `order_id` on `side`, `qty` at
+/// `price`.
+fn quote_report(
+    order_id: i64,
+    side: u8,
+    qty: i64,
+    price: i64,
+    seq_no: i64,
+) -> SpotPlaceOrderReport {
+    SpotPlaceOrderReport {
+        ioc: 0,
+        side,
+        order_id,
+        price,
+        seq_no,
+        ..place_report(qty)
+    }
+}
+
+/// Tag 12 on `side`: `qty` of the quote before it rests.
+fn rests_report(side: u8, qty: i64, seq_no: i64) -> SpotNewOrderReport {
+    SpotNewOrderReport {
+        side,
+        seq_no,
+        ..new_order_report(qty)
+    }
+}
+
+/// Our replace of bid `old` by bid `new`, `qty` at `price`, which rests
+/// whole: its take-off line left `left` of `old`. `seq_no` and the two
+/// after it.
+fn replace_logs(old: i64, left: i64, new: i64, qty: i64, price: i64, seq_no: i64) -> Vec<String> {
+    program_data_lines(&[
+        bytemuck::bytes_of(&take_off_report(old, 0, left, seq_no)),
+        bytemuck::bytes_of(&quote_report(new, 0, qty, price, seq_no + 1)),
+        bytemuck::bytes_of(&rests_report(0, qty, seq_no + 2)),
+    ])
+}
+
+/// `(kind, client_order_id, venue_order_id, reason, causation_id)` of each
+/// modify denial or rejection.
+type ModifyOutcome = (
+    &'static str,
+    String,
+    Option<VenueOrderId>,
+    String,
+    Option<UUID4>,
+);
+
+fn modify_outcomes(events: &[OrderEventAny]) -> Vec<ModifyOutcome> {
+    events
+        .iter()
+        .map(|e| match e {
+            OrderEventAny::ModifyDenied(r) => (
+                "ModifyDenied",
+                r.client_order_id.to_string(),
+                r.venue_order_id,
+                r.reason.to_string(),
+                r.causation_id,
+            ),
+            OrderEventAny::ModifyRejected(r) => (
+                "ModifyRejected",
+                r.client_order_id.to_string(),
+                r.venue_order_id,
+                r.reason.to_string(),
+                r.causation_id,
+            ),
+            other => panic!("expected a modify denial or rejection, got {other:?}"),
+        })
+        .collect()
+}
+
+/// `(client_order_id, venue_order_id, quantity, price, causation_id,
+/// reconciliation)` of an `OrderUpdated`.
+type UpdatedShown = (
+    String,
+    Option<VenueOrderId>,
+    String,
+    Option<String>,
+    Option<UUID4>,
+    bool,
+);
+
+fn updated(event: &OrderEventAny) -> UpdatedShown {
+    let OrderEventAny::Updated(u) = event else {
+        panic!("expected OrderUpdated, got {event:?}");
+    };
+    (
+        u.client_order_id.to_string(),
+        u.venue_order_id,
+        u.quantity.to_string(),
+        u.price.map(|p| p.to_string()),
+        u.causation_id,
+        u.reconciliation,
+    )
+}
+
+/// Spec §1.9 Replace: a `modify_order` is one transaction of one
+/// `SpotQuotesReplace` (34) of its entry: `bump` 0, `order_type` 0,
+/// `bail_on_order_not_found` 1, the mask of one bid quote, at the new price
+/// for the entry's `remaining`, naming the entry's order. Landed, the order
+/// moves to the new venue order id by one `OrderUpdated` under the command's
+/// id, at the price and of the quantity the lines carry; the new order is
+/// the entry.
+#[tokio::test]
+async fn a_modify_is_one_quote_replace_and_its_order_moves_to_the_new_order() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let landed = replace_logs(VID, QTY_RAW, 800, QTY_RAW, 76_500_000_000, 20);
+    let scripts = vec![SendScript::confirmed(TX_SLOT + 1, landed)];
+    let (client, mut rx, _cache) = with_resting_order(&rpc, scripts).await;
+    let command = modify(spot, "O-REST", None, None, Some("76.500000000"));
+    let command_id = command.command_id;
+    client.modify_order(command).unwrap();
+
+    let events = settled(&client, &mut rx).await;
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(
+        updated(&events[0]),
+        (
+            "O-REST".to_string(),
+            vid(800),
+            "0.100000000".to_string(),
+            Some("76.500000000".to_string()),
+            Some(command_id),
+            false
+        )
+    );
+    let (head, quotes) = sent_replace(&rpc, 1);
+    assert_eq!(
+        (
+            head.tag,
+            head.bump,
+            head.order_type,
+            head.bail_on_order_not_found,
+            head.mask.0,
+            head.instr_id.0
+        ),
+        (34, 0, 0, 1, 1, 0)
+    );
+    assert_eq!(quotes, [(76_500_000_000, QTY_RAW, VID)]);
+    assert_eq!(
+        client.table().entries,
+        BTreeMap::from([((0, 800), entry(0, 76_500_000_000, QTY_RAW, QTY_RAW))])
+    );
+    assert_eq!(client.in_flight(), 0, "terminal");
+}
+
+/// Spec §1.9 Replace: `batch_modify_orders` is one transaction, one quote
+/// per member in member order (the ask first here: mask bit 4 set). The
+/// venue's place groups come bids first; each member moves to the order of
+/// its side, under its own command's id.
+#[tokio::test]
+async fn a_batch_modify_is_one_transaction_and_each_member_is_updated_under_its_command() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let landed = program_data_lines(&[
+        bytemuck::bytes_of(&take_off_report(701, 1, QTY_RAW, 20)),
+        bytemuck::bytes_of(&take_off_report(700, 0, QTY_RAW, 21)),
+        bytemuck::bytes_of(&quote_report(800, 0, QTY_RAW, 76_000_000_000, 22)),
+        bytemuck::bytes_of(&rests_report(0, QTY_RAW, 23)),
+        bytemuck::bytes_of(&quote_report(801, 1, QTY_RAW, 78_000_000_000, 24)),
+        bytemuck::bytes_of(&rests_report(1, QTY_RAW, 25)),
+    ]);
+    let scripts = vec![SendScript::confirmed(TX_SLOT + 1, landed)];
+    let (client, mut rx, _cache) = with_two_resting_orders(&rpc, scripts).await;
+    let sell = modify(spot, "O-SELL", None, None, Some("78.000000000"));
+    let buy = modify(spot, "O-BUY", None, None, Some("76.000000000"));
+    let (sell_id, buy_id) = (sell.command_id, buy.command_id);
+    client
+        .batch_modify_orders(batch_modify(spot, vec![sell, buy]))
+        .unwrap();
+
+    let events = settled(&client, &mut rx).await;
+    let shown: Vec<UpdatedShown> = events.iter().map(updated).collect();
+    let bid = ("O-BUY", 800, "76.000000000", buy_id);
+    let ask = ("O-SELL", 801, "78.000000000", sell_id);
+    let want: Vec<UpdatedShown> = [bid, ask]
+        .into_iter()
+        .map(|(cid, order_id, px, cause)| {
+            let px = Some(px.to_string());
+            (
+                cid.to_string(),
+                vid(order_id),
+                "0.100000000".to_string(),
+                px,
+                Some(cause),
+                false,
+            )
+        })
+        .collect();
+    assert_eq!(shown, want);
+    assert_eq!(rpc.sent().len(), 3, "one transaction for both orders");
+    let (head, quotes) = sent_replace(&rpc, 2);
+    assert_eq!(head.mask.0, 0x12, "two quotes, quote 0 an ask");
+    assert_eq!(
+        quotes,
+        [
+            (78_000_000_000, QTY_RAW, 701),
+            (76_000_000_000, QTY_RAW, 700)
+        ]
+    );
+    let keys: Vec<i64> = client.table().entries.keys().map(|k| k.1).collect();
+    assert_eq!(keys, [800, 801]);
+    assert_eq!(client.in_flight(), 0, "terminal");
+}
+
+/// Spec §1.9 Replace, a member's quote: a modify of the quantity sends the
+/// new quantity less what the order filled (`ModifyOrder.quantity` is the
+/// whole quantity), at the entry's price when the command names none. The
+/// order's `OrderUpdated` and its entry hold the whole quantity, what filled
+/// before included (spec §1.9 Table, an entry's `quantity`): its report
+/// states that much filled.
+#[tokio::test]
+async fn a_quantity_modify_sends_the_quantity_less_what_the_order_filled() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    // 700: 0.1, 0.04 filled, 0.06 remaining.
+    let (client, mut rx, _cache) = with_a_cached_order_on_chain(&rpc).await;
+    let landed = replace_logs(700, 60_000_000, 800, 160_000_000, PX_RAW, 5_001);
+    rpc.set_send_scripts(vec![SendScript::confirmed(905, landed)]);
+    client
+        .modify_order(modify(spot, "O-REST", vid(700), Some("0.200000000"), None))
+        .unwrap();
+
+    let events = settled(&client, &mut rx).await;
+    let shown: Vec<UpdatedShown> = events.iter().map(updated).collect();
+    assert_eq!(shown.len(), 1);
+    assert_eq!(
+        (shown[0].1, &shown[0].2[..], shown[0].3.as_deref()),
+        (vid(800), "0.200000000", Some(PX))
+    );
+    let (_, quotes) = sent_replace(&rpc, 0);
+    assert_eq!(quotes, [(PX_RAW, 160_000_000, 700)]);
+    assert_eq!(
+        client.table().entries[&(0, 800)],
+        entry(0, PX_RAW, 200_000_000, 160_000_000)
+    );
+    let report = client
+        .generate_order_status_report(&order_report(None, vid(800)))
+        .await
+        .expect("connected")
+        .expect("a report");
+    assert_eq!(
+        report_shown(&report),
+        (
+            "0-800".to_string(),
+            Some("O-REST".to_string()),
+            OrderStatus::PartiallyFilled,
+            "0.200000000".to_string(),
+            "0.040000000".to_string()
+        )
+    );
+}
+
+/// Spec §1.9 Replace, the deny rows, each with no RPC call: one
+/// `OrderModifyDenied` per member under its own command, naming its entry's
+/// venue order id, else the command's. One member denied denies the batch,
+/// the others `another member was denied`; a batch row gives every member
+/// its own reason.
+#[tokio::test]
+async fn every_deny_row_refuses_the_whole_replace_with_no_rpc() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let (client, mut rx, cache) = with_two_resting_orders(&rpc, vec![]).await;
+    // Cached open, no entry; the command names no venue order id.
+    cache_open(&cache, &gtc("O-OFF", spot, OrderSide::Buy), 799);
+    let calls = rpc.total_calls();
+    let no = |detail: &str| format!("{DERIVERSE_NO_MODIFY}: {detail}");
+    let px = Some("76.000000000");
+    let buy = || modify(spot, "O-BUY", None, None, px);
+    let sell = || modify(spot, "O-SELL", None, None, px);
+    let other = no("another member was denied");
+    let triggered = ModifyOrder {
+        trigger_price: Some(Price::from("75.000000000")),
+        ..buy()
+    };
+    let rows = vec![
+        (
+            vec![buy(), modify(perp_id(), "O-SELL", None, None, px)],
+            vec![
+                ("O-BUY", vid(700), no("members on two instruments")),
+                ("O-SELL", vid(701), no("members on two instruments")),
+            ],
+        ),
+        (
+            (0..13).map(|_| buy()).collect(),
+            vec![("O-BUY", vid(700), no("more than 12 members")); 13],
+        ),
+        (
+            vec![buy(), modify(spot, "O-BUY", vid(700), None, px)],
+            vec![("O-BUY", vid(700), no("two members naming one entry")); 2],
+        ),
+        (
+            vec![triggered, sell()],
+            vec![
+                ("O-BUY", vid(700), no("trigger price")),
+                ("O-SELL", vid(701), other.clone()),
+            ],
+        ),
+        (
+            vec![sell(), modify(spot, "O-OFF", None, None, px)],
+            vec![
+                ("O-SELL", vid(701), other.clone()),
+                ("O-OFF", None, DERIVERSE_NOT_RESTING.to_string()),
+            ],
+        ),
+        (
+            vec![modify(spot, "O-GONE", None, None, px)],
+            vec![("O-GONE", None, DERIVERSE_NOT_RESTING.to_string())],
+        ),
+        (
+            vec![modify(spot, "O-BUY", None, Some("0.000000000"), None)],
+            vec![(
+                "O-BUY",
+                vid(700),
+                no("quantity at or below the filled quantity"),
+            )],
+        ),
+    ];
+    for (members, denied) in rows {
+        let causes: Vec<Option<UUID4>> = members.iter().map(|m| Some(m.command_id)).collect();
+        if let [single] = &members[..] {
+            client.modify_order(single.clone()).unwrap();
+        } else {
+            client
+                .batch_modify_orders(batch_modify(spot, members))
+                .unwrap();
+        }
+        let want: Vec<ModifyOutcome> = denied
+            .into_iter()
+            .zip(causes)
+            .map(|((cid, v, reason), cause)| ("ModifyDenied", cid.to_string(), v, reason, cause))
+            .collect();
+        assert_eq!(modify_outcomes(&drained_orders(&mut rx)), want);
+    }
+    assert_eq!(rpc.total_calls(), calls, "no RPC");
+    assert_eq!((client.in_flight(), client.task_count()), (0, IDLE_TASKS));
+}
+
+/// Spec §1.9 Replace, the deny rows: not connected; an entry whose order
+/// the cache holds closed; a post-only member beside one that is not (one
+/// order type per instruction).
+#[tokio::test]
+async fn a_replace_while_disconnected_of_a_closed_order_or_of_mixed_order_types_is_denied() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let post = |id: &str, side| {
+        let flags = Flags {
+            post_only: true,
+            ..NO_FLAGS
+        };
+        limit(id, spot, side, qty(), TimeInForce::Gtc, flags)
+    };
+    rpc.set_send_scripts(vec![
+        SendScript::confirmed(TX_SLOT, resting_logs(700, 0, PX_RAW)),
+        SendScript::confirmed(TX_SLOT, resting_logs(701, 1, PX_RAW)),
+    ]);
+    let (mut client, mut rx, cache) = connected(rpc.clone()).await;
+    submit_cached(&client, &mut rx, &cache, &post("O-POST", OrderSide::Buy)).await;
+    submit_cached(
+        &client,
+        &mut rx,
+        &cache,
+        &gtc("O-PLAIN", spot, OrderSide::Sell),
+    )
+    .await;
+    let calls = rpc.total_calls();
+    let px = Some("76.000000000");
+    let mixed = vec![
+        modify(spot, "O-POST", None, None, px),
+        modify(spot, "O-PLAIN", None, None, px),
+    ];
+    let causes: Vec<_> = mixed.iter().map(|m| Some(m.command_id)).collect();
+    client
+        .batch_modify_orders(batch_modify(spot, mixed))
+        .unwrap();
+    let one_type = format!("{DERIVERSE_NO_MODIFY}: one order type per replace");
+    assert_eq!(
+        modify_outcomes(&drained_orders(&mut rx)),
+        [
+            (
+                "ModifyDenied",
+                "O-POST".to_string(),
+                vid(700),
+                one_type.clone(),
+                causes[0]
+            ),
+            (
+                "ModifyDenied",
+                "O-PLAIN".to_string(),
+                vid(701),
+                one_type,
+                causes[1]
+            ),
+        ]
+    );
+    // The cache holds O-PLAIN canceled; the table still holds its entry.
+    cache
+        .borrow_mut()
+        .update_order(&OrderEventAny::Canceled(OrderCanceled::new(
+            trader_id(),
+            strategy_id(),
+            spot,
+            ClientOrderId::from("O-PLAIN"),
+            UUID4::new(),
+            UnixNanos::default(),
+            UnixNanos::default(),
+            false,
+            vid(701),
+            Some(account_id()),
+            None,
+        )))
+        .expect("canceled");
+    let closed = modify(spot, "O-PLAIN", None, None, px);
+    let cause = Some(closed.command_id);
+    client.modify_order(closed).unwrap();
+    assert_eq!(
+        modify_outcomes(&drained_orders(&mut rx)),
+        [(
+            "ModifyDenied",
+            "O-PLAIN".to_string(),
+            vid(701),
+            DERIVERSE_NOT_RESTING.to_string(),
+            cause
+        )]
+    );
+    assert_eq!(rpc.total_calls(), calls, "no RPC");
+
+    client.disconnect().await.unwrap();
+    let disconnected = modify(spot, "O-POST", None, None, px);
+    let cause = Some(disconnected.command_id);
+    client.modify_order(disconnected).unwrap();
+    assert_eq!(
+        modify_outcomes(&drained_orders(&mut rx)),
+        [(
+            "ModifyDenied",
+            "O-POST".to_string(),
+            vid(700),
+            format!("{DERIVERSE_SUBMIT_ERROR}: not connected"),
+            cause
+        )]
+    );
+}
+
+/// Spec §1.9 Replace: a post-only order's replace goes out with
+/// `order_type` 3. The place line of a replace says 0 whatever was sent:
+/// it is not read; the order rests at the place line's price.
+#[tokio::test]
+async fn a_post_only_order_is_replaced_with_order_type_3() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let flags = Flags {
+        post_only: true,
+        ..NO_FLAGS
+    };
+    let post = limit(
+        "O-POST",
+        spot,
+        OrderSide::Buy,
+        qty(),
+        TimeInForce::Gtc,
+        flags,
+    );
+    rpc.set_send_scripts(vec![
+        SendScript::confirmed(TX_SLOT, resting_logs(700, 0, PX_RAW)),
+        SendScript::confirmed(
+            TX_SLOT + 1,
+            replace_logs(700, QTY_RAW, 800, QTY_RAW, 76_710_000_000, 20),
+        ),
+    ]);
+    let (client, mut rx, cache) = connected(rpc.clone()).await;
+    submit_cached(&client, &mut rx, &cache, &post).await;
+    client
+        .modify_order(modify(spot, "O-POST", None, None, Some("77.000000000")))
+        .unwrap();
+    let events = settled(&client, &mut rx).await;
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(updated(&events[0]).3.as_deref(), Some("76.710000000"));
+    let (head, quotes) = sent_replace(&rpc, 1);
+    assert_eq!(head.order_type, 3);
+    assert_eq!(quotes, [(77_000_000_000, QTY_RAW, 700)]);
+}
+
+/// Spec §1.9 Replace, `DERIVERSE_MODIFY_IN_FLIGHT`: a modify of an order
+/// that is a member of an open replace is denied, with no RPC call, until
+/// that replace's outcome (here 175 on chain, a poll later); after it, a
+/// modify of the order is sent.
+#[tokio::test(start_paused = true)]
+async fn a_modify_of_an_order_whose_replace_is_open_is_denied_until_its_outcome() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let err = instruction_error(2, 175);
+    let mut gone = SendScript::confirmed_err(TX_SLOT + 1, vec![], Some(err.clone()));
+    gone.status = Seq::of([None, Some(confirmed_status(TX_SLOT + 1, Some(err)))]);
+    let (client, mut rx, _cache) = with_resting_order(&rpc, vec![gone]).await;
+    client
+        .modify_order(modify(spot, "O-REST", None, None, Some("76.500000000")))
+        .unwrap();
+    eventually(|| client.in_flight() == 1).await;
+    let calls = rpc.calls(Method::GetLatestBlockhash);
+    let second = modify(spot, "O-REST", None, None, Some("76.400000000"));
+    let cause = Some(second.command_id);
+    client.modify_order(second).unwrap();
+    assert_eq!(
+        modify_outcomes(&drained_orders(&mut rx)),
+        [(
+            "ModifyDenied",
+            "O-REST".to_string(),
+            vid(VID),
+            DERIVERSE_MODIFY_IN_FLIGHT.to_string(),
+            cause
+        )]
+    );
+    assert_eq!(
+        rpc.calls(Method::GetLatestBlockhash),
+        calls,
+        "nothing built"
+    );
+
+    let events = settled(&client, &mut rx).await;
+    let rejected = modify_outcomes(&events);
+    assert_eq!(
+        (rejected.len(), &rejected[0].3[..]),
+        (1, DERIVERSE_NOT_RESTING)
+    );
+    client
+        .modify_order(modify(spot, "O-REST", None, None, Some("76.300000000")))
+        .unwrap();
+    eventually(|| rpc.sent().len() == 3).await;
+}
+
+/// Spec §1.9 Replace, the outcome rows: every member is rejected under its
+/// own command, naming its old order, and the table does not move: 175 and
+/// 212 at preflight or on chain are `DERIVERSE_NOT_RESTING`; another
+/// preflight refusal is the endpoint's reason; another error on chain is
+/// `DERIVERSE_PROGRAM_ERROR: <e>`; a transaction that never lands is
+/// `DERIVERSE_EXPIRED`.
+#[tokio::test(start_paused = true)]
+async fn a_failed_replace_rejects_every_member_under_its_command_and_moves_nothing() {
+    let spot = spot_id().await;
+    let verbatim = "Transaction simulation failed: custom program error: 0x84";
+    let on_chain = instruction_error(2, 6_000);
+    let refused = |code: u32, reason: &str| {
+        Some(SendError::Definitive {
+            reason: reason.to_string(),
+            err: Some(instruction_error(2, code)),
+        })
+    };
+    let landed_err = |code: u32| {
+        SendScript::confirmed_err(TX_SLOT + 1, vec![], Some(instruction_error(2, code)))
+    };
+    let cases = [
+        (
+            refused(175, "custom program error: 0xaf"),
+            SendScript::default(),
+            DERIVERSE_NOT_RESTING.to_string(),
+        ),
+        (
+            refused(212, "custom program error: 0xd4"),
+            SendScript::default(),
+            DERIVERSE_NOT_RESTING.to_string(),
+        ),
+        (None, landed_err(175), DERIVERSE_NOT_RESTING.to_string()),
+        (None, landed_err(212), DERIVERSE_NOT_RESTING.to_string()),
+        (
+            refused(132, verbatim),
+            SendScript::default(),
+            verbatim.to_string(),
+        ),
+        (
+            None,
+            SendScript::confirmed_err(TX_SLOT + 1, vec![], Some(on_chain.clone())),
+            format!("{DERIVERSE_PROGRAM_ERROR}: {on_chain}"),
+        ),
+        (None, SendScript::expires(), DERIVERSE_EXPIRED.to_string()),
+    ];
+    for (refusal, script, reason) in cases {
+        let rpc = Arc::new(ScriptedRpc::mainnet());
+        let (client, mut rx, _cache) = with_two_resting_orders(&rpc, vec![script]).await;
+        if let Some(e) = refusal {
+            rpc.push_send(Err(e));
+        }
+        let buy = modify(spot, "O-BUY", None, None, Some("76.000000000"));
+        let sell = modify(spot, "O-SELL", None, None, Some("78.000000000"));
+        let causes = [Some(buy.command_id), Some(sell.command_id)];
+        client
+            .batch_modify_orders(batch_modify(spot, vec![buy, sell]))
+            .unwrap();
+        let events = settled(&client, &mut rx).await;
+        assert_eq!(
+            modify_outcomes(&events),
+            [
+                (
+                    "ModifyRejected",
+                    "O-BUY".to_string(),
+                    vid(700),
+                    reason.clone(),
+                    causes[0]
+                ),
+                (
+                    "ModifyRejected",
+                    "O-SELL".to_string(),
+                    vid(701),
+                    reason.clone(),
+                    causes[1]
+                ),
+            ],
+            "{reason}"
+        );
+        let keys: Vec<i64> = client.table().entries.keys().map(|k| k.1).collect();
+        assert_eq!(keys, [700, 701], "{reason}");
+        assert_eq!(client.in_flight(), 0, "{reason}");
+    }
+}
+
+/// Spec §1.9 Replace, the pre-send row: a blockhash error rejects every
+/// member with `DERIVERSE_SUBMIT_ERROR: <e>`; nothing is sent, no ledger
+/// entry.
+#[tokio::test]
+async fn a_replace_that_cannot_be_signed_is_rejected_and_nothing_is_sent() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let (client, mut rx, _cache) = with_resting_order(&rpc, vec![]).await;
+    rpc.fail_blockhash();
+    client
+        .modify_order(modify(spot, "O-REST", None, None, Some("76.500000000")))
+        .unwrap();
+    let rejected = modify_outcomes(&settled(&client, &mut rx).await);
+    assert_eq!(rejected.len(), 1);
+    assert!(
+        rejected[0]
+            .3
+            .starts_with(&format!("{DERIVERSE_SUBMIT_ERROR}: ")),
+        "{rejected:?}"
+    );
+    assert_eq!(rpc.calls(Method::SendTransaction), 1, "the order's only");
+    assert_eq!(client.in_flight(), 0);
+    assert_eq!(client.table().entries, the_resting_entry());
+}
+
+/// Spec §1.9 Apply, the take-off wait, for a replace's poll: its take-off
+/// line left 0.05 of 700 where the table holds 0.06 (a fill of 0.01 landed
+/// first). The replace is not applied at its poll's hand-over; the fill's
+/// hint applies the fill as the order's maker `OrderFilled`; the next
+/// hand-over applies the replace: `OrderUpdated`, no report. The new order
+/// is the 0.06 sent: the order grows by the fill (0.11).
+#[tokio::test(start_paused = true)]
+async fn a_replace_whose_take_off_left_less_waits_for_the_fill_its_hint_names() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let (client, mut rx, _cache, feed) = hinted_with_an_order_on_chain(&rpc).await;
+    let fill = swap_logs(700, 0, 10_000_000, 56, 5_000, false);
+    landed(&rpc, "FILL", 905, fill.clone());
+    let landed = replace_logs(700, 50_000_000, 800, 60_000_000, 76_500_000_000, 5_004);
+    rpc.set_send_scripts(vec![SendScript::confirmed(907, landed)]);
+    capture_logs();
+    client
+        .modify_order(modify(spot, "O-REST", vid(700), None, Some("76.500000000")))
+        .unwrap();
+    eventually(|| rpc.calls(Method::GetTransaction) == 1).await;
+    let (reports, orders) = drained_reports(&mut rx);
+    assert!(
+        reports.is_empty() && orders.is_empty(),
+        "{reports:?} {orders:?}"
+    );
+    assert_eq!(client.in_flight(), 1, "not applied yet");
+
+    assert!(feed.notify("FILL", 905, fill));
+    eventually(|| client.in_flight() == 0 && client.task_count() == HINTED_TASKS).await;
+    let (reports, orders) = drained_reports(&mut rx);
+    assert!(reports.is_empty(), "{reports:?}");
+    assert_eq!(
+        shape(&orders),
+        [("Filled", vid(700)), ("Updated", vid(800))]
+    );
+    assert_eq!(updated(&orders[1]).2, "0.110000000");
+    assert_eq!(take_off_waits().len(), 2);
+}
+
+/// The same with no fill arriving: the replace is applied at the last
+/// hand-over as it is. The old order's report, `PARTIALLY_FILLED` with what
+/// its line left, comes before the `OrderUpdated`: the node books the gap
+/// as a fill of the old order, then moves the order.
+#[tokio::test(start_paused = true)]
+async fn a_replace_whose_take_off_left_less_reports_the_gap_at_its_last_hand_over() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let (client, mut rx, _cache) = with_a_cached_order_on_chain(&rpc).await;
+    let landed = replace_logs(700, 50_000_000, 800, 60_000_000, 76_500_000_000, 5_004);
+    rpc.set_send_scripts(vec![SendScript::confirmed(907, landed)]);
+    client
+        .modify_order(modify(spot, "O-REST", vid(700), None, Some("76.500000000")))
+        .unwrap();
+    eventually(|| client.in_flight() == 0 && client.task_count() == IDLE_TASKS).await;
+    let events = drain(&mut rx);
+    let order: Vec<String> = events
+        .iter()
+        .filter_map(|e| match e {
+            ExecutionEvent::Report(
+                ExecutionReport::Order(r) | ExecutionReport::OrderWithFills(r, _),
+            ) => {
+                let (v, c, s, q, f) = report_shown(r);
+                Some(format!("report {v} {c:?} {s:?} {q} {f}"))
+            }
+            ExecutionEvent::Order(OrderEventAny::Updated(u)) => {
+                let v = u.venue_order_id.map(|v| v.to_string()).unwrap_or_default();
+                Some(format!("updated {v} {}", u.quantity))
+            }
+            ExecutionEvent::Order(o) => Some(format!("{o:?}")),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        order,
+        [
+            "report 0-700 Some(\"O-REST\") PartiallyFilled 0.100000000 0.050000000".to_string(),
+            "updated 0-800 0.110000000".to_string(),
+        ]
+    );
+}
+
+/// Spec §1.9 Hint, open placement: a fill of the new order, hinted while
+/// the replace's poll has not seen it land, names no entry on an
+/// instrument with an open placement: kept, and handed over after the
+/// replace's outcome: the `OrderUpdated`, then the new order's maker
+/// `OrderFilled` with its trade id and rebate.
+#[tokio::test(start_paused = true)]
+async fn a_fill_of_the_new_order_hinted_before_the_replace_is_applied_follows_its_update() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let (client, mut rx, _cache, feed) = hinted_with_an_order_on_chain(&rpc).await;
+    let mut late = SendScript::confirmed(
+        907,
+        replace_logs(700, 60_000_000, 800, 60_000_000, PX_RAW, 5_001),
+    );
+    late.status = Seq::of([None, None, None, Some(confirmed_status(907, None))]);
+    rpc.set_send_scripts(vec![late]);
+    client
+        .modify_order(modify(spot, "O-REST", vid(700), None, Some(PX)))
+        .unwrap();
+    eventually(|| rpc.sent().len() == 1 && rpc.status_calls(&tx_signature(&rpc.sent()[0])) == 1)
+        .await;
+    let fill = swap_logs(800, 0, 10_000_000, 56, 5_004, false);
+    landed(&rpc, "FILL", 908, fill.clone());
+    assert!(feed.notify("FILL", 908, fill));
+    eventually(|| reads_of(&rpc, "FILL") == 1).await;
+    eventually(|| client.in_flight() == 0 && client.task_count() == HINTED_TASKS).await;
+    let orders = drained_orders(&mut rx);
+    assert_eq!(
+        shape(&orders),
+        [("Updated", vid(800)), ("Filled", vid(800))]
+    );
+    assert_eq!(
+        fills_shown(&orders),
+        [maker_usdc(
+            "0-5005-M",
+            "0.010000000",
+            PX,
+            "-0.00005600 USDC"
+        )]
+    );
+    assert_eq!(client.table().entries[&(0, 800)].remaining, 50_000_000);
+}
+
+/// Spec §1.9 Scan: a read taken after a replace landed, while its poll has
+/// not seen it, differs from the table; the scan applies the replace as
+/// its ledger entry's role (`OrderUpdated`), and the read settles equal.
+/// The poll's later outcome applies nothing again.
+#[tokio::test(start_paused = true)]
+async fn the_scan_applies_a_replace_before_its_poll_and_its_events_come_once() {
+    let spot = spot_id().await;
+    let primary = primary_address().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let (client, mut rx, _cache) = with_a_cached_order_on_chain(&rpc).await;
+    let mut late = SendScript::confirmed(
+        905,
+        replace_logs(700, 60_000_000, 800, 60_000_000, PX_RAW, 5_001),
+    );
+    let mut status = vec![None; 40];
+    status.push(Some(confirmed_status(905, None)));
+    late.status = Seq::of(status);
+    rpc.set_send_scripts(vec![late]);
+    capture_logs();
+    client
+        .modify_order(modify(spot, "O-REST", vid(700), None, Some(PX)))
+        .unwrap();
+    eventually(|| rpc.sent().len() == 1).await;
+    let signature = tx_signature(&rpc.sent()[0]);
+    page(&rpc, &[(&signature, 905)]);
+    script_order_state(&rpc, &primary, 910, 5_004, &[(800, 0, 60_000_000, PX_RAW)]);
+    tokio::time::sleep(2 * PASS + A_LITTLE).await;
+    assert_eq!(shape(&drained_orders(&mut rx)), [("Updated", vid(800))]);
+    assert_eq!(scan_applies().len(), 1);
+    assert_eq!(client.table().base[&0], (910, 5_004));
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    assert_eq!(client.in_flight(), 0, "terminal");
+    assert!(drained_orders(&mut rx).is_empty(), "once");
+}
+
+/// Spec §1.9 Re-base, the deferral: two reads taken after a replace landed
+/// and before it is applied, with no scan to apply it. The old entry stays
+/// with no error, the new order is left out (an open placement), and the
+/// read is neither dropped nor marked; once the poll applies the replace,
+/// the next read settles equal.
+#[tokio::test(start_paused = true)]
+async fn reads_between_a_replace_landing_and_its_apply_keep_the_old_entry_with_no_error() {
+    let spot = spot_id().await;
+    let primary = primary_address().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let (client, mut rx, _cache) = with_a_cached_order_on_chain(&rpc).await;
+    let mut late = SendScript::confirmed(
+        905,
+        replace_logs(700, 60_000_000, 800, 60_000_000, PX_RAW, 5_001),
+    );
+    let mut status = vec![None; 30];
+    status.push(Some(confirmed_status(905, None)));
+    late.status = Seq::of(status);
+    rpc.set_send_scripts(vec![late]);
+    capture_logs();
+    client
+        .modify_order(modify(spot, "O-REST", vid(700), None, Some(PX)))
+        .unwrap();
+    script_order_state(&rpc, &primary, 910, 5_004, &[(800, 0, 60_000_000, PX_RAW)]);
+    tokio::time::sleep(2 * PASS + A_LITTLE).await;
+    assert!(drained_orders(&mut rx).is_empty());
+    let keys: Vec<i64> = client.table().entries.keys().map(|k| k.1).collect();
+    assert_eq!(
+        keys,
+        [700],
+        "the old entry stays; the new order is left out"
+    );
+    assert_eq!(client.table().base[&0], (910, 5_004));
+    assert_eq!(errors_holding("0-700"), Vec::<String>::new());
+    assert_eq!(drops_holding("0-700"), Vec::<String>::new());
+
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    assert_eq!(shape(&drained_orders(&mut rx)), [("Updated", vid(800))]);
+    let keys: Vec<i64> = client.table().entries.keys().map(|k| k.1).collect();
+    assert_eq!(keys, [800]);
+    assert!(client.table().base[&0].0 > 910, "a later read settled");
+    assert!(captured_logs().iter().all(|(l, _)| *l != log::Level::Error));
+}
+
+/// Spec §1.9 Cancel, the entry lookup: a cancel whose venue order id is the
+/// order's old one, after a replace moved it, finds the entry by its client
+/// order id, and cancels the new order.
+#[tokio::test]
+async fn a_cancel_with_the_venue_order_id_before_a_replace_finds_the_new_entry() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let cancel_800 = program_data_lines(&[bytemuck::bytes_of(&cancel_report(800, QTY_RAW))]);
+    let scripts = vec![
+        SendScript::confirmed(
+            TX_SLOT + 1,
+            replace_logs(VID, QTY_RAW, 800, QTY_RAW, 76_500_000_000, 20),
+        ),
+        SendScript::confirmed(TX_SLOT + 2, cancel_800),
+    ];
+    let (client, mut rx, _cache) = with_resting_order(&rpc, scripts).await;
+    client
+        .modify_order(modify(spot, "O-REST", None, None, Some("76.500000000")))
+        .unwrap();
+    assert_eq!(
+        shape(&settled(&client, &mut rx).await),
+        [("Updated", vid(800))]
+    );
+    // The cache was not told: the command and the cached order name 700.
+    client
+        .cancel_order(cancel(spot, "O-REST", vid(VID)))
+        .unwrap();
+    assert_eq!(
+        shape(&settled(&client, &mut rx).await),
+        [("Canceled", vid(800))]
+    );
+    let data: SpotOrderCancelData = bytemuck::pod_read_unaligned(&sent_venue_data(&rpc, 2));
+    assert_eq!(data.order_id, 800);
+}
+
+/// Spec §1.9 Cancel, the target of a mass cancel that a replace moved: a
+/// mass cancel sent while a replace of its target is in flight, landing
+/// after it, takes the new order. Applied after the replace, its line
+/// cancels the new entry; applied before it, the new order is held and the
+/// replace's apply cancels it. Either way: `OrderUpdated`, `OrderCanceled`,
+/// and no `OrderCancelRejected` for want of a report.
+#[tokio::test(start_paused = true)]
+async fn a_mass_cancel_landing_after_a_replace_cancels_the_new_order_and_rejects_nothing() {
+    let spot = spot_id().await;
+    let head = SpotPlaceMassCancelReport {
+        tag: log_type::SPOT_PLACE_MASS_CANCEL,
+        client_id: ClientId(65),
+        seq_no: 30,
+        ..Default::default()
+    };
+    let line = SpotMassCancelReport {
+        tag: log_type::SPOT_MASS_CANCEL,
+        order_id: 800,
+        qty: QTY_RAW,
+        seq_no: 31,
+        ..Default::default()
+    };
+    let mass = program_data_lines(&[bytemuck::bytes_of(&head), bytemuck::bytes_of(&line)]);
+    let replaced = replace_logs(VID, QTY_RAW, 800, QTY_RAW, 76_500_000_000, 20);
+    let early = |slot| {
+        let mut s = SendScript::confirmed(slot, vec![]);
+        s.status = Seq::of([None, Some(confirmed_status(slot, None))]);
+        s
+    };
+    let late = |slot| {
+        let mut s = SendScript::confirmed(slot, vec![]);
+        s.status = Seq::of([None, None, None, Some(confirmed_status(slot, None))]);
+        s
+    };
+    for replace_first in [true, false] {
+        let rpc = Arc::new(ScriptedRpc::mainnet());
+        let (mut r, mut m) = if replace_first {
+            (early(TX_SLOT + 1), late(TX_SLOT + 2))
+        } else {
+            (late(TX_SLOT + 1), early(TX_SLOT + 2))
+        };
+        r.transaction = Seq::of([Some((TX_SLOT + 1, None, replaced.clone(), Some(1)))]);
+        m.transaction = Seq::of([Some((TX_SLOT + 2, None, mass.clone(), Some(1)))]);
+        let (client, mut rx, _cache) = with_resting_order(&rpc, vec![r, m]).await;
+        capture_logs();
+        client
+            .modify_order(modify(spot, "O-REST", None, None, Some("76.500000000")))
+            .unwrap();
+        eventually(|| rpc.sent().len() == 2).await;
+        client.cancel_all_orders(cancel_all(spot, None)).unwrap();
+        let events = settled(&client, &mut rx).await;
+        assert_eq!(
+            shape(&events),
+            [("Updated", vid(800)), ("Canceled", vid(800))],
+            "replace first {replace_first}"
+        );
+        assert!(client.table().entries.is_empty());
+        assert_eq!(client.in_flight(), 0);
+    }
+}
+
+/// Spec Invariant 17: a replace's retained ledger entry is re-polled at the
+/// next `connect`, holding no order of the cache, and resolves by its rows.
+/// The order the cache holds pending its update is named by that entry: no
+/// warning of an order in flight with no ledger entry.
+#[tokio::test(start_paused = true)]
+async fn reconnect_repolls_a_retained_replace_and_warns_of_no_member() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let mut script = SendScript::confirmed(
+        TX_SLOT + 1,
+        replace_logs(VID, QTY_RAW, 800, QTY_RAW, 76_500_000_000, 20),
+    );
+    script.status = Seq::of([None, Some(confirmed_status(TX_SLOT + 1, None))]);
+    let (mut client, mut rx, cache) = with_resting_order(&rpc, vec![script]).await;
+    client
+        .modify_order(modify(spot, "O-REST", None, None, Some("76.500000000")))
+        .unwrap();
+    eventually(|| rpc.sent().len() == 2 && rpc.status_calls(&tx_signature(&rpc.sent()[1])) == 1)
+        .await;
+    client.disconnect().await.unwrap();
+    assert_eq!(client.in_flight(), 1, "retained across the teardown");
+    cache
+        .borrow_mut()
+        .update_order(&OrderEventAny::PendingUpdate(OrderPendingUpdate::new(
+            trader_id(),
+            strategy_id(),
+            spot,
+            ClientOrderId::from("O-REST"),
+            Some(account_id()),
+            UUID4::new(),
+            UnixNanos::default(),
+            UnixNanos::default(),
+            false,
+            vid(VID),
+        )))
+        .expect("pending update");
+    capture_logs();
+    client.connect().await.expect("reconnect");
+    assert_eq!(
+        shape(&settled(&client, &mut rx).await),
+        [("Updated", vid(800))]
+    );
+    assert_eq!(
+        rpc.calls(Method::SendTransaction),
+        2,
+        "re-polled, never re-sent"
+    );
+    let warned = captured_logs()
+        .into_iter()
+        .filter(|(_, msg)| msg.contains("[log:in-flight-no-ledger-entry]"))
+        .count();
+    assert_eq!(warned, 0);
 }

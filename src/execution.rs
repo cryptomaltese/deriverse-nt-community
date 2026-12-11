@@ -44,8 +44,9 @@
 //!
 //! # Cancel (spec §1.9)
 //!
-//! `cancel_order` reads the command's venue order id, else the cached
-//! order's. None, or one that names no entry of the table:
+//! `cancel_order` reads the entry the command names: the one its venue
+//! order id names, else the one the cached order's venue order id names,
+//! else the one whose order is its client order id. None:
 //! `OrderCancelDenied(DERIVERSE_NOT_RESTING)`, nothing sent. Else one
 //! `SpotOrderCancel { side, instr_id, order_id }` of the entry, logged as
 //! `deriverse tx: cancel of <venue order id> signature=… lvbh=… blockhash=…
@@ -61,17 +62,46 @@
 //! |---|---|---|
 //! | not connected | `OrderCancelDenied(DERIVERSE_SUBMIT_ERROR: not connected)`; nothing sent | none |
 //! | pre-send failure: a blockhash or build error, a signature equal to another entry's or a `last_valid_block_height` below the ledger's block height | `OrderCancelRejected(DERIVERSE_SUBMIT_ERROR: <e>)`; nothing sent | none |
-//! | `Confirmed{err: None}` | after the take-off wait (Fill path): `OrderCanceled` per tag-13 or tag-17 line, or the entry's `CANCELED` report in its place when the line left less than the table held; a target with no such line in a whole transaction, `OrderCancelRejected(DERIVERSE_PROGRAM_ERROR: no cancel report)`; in one not whole (spec §1.5), or with null logs: nothing, error logged | terminal; retained when not whole or null |
+//! | `Confirmed{err: None}` | after the take-off wait (Fill path): `OrderCanceled` per tag-13 or tag-17 line, or the entry's `CANCELED` report in its place when the line left less than the table held; a target with no such line in a whole transaction, `OrderCancelRejected(DERIVERSE_PROGRAM_ERROR: no cancel report)`, unless a replace of the ledger, open or applied, names it as a member's old order; in one not whole (spec §1.5), or with null logs: nothing, error logged | terminal; retained when not whole or null |
 //! | `Rejected{err}` or `Confirmed{err}`, `err` = one of [`NOT_RESTING_CODES`] at index [`FIRST_VENUE_IX`] | `OrderCancelRejected(DERIVERSE_NOT_RESTING)` | terminal |
 //! | any other `Rejected{reason}` | `OrderCancelRejected(reason)` | terminal |
 //! | any other `Confirmed{err: Some(e)}` | `OrderCancelRejected(DERIVERSE_PROGRAM_ERROR: <e>)` | terminal |
 //! | `Expired` | `OrderCancelRejected(DERIVERSE_EXPIRED)` | pruned |
 //! | transport failure | none until a row above | retained |
 //!
+//! # Replace (spec §1.9)
+//!
+//! `modify_order` and `batch_modify_orders` send the venue's quote replace:
+//! one `SpotQuotesReplace` per command, one quote per member in member
+//! order, logged as `deriverse tx: replace of <venue order id>[,…]
+//! signature=… lvbh=… blockhash=… context_slot=…`. A member's entry is the
+//! one its command names, as a cancel's. The deny rows, in this order,
+//! synchronous, nothing built or sent, one `OrderModifyDenied` per member
+//! under its own command: not connected; members on two instruments, more
+//! than 12, two naming one entry; a trigger price; no entry, or its order
+//! absent from the cache or closed (`DERIVERSE_NOT_RESTING`); a member of an
+//! open replace ([`DERIVERSE_MODIFY_IN_FLIGHT`]); a new quantity at or below
+//! the filled one; post-only and plain members together. A member a
+//! per-member row denies denies the batch, the others `DERIVERSE_NO_MODIFY:
+//! another member was denied`. Every event below carries the member's
+//! command id as `causation_id` and, but `OrderUpdated`, its old venue
+//! order id.
+//!
+//! | Outcome | NT events, each member | Ledger |
+//! |---|---|---|
+//! | pre-send failure (a price that is no `i64` count of `1/DF`, a blockhash or build error, a refused insert) | `OrderModifyRejected(DERIVERSE_SUBMIT_ERROR: <e>)`; nothing sent | none |
+//! | `Confirmed{err: None}` | after the take-off wait: the old entry's report when its take-off line left less than the table held, `OrderUpdated` to the new venue order id, the quote's taker `OrderFilled`s | terminal; retained on its anomaly |
+//! | `Rejected{err}` or `Confirmed{err}`, `err` = one of [`NOT_RESTING_CODES`] at index [`FIRST_VENUE_IX`] | `OrderModifyRejected(DERIVERSE_NOT_RESTING)` | terminal |
+//! | any other `Rejected{reason}` | `OrderModifyRejected(reason)` | terminal |
+//! | any other `Confirmed{err: Some(e)}` | `OrderModifyRejected(DERIVERSE_PROGRAM_ERROR: <e>)` | terminal |
+//! | `Expired` | `OrderModifyRejected(DERIVERSE_EXPIRED)` | pruned |
+//! | transport failure | none until a row above | retained |
+//!
 //! # Ledger and table (spec Invariants 11, 20)
 //!
 //! One ledger entry per operation: a submit by its client order id, a
-//! cancel and a mass cancel by their command and targets. A terminal entry
+//! cancel and a mass cancel by their command and targets, a replace by its
+//! command and members. A terminal entry
 //! is not re-polled, and refuses an identical transaction, until a
 //! block-height read passes its `last_valid_block_height`; it is pruned
 //! then. The reads: a later operation's blockhash (block height = its
@@ -125,8 +155,8 @@
 //!   `signature_poll_interval_ms` apart while it returns nothing, then
 //!   Apply after the take-off wait (below), unless such a line of the reply
 //!   names no entry: the transaction then stays unapplied, kept when the
-//!   instrument of each such line has an open submit, else left for the
-//!   scan. After each submit's outcome every kept transaction is handed
+//!   instrument of each such line has an open placement, else left for the
+//!   scan. After each submit's or replace's outcome every kept transaction is handed
 //!   over again, and applied at once when each such line names an entry,
 //!   with no take-off wait; at most [`HINT_KEPT_MAX`] are kept, the oldest
 //!   giving way, and `stop`, `disconnect` and `dispose` empty them. The
@@ -136,10 +166,10 @@
 //!   directory instrument that has an entry, or a `SpotOrders` row in the
 //!   ClientPrimary account last read. A `connect` with an empty table takes
 //!   its reads as the table, the orders of an instrument with an open
-//!   submit left out, `base = (s, head)`. A read that fails at `connect` is
+//!   placement left out, `base = (s, head)`. A read that fails at `connect` is
 //!   `connect`'s `Err`; any other is logged and skipped. Each pass first
 //!   drops the `base` and the unsettled read of every instrument no read is
-//!   due of and with no open submit.
+//!   due of and with no open placement.
 //! - Settle: a read is settled at the next read of its instrument, before
 //!   that one is taken. One that is not past `base` (its slot at or before
 //!   `base.slot`, or its head below `base.head`) is dropped, one `warn`:
@@ -163,15 +193,15 @@
 //!   of its head less the entry's first fills of the journal past that
 //!   head, in `seq_no` order; an entry the read lacks goes, one `error`; an
 //!   order the table lacks and no movement of the journal names becomes an
-//!   entry and is reported, once its instrument has no open submit. The
+//!   entry and is reported, once its instrument has no open placement. The
 //!   journal: the table's movements by applied reports; settling a read
 //!   drops its instrument's below its head, and a pass that drops the
 //!   `base`, or a `connect` that takes a read as the table, all of them.
 //!
 //! A line that takes an entry off (tag 13, 14, 17) says what it left of the
 //! order. Less than the table holds: a fill no feeder has applied came
-//! before it. The take-off wait: a transaction that the poll of a cancel or
-//! of a mass cancel, or the hint, hands over, and whose apply to the table
+//! before it. The take-off wait: a transaction that the poll of a cancel, of
+//! a mass cancel or of a replace, or the hint, hands over, and whose apply to the table
 //! as it is would take an entry off with less left than the table holds, is
 //! not applied; it is handed over again `signature_poll_interval_ms` later,
 //! [`HINT_ATTEMPTS`] hand-overs in all, and a later hand-over's events carry
@@ -239,12 +269,12 @@
 //! |---|---|---|
 //! | `submit_order` | §1.4 mapping, §1.9 events | §1.4, §1.9 |
 //! | `submit_order_list` | `OrderDenied(UNSUPPORTED_ORDER_LIST: …)` per order, no `OrderSubmitted` | §1.4 |
-//! | `modify_order` | `OrderModifyDenied(DERIVERSE_NO_MODIFY)` | §2.4 |
+//! | `modify_order`, `batch_modify_orders` | Replace, above | §1.9 |
 //! | `cancel_order`, `batch_cancel_orders`, `cancel_all_orders` | Cancel, above | §1.9 |
 //! | `query_order` | no event; the order's §1.6 step-7 poll resolves it | §2.4, §4 |
 //! | `query_account` | a §1.8 read | §1.8 |
 //! | `register_external_order` | records the order the node registered under an entry's venue order id; no event | §1.9 Table |
-//! | `generate_order_status_reports` | one `OrderStatusReport` per entry of the command's instrument, else per entry; `generate_order_status_report`: the entry's that the command's venue order id names, else the cached order's of its client order id, else `Ok(None)`. `Err` while not connected | §1.9, Inv 16 |
+//! | `generate_order_status_reports` | one `OrderStatusReport` per entry of the command's instrument, else per entry; `generate_order_status_report`: the entry's the command names, as a cancel's, else `Ok(None)`. `Err` while not connected | §1.9, Inv 16 |
 //! | `generate_fill_reports` | the newest [`FILL_REPORTS_MAX`] of the `OrderFilled`s emitted since `new`, as `FillReport`s, filtered per the command | §2.4 |
 //! | `generate_position_status_reports` | `Ok(vec![])` | §2.4 |
 //! | `generate_mass_status` | the trait's default: the three report sets above; an `Err` propagates under a context naming its set | §2.4 |
@@ -252,8 +282,8 @@
 //! | `retain_unresolved_submissions` | `true`: a node closes no unacknowledged order of this client (spec Invariant 5) | §2.4 |
 //! | `provides_bulk_position_coverage` | `false`: an absent position report is no evidence of a flat position | §2.4 |
 //!
-//! Modify, `query_order` and the report methods make no RPC call and build
-//! no transaction (spec §2.4). A report states the table, never the chain
+//! `query_order` and the report methods make no RPC call and build no
+//! transaction (spec §2.4). A report states the table, never the chain
 //! ahead of it (spec Invariant 19): the table moves, and the event of the
 //! line that moved it is put on the event channel, under one lock, and a
 //! report is built under that lock.
@@ -270,13 +300,14 @@ use anyhow::Context;
 use async_trait::async_trait;
 use drv_models::log::{SpotFillOrderReport, SpotOrderCancelReport, SpotPlaceOrderReport};
 use drv_models::state::spots::spot_infos::SpotClientInfo;
+use drv_models::state::types::quote_status::MAX_QUOTE_ORDERS;
 use drv_models::state::types::AssetRecord;
 use ed25519_dalek::SigningKey;
 use nautilus_common::clients::ExecutionClient;
 use nautilus_common::live::runner::get_exec_event_sender;
 use nautilus_common::live::runtime::get_runtime;
 use nautilus_common::messages::execution::{
-    BatchCancelOrders, CancelAllOrders, CancelOrder, GenerateFillReports,
+    BatchCancelOrders, BatchModifyOrders, CancelAllOrders, CancelOrder, GenerateFillReports,
     GenerateOrderStatusReport, GenerateOrderStatusReports, GeneratePositionStatusReports,
     ModifyOrder, QueryAccount, QueryOrder, SubmitOrder, SubmitOrderList,
 };
@@ -287,7 +318,9 @@ use nautilus_model::accounts::AccountAny;
 use nautilus_model::enums::{
     LiquiditySide, OmsType, OrderSide, OrderStatus, OrderType, TimeInForce,
 };
-use nautilus_model::events::{OrderCanceled, OrderDeniedReason, OrderEventAny, OrderFilled};
+use nautilus_model::events::{
+    OrderCanceled, OrderDeniedReason, OrderEventAny, OrderFilled, OrderUpdated,
+};
 use nautilus_model::identifiers::{
     AccountId, ClientId, ClientOrderId, InstrumentId, StrategyId, TradeId, Venue, VenueOrderId,
 };
@@ -318,8 +351,8 @@ use crate::tx::accounts::{
     InstrMeta, VenueContext, VenueDirectory,
 };
 use crate::tx::build::{
-    qty_to_raw, Instruction, NewSpotOrderArgs, ResolvedLut, SpotOrderCancelArgs, TxBuilder,
-    FIRST_VENUE_IX,
+    qty_to_raw, Instruction, NewSpotOrderArgs, QuoteArgs, ResolvedLut, SpotOrderCancelArgs,
+    TxBuilder, FIRST_VENUE_IX,
 };
 use crate::tx::keys::{load_signing_key, signer_pubkey};
 use crate::tx::send::{check_blockhash_read, SubmitOutcome, TxLedger, TxRecord, TxSender};
@@ -428,11 +461,13 @@ pub enum Effect {
     /// `OrderAccepted(P.order_id)`.
     Accepted(OrderKey),
     /// A replace member's `OrderUpdated`: its order moves from venue order
-    /// `old` to `new`, `P`'s, of whole quantity `quantity` (what `old` had
-    /// filled, `carried`, plus `P.qty`) at `price` (`P.price`), raw.
+    /// `old` to `new`, `P`'s, on `side` (`P.side`: its taker fills'), of
+    /// whole quantity `quantity` (what `old` had filled, `carried`, plus
+    /// `P.qty`) at `price` (`P.price`), raw.
     Replaced {
         old: OrderKey,
         new: OrderKey,
+        side: u8,
         quantity: i64,
         price: i64,
     },
@@ -477,6 +512,18 @@ pub enum Effect {
 }
 
 impl Effect {
+    /// A line that took an entry off with less left than the table held:
+    /// the entry and what the line left (spec §1.9 Apply, the take-off
+    /// wait).
+    fn short(&self) -> Option<(OrderKey, i64)> {
+        match self {
+            Self::EntryCanceledShort(key, left) | Self::TakenOffShort(key, left) => {
+                Some((*key, left.remaining))
+            }
+            _ => None,
+        }
+    }
+
     /// This takes `key`'s entry or order off: its cancel, as an event or as
     /// the report in the event's place.
     fn cancels(&self, key: OrderKey) -> bool {
@@ -571,7 +618,7 @@ pub struct Rebased {
     /// What the read and the table cannot both hold: one `error` each.
     pub errors: Vec<String>,
     /// The orders of the read that the table does not hold and that were
-    /// left out, for an open submit on the instrument: one `warn` for all.
+    /// left out, for an open placement on the instrument: one `warn` for all.
     pub left_out: Vec<OrderKey>,
 }
 
@@ -903,6 +950,7 @@ pub fn apply(
                     out.effects.push(Effect::Replaced {
                         old,
                         new,
+                        side: p.side,
                         quantity: carried.saturating_add(p.qty),
                         price: p.price,
                     });
@@ -1329,13 +1377,13 @@ impl OrderTable {
 }
 
 /// The `warn` of orders of a read that are left out of the table while their
-/// instrument has an open submit (spec §1.9 Read, Re-base): at a `connect`
+/// instrument has an open placement (spec §1.9 Read, Re-base): at a `connect`
 /// with an empty table, and at a re-base. Until a settle takes them, this
 /// client cannot cancel them, and a fill of one that leaves the book first
 /// is not reported.
 fn warn_left_out(instr_id: u32, orders: usize) {
     log::warn!(
-        "deriverse: instrument {instr_id} has an open submit: {orders} order(s) of the read \
+        "deriverse: instrument {instr_id} has an open placement: {orders} order(s) of the read \
          are left out of the table until it resolves; they cannot be cancelled through this \
          client meanwhile [log:orders-left-out]"
     );
@@ -1671,8 +1719,12 @@ pub const NOT_RESTING_CODES: [u32; 2] = [175, 212];
 pub const DERIVERSE_NOT_RESTING: &str = "DERIVERSE_NOT_RESTING";
 /// A cancel whose transaction expired (spec §1.9 Cancel).
 pub const DERIVERSE_EXPIRED: &str = "DERIVERSE_EXPIRED";
-/// `modify_order` (spec §2.4).
+/// `DERIVERSE_NO_MODIFY: <detail>`: a modify the venue's quote replace
+/// cannot carry (spec §1.9 Replace, the deny rows).
 pub const DERIVERSE_NO_MODIFY: &str = "DERIVERSE_NO_MODIFY";
+/// A modify of an order that is a member of an open replace (spec §1.9
+/// Replace): retry after that replace's outcome.
+pub const DERIVERSE_MODIFY_IN_FLIGHT: &str = "DERIVERSE_MODIFY_IN_FLIGHT";
 
 /// `err`, a transaction error (compact JSON), is venue error `code` raised
 /// by the venue instruction, index [`FIRST_VENUE_IX`] of its transaction.
@@ -2045,12 +2097,45 @@ impl fmt::Display for Cancel {
     }
 }
 
+/// One member of a replace (spec §1.9 Replace): the `ModifyOrder` it
+/// answers, that command's order, and the entry its quote replaces.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct Member {
+    /// The `ModifyOrder`'s id: its events' causation.
+    command_id: UUID4,
+    order: Ident,
+    /// The entry its quote replaces, which its take-off line names.
+    old: OrderKey,
+}
+
+/// One replace transaction (spec §1.9 Replace) and the command it answers:
+/// a `BatchModifyOrders`, or a single `ModifyOrder`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct Replace {
+    command_id: UUID4,
+    instr_id: u32,
+    /// In quote order.
+    members: Vec<Member>,
+}
+
+impl fmt::Display for Replace {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let olds: Vec<String> = self
+            .members
+            .iter()
+            .map(|m| venue_order_id(m.old).to_string())
+            .collect();
+        write!(f, "replace of {}", olds.join(","))
+    }
+}
+
 /// One operation of the ledger, its key (spec Invariant 11): the submit of
-/// an order, or one cancel or mass cancel.
+/// an order, one cancel or mass cancel, or one replace.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum Operation {
     Submit(ClientOrderId),
     Cancel(Cancel),
+    Replace(Replace),
 }
 
 impl fmt::Display for Operation {
@@ -2059,8 +2144,28 @@ impl fmt::Display for Operation {
         match self {
             Self::Submit(client_order_id) => write!(f, "{client_order_id}"),
             Self::Cancel(cancel) => write!(f, "{cancel}"),
+            Self::Replace(replace) => write!(f, "{replace}"),
         }
     }
+}
+
+/// The replaces of the ledger that a poll can still resolve: neither
+/// terminal nor retained on the anomaly row (spec §1.9 Table, an open
+/// replace of an order).
+fn open_replaces(
+    ledger: &TxLedger<Operation>,
+    anomalies: &Mutex<HashSet<Operation>>,
+) -> Vec<Replace> {
+    let anomalies = anomalies.lock().expect("anomalies lock");
+    ledger
+        .entries()
+        .into_iter()
+        .filter(|(op, _)| !anomalies.contains(op))
+        .filter_map(|(op, _)| match op {
+            Operation::Replace(replace) => Some(replace),
+            Operation::Submit(_) | Operation::Cancel(_) => None,
+        })
+        .collect()
 }
 
 /// The order a submit's place report named (spec §1.9 Table, the first
@@ -2224,7 +2329,7 @@ impl Resting {
     }
 
     /// Keep a hinted transaction a line of ours in which names no entry, on
-    /// an instrument with an open submit (spec §1.9 Hint); one kept already
+    /// an instrument with an open placement (spec §1.9 Hint); one kept already
     /// stays where it is. One more than [`HINT_KEPT_MAX`] takes the place
     /// of the oldest, which is left for the scan.
     fn keep(&mut self, tx: Kept) {
@@ -2233,7 +2338,7 @@ impl Resting {
         }
         log::info!(
             "deriverse: hinted tx {} at slot {} holds a line of ours that names no entry, on \
-             an instrument with an open submit: kept for the submit's outcome",
+             an instrument with an open placement: kept for the placement's outcome",
             tx.signature,
             tx.slot
         );
@@ -2251,7 +2356,7 @@ impl Resting {
     }
 
     /// Leave a hinted transaction a line of ours in which names no entry for
-    /// the scan, kept or not: that line's instrument has no open submit, or
+    /// the scan, kept or not: that line's instrument has no open placement, or
     /// the line none (spec §1.9 Hint).
     fn leave(&mut self, signature: &str, slot: u64) {
         self.kept.retain(|k| k.signature != signature);
@@ -2263,15 +2368,15 @@ impl Resting {
 
     /// The read at a `connect` that found the table empty is the table
     /// (spec §1.9 Read): each order of `R` an entry, `base = (s, head)`,
-    /// the instrument unmarked. `open_submit`: the instrument has one,
+    /// the instrument unmarked. `open_placement`: the instrument has one,
     /// which may have placed any of these orders: they are left out, to
     /// that submit's own apply and to the re-base of a later settle.
-    fn take_as_table(&mut self, instr_id: u32, read: &OrderState, open_submit: bool) {
+    fn take_as_table(&mut self, instr_id: u32, read: &OrderState, open_placement: bool) {
         self.journal.retain(|m| m.key.0 != instr_id);
         self.table.base.insert(instr_id, (read.slot, read.head));
         self.table.base_from_apply.remove(&instr_id);
         self.marked.remove(&instr_id);
-        if open_submit {
+        if open_placement {
             if !read.orders.is_empty() {
                 warn_left_out(instr_id, read.orders.len());
             }
@@ -2530,6 +2635,110 @@ impl Runner {
             .await;
     }
 
+    /// A replace's send path (spec §1.9 Replace): build its
+    /// `SpotQuotesReplace` of `quotes` (one per member, in member order;
+    /// `Err`: a price that is no `i64` count of `1/DF`), sign, record, send,
+    /// confirm, then the outcome's events.
+    async fn run_replace(
+        self,
+        replace: Replace,
+        order_type: u8,
+        quotes: anyhow::Result<Vec<QuoteArgs>>,
+    ) {
+        let ix = quotes.and_then(|quotes| {
+            self.builder()
+                .spot_quotes_replace_ix(replace.instr_id, order_type, &quotes)
+        });
+        let sent = match ix {
+            Ok(ix) => {
+                let op = Operation::Replace(replace.clone());
+                self.send(&op, ix, replace.instr_id, None).await
+            }
+            Err(e) => Err(submit_error(&e)),
+        };
+        let ts = self.clock.get_time_ns();
+        match sent {
+            Ok((signature, outcome)) => {
+                self.resolve_replace(&replace, &signature, outcome, ts)
+                    .await;
+            }
+            Err(reason) => self.reject_replace(&replace, &reason, ts),
+        }
+    }
+
+    /// [`Self::poll_submit`] of a sent replace.
+    async fn poll_replace(&self, replace: &Replace, signature: &str, lvbh: u64) {
+        let outcome = self.transport.sender.poll_to_outcome(signature, lvbh).await;
+        let ts = self.clock.get_time_ns();
+        self.resolve_replace(replace, signature, outcome.into(), ts)
+            .await;
+    }
+
+    /// The spec §1.9 Replace row of a sent replace's outcome: its
+    /// `OrderModifyRejected` goes to each member; landed with no error, it
+    /// is handed over to Apply after its take-off wait. Then, whatever the
+    /// row, the hint hands over each kept transaction again.
+    async fn resolve_replace(
+        &self,
+        replace: &Replace,
+        signature: &str,
+        outcome: SubmitOutcome,
+        ts: UnixNanos,
+    ) {
+        let op = Operation::Replace(replace.clone());
+        let confirmed = self.note_confirmed(&outcome);
+        match outcome {
+            SubmitOutcome::Rejected { err: Some(e), .. }
+            | SubmitOutcome::Confirmed { err: Some(e), .. }
+                if NOT_RESTING_CODES.iter().any(|c| is_venue_error(&e, *c)) =>
+            {
+                self.ledger.mark_terminal(&op);
+                self.reject_replace(replace, DERIVERSE_NOT_RESTING, ts);
+            }
+            SubmitOutcome::Rejected { reason, .. } => {
+                self.ledger.mark_terminal(&op);
+                self.reject_replace(replace, &reason, ts);
+            }
+            SubmitOutcome::Expired => {
+                self.prune_expired(&op);
+                self.reject_replace(replace, DERIVERSE_EXPIRED, ts);
+            }
+            SubmitOutcome::Confirmed { err: Some(e), .. } => {
+                self.ledger.mark_terminal(&op);
+                self.reject_replace(replace, &program_error(&e), ts);
+            }
+            SubmitOutcome::Confirmed {
+                slot,
+                logs,
+                err: None,
+                venue_instructions,
+            } => {
+                let tx = (signature, slot, &logs[..], venue_instructions);
+                self.hand_over(tx, Feeder::Poll, ts).await;
+            }
+        }
+        let handed_over = self.hand_over_kept(ts);
+        if confirmed || handed_over {
+            self.reader.read_and_emit_logged().await;
+        }
+    }
+
+    /// One `OrderModifyRejected(reason)` per member of a replace, under its
+    /// own command, naming its old order.
+    fn reject_replace(&self, replace: &Replace, reason: &str, ts: UnixNanos) {
+        for m in &replace.members {
+            self.emitter.emit_order_modify_rejected_event(
+                m.order.strategy_id,
+                m.order.instrument_id,
+                m.order.client_order_id,
+                Some(venue_order_id(m.old)),
+                reason,
+                ts,
+                Some(m.command_id),
+            );
+        }
+    }
+
     fn builder(&self) -> TxBuilder<'_> {
         TxBuilder {
             ctx: &self.transport.ctx,
@@ -2669,7 +2878,7 @@ impl Runner {
         }
         let what = match op {
             Operation::Submit(client_order_id) => format!("client_order_id={client_order_id}"),
-            Operation::Cancel(cancel) => cancel.to_string(),
+            Operation::Cancel(_) | Operation::Replace(_) => op.to_string(),
         };
         log::info!(
             "deriverse tx: {what} signature={signature} lvbh={lvbh} blockhash={hash} \
@@ -2853,14 +3062,8 @@ impl Runner {
                     let short: Vec<String> = dry
                         .effects
                         .iter()
-                        .filter_map(|e| match e {
-                            Effect::EntryCanceledShort(key, left) => Some(format!(
-                                "{} with {} left",
-                                venue_order_id(*key),
-                                left.remaining
-                            )),
-                            _ => None,
-                        })
+                        .filter_map(Effect::short)
+                        .map(|(key, left)| format!("{} with {left} left", venue_order_id(key)))
                         .collect();
                     log::info!(
                         "deriverse: tx {signature} at slot {slot} would take {} off, less than \
@@ -2878,11 +3081,7 @@ impl Runner {
                             Some(a) if a.effects.is_empty() => {
                                 "applied with no event: nothing in it was left to apply"
                             }
-                            Some(a)
-                                if a.effects
-                                    .iter()
-                                    .any(|e| matches!(e, Effect::EntryCanceledShort(..))) =>
-                            {
+                            Some(a) if a.effects.iter().any(|e| e.short().is_some()) => {
                                 "applied as it is: a take-off still leaves less than the table \
                                  holds"
                             }
@@ -2933,11 +3132,12 @@ impl Runner {
         }
     }
 
-    /// Instrument `instr_id` has an open submit (spec §1.9 Apply): a submit
-    /// entry of the ledger that a poll can still resolve, neither terminal,
-    /// nor retained on the anomaly row, nor left unpolled at `connect` (spec
-    /// Invariant 17). `submits` gives each submit's instrument.
-    fn open_submit(
+    /// Instrument `instr_id` has an open placement (spec §1.9 Table): a
+    /// submit or a replace entry of the ledger on it that a poll can still
+    /// resolve, neither terminal, nor retained on the anomaly row, nor left
+    /// unpolled at `connect` (spec Invariant 17). `submits` gives each
+    /// submit's instrument.
+    fn open_placement(
         &self,
         submits: &HashMap<ClientOrderId, (u32, OrderAny)>,
         instr_id: u32,
@@ -2946,9 +3146,12 @@ impl Runner {
         let anomalies = self.anomalies.lock().expect("anomalies lock");
         let unpolled = self.unpolled.lock().expect("unpolled lock");
         entries.iter().any(|(op, _)| {
-            matches!(op, Operation::Submit(id) if submits.get(id).is_some_and(|s| s.0 == instr_id))
-                && !anomalies.contains(op)
-                && !unpolled.contains(op)
+            let on = match op {
+                Operation::Submit(id) => submits.get(id).is_some_and(|s| s.0 == instr_id),
+                Operation::Replace(replace) => replace.instr_id == instr_id,
+                Operation::Cancel(_) => false,
+            };
+            on && !anomalies.contains(op) && !unpolled.contains(op)
         })
     }
 
@@ -2958,8 +3161,8 @@ impl Runner {
     /// `Break(Some(applied))`. `Break(None)`: it was applied before, and
     /// nothing is done; or the hint handed it over and a tag-11 or tag-14
     /// line of ours in it names no entry: it stays unapplied, kept while the
-    /// instrument of each such line has an open submit
-    /// ([`Self::open_submit`]), else left for the scan (spec §1.9 Hint).
+    /// instrument of each such line has an open placement
+    /// ([`Self::open_placement`]), else left for the scan (spec §1.9 Hint).
     /// `Continue(dry)`, with `wait` only: applying it to the table as it is
     /// would take an entry off with less left than the table holds
     /// ([`Effect::EntryCanceledShort`]); nothing is done, and `dry` is what
@@ -2984,11 +3187,11 @@ impl Runner {
     /// ([`Self::cancel_cached`]); with no such order, nothing is emitted and
     /// one error is logged.
     ///
-    /// The exception is such a line while its instrument has an open submit
-    /// ([`Self::open_submit`]): that submit may have placed the order. It
+    /// The exception is such a line while its instrument has an open placement
+    /// ([`Self::open_placement`]): that submit may have placed the order. It
     /// stays in the table's `canceled` for the submit's own apply, and is
     /// logged at warn. Every apply drops from `canceled` the orders of an
-    /// instrument with no open submit.
+    /// instrument with no open placement.
     fn apply_tx(
         &self,
         (signature, slot, logs, venue_instructions): (&str, u64, &[String], Option<u32>),
@@ -3019,7 +3222,7 @@ impl Runner {
                 .collect();
             if !unnamed.is_empty() {
                 let open = |instr: &Option<u32>| {
-                    instr.is_some_and(|instr_id| self.open_submit(&resting.submits, instr_id))
+                    instr.is_some_and(|instr_id| self.open_placement(&resting.submits, instr_id))
                 };
                 if unnamed.iter().all(open) {
                     resting.keep(Kept {
@@ -3063,6 +3266,9 @@ impl Runner {
             (_, Some(order)) => Role::Submit {
                 wire_price: order.price().and_then(|p| price_raw(p).ok()),
             },
+            (Some(Operation::Replace(replace)), None) => {
+                Role::Replace(replace.members.iter().map(|m| m.old).collect())
+            }
             (Some(_), None) => Role::Cancel,
             (None, None) => Role::Other,
         };
@@ -3085,11 +3291,7 @@ impl Runner {
         if wait {
             // The same apply, on a copy of the table, under the same lock.
             let dry = apply_to(&mut resting.table.clone());
-            if dry
-                .effects
-                .iter()
-                .any(|e| matches!(e, Effect::EntryCanceledShort(..)))
-            {
+            if dry.effects.iter().any(|e| e.short().is_some()) {
                 return ControlFlow::Continue(dry);
             }
         }
@@ -3140,7 +3342,32 @@ impl Runner {
             };
             resting.placed.insert(key, placed);
         }
-        // Held: no order to name, and a submit that may have placed it.
+        // A replace member's order is the order of the venue order its `P`
+        // names; its events under that order are the member's.
+        let members: HashMap<OrderKey, (&Member, u8)> = applied
+            .effects
+            .iter()
+            .filter_map(|e| match (e, &op) {
+                (Effect::Replaced { old, new, side, .. }, Some(Operation::Replace(r))) => {
+                    let member = r.members.iter().find(|m| m.old == *old)?;
+                    Some((*new, (member, *side)))
+                }
+                _ => None,
+            })
+            .collect();
+        for e in &applied.effects {
+            if let Effect::Replaced { new, quantity, .. } = e {
+                if let Some((member, _)) = members.get(new) {
+                    let placed = Placed {
+                        order: member.order,
+                        quantity: *quantity,
+                        anomaly: applied.anomaly.is_some(),
+                    };
+                    resting.placed.insert(*new, placed);
+                }
+            }
+        }
+        // Held: no order to name, and a placement that may have placed it.
         let Resting {
             table,
             submits,
@@ -3148,13 +3375,35 @@ impl Runner {
             ..
         } = &mut *resting;
         table.canceled.retain(|key, _| {
-            !cached.get(key).is_some_and(|c| c.open) && self.open_submit(submits, key.0)
+            !cached.get(key).is_some_and(|c| c.open) && self.open_placement(submits, key.0)
         });
         if !applied.effects.is_empty() {
             self.note_slot(slot);
         }
         for effect in &applied.effects {
+            let member = |key: &OrderKey| members.get(key).copied();
             match (effect, &own) {
+                (Effect::Replaced { new, .. }, _) if members.contains_key(new) => {
+                    self.emit_replaced(members[new].0, effect, ts);
+                }
+                (Effect::Filled(key, fill), _) if member(key).is_some() => {
+                    let (m, side) = members[key];
+                    self.emit_filled(
+                        m.order,
+                        *key,
+                        order_side(side),
+                        fill,
+                        LiquiditySide::Taker,
+                        ts,
+                    );
+                }
+                (Effect::Canceled(Some(key)), _) if member(key).is_some() => {
+                    self.emit_canceled(members[key].0.order, *key, ts);
+                }
+                (Effect::CanceledShort(key, left), _) if member(key).is_some() => {
+                    let order = Some(members[key].0.order);
+                    self.send_entry_report(*key, left, order, Stated::Canceled, ts);
+                }
                 (Effect::Accepted(key), Some(order)) => {
                     self.emitter
                         .emit_order_accepted(order, venue_order_id(*key), ts);
@@ -3201,7 +3450,7 @@ impl Runner {
                     self.send_entry_report(*key, left, order, Stated::Open, ts);
                 }
                 (effect @ Effect::Replaced { .. }, _) => {
-                    log::error!("{at}: no order to name: {effect:?} is not emitted");
+                    log::error!("{at}: no member to name: {effect:?} is not emitted");
                 }
                 (Effect::NoEntryCanceled(key, left), _) => {
                     let id = venue_order_id(*key);
@@ -3209,7 +3458,7 @@ impl Runner {
                         Some(cached) => self.cancel_cached(&at, *key, cached, *left, ts),
                         None if resting.table.canceled.contains_key(key) => log::warn!(
                             "{at}: {id} is no entry and no cached open order: held for a \
-                             submit on its instrument that is not applied yet"
+                             placement on its instrument that is not applied yet"
                         ),
                         None => log::error!(
                             "{at}: {id} is no entry and no cached open order: its \
@@ -3223,10 +3472,25 @@ impl Runner {
             }
         }
         if let (Some(Operation::Cancel(cancel)), None) = (&op, &applied.anomaly) {
-            let unreported = cancel
-                .targets()
-                .iter()
-                .filter(|t| !applied.effects.iter().any(|e| e.cancels(t.key)));
+            // A target a replace of the ledger, open or applied, names as a
+            // member's old order: its order's cancel is its new order's line.
+            let replaced: Vec<OrderKey> = self
+                .ledger
+                .records()
+                .into_iter()
+                .filter_map(|(op, record, terminal)| match op {
+                    Operation::Replace(r)
+                        if !terminal || resting.applied.contains_key(&record.signature) =>
+                    {
+                        Some(r.members.into_iter().map(|m| m.old))
+                    }
+                    _ => None,
+                })
+                .flatten()
+                .collect();
+            let unreported = cancel.targets().iter().filter(|t| {
+                !replaced.contains(&t.key) && !applied.effects.iter().any(|e| e.cancels(t.key))
+            });
             let reason = format!("{DERIVERSE_PROGRAM_ERROR}: no cancel report");
             self.reject_cancel(cancel, unreported, &reason, ts);
         }
@@ -3256,7 +3520,7 @@ impl Runner {
             .collect()
     }
 
-    /// Each instrument with no read due and no open submit loses its `base`,
+    /// Each instrument with no read due and no open placement loses its `base`,
     /// its unsettled read and its journal, and is unmarked (spec §1.9
     /// Table).
     fn drop_unread(&self) {
@@ -3267,7 +3531,7 @@ impl Runner {
             .keys()
             .chain(resting.reads.keys())
             .copied()
-            .filter(|i| !resting.due(*i) && !self.open_submit(&resting.submits, *i))
+            .filter(|i| !resting.due(*i) && !self.open_placement(&resting.submits, *i))
             .collect();
         for i in left {
             resting.table.base.remove(&i);
@@ -3310,7 +3574,7 @@ impl Runner {
 
     /// What `connect` does with its reads (spec §1.9 Read, Invariant 20):
     /// with an empty table they are the table, the orders of an instrument
-    /// with an open submit left out; with any entry, each is its
+    /// with an open placement left out; with any entry, each is its
     /// instrument's read to settle. A read left from the session before is
     /// dropped either way: the one that replaces it covers its window. A
     /// read that is not past the `base` the table kept is not taken as the
@@ -3325,7 +3589,7 @@ impl Runner {
             } else if resting.table.behind_base(instr_id, &read) {
                 warn_behind_base(&resting.table, instr_id, &read);
             } else {
-                let open = self.open_submit(&resting.submits, instr_id);
+                let open = self.open_placement(&resting.submits, instr_id);
                 resting.take_as_table(instr_id, &read, open);
             }
         }
@@ -3563,7 +3827,13 @@ impl Runner {
     /// such entry: nothing moves, and the instrument is marked.
     fn settle_or_rebase(&self, instr_id: u32, read: &OrderState) {
         let mut resting = self.reader.resting.lock().expect("resting lock");
-        let open = self.open_submit(&resting.submits, instr_id);
+        let open = self.open_placement(&resting.submits, instr_id);
+        // The old orders of the open replaces: their own take-off lines
+        // take them off (spec §1.9 Re-base, the deferral).
+        let deferred: Vec<OrderKey> = open_replaces(&self.ledger, &self.anomalies)
+            .into_iter()
+            .flat_map(|r| r.members.into_iter().map(|m| m.old))
+            .collect();
         let Resting {
             table,
             journal,
@@ -3580,7 +3850,7 @@ impl Runner {
             resting.prune_applied();
             return;
         }
-        let going = going(table, &held, read, &[]);
+        let going = going(table, &held, read, &deferred);
         if !going.is_empty() && marked.insert(instr_id) {
             let entries: Vec<String> = going
                 .iter()
@@ -3608,7 +3878,7 @@ impl Runner {
             instr_id,
             read,
             open,
-            &[],
+            &deferred,
             |key, remaining| quantity_of(placed, cached, key, remaining),
         );
         for e in &rebased.errors {
@@ -3710,8 +3980,28 @@ impl Runner {
             self.emit_canceled(order, key, ts);
             return;
         };
+        self.emit_filled(
+            order,
+            key,
+            order_side(entry.side),
+            fill,
+            LiquiditySide::Maker,
+            ts,
+        );
+    }
+
+    /// One `OrderFilled` of `order`, a LIMIT order on `side`, under `key`'s
+    /// venue order id, and its `FillReport`.
+    fn emit_filled(
+        &self,
+        order: Ident,
+        key: OrderKey,
+        side: OrderSide,
+        fill: &Fill,
+        liquidity_side: LiquiditySide,
+        ts: UnixNanos,
+    ) {
         let id = venue_order_id(key);
-        let side = order_side(entry.side);
         let ts_init = self.clock.get_time_ns();
         self.record_fill(FillReport::new(
             self.emitter.account_id(),
@@ -3722,14 +4012,13 @@ impl Runner {
             fill.qty,
             fill.px,
             fill.commission,
-            LiquiditySide::Maker,
+            liquidity_side,
             Some(order.client_order_id),
             None,
             ts,
             ts_init,
             None,
         ));
-        // An entry is a LIMIT order.
         self.emitter
             .send_order_event(OrderEventAny::Filled(OrderFilled::new(
                 self.emitter.trader_id(),
@@ -3744,7 +4033,7 @@ impl Runner {
                 fill.qty,
                 fill.px,
                 fill.commission.currency,
-                LiquiditySide::Maker,
+                liquidity_side,
                 UUID4::new(),
                 ts,
                 ts_init,
@@ -3753,6 +4042,64 @@ impl Runner {
                 Some(fill.commission),
                 None,
             )));
+    }
+
+    /// A replace member's `OrderUpdated` (spec §1.9 Replace), of a
+    /// [`Effect::Replaced`]: its order at the new venue order id, of the
+    /// whole quantity and at the price of the effect, under the member's
+    /// command (`causation_id`); `reconciliation = false`.
+    fn emit_replaced(&self, member: &Member, replaced: &Effect, ts: UnixNanos) {
+        let Effect::Replaced {
+            new,
+            quantity: whole,
+            price,
+            ..
+        } = *replaced
+        else {
+            return;
+        };
+        let values = self
+            .transport
+            .ctxs
+            .get(&new.0)
+            .with_context(|| format!("instrument {} not in the venue directory", new.0))
+            .and_then(|ctx| {
+                Ok((
+                    quantity(whole, ctx)?,
+                    price_from_raw(price, PRICE_PRECISION)?,
+                ))
+            });
+        let (whole, price) = match values {
+            Ok(values) => values,
+            Err(e) => {
+                log::error!(
+                    "deriverse: {} moves to {}: no OrderUpdated: {e:#}",
+                    member.order.client_order_id,
+                    venue_order_id(new)
+                );
+                return;
+            }
+        };
+        let mut updated = OrderUpdated::new(
+            self.emitter.trader_id(),
+            member.order.strategy_id,
+            member.order.instrument_id,
+            member.order.client_order_id,
+            whole,
+            UUID4::new(),
+            ts,
+            self.clock.get_time_ns(),
+            false,
+            Some(venue_order_id(new)),
+            Some(self.emitter.account_id()),
+            Some(price),
+            None,
+            None,
+            false,
+        );
+        updated.causation_id = Some(member.command_id);
+        self.emitter
+            .send_order_event(OrderEventAny::Updated(updated));
     }
 
     /// The cancel of a cached order that is no entry (spec §1.9 Apply): a
@@ -3911,6 +4258,7 @@ impl TaskRegistry {
 enum Repoll {
     Submit(Box<OrderAny>, String, u64),
     Cancel(Cancel, String, u64),
+    Replace(Replace, String, u64),
 }
 
 /// A source of log notifications: one receiver per `connect`.
@@ -3939,7 +4287,7 @@ pub struct DeriverseExecutionClient {
     /// transaction.
     anomalies: Arc<Mutex<HashSet<Operation>>>,
     /// Submit entries the last `connect` left unpolled (spec Invariant 17):
-    /// no poll can resolve them, so none is an open submit (spec §1.9).
+    /// no poll can resolve them, so none is an open placement (spec §1.9).
     unpolled: Arc<Mutex<HashSet<Operation>>>,
     /// The resting orders (spec §1.9 Table). `stop`, `disconnect` and
     /// `dispose` keep them (spec Invariant 20).
@@ -4268,7 +4616,7 @@ impl DeriverseExecutionClient {
     /// nor in `anomalies`. A submit whose order is not cached, or whose
     /// instrument is not a spot instrument of `transport`, is logged,
     /// retained and recorded in `unpolled`: no poll resolves it, so it is no
-    /// open submit (spec §1.9 Apply). `unpolled` is this session's from here
+    /// open placement (spec §1.9 Table). `unpolled` is this session's from here
     /// on: `connect` calls this before it takes its reads as the table.
     fn plan_repoll(&self, transport: &Transport) -> Vec<Repoll> {
         let anomalies = self.anomalies.lock().expect("anomalies lock").clone();
@@ -4284,6 +4632,10 @@ impl DeriverseExecutionClient {
                 Operation::Submit(cid) => cid,
                 Operation::Cancel(cancel) => {
                     polls.push(Repoll::Cancel(cancel, signature, lvbh));
+                    continue;
+                }
+                Operation::Replace(replace) => {
+                    polls.push(Repoll::Replace(replace, signature, lvbh));
                     continue;
                 }
             };
@@ -4337,14 +4689,32 @@ impl DeriverseExecutionClient {
                         runner.poll_submit(&order, &signature, lvbh).await;
                     });
                 }
+                Repoll::Replace(replace, signature, lvbh) => {
+                    log::info!(
+                        "deriverse: re-polling {replace}: signature={signature} lvbh={lvbh}"
+                    );
+                    self.tasks.spawn(async move {
+                        runner.poll_replace(&replace, &signature, lvbh).await;
+                    });
+                }
             }
         }
         let inflight =
             self.core
                 .cache()
                 .client_order_ids_inflight(Some(&*DERIVERSE_VENUE), None, None, None);
+        let entries = self.ledger.entries();
         for cid in inflight {
-            if self.ledger.get(&Operation::Submit(cid)).is_none() {
+            // A ledger entry for the order: its submit, or a replace it is a
+            // member of.
+            let named = self.ledger.get(&Operation::Submit(cid)).is_some()
+                || entries.iter().any(|(op, _)| match op {
+                    Operation::Replace(r) => {
+                        r.members.iter().any(|m| m.order.client_order_id == cid)
+                    }
+                    Operation::Submit(_) | Operation::Cancel(_) => false,
+                });
+            if !named {
                 log::warn!(
                     "deriverse: re-poll: {cid} is in flight with no ledger entry: this \
                      process sent nothing for it and emits no terminal; a node keeps it \
@@ -4355,10 +4725,46 @@ impl DeriverseExecutionClient {
         }
     }
 
-    /// One `cancel_order` (spec §1.9 Cancel). The venue order id is the
-    /// command's, else the cached order's. None, or one that names no entry:
-    /// `OrderCancelDenied(DERIVERSE_NOT_RESTING)`, nothing sent. Else the
-    /// entry's cancel is sent.
+    /// The entry a command names (spec §1.9 Table, the entry lookup): the
+    /// one `venue_order_id` names; else the one the venue order id of the
+    /// cached order of `client_order_id` names; else the one whose order
+    /// (spec §1.9 Table) is `client_order_id`; else none. A command carries
+    /// the venue order id the strategy knew of when it built it: the old
+    /// one of an order a replace moved, until the node applied its
+    /// `OrderUpdated`.
+    fn entry_of(
+        &self,
+        venue_order_id: Option<VenueOrderId>,
+        client_order_id: Option<ClientOrderId>,
+    ) -> Option<OrderKey> {
+        let cached = client_order_id.and_then(|id| {
+            self.core
+                .cache()
+                .order(&id)
+                .and_then(|o| o.venue_order_id())
+        });
+        let resting = self.resting.lock().expect("resting lock");
+        let entries = &resting.table.entries;
+        let rests = |id: Option<VenueOrderId>| {
+            id.as_ref()
+                .and_then(order_key)
+                .filter(|key| entries.contains_key(key))
+        };
+        rests(venue_order_id).or_else(|| rests(cached)).or_else(|| {
+            let id = client_order_id?;
+            entries.keys().copied().find(|key| {
+                resting
+                    .order_of(key)
+                    .is_some_and(|o| o.client_order_id == id)
+            })
+        })
+    }
+
+    /// One `cancel_order` (spec §1.9 Cancel). The entry is the one the
+    /// command names ([`Self::entry_of`]). None:
+    /// `OrderCancelDenied(DERIVERSE_NOT_RESTING)` with the command's venue
+    /// order id, else the cached order's; nothing sent. Else the entry's
+    /// cancel is sent.
     fn cancel(&self, cmd: &CancelOrder) {
         let id = cmd.venue_order_id.or_else(|| {
             self.core
@@ -4366,10 +4772,12 @@ impl DeriverseExecutionClient {
                 .order(&cmd.client_order_id)
                 .and_then(|o| o.venue_order_id())
         });
-        let entry = id.as_ref().and_then(order_key).and_then(|key| {
-            let resting = self.resting.lock().expect("resting lock");
-            Some((key, resting.table.entries.get(&key)?.side))
-        });
+        let entry = self
+            .entry_of(cmd.venue_order_id, Some(cmd.client_order_id))
+            .and_then(|key| {
+                let resting = self.resting.lock().expect("resting lock");
+                Some((key, resting.table.entries.get(&key)?.side))
+            });
         let Some((key, side)) = entry else {
             self.emitter.emit_order_cancel_denied_event(
                 cmd.strategy_id,
@@ -4488,6 +4896,142 @@ impl DeriverseExecutionClient {
                 transport.entry_report(account_id, *key, entry, order, Stated::Open, ts)
             })
             .collect()
+    }
+
+    /// A modify as the venue's quote replace (spec §1.9 Replace), of
+    /// `modifies` under command `command_id` (the batch's, or the single
+    /// `ModifyOrder`'s). The deny rows, synchronous, nothing built or sent:
+    /// one `OrderModifyDenied` per member, under its own command, naming its
+    /// entry's venue order id, else the command's. Else the task of one
+    /// replace transaction, one quote per member in member order: `side`
+    /// the entry's; `new_price` the command's price, else the entry's;
+    /// `new_qty` the command's quantity less what the order filled, else
+    /// the entry's `remaining`; `old_id` the entry's; `order_type` 3 when
+    /// the members are post-only.
+    fn replace(&self, command_id: UUID4, modifies: &[ModifyOrder]) {
+        if modifies.is_empty() {
+            return;
+        }
+        let ts = self.clock.get_time_ns();
+        let keys: Vec<Option<OrderKey>> = modifies
+            .iter()
+            .map(|m| self.entry_of(m.venue_order_id, Some(m.client_order_id)))
+            .collect();
+        let deny = |reasons: Vec<String>| {
+            for ((m, key), reason) in modifies.iter().zip(&keys).zip(reasons) {
+                self.emitter.emit_order_modify_denied_event(
+                    m.strategy_id,
+                    m.instrument_id,
+                    m.client_order_id,
+                    key.map(venue_order_id).or(m.venue_order_id),
+                    &reason,
+                    ts,
+                    Some(m.command_id),
+                );
+            }
+        };
+        let every = |reason: String| vec![reason; modifies.len()];
+        let no = |detail: &str| format!("{DERIVERSE_NO_MODIFY}: {detail}");
+        let Some(transport) = &self.transport else {
+            deny(every(format!("{DERIVERSE_SUBMIT_ERROR}: not connected")));
+            return;
+        };
+        let found: Vec<OrderKey> = keys.iter().flatten().copied().collect();
+        let instruments: HashSet<InstrumentId> = modifies.iter().map(|m| m.instrument_id).collect();
+        let entry_instruments: HashSet<u32> = found.iter().map(|key| key.0).collect();
+        let distinct: HashSet<&OrderKey> = found.iter().collect();
+        let batch = if instruments.len() > 1 || entry_instruments.len() > 1 {
+            Some("members on two instruments")
+        } else if modifies.len() > MAX_QUOTE_ORDERS {
+            Some("more than 12 members")
+        } else if distinct.len() < found.len() {
+            Some("two members naming one entry")
+        } else {
+            None
+        };
+        if let Some(which) = batch {
+            deny(every(no(which)));
+            return;
+        }
+        let in_flight: Vec<ClientOrderId> = open_replaces(&self.ledger, &self.anomalies)
+            .into_iter()
+            .flat_map(|r| r.members.into_iter().map(|m| m.order.client_order_id))
+            .collect();
+        let mut reasons = Vec::new();
+        let mut members = Vec::new();
+        let mut quotes = Vec::new();
+        let mut post_only = HashSet::new();
+        {
+            let resting = self.resting.lock().expect("resting lock");
+            let cache = self.core.cache();
+            for (m, key) in modifies.iter().zip(&keys) {
+                let order = cache.order(&m.client_order_id).filter(|o| !o.is_closed());
+                let rests = key.and_then(|key| {
+                    let entry = *resting.table.entries.get(&key)?;
+                    Some((key, entry, transport.ctxs.get(&key.0)?.asset_decs))
+                });
+                let reason = match (rests, order) {
+                    _ if m.trigger_price.is_some() => Some(no("trigger price")),
+                    (Some(_), Some(_)) if in_flight.contains(&m.client_order_id) => {
+                        Some(DERIVERSE_MODIFY_IN_FLIGHT.to_owned())
+                    }
+                    (Some((key, entry, decs)), Some(order)) => {
+                        let filled = entry.quantity - entry.remaining;
+                        let qty = m
+                            .quantity
+                            .map_or(entry.remaining, |q| qty_to_raw(q.as_f64(), decs) - filled);
+                        if qty <= 0 {
+                            Some(no("quantity at or below the filled quantity"))
+                        } else {
+                            post_only.insert(order.is_post_only());
+                            members.push(Member {
+                                command_id: m.command_id,
+                                order: Ident {
+                                    strategy_id: m.strategy_id,
+                                    instrument_id: m.instrument_id,
+                                    client_order_id: m.client_order_id,
+                                },
+                                old: key,
+                            });
+                            let price = m.price.map_or(Ok(entry.price), price_raw);
+                            quotes.push(price.map(|price_raw| QuoteArgs {
+                                side: entry.side,
+                                price_raw,
+                                qty_raw: qty,
+                                old_id: key.1,
+                            }));
+                            None
+                        }
+                    }
+                    _ => Some(DERIVERSE_NOT_RESTING.to_owned()),
+                };
+                reasons.push(reason);
+            }
+        }
+        if reasons.iter().any(Option::is_some) {
+            let other = no("another member was denied");
+            deny(
+                reasons
+                    .into_iter()
+                    .map(|r| r.unwrap_or_else(|| other.clone()))
+                    .collect(),
+            );
+            return;
+        }
+        if post_only.len() > 1 {
+            deny(every(no("one order type per replace")));
+            return;
+        }
+        let replace = Replace {
+            command_id,
+            instr_id: members.first().map_or(0, |m| m.old.0),
+            members,
+        };
+        let order_type = if post_only.contains(&true) { 3 } else { 0 };
+        let quotes = quotes.into_iter().collect();
+        let runner = self.runner(Arc::clone(transport));
+        self.tasks
+            .spawn(runner.run_replace(replace, order_type, quotes));
     }
 
     /// Abort and drain the task registry, end the websocket client, empty
@@ -4620,7 +5164,7 @@ impl ExecutionClient for DeriverseExecutionClient {
     /// The RPC client and signer, the venue directory, the spot instruments
     /// and their LUTs, one spec §1.8 account-state read, the order-state
     /// read of each instrument due (the table, when the table is empty, the
-    /// orders of an instrument with an open submit left out: spec §1.9
+    /// orders of an instrument with an open placement left out: spec §1.9
     /// Read), the log subscription on the client's own websocket, the two
     /// intervals and the task that reads the notifications, then the re-poll
     /// of the retained ledger entries (spec Invariant 17). A
@@ -4642,7 +5186,7 @@ impl ExecutionClient for DeriverseExecutionClient {
             .collect();
         self.read_cache(Some(&transport), &found);
         // Which submits this session polls again, before the reads are
-        // taken: an open submit holds its instrument's orders out of the
+        // taken: an open placement holds its instrument's orders out of the
         // table, and one left unpolled is none.
         let polls = self.plan_repoll(&transport);
         runner.take_reads(reads);
@@ -4741,25 +5285,18 @@ impl ExecutionClient for DeriverseExecutionClient {
         Ok(())
     }
 
-    /// `OrderModifyDenied(DERIVERSE_NO_MODIFY)`; the venue order id is the
-    /// command's, else the cached order's; no RPC (spec §2.4).
+    /// Spec §1.9 Replace: one `SpotQuotesReplace` of one quote.
     fn modify_order(&self, cmd: ModifyOrder) -> anyhow::Result<()> {
         self.read_cache(None, &[]);
-        let venue_order_id = cmd.venue_order_id.or_else(|| {
-            self.core
-                .cache()
-                .order(&cmd.client_order_id)
-                .and_then(|o| o.venue_order_id())
-        });
-        self.emitter.emit_order_modify_denied_event(
-            cmd.strategy_id,
-            cmd.instrument_id,
-            cmd.client_order_id,
-            venue_order_id,
-            DERIVERSE_NO_MODIFY,
-            self.clock.get_time_ns(),
-            Some(cmd.command_id),
-        );
+        self.replace(cmd.command_id, std::slice::from_ref(&cmd));
+        Ok(())
+    }
+
+    /// Spec §1.9 Replace: one `SpotQuotesReplace` of one quote per member,
+    /// in member order: the members land or fail together.
+    fn batch_modify_orders(&self, cmd: BatchModifyOrders) -> anyhow::Result<()> {
+        self.read_cache(None, &[]);
+        self.replace(cmd.command_id, &cmd.modifies);
         Ok(())
     }
 
@@ -4844,24 +5381,15 @@ impl ExecutionClient for DeriverseExecutionClient {
         Ok(())
     }
 
-    /// The report of the entry the command's venue order id names, else of
-    /// the cached order's of its client order id, else `Ok(None)`; from the
-    /// table, no RPC. `Err` while not connected (spec §2.4, Invariant 16).
+    /// The report of the entry the command names ([`Self::entry_of`]), else
+    /// `Ok(None)`; from the table, no RPC. `Err` while not connected (spec
+    /// §2.4, Invariant 16).
     async fn generate_order_status_report(
         &self,
         cmd: &GenerateOrderStatusReport,
     ) -> anyhow::Result<Option<OrderStatusReport>> {
         self.read_cache(None, &[]);
-        let rests = |id: Option<VenueOrderId>| {
-            let key = id.as_ref().and_then(order_key)?;
-            let resting = self.resting.lock().expect("resting lock");
-            resting.table.entries.contains_key(&key).then_some(key)
-        };
-        let cached = || {
-            let id = cmd.client_order_id?;
-            self.core.cache().order(&id)?.venue_order_id()
-        };
-        let named = rests(cmd.venue_order_id).or_else(|| rests(cached()));
+        let named = self.entry_of(cmd.venue_order_id, cmd.client_order_id);
         let reports = self.entry_reports(|_, key| Some(*key) == named)?;
         Ok(reports.into_iter().next())
     }
@@ -5166,6 +5694,7 @@ mod tests {
                     new,
                     quantity,
                     price,
+                    ..
                 } => format!(
                     "Replaced {} {} {quantity} {price}",
                     venue_order_id(*old),
@@ -6886,7 +7415,7 @@ mod tests {
     #[test]
     fn the_mainnet_replaces_move_each_member_to_the_order_its_group_places() {
         let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/mainnet_tx/");
-        let runs: [(&str, Vec<(i64, u8, i64, i64)>, Vec<&str>, Vec<(i64, u8, i64, i64)>); 6] = [
+        let runs = [
             (
                 "5BVEwCi2HXyQJCiuL92fRywR3LRVdnAPtXByBumSDSjTu2uE2zMMR8TeiMHCjNJfgN1xGDqUufaYmxHhrn2FxGJz",
                 vec![(171_371_209, 0, 20_000_000, 54_405_000_000)],
@@ -7246,7 +7775,7 @@ mod tests {
         });
         let no_price = fill(13, 690, 1_000, i64::MIN, 30);
         let both = || table(&[(700, 0, 3_000), (701, 1, 2_000)]);
-        let cases: Vec<(&str, OrderTable, Vec<String>, Vec<&str>, &str, Vec<i64>)> = vec![
+        let cases = vec![
             (
                 "null logs",
                 both(),

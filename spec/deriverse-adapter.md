@@ -988,17 +988,23 @@ bid|ask --price <p> --qty <q> [--old2 <id> --side2 bid|ask --price2 <p>
 --price2 --qty2` is given, all four of them then required; `order_type = 3`
 with `--post-only`, else 0; a price is `price_to_raw(p)`, a quantity
 `snap_qty_to_step_raw(q, 10^−min(decs, 9), decs)`, `decs` the asset token's
-decimals, and `> 0`. Before send, a quote is refused when its quantity ×
-price exceeds 6 USD without `--allow-large`, or, without `--marketable`, when
-its price is less than 200 bps (`common::resting::REST_BELOW_BPS_MIN`) behind
-the level-0 price of its own side in one read of the instrument account: a
-bid above `bid·(10 000 − 200) / 10 000`, an ask below `ask·(10 000 + 200) /
-10 000`. It keeps no ledger entry. It prints the signature, then the outcome: `Confirmed`
-with its slot and `err`, the venue program's `consumed <n> of <m> compute
-units` and each tag-10, 11, 12, 13 and 15 report of the transaction's venue
-lines with its fields, in log order; `Rejected` with its `err`, the compute
-units in the reason's simulation logs and the reason; `Expired`. It exits
-non-zero on `Rejected`, on `Expired` and on a `Confirmed` with `err`.
+decimals, and `> 0`. Before send, it reads the instrument account once, and
+ends in error when either spot ladder has no level 0; a quote is refused when
+its quantity × price exceeds 6 USD without `--allow-large`, or, without
+`--marketable`, when its price is less than 200 bps
+(`common::resting::REST_BELOW_BPS_MIN`) behind that read's level-0 price of
+its own side: a bid above `bid·(10 000 − 200) / 10 000`, an ask below
+`ask·(10 000 + 200) / 10 000`. It keeps no ledger entry. It prints the
+signature, then the outcome: `Confirmed` with its slot and `err`, the venue
+program's `consumed <n> of <m> compute units`, with `err` one line saying the
+transaction failed and none of its report lines took effect, and each tag-10,
+11, 12, 13 and 15 report of the transaction's venue lines with its fields, in
+log order; `Rejected` with its `err`, the compute units in the reason's
+simulation logs and the reason; `Expired`. It exits non-zero on `Rejected`,
+on `Expired`, on a `Confirmed` with `err`, and on a `Confirmed` with `err =
+null` and none of those report lines. `place` and `cancel` refuse `--old`,
+`--price`, `--old2`, `--side2`, `--price2`, `--qty2` and `--post-only` before
+any request.
 
 Dedicated hot wallet: the trading signer is the account owner. The ed25519
 keypair loads from `keypair_path` (secrets dir). Wallet isolation is Invariant 12. Trust boundary: every Strategy the

@@ -174,6 +174,57 @@ fn report_lines(logs: &[String], program_id: &str) -> Vec<String> {
         .collect()
 }
 
+/// What `replace` prints of a `Confirmed` outcome, in order, and how the run
+/// ends.
+fn confirmed_report(
+    slot: u64,
+    logs: &[String],
+    err: Option<&str>,
+    program_id: &str,
+) -> (Vec<String>, anyhow::Result<()>) {
+    let mut lines = vec![format!(
+        "TxOutcome::Confirmed at slot {slot} err={}",
+        err.unwrap_or("null")
+    )];
+    if let Some(cu) = venue_compute_units(logs.iter().map(String::as_str), program_id) {
+        lines.push(format!("compute units: {cu}"));
+    }
+    if err.is_some() {
+        lines.push(
+            "the transaction FAILED and was rolled back: none of the lines below took effect"
+                .to_string(),
+        );
+    }
+    let reports = report_lines(logs, program_id);
+    let none_read = reports.is_empty();
+    lines.extend(reports);
+    let end = match err {
+        Some(err) => {
+            lines.extend(logs.iter().map(|line| format!("  {line}")));
+            Err(anyhow::anyhow!(
+                "replace landed at slot {slot} but the program FAILED: {err} — nothing \
+                 replaced (atomic tx)"
+            ))
+        }
+        None if none_read => Err(anyhow::anyhow!(
+            "replace landed at slot {slot} but no report line was read in its logs — \
+             investigate before retry"
+        )),
+        None => Ok(()),
+    };
+    (lines, end)
+}
+
+/// The first flag of `replace` alone that a command line gives.
+fn replace_flag_given(cli: &CliArgs) -> Option<&'static str> {
+    [
+        "--old", "--price", "--old2", "--side2", "--price2", "--qty2",
+    ]
+    .into_iter()
+    .find(|flag| cli.value(flag).is_some())
+    .or_else(|| cli.switch("--post-only").then_some("--post-only"))
+}
+
 /// The spot level-0 bid and ask `px` of the instrument, raw `DF` units, from
 /// one read of its account.
 async fn touch_raw<R: SolanaRpc + ?Sized>(
@@ -252,6 +303,9 @@ async fn main() -> anyhow::Result<()> {
         SWITCHES,
     )?;
     let cmd = cli.subcommand();
+    if let Some(flag) = replace_flag_given(&cli).filter(|_| cmd != "replace") {
+        anyhow::bail!("{flag} belongs to replace: {cmd} does not take it");
+    }
     let keypair_path = cli.required("--keypair")?;
     let instr_id = cli.u32("--instr").unwrap_or(0);
     // The venue's cancel instruction names the side too.
@@ -564,26 +618,11 @@ async fn main() -> anyhow::Result<()> {
                 SubmitOutcome::Confirmed {
                     slot, logs, err, ..
                 } => {
-                    println!(
-                        "TxOutcome::Confirmed at slot {slot} err={}",
-                        err.as_deref().unwrap_or("null")
-                    );
-                    if let Some(cu) = venue_compute_units(logs.iter().map(String::as_str), &program)
-                    {
-                        println!("compute units: {cu}");
-                    }
-                    for line in report_lines(&logs, &program) {
+                    let (lines, end) = confirmed_report(slot, &logs, err.as_deref(), &program);
+                    for line in lines {
                         println!("{line}");
                     }
-                    if let Some(err) = err {
-                        for line in &logs {
-                            println!("  {line}");
-                        }
-                        anyhow::bail!(
-                            "replace landed at slot {slot} but the program FAILED: {err} — \
-                             nothing replaced (atomic tx)"
-                        );
-                    }
+                    end?;
                 }
                 SubmitOutcome::Rejected { reason, err } => {
                     println!(
@@ -791,6 +830,39 @@ mod tests {
                  price=75000000000 rebates=-300 seq_no=9",
                 "15 SPOT_FEES ref_client_id=3 fees=450 ref_payment=12 seq_no=10",
             ]
+        );
+    }
+
+    /// A replace that landed with `err = null` and whose logs hold no report
+    /// line (cut before them) ends in error, saying so.
+    #[test]
+    fn a_confirmed_replace_with_no_report_line_ends_in_error() {
+        let program = deriverse_nt::common::consts::PROGRAM_ID;
+        let logs = vec![
+            format!("Program {program} invoke [1]"),
+            "Log truncated".to_string(),
+        ];
+        let (lines, end) = confirmed_report(7, &logs, None, program);
+        assert_eq!(lines, ["TxOutcome::Confirmed at slot 7 err=null"]);
+        let end = end.expect_err("no report line read").to_string();
+        assert!(end.contains("no report line"), "{end}");
+    }
+
+    /// A replace that landed with `err` was rolled back: a line says so
+    /// before its report lines, which are kept.
+    #[test]
+    fn a_failed_replace_s_report_lines_follow_a_line_that_says_none_took_effect() {
+        let program = deriverse_nt::common::consts::PROGRAM_ID;
+        let err = r#"{"InstructionError":[2,{"Custom":132}]}"#;
+        let (lines, end) = confirmed_report(7, &mainnet_replace_logs(), Some(err), program);
+        assert!(end.is_err());
+        let first = lines
+            .iter()
+            .position(|l| l.starts_with("13 "))
+            .expect("the report lines are kept");
+        assert!(
+            lines[first - 1].contains("FAILED") && lines[first - 1].contains("none of"),
+            "{lines:#?}"
         );
     }
 }

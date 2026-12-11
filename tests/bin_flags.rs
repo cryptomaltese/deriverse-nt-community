@@ -401,3 +401,85 @@ fn every_bin_refuses_a_line_it_does_not_take_before_it_connects_or_writes() {
     let _ = std::fs::remove_file(&key);
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+/// `drv-spot-order place` and `cancel` refuse each flag of `replace` before
+/// they connect or write: read as no flag of theirs, `place --price 80` was
+/// sent at the price it derives from the book.
+#[test]
+fn place_and_cancel_refuse_the_flags_of_replace_before_they_connect_or_write() {
+    const PLACE: Bin = Bin {
+        exe: env!("CARGO_BIN_EXE_drv-spot-order"),
+        subcommand: Some("place"),
+        base: &[
+            "--keypair",
+            "{key}",
+            "--side",
+            "bid",
+            "--qty",
+            "0.02",
+            "--rpc-url",
+            "{rpc}",
+        ],
+        joined: &[],
+        switches: &[],
+        bad: &[],
+    };
+    const CANCEL: Bin = Bin {
+        exe: env!("CARGO_BIN_EXE_drv-spot-order"),
+        subcommand: Some("cancel"),
+        base: &[
+            "--keypair",
+            "{key}",
+            "--side",
+            "bid",
+            "--order-id",
+            "7",
+            "--rpc-url",
+            "{rpc}",
+        ],
+        joined: &[],
+        switches: &[],
+        bad: &[],
+    };
+    let replace_only: [&[&str]; 7] = [
+        &["--old", "7"],
+        &["--price", "80"],
+        &["--old2", "8"],
+        &["--side2", "ask"],
+        &["--price2", "60"],
+        &["--qty2", "0.02"],
+        &["--post-only"],
+    ];
+    let listener = Listener::start();
+    let key = wallet_keypair("replace-only");
+    let mut n = 2_000;
+    let mut failures = Vec::new();
+    for bin in [&PLACE, &CANCEL] {
+        let command = bin.subcommand.expect("a subcommand");
+        // The measure has a reading: the base command line connects.
+        n += 1;
+        let base = run(bin, bin.base, &listener, &key, n);
+        assert!(
+            base.connections > 0,
+            "{command}: the base command line did not connect: {}",
+            base.stderr
+        );
+        for flag in replace_only {
+            let args = [bin.base, flag].concat();
+            n += 1;
+            let got = run(bin, &args, &listener, &key, n);
+            let says = format!("{} belongs to replace", flag[0]);
+            if !(got.refused && got.stderr.contains(&says) && got.connections + got.files == 0) {
+                failures.push(format!(
+                    "{command} {flag:?}: refused={} connections={} files={} stderr={:?}",
+                    got.refused,
+                    got.connections,
+                    got.files,
+                    got.stderr.lines().last().unwrap_or_default()
+                ));
+            }
+        }
+    }
+    let _ = std::fs::remove_file(&key);
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}

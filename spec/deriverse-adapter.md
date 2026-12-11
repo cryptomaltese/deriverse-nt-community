@@ -251,9 +251,9 @@ A transaction goes through, in order (reference:
    instrument's `lut_address` table.
 3. Set fee payer = the hot wallet; set lifetime from a
    `getLatestBlockhash { blockhash, last_valid_block_height }` read for this
-   transaction. A reply with no `context.slot`, or whose
-   `last_valid_block_height` is above `context.slot + MAX_PROCESSING_AGE`,
-   is a failed read.
+   transaction. A reply with no `context.slot` is a failed read; to the
+   execution client so is one whose `last_valid_block_height` is above
+   `context.slot + MAX_PROCESSING_AGE`.
 4. Prepend `ComputeBudget` instructions: `compute_unit_limit`,
    `compute_unit_price` (priority fee) from config.
 5. ed25519-sign with the hot-wallet keypair.
@@ -273,7 +273,7 @@ A transaction goes through, in order (reference:
    `getSignatureStatuses([sig], searchTransactionHistory: true)` answered
    at `context.slot ≥ slot_A + ROOTING_MARGIN_SLOTS` returns no status. A
    cache-backed absence, or one from a node below that slot, is not proof;
-   `context.slot` is never compared against `last_valid_block_height`.
+   the proof compares that read's `context.slot` with `slot_A` only.
    `Expired` has this one proof, whatever an earlier poll saw.
    `getTransaction` and the proof's searched read are answered only by an
    endpoint that serves transaction history: on any other, neither a
@@ -289,9 +289,10 @@ A transaction goes through, in order (reference:
    resend's reply enters an outcome. The poll restarted at `connect`
    (Invariant 17) holds no bytes and sends nothing.
 
-Send errors (`SubmitOutcome`). A reply whose JSON-RPC `error` has `data.err`
-`"BlockhashNotFound"` leaves the transaction `Pending`, whatever its status.
-Of every other reply the HTTP status is read first. A reply with
+Send errors (`SubmitOutcome`). A reply of status below 500 whose JSON-RPC
+`error` has `data.err` `"BlockhashNotFound"` leaves the transaction
+`Pending` by `BlockhashNotFound`. Of every other reply the HTTP status is
+read first. A reply with
 status 401, 403 or 429 is read as a refusal made before any node saw the
 transaction: `Rejected{reason}`, reason as below when its body carries a
 JSON-RPC `error`, else `HTTP <status>: <body excerpt>` (§2.1), and the send
@@ -305,7 +306,7 @@ transaction's, leave the transaction `Pending`, as no reply does. A
 `error.data.err` as compact JSON, when the body holds one. NT events: §1.9.
 
 Each `TxRecord` pins the `last_valid_block_height` its transaction was signed
-against; one below the ledger's block height is not sent (Invariant 11).
+against (Invariant 11).
 In-flight states:
 `Pending` (sent; may land until expiry is proven), `Confirmed(slot, logs,
 err, venue_instructions)` (landed; `err` = the on-chain transaction error, verbatim, when the
@@ -382,12 +383,12 @@ The unit of `perp_funding_rate`: Invariant 9; the emitted unit: §6.
   directory is skipped, one `warn`. A read with no ClientPrimary emits no
   `AccountState` and logs once at `warn`, naming the account. Read and
   emitted (`reported = true`) at connect, after
-  each `Confirmed` outcome of a poll and its §1.9 events, after the §1.9
-  events of each other applied transaction that has any beside a cancel's
-  `no cancel report` rejection (§1.9 Cancel), on `query_account`,
+  each `Confirmed` outcome of a poll and its §1.9 events, after each other
+  applied transaction with an effect (§1.9 Scan; a cancel's `no cancel
+  report` rejection, §1.9 Cancel, is none), on `query_account`,
   and every `ACCOUNT_STATE_INTERVAL_SECS`; a read is emitted only at a slot ≥
   the last emitted read's slot and ≥ the highest slot of a poll's `Confirmed`
-  outcome or of a transaction with such an event. A read that fails at `connect`
+  outcome or of a transaction with such an effect. A read that fails at `connect`
   is `connect`'s `Err`: the client is not connected and has started no
   task. Any other read that fails is logged at `error`.
 
@@ -572,8 +573,7 @@ poll of each ledger entry; the hint; the scan.
   transaction again. A kept transaction leaves the kept ones when it is
   applied or left for the scan. They are `HINT_KEPT_MAX` at most: one more
   takes the place of the oldest, which is left for the scan. `stop`,
-  `disconnect` and `dispose` empty them. The notification's own lines yield
-  nothing (Invariant 4).
+  `disconnect` and `dispose` empty them.
 - Read: at `connect`, after its account-state read (§1.8), then every
   `order_state_interval_secs`, an order-state read (§1.8) of each directory
   instrument that has an entry, or a `SpotOrders` row in the ClientPrimary
@@ -1062,15 +1062,17 @@ the adapter authenticates the venue, not the Strategy.
 11. A session-local ledger entry, the `TxRecord` of one submit, one cancel
     or one mass cancel, is inserted before send (`drv-spot-order cancel`
     keeps none); an order has one submit entry at most. On a §1.9 row marked terminal it stays, terminal and
-    never re-polled, until a block-height read shows the height past its
+    never re-polled, until the ledger's block height is past its
     `last_valid_block_height`; on a row marked pruned it goes, after the
-    ledger is shown a block height past its `last_valid_block_height`; every other
+    ledger is shown its `last_valid_block_height + 1`; every other
     outcome, `Pending` included, retains it. A transaction whose signature
     equals another entry's, terminal or not, is never sent. The ledger's
-    block height is the highest it was shown: each block-height read, and at
-    an insert the entry's `last_valid_block_height − MAX_PROCESSING_AGE`; a
-    transaction whose `last_valid_block_height` is below it is never
-    inserted nor sent.
+    block height is the highest it was shown: at an insert the entry's
+    `last_valid_block_height − MAX_PROCESSING_AGE`, and at a proven expiry
+    (§1.6 step 7) that entry's `last_valid_block_height + 1`. A transaction
+    whose `last_valid_block_height` is below it is never inserted, and none
+    is sent before its insert; a resend (§1.6 step 7) is of an inserted
+    transaction and ends at its own `slot_A`.
 12. The configured wallet holds only venue capital + fee-level SOL.
 13. A new order's wire quantity is `qty_to_raw(order.quantity(),
     asset_token_decs_count)` (its refusal at `≤ 0`: §1.4 DENIED row).
@@ -1114,8 +1116,8 @@ the adapter authenticates the venue, not the Strategy.
     keeps the held orders, and settles a table that holds an entry like any
     read (an empty table: §1.9 Read).
 21. No `Program data: ` line emitted outside an invocation of the venue
-    program, and no line at or after a cut, is read as a report (§1.5), in a
-    `getTransaction` reply or in a `logsSubscribe` notification.
+    program is read as a report, in a `getTransaction` reply or in a
+    `logsSubscribe` notification.
 
 ## 4. Constants
 

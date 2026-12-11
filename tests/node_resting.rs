@@ -44,7 +44,7 @@ use nautilus_live::node::{LiveNode, NodeRunMode};
 use nautilus_model::accounts::AccountAny;
 use nautilus_model::enums::{LiquiditySide, OmsType, OrderSide, OrderStatus, TimeInForce};
 use nautilus_model::events::{
-    OrderAccepted, OrderEventAny, OrderFilled, OrderModifyRejected, OrderSubmitted,
+    OrderAccepted, OrderEventAny, OrderFilled, OrderModifyRejected, OrderSubmitted, OrderUpdated,
 };
 use nautilus_model::identifiers::{
     AccountId, ClientId, ClientOrderId, InstrumentId, StrategyId, TraderId, Venue as NtVenue,
@@ -65,8 +65,9 @@ use deriverse_nt::rpc::SendError;
 use deriverse_nt::tx::accounts::{resolve_directory, VenueContext};
 use deriverse_nt::tx::keys::signer_pubkey;
 use drv_models::log::{
-    log_type, PlaceSwapOrderReport, SpotFeesReport, SpotFillOrderReport, SpotNewOrderReport,
-    SpotOrderCancelReport, SpotOrderRevokeReport, SpotPlaceOrderReport,
+    log_type, PlaceSwapOrderReport, SpotFeesReport, SpotFillOrderReport, SpotMassCancelReport,
+    SpotNewOrderReport, SpotOrderCancelReport, SpotOrderRevokeReport, SpotPlaceMassCancelReport,
+    SpotPlaceOrderReport,
 };
 use drv_models::new_types::client::ClientId as VenueClientId;
 use drv_models::new_types::instrument::InstrId;
@@ -527,16 +528,19 @@ impl DataActor for Rester {
     }
 }
 
-/// What a `Requoter` does: it rests each of `bids`, `(client order id,
-/// price)`, a LIMIT GTC BUY of `QTY_RQ`; once every one is accepted, one
-/// requote of them at `to`, a price per bid in that order (`modify_order`
-/// for one bid, `modify_orders` for more); at a modify's rejection, one
-/// requote at `again`, when it names prices.
+/// What a `Requoter` does: it rests each of `orders`, `(client order id,
+/// side, price)`, a LIMIT GTC of `QTY_RQ`; once every one is accepted, one
+/// requote of them at `to`, a price per order in that order
+/// (`modify_order` for one order, `modify_orders` for more); at a modify's
+/// rejection, one requote at `again`, when it names prices. When `then`
+/// names prices: once every order is updated, one more requote at `then`;
+/// once every order is updated again, one `cancel_all_orders`.
 #[derive(Clone, Debug)]
 struct Requote {
-    bids: Vec<(&'static str, &'static str)>,
+    orders: Vec<(&'static str, OrderSide, &'static str)>,
     to: Vec<&'static str>,
     again: Vec<&'static str>,
+    then: Vec<&'static str>,
 }
 
 /// A strategy that rests bids and requotes them (spec §1.9 Replace).
@@ -545,6 +549,7 @@ struct Requoter {
     instrument_id: InstrumentId,
     plan: Requote,
     accepted: usize,
+    updated: usize,
     notes: Notes,
 }
 
@@ -552,10 +557,10 @@ impl Requoter {
     fn requote(&mut self, prices: &[&str]) {
         let to: Vec<(ClientOrderId, Price)> = self
             .plan
-            .bids
+            .orders
             .iter()
             .zip(prices)
-            .map(|((cid, _), px)| (ClientOrderId::from(*cid), Price::from(*px)))
+            .map(|((cid, ..), px)| (ClientOrderId::from(*cid), Price::from(*px)))
             .collect();
         let sent = match to[..] {
             [(cid, px)] => self.modify_order(cid, None, Some(px), None, None, None),
@@ -573,7 +578,7 @@ impl Requoter {
 nautilus_strategy!(Requoter, {
     fn on_order_accepted(&mut self, _event: OrderAccepted) {
         self.accepted += 1;
-        if self.accepted == self.plan.bids.len() {
+        if self.accepted == self.plan.orders.len() {
             let to = self.plan.to.clone();
             self.requote(&to);
         }
@@ -583,6 +588,25 @@ nautilus_strategy!(Requoter, {
         let again = std::mem::take(&mut self.plan.again);
         if !again.is_empty() {
             self.requote(&again);
+        }
+    }
+
+    fn on_order_updated(&mut self, _event: OrderUpdated) {
+        self.updated += 1;
+        let n = self.plan.orders.len();
+        if self.plan.then.is_empty() {
+            return;
+        }
+        if self.updated == n {
+            let then = self.plan.then.clone();
+            self.requote(&then);
+        } else if self.updated == 2 * n {
+            let instrument_id = self.instrument_id;
+            if let Err(e) = self.cancel_all_orders(instrument_id, None, None, false, None) {
+                self.notes
+                    .borrow_mut()
+                    .push(format!("cancel_all_orders: {e:#}"));
+            }
         }
     }
 });
@@ -598,10 +622,10 @@ impl fmt::Debug for Requoter {
 impl DataActor for Requoter {
     fn on_start(&mut self) -> anyhow::Result<()> {
         self.notes.borrow_mut().push("started".to_owned());
-        for (cid, px) in self.plan.bids.clone() {
+        for (cid, side, px) in self.plan.orders.clone() {
             let order = self.order().limit(
                 self.instrument_id,
-                OrderSide::Buy,
+                side,
                 Quantity::from(QTY_RQ),
                 Price::from(px),
                 Some(TimeInForce::Gtc),
@@ -642,6 +666,9 @@ struct Setup {
     restored: Option<i64>,
     /// A `Requoter` in the `Rester`'s place.
     requote: Option<Requote>,
+    /// The tokens of the wallet's orders row on instrument 0 when the node
+    /// starts (the row kept), in place of none.
+    holding: Option<common::RowTokens>,
 }
 
 impl Default for Setup {
@@ -654,6 +681,7 @@ impl Default for Setup {
             slow_peer: None,
             restored: None,
             requote: None,
+            holding: None,
         }
     }
 }
@@ -685,7 +713,13 @@ async fn stage(setup: Setup) -> Staged {
         feed: HintFeed::default(),
         primary: ctx.client_primary.to_string(),
     };
-    venue.rests(900, 5_000, &setup.on_chain);
+    match setup.holding {
+        Some(tokens) => {
+            let primary = &venue.primary;
+            script_order_state_holding(&rpc, primary, 900, 5_000, &setup.on_chain, tokens);
+        }
+        None => venue.rests(900, 5_000, &setup.on_chain),
+    }
     rpc.set_send_scripts(setup.sends);
 
     let factory = HintedFactory {
@@ -733,6 +767,7 @@ async fn stage(setup: Setup) -> Staged {
             instrument_id,
             plan,
             accepted: 0,
+            updated: 0,
             notes: notes.clone(),
         }),
         None => node.add_strategy(Rester {
@@ -2294,8 +2329,14 @@ async fn pinned_the_node_s_open_order_check_and_an_order_whose_entry_a_re_base_r
 /// The logs of our bid `order_id` resting whole, `qty` at `price`: its
 /// place line at `seq_no`, its new-order line after it.
 fn bid_logs(order_id: i64, qty: i64, price: i64, seq_no: i64) -> Vec<String> {
+    rest_logs(order_id, 0, qty, price, seq_no)
+}
+
+/// [`bid_logs`] of an order on `side`.
+fn rest_logs(order_id: i64, side: u8, qty: i64, price: i64, seq_no: i64) -> Vec<String> {
     let place = SpotPlaceOrderReport {
         tag: log_type::SPOT_PLACE_ORDER,
+        side,
         client_id: VenueClientId(65),
         order_id,
         qty,
@@ -2305,6 +2346,7 @@ fn bid_logs(order_id: i64, qty: i64, price: i64, seq_no: i64) -> Vec<String> {
     };
     let new = SpotNewOrderReport {
         tag: log_type::SPOT_NEW_ORDER,
+        side,
         qty,
         seq_no: seq_no + 1,
         ..Default::default()
@@ -2316,11 +2358,26 @@ fn bid_logs(order_id: i64, qty: i64, price: i64, seq_no: i64) -> Vec<String> {
 /// `news`, each `(order_id, qty, price)`, each resting whole: the take-off
 /// lines from `seq_no`, then each quote's place and new-order lines.
 fn bid_replace_logs(olds: &[(i64, i64)], news: &[(i64, i64, i64)], seq_no: i64) -> Vec<String> {
+    let olds: Vec<(i64, u8, i64)> = olds.iter().map(|(o, l)| (*o, 0, *l)).collect();
+    let news: Vec<(i64, u8, i64, i64)> = news.iter().map(|(o, q, p)| (*o, 0, *q, *p)).collect();
+    replace_lines(&olds, &news, seq_no)
+}
+
+/// The logs of our replace of `olds`, each `(order_id, side, left)`, by
+/// `news`, each `(order_id, side, qty, price)`, in the order the venue logs
+/// their groups (bids first), each resting whole: the take-off lines from
+/// `seq_no`, then each quote's place and new-order lines.
+fn replace_lines(
+    olds: &[(i64, u8, i64)],
+    news: &[(i64, u8, i64, i64)],
+    seq_no: i64,
+) -> Vec<String> {
     let mut lines: Vec<Vec<u8>> = Vec::new();
     let mut seq = seq_no;
-    for (order_id, left) in olds {
+    for (order_id, side, left) in olds {
         let take_off = SpotOrderCancelReport {
             tag: log_type::SPOT_ORDER_CANCEL,
+            side: *side,
             client_id: VenueClientId(65),
             order_id: *order_id,
             qty: *left,
@@ -2330,9 +2387,10 @@ fn bid_replace_logs(olds: &[(i64, i64)], news: &[(i64, i64, i64)], seq_no: i64) 
         lines.push(bytemuck::bytes_of(&take_off).to_vec());
         seq += 1;
     }
-    for (order_id, qty, price) in news {
+    for (order_id, side, qty, price) in news {
         let place = SpotPlaceOrderReport {
             tag: log_type::SPOT_PLACE_ORDER,
+            side: *side,
             client_id: VenueClientId(65),
             order_id: *order_id,
             qty: *qty,
@@ -2342,6 +2400,7 @@ fn bid_replace_logs(olds: &[(i64, i64)], news: &[(i64, i64, i64)], seq_no: i64) 
         };
         let new = SpotNewOrderReport {
             tag: log_type::SPOT_NEW_ORDER,
+            side: *side,
             qty: *qty,
             seq_no: seq + 1,
             ..Default::default()
@@ -2405,9 +2464,13 @@ async fn modify_orders_moves_each_order_to_its_new_venue_order_id_and_keeps_the_
             SendScript::confirmed(915, replace),
         ],
         requote: Some(Requote {
-            bids: vec![(b1, PX), (b2, "76.700000000")],
+            orders: vec![
+                (b1, OrderSide::Buy, PX),
+                (b2, OrderSide::Buy, "76.700000000"),
+            ],
             to: vec!["76.600000000", "76.580000000"],
             again: vec![],
+            then: vec![],
         }),
         ..Default::default()
     };
@@ -2511,9 +2574,10 @@ async fn a_gap_its_take_off_line_shows_is_one_inferred_fill_under_the_old_id_bef
             SendScript::confirmed(915, replace),
         ],
         requote: Some(Requote {
-            bids: vec![(CID, PX)],
+            orders: vec![(CID, OrderSide::Buy, PX)],
             to: vec!["76.600000000"],
             again: vec![],
+            then: vec![],
         }),
         ..Default::default()
     };
@@ -2587,9 +2651,10 @@ async fn a_rejected_modify_restores_the_order_and_the_next_one_moves_it() {
             SendScript::confirmed(915, replace),
         ],
         requote: Some(Requote {
-            bids: vec![(CID, PX)],
+            orders: vec![(CID, OrderSide::Buy, PX)],
             to: vec!["76.610000000"],
             again: vec!["76.600000000"],
+            then: vec![],
         }),
         ..Default::default()
     };
@@ -2675,9 +2740,10 @@ async fn a_modify_the_node_times_out_is_restored_and_its_late_replace_still_move
             late,
         ],
         requote: Some(Requote {
-            bids: vec![(CID, PX)],
+            orders: vec![(CID, OrderSide::Buy, PX)],
             to: vec!["76.600000000"],
             again: vec![],
+            then: vec![],
         }),
         ..Default::default()
     };
@@ -2723,6 +2789,146 @@ async fn a_modify_the_node_times_out_is_restored_and_its_late_replace_still_move
             "0.000000000"
         )]
     );
+    ran.expect("node run");
+    node.dispose();
+}
+
+/// Spec §1.9 Replace inside a node, a quoter's loop: a bid and an ask rest
+/// (the wallet holds the base currency the ask locks); one `modify_orders`
+/// moves both; once both are updated, a second `modify_orders` moves both
+/// again, naming the new venue order ids (the first replace landed, so
+/// nothing is in flight); once both are updated, one `cancel_all_orders`
+/// takes both. The node creates no external order, and every venue order
+/// id each order had resolves to it in its cache.
+#[tokio::test(start_paused = true)]
+async fn a_quoter_s_loop_of_two_requotes_and_a_mass_cancel_keeps_each_order_its_own() {
+    let _one_node = ONE_NODE.lock().await;
+    let (bid, ask) = ("O-BID", "O-ASK");
+    let q = QTY_RQ_RAW;
+    let head = SpotPlaceMassCancelReport {
+        tag: log_type::SPOT_PLACE_MASS_CANCEL,
+        client_id: VenueClientId(65),
+        instr_id: InstrId(0),
+        seq_no: 5_020,
+        ..Default::default()
+    };
+    let mass = |order_id: i64, seq_no: i64| SpotMassCancelReport {
+        tag: log_type::SPOT_MASS_CANCEL,
+        order_id,
+        qty: q,
+        seq_no,
+        ..Default::default()
+    };
+    let sends = vec![
+        SendScript::confirmed(905, rest_logs(700, 0, q, PX_RAW, 5_000)),
+        SendScript::confirmed(906, rest_logs(701, 1, q, 78_000_000_000, 5_002)),
+        SendScript::confirmed(
+            910,
+            replace_lines(
+                &[(700, 0, q), (701, 1, q)],
+                &[(800, 0, q, 76_600_000_000), (801, 1, q, 78_100_000_000)],
+                5_004,
+            ),
+        ),
+        SendScript::confirmed(
+            912,
+            replace_lines(
+                &[(800, 0, q), (801, 1, q)],
+                &[(900, 0, q, 76_500_000_000), (901, 1, q, 78_200_000_000)],
+                5_010,
+            ),
+        ),
+        SendScript::confirmed(
+            914,
+            program_data_lines(&[
+                bytemuck::bytes_of(&head),
+                bytemuck::bytes_of(&mass(900, 5_021)),
+                bytemuck::bytes_of(&mass(901, 5_022)),
+            ]),
+        ),
+    ];
+    let setup = Setup {
+        exec_engine: LiveExecutionEngineConfig {
+            open_check_interval_secs: Some(2.0),
+            ..Default::default()
+        },
+        sends,
+        requote: Some(Requote {
+            orders: vec![
+                (bid, OrderSide::Buy, PX),
+                (ask, OrderSide::Sell, "78.000000000"),
+            ],
+            to: vec!["76.600000000", "78.100000000"],
+            again: vec![],
+            then: vec!["76.500000000", "78.200000000"],
+        }),
+        holding: Some([1_000_000_000, 0, 0, 0]),
+        ..Default::default()
+    };
+    let Staged {
+        mut node,
+        venue,
+        seen,
+        notes,
+        cache,
+    } = stage(setup).await;
+
+    let ran = play(&mut node, async {
+        until(|| kinds(&seen, ask).contains(&"Canceled")).await;
+        venue.rests(930, 5_023, &[]);
+        tokio::time::sleep(TWO_PASSES).await;
+    })
+    .await;
+
+    let shown = |cid: &str| -> Vec<&'static str> {
+        let all = kinds(&seen, cid);
+        all.into_iter().filter(|k| *k != "PendingCancel").collect()
+    };
+    let moved = [
+        "Initialized",
+        "Submitted",
+        "Accepted",
+        "PendingUpdate",
+        "Updated",
+        "PendingUpdate",
+        "Updated",
+        "Canceled",
+    ];
+    assert_eq!(shown(bid), moved);
+    assert_eq!(shown(ask), moved);
+    assert_eq!(
+        held(&cache),
+        [
+            held_as(
+                ask,
+                STRATEGY,
+                901,
+                OrderStatus::Canceled,
+                QTY_RQ,
+                "0.000000000"
+            ),
+            held_as(
+                bid,
+                STRATEGY,
+                900,
+                OrderStatus::Canceled,
+                QTY_RQ,
+                "0.000000000"
+            ),
+        ]
+    );
+    for (id, cid) in [
+        ("0-700", bid),
+        ("0-800", bid),
+        ("0-900", bid),
+        ("0-701", ask),
+        ("0-801", ask),
+        ("0-901", ask),
+    ] {
+        assert_eq!(named(&cache, id).as_deref(), Some(cid), "{id}");
+    }
+    assert_eq!(*notes.borrow(), ["started"]);
+    assert_eq!(venue.rpc.sent().len(), 5);
     ran.expect("node run");
     node.dispose();
 }

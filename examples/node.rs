@@ -4,7 +4,7 @@
 //! two IOC commands and `rest-touch` spend real funds.
 //!
 //!   cargo run --release --example drv-node --
-//!       <ioc-nomatch|ioc-fill|post-only|rest-cancel|rest-mass-cancel|rest-touch>
+//!       <ioc-nomatch|ioc-fill|post-only|rest-cancel|rest-mass-cancel|rest-touch|rest-replace>
 //!       --keypair <path> [--below-bps <b>] [--wait-secs <s>] [--qty <q>]
 //!       [--rpc-url <url>] [--ws-url <url>] [--api-key-file <path>]
 //!
@@ -15,6 +15,7 @@
 //! | `post-only` | LIMIT IOC BUY `QTY`, post-only, at best bid × 0.95 | `Denied(UNSUPPORTED_POST_ONLY)` alone, in `on_order_denied`; nothing sent |
 //! | `rest-cancel` | LIMIT GTC post-only BUY `QTY`, `--below-bps b` under the best bid (default 500, `200 ≤ b ≤ 800`), floored to the venue's price step; `cancel_order` on its `OrderAccepted` | `Submitted`, `Accepted`, (`Updated`), `Canceled`; nothing filled |
 //! | `rest-mass-cancel` | the order of `rest-cancel`, under the same `--below-bps b`; on its `OrderAccepted`, one `cancel_all_orders` of the instrument with no side, which the client sends as one `SpotMassCancel` and which cancels every order the wallet has resting on the instrument | as `rest-cancel` |
+//! | `rest-replace` | two orders, LIMIT GTC post-only, `QTY` each: a BUY `--below-bps b` under the best bid (default 500, `200 ≤ b ≤ 600`) and a SELL `b` over the best ask, each on the venue's price step. Once both are accepted, one `modify_orders` of both, each 100 bps further from the touch (one quote replace); once both are updated, one `modify_order` of the SELL, 200 bps further than its first price; once it is updated, `cancel_order` of the BUY; once that is canceled, one `cancel_all_orders` of the instrument with no side. Each event is printed as it comes | BUY: `Submitted`, `Accepted`, `Updated`, `Canceled`; SELL: `Submitted`, `Accepted`, `Updated`, `Updated`, `Canceled`; each `OrderUpdated` under a new venue order id; the node's cache resolving every venue order id each order had to it; nothing filled |
 //! | `rest-touch` | LIMIT GTC post-only BUY `--qty q` (default 0.02, `0.02 ≤ q ≤ 0.06`) at the best bid, floored to the price step; a fill is waited for `--wait-secs s` (default 120, `1 ≤ s ≤ 3600`) from its `OrderAccepted`, then what is left is cancelled, after a partial fill too | `Submitted`, `Accepted`, (`Updated`), then `Filled`, `Canceled`, `CancelRejected`, `CancelDenied` only; each `OrderFilled` a maker fill at the order's price; the order `FILLED` or `CANCELED`, its fills summing to its `filled_qty`; a refused cancel only on an order that ends `FILLED`, or `CANCELED` when each refusal is `DERIVERSE_NOT_RESTING` |
 //!
 //! Each step is recorded in the strategy callback of its name. The run
@@ -22,11 +23,12 @@
 //! or `FAIL: <why>`, and exits 0 iff it passed and the node stopped clean.
 //! Ctrl-C stops the node.
 //!
-//! The three resting commands send nothing when the node holds an open order
-//! on the instrument, when the bid is not under the best ask, when the order
-//! is above the spend cap, or when the free balance of the quote currency in
-//! the node's account does not cover it or is not known; a one-sided book
-//! emits no quote, and nothing is sent. Once the order is sent, the strategy
+//! The resting commands send nothing when the node holds an open order on
+//! the instrument, when the bid is not under the best ask, when an order is
+//! above the spend cap, or when the free balance of the quote currency in
+//! the node's account does not cover the bid or is not known (`rest-replace`:
+//! nor that of the base currency its SELL); a one-sided book emits no quote,
+//! and nothing is sent. Once the order is sent, the strategy
 //! bounds each wait on its own clock: the order's `OrderAccepted` and its
 //! cancel's answer `ANSWER_WAIT` each, `rest-touch`'s fill `--wait-secs`. The
 //! fill's wait ends with the `cancel_order` of what is left. Either other
@@ -58,9 +60,11 @@ use nautilus_model::data::QuoteTick;
 use nautilus_model::enums::{LiquiditySide, OrderSide, OrderStatus, TimeInForce};
 use nautilus_model::events::{
     OrderAccepted, OrderCancelDenied, OrderCancelRejected, OrderCanceled, OrderDenied, OrderFilled,
-    OrderRejected, OrderSubmitted, OrderUpdated,
+    OrderModifyDenied, OrderModifyRejected, OrderRejected, OrderSubmitted, OrderUpdated,
 };
-use nautilus_model::identifiers::{AccountId, ClientOrderId, InstrumentId, StrategyId, TraderId};
+use nautilus_model::identifiers::{
+    AccountId, ClientOrderId, InstrumentId, StrategyId, TraderId, VenueOrderId,
+};
 use nautilus_model::instruments::Instrument;
 use nautilus_model::orders::Order;
 use nautilus_model::types::{Money, Price, Quantity};
@@ -69,15 +73,16 @@ use nautilus_trading::strategy::{Strategy, StrategyConfig, StrategyCore};
 
 use deriverse_nt::common::consts::{DF, PRICE_PRECISION};
 use deriverse_nt::common::resting::{
-    bid_below_raw, REST_BELOW_BPS, REST_BELOW_BPS_MAX, REST_BELOW_BPS_MIN, TOUCH_WAIT_SECS,
-    TOUCH_WAIT_SECS_MAX,
+    bid_below_raw, spot_price_step_raw, REST_BELOW_BPS, REST_BELOW_BPS_MAX, REST_BELOW_BPS_MIN,
+    TOUCH_WAIT_SECS, TOUCH_WAIT_SECS_MAX,
 };
 use deriverse_nt::config::{CliArgs, DeriverseDataClientConfig, DeriverseExecClientConfig, Takes};
 use deriverse_nt::factories::{DeriverseDataClientFactory, DeriverseExecutionClientFactory};
 use deriverse_nt::tx::build::price_to_raw;
 
 const USAGE: &str = "drv-node <ioc-nomatch|ioc-fill|post-only|rest-cancel|rest-mass-cancel|\
-                     rest-touch> --keypair <path> [--below-bps <b>] [--wait-secs <s>] [--qty <q>]";
+                     rest-touch|rest-replace> --keypair <path> [--below-bps <b>] [--wait-secs <s>] \
+                     [--qty <q>]";
 const SUBCOMMANDS: &[&str] = &[
     "ioc-nomatch",
     "ioc-fill",
@@ -85,6 +90,7 @@ const SUBCOMMANDS: &[&str] = &[
     "rest-cancel",
     "rest-mass-cancel",
     "rest-touch",
+    "rest-replace",
 ];
 const VALUE_FLAGS: &[(&str, Takes)] = &[
     ("--keypair", Takes::Text),
@@ -95,6 +101,15 @@ const VALUE_FLAGS: &[(&str, Takes)] = &[
 const INSTRUMENT_ID: &str = "WSOL-USDC.DERIVERSE";
 const ACCOUNT_ID: &str = "DERIVERSE-001";
 const CID: &str = "O-DRV-NODE";
+/// `rest-replace`'s two orders.
+const BID: &str = "O-DRV-BID";
+const ASK: &str = "O-DRV-ASK";
+/// `rest-replace`: how much further from the touch the batch moves each
+/// order, and the SELL's own modify after it, bps.
+const REPLACE_STEP_BPS: u32 = 100;
+/// The most `rest-replace --below-bps` takes: its SELL's last price is 200
+/// bps further out, inside `REST_BELOW_BPS_MAX`.
+const REPLACE_BELOW_BPS_MAX: u32 = REST_BELOW_BPS_MAX - 2 * REPLACE_STEP_BPS;
 /// The instrument's minimum quantity (venue error 130 below it).
 const QTY: f64 = 0.02;
 /// The most `rest-touch --qty` takes. Above twice `QTY`, a fill can leave
@@ -121,6 +136,7 @@ enum Rung {
     RestCancel { below_bps: u32 },
     RestMassCancel { below_bps: u32 },
     RestTouch { wait_secs: u64, qty: f64 },
+    RestReplace { below_bps: u32 },
 }
 
 /// What a resting command waits for once its order is sent.
@@ -159,6 +175,11 @@ struct Run {
     /// `rest-touch`: the cached order when its fill wait ended with the
     /// order open, as the strategy sent its cancel: status, filled, left.
     wait_end: Option<(OrderStatus, Quantity, Quantity)>,
+    /// `rest-replace`: each order's client order id, and the cached order
+    /// after its last event: status and filled quantity.
+    pair: Vec<(String, OrderStatus, Quantity)>,
+    /// `rest-replace`: what the strategy found wrong as it ran.
+    problems: Vec<String>,
 }
 
 /// One `OrderFilled` of the order.
@@ -278,7 +299,7 @@ impl OneOrder {
             Rung::RestTouch { wait_secs, .. } => {
                 self.enter(Phase::Touch, Duration::from_secs(wait_secs));
             }
-            Rung::IocNomatch | Rung::IocFill | Rung::PostOnly => {}
+            Rung::IocNomatch | Rung::IocFill | Rung::PostOnly | Rung::RestReplace { .. } => {}
         }
     }
 
@@ -407,9 +428,10 @@ impl DataActor for OneOrder {
             Rung::IocFill => (quote.ask_price.as_f64() * 1.01, TimeInForce::Ioc, false),
             // Post-only rests only as LIMIT + GTC: on an IOC it is denied.
             Rung::PostOnly => (quote.bid_price.as_f64() * 0.95, TimeInForce::Ioc, true),
-            Rung::RestCancel { .. } | Rung::RestMassCancel { .. } | Rung::RestTouch { .. } => {
-                return self.rest(quote)
-            }
+            Rung::RestCancel { .. }
+            | Rung::RestMassCancel { .. }
+            | Rung::RestTouch { .. }
+            | Rung::RestReplace { .. } => return self.rest(quote),
         };
         if QTY * px > MAX_NOTIONAL_USD {
             let mut run = self.run.borrow_mut();
@@ -458,6 +480,561 @@ impl DataActor for OneOrder {
             self.tick();
         }
         Ok(())
+    }
+}
+
+/// `rest-replace`'s prices: the BUY's, first and after the batch; the
+/// SELL's, first, after the batch and after its own modify.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Quotes {
+    qty: Quantity,
+    bid: [Price; 2],
+    ask: [Price; 3],
+}
+
+/// Where `rest-replace` is: what it waits for, each `ANSWER_WAIT`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stage {
+    /// Both orders' `OrderAccepted`.
+    Accept,
+    /// Both orders' `OrderUpdated` of the batch.
+    Batch,
+    /// The SELL's `OrderUpdated` of its own modify.
+    Sell,
+    /// The BUY's `OrderCanceled`.
+    CancelBid,
+    /// The SELL's `OrderCanceled`, of `cancel_all_orders`.
+    CancelAll,
+    /// The orders' close after a clean-up's `cancel_all_orders`,
+    /// `CLEANUP_WAIT`.
+    CleanUp,
+}
+
+/// `rest-replace`'s strategy (module doc).
+struct Replacer {
+    core: StrategyCore,
+    below_bps: u32,
+    instrument_id: InstrumentId,
+    sent: bool,
+    quotes: Option<Quotes>,
+    /// What it waits for, and the clock time its wait ends, ns.
+    stage: Option<(Stage, u64)>,
+    /// The orders accepted, and updated, in the stage that waits for them.
+    seen: usize,
+    run: Rc<RefCell<Run>>,
+}
+
+impl Replacer {
+    /// Record `step` of the order `cid` (`bid` or `ask` in the line), print
+    /// it, and keep the cached orders' status and filled quantity.
+    fn step(&mut self, cid: ClientOrderId, step: String) {
+        let side = if cid.as_str() == BID { "bid" } else { "ask" };
+        let line = format!("{side} {step}");
+        println!("{line}");
+        let pair: Vec<(String, OrderStatus, Quantity)> = [BID, ASK]
+            .into_iter()
+            .filter_map(|id| {
+                let cache = self.cache();
+                let order = cache.order(&ClientOrderId::from(id))?;
+                Some((id.to_owned(), order.status(), order.filled_qty()))
+            })
+            .collect();
+        let mut run = self.run.borrow_mut();
+        run.steps.push(line);
+        run.pair = pair;
+    }
+
+    fn enter(&mut self, stage: Stage, wait: Duration) {
+        let now = self.clock().timestamp_ns().as_u64();
+        let wait = u64::try_from(wait.as_nanos()).unwrap_or(u64::MAX);
+        self.stage = Some((stage, now.saturating_add(wait)));
+        self.seen = 0;
+    }
+
+    /// The two orders over the first quote.
+    fn rest(&mut self, quote: &QuoteTick) -> anyhow::Result<()> {
+        let open =
+            self.cache()
+                .orders_open_count(None, Some(&self.instrument_id), None, None, None);
+        let (free_quote, free_base) = self.free();
+        let quotes = match plan_replace(self.below_bps, quote, open, free_quote, free_base) {
+            Ok(quotes) => quotes,
+            Err(why) => {
+                let mut run = self.run.borrow_mut();
+                run.refused = Some(why);
+                run.done = true;
+                return Ok(());
+            }
+        };
+        let tick = self
+            .clock()
+            .set_timer_ns(TICK, TICK_EVERY, None, None, None, None, None);
+        if let Err(e) = tick {
+            let mut run = self.run.borrow_mut();
+            run.refused = Some(format!("no timer for the waits ({e:#}): not sent"));
+            run.done = true;
+            return Ok(());
+        }
+        self.quotes = Some(quotes);
+        self.enter(Stage::Accept, ANSWER_WAIT);
+        self.run.borrow_mut().submitted = true;
+        for (cid, side, price) in [
+            (BID, OrderSide::Buy, quotes.bid[0]),
+            (ASK, OrderSide::Sell, quotes.ask[0]),
+        ] {
+            let order = self.order().limit(
+                self.instrument_id,
+                side,
+                quotes.qty,
+                price,
+                Some(TimeInForce::Gtc),
+                None,
+                Some(true),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(ClientOrderId::from(cid)),
+            );
+            if let Err(e) = self.submit_order(order, None, None, None) {
+                self.clean_up(format!("submit_order {cid}: {e:#}"));
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
+    /// The free balances of the instrument's quote and base currencies in
+    /// the node's account.
+    fn free(&self) -> (Option<Money>, Option<Money>) {
+        let cache = self.cache();
+        let Some(instrument) = cache.instrument(&self.instrument_id) else {
+            return (None, None);
+        };
+        let (quote, base) = (instrument.quote_currency(), instrument.base_currency());
+        let Some(account) = cache.account(&AccountId::from(ACCOUNT_ID)) else {
+            return (None, None);
+        };
+        let free = |c| account.balance(Some(c)).map(|b| b.free);
+        (free(quote), base.and_then(free))
+    }
+
+    /// The next command once the stage's events are all in.
+    fn next(&mut self) {
+        let Some(quotes) = self.quotes else {
+            return;
+        };
+        let Some((stage, _)) = self.stage else {
+            return;
+        };
+        let (bid, ask) = (ClientOrderId::from(BID), ClientOrderId::from(ASK));
+        let sent = match stage {
+            Stage::Accept if self.seen == 2 => {
+                let updates = vec![
+                    (bid, None, Some(quotes.bid[1]), None),
+                    (ask, None, Some(quotes.ask[1]), None),
+                ];
+                let sent = self.modify_orders(updates, None, None);
+                self.enter(Stage::Batch, ANSWER_WAIT);
+                sent.map_err(|e| format!("modify_orders: {e:#}"))
+            }
+            Stage::Batch if self.seen == 2 => {
+                let sent = self.modify_order(ask, None, Some(quotes.ask[2]), None, None, None);
+                self.enter(Stage::Sell, ANSWER_WAIT);
+                sent.map_err(|e| format!("modify_order: {e:#}"))
+            }
+            Stage::Sell if self.seen == 1 => {
+                let sent = self.cancel_order(bid, None, None);
+                self.enter(Stage::CancelBid, ANSWER_WAIT);
+                sent.map_err(|e| format!("cancel_order: {e:#}"))
+            }
+            Stage::CancelBid if self.seen == 1 => {
+                let sent = self.cancel_all_orders(self.instrument_id, None, None, false, None);
+                self.enter(Stage::CancelAll, ANSWER_WAIT);
+                sent.map_err(|e| format!("cancel_all_orders: {e:#}"))
+            }
+            Stage::CancelAll if self.seen == 1 => {
+                self.check_aliases();
+                self.run.borrow_mut().done = true;
+                Ok(())
+            }
+            _ => Ok(()),
+        };
+        if let Err(why) = sent {
+            self.clean_up(why);
+        }
+    }
+
+    /// Every venue order id each order had resolves to it in the node's
+    /// cache.
+    fn check_aliases(&mut self) {
+        let steps = self.run.borrow().steps.clone();
+        let mut problems = Vec::new();
+        for (side, cid) in [("bid", BID), ("ask", ASK)] {
+            for id in venue_order_ids(&steps, side) {
+                let cache = self.cache();
+                let named = cache
+                    .client_order_id(&VenueOrderId::from(id.as_str()))
+                    .map(|c| c.to_string());
+                if named.as_deref() != Some(cid) {
+                    problems.push(format!("the cache names {named:?} under {id}, not {cid}"));
+                }
+            }
+        }
+        self.run.borrow_mut().problems.extend(problems);
+    }
+
+    /// An event the stage does not wait for.
+    fn unexpected(&mut self, why: String) {
+        self.run.borrow_mut().problems.push(why.clone());
+        if !matches!(self.stage, Some((Stage::CleanUp, _))) {
+            self.clean_up(why);
+        }
+    }
+
+    /// After `why`: one `cancel_all_orders` of the instrument, and the wait
+    /// for the orders to close.
+    fn clean_up(&mut self, why: String) {
+        let sent = match self.cancel_all_orders(self.instrument_id, None, None, false, None) {
+            Ok(()) => "cancel_all_orders sent".to_owned(),
+            Err(e) => format!("cancel_all_orders not sent ({e:#})"),
+        };
+        self.run.borrow_mut().cleanup = Some(format!("{why}: {sent}"));
+        self.enter(Stage::CleanUp, CLEANUP_WAIT);
+    }
+
+    /// The end of a wait, read every `TICK_EVERY`.
+    fn tick(&mut self) {
+        let Some((stage, ends)) = self.stage else {
+            return;
+        };
+        if self.run.borrow().done || self.clock().timestamp_ns().as_u64() < ends {
+            return;
+        }
+        match stage {
+            Stage::CleanUp => self.run.borrow_mut().done = true,
+            _ => self.clean_up(format!("no answer within {ANSWER_WAIT:?} at {stage:?}")),
+        }
+    }
+}
+
+nautilus_strategy!(Replacer, {
+    fn on_order_denied(&mut self, event: OrderDenied) {
+        self.step(event.client_order_id, format!("Denied({})", event.reason));
+        self.unexpected(format!("{} denied", event.client_order_id));
+    }
+
+    fn on_order_submitted(&mut self, event: OrderSubmitted) {
+        self.step(event.client_order_id, "Submitted".to_owned());
+    }
+
+    fn on_order_accepted(&mut self, event: OrderAccepted) {
+        let step = format!("Accepted {}", event.venue_order_id);
+        self.step(event.client_order_id, step);
+        if matches!(self.stage, Some((Stage::Accept, _))) {
+            self.seen += 1;
+            self.next();
+        }
+    }
+
+    fn on_order_rejected(&mut self, event: OrderRejected) {
+        self.step(event.client_order_id, format!("Rejected({})", event.reason));
+        self.unexpected(format!("{} rejected", event.client_order_id));
+    }
+
+    fn on_order_updated(&mut self, event: OrderUpdated) {
+        let id = event
+            .venue_order_id
+            .map(|v| v.to_string())
+            .unwrap_or_default();
+        let price = event.price.map(|p| p.to_string()).unwrap_or_default();
+        self.step(event.client_order_id, format!("Updated {id} {price}"));
+        let waited = match self.stage {
+            Some((Stage::Batch, _)) => true,
+            Some((Stage::Sell, _)) => event.client_order_id.as_str() == ASK,
+            _ => false,
+        };
+        if waited {
+            self.seen += 1;
+            self.next();
+        } else {
+            self.unexpected(format!(
+                "{} updated outside a modify",
+                event.client_order_id
+            ));
+        }
+    }
+
+    fn on_order_modify_rejected(&mut self, event: OrderModifyRejected) {
+        self.step(
+            event.client_order_id,
+            format!("ModifyRejected({})", event.reason),
+        );
+        self.unexpected(format!("{} modify rejected", event.client_order_id));
+    }
+
+    fn on_order_modify_denied(&mut self, event: OrderModifyDenied) {
+        self.step(
+            event.client_order_id,
+            format!("ModifyDenied({})", event.reason),
+        );
+        self.unexpected(format!("{} modify denied", event.client_order_id));
+    }
+
+    fn on_order_canceled(&mut self, event: &OrderCanceled) {
+        let id = event
+            .venue_order_id
+            .map(|v| v.to_string())
+            .unwrap_or_default();
+        self.step(event.client_order_id, format!("Canceled {id}"));
+        let waited = match self.stage {
+            Some((Stage::CancelBid, _)) => event.client_order_id.as_str() == BID,
+            Some((Stage::CancelAll, _)) => event.client_order_id.as_str() == ASK,
+            Some((Stage::CleanUp, _)) => {
+                let closed = self.run.borrow().pair.iter().all(|(_, s, _)| {
+                    matches!(
+                        s,
+                        OrderStatus::Canceled | OrderStatus::Filled | OrderStatus::Rejected
+                    )
+                });
+                self.run.borrow_mut().done |= closed;
+                return;
+            }
+            _ => false,
+        };
+        if waited {
+            self.seen += 1;
+            self.next();
+        } else {
+            self.unexpected(format!("{} canceled out of turn", event.client_order_id));
+        }
+    }
+
+    fn on_order_filled(&mut self, event: &OrderFilled) {
+        self.run.borrow_mut().fills.push(Fill {
+            qty: event.last_qty,
+            px: event.last_px,
+            liquidity: event.liquidity_side,
+            commission: event.commission,
+            reconciliation: event.reconciliation,
+        });
+        self.step(event.client_order_id, "Filled".to_owned());
+        self.unexpected(format!("{} filled", event.client_order_id));
+    }
+
+    fn on_order_cancel_rejected(&mut self, event: OrderCancelRejected) {
+        self.step(
+            event.client_order_id,
+            format!("CancelRejected({})", event.reason),
+        );
+        self.unexpected(format!("{} cancel rejected", event.client_order_id));
+    }
+
+    fn on_order_cancel_denied(&mut self, event: OrderCancelDenied) {
+        self.step(
+            event.client_order_id,
+            format!("CancelDenied({})", event.reason),
+        );
+        self.unexpected(format!("{} cancel denied", event.client_order_id));
+    }
+});
+
+impl fmt::Debug for Replacer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Replacer")
+            .field("below_bps", &self.below_bps)
+            .finish_non_exhaustive()
+    }
+}
+
+impl DataActor for Replacer {
+    fn on_start(&mut self) -> anyhow::Result<()> {
+        self.subscribe_quotes(self.instrument_id, None, None);
+        Ok(())
+    }
+
+    fn on_quote(&mut self, quote: &QuoteTick) -> anyhow::Result<()> {
+        if self.sent {
+            return Ok(());
+        }
+        self.sent = true;
+        self.rest(quote)
+    }
+
+    fn on_time_event(&mut self, event: &TimeEvent) -> anyhow::Result<()> {
+        if event.name.as_str() == TICK {
+            self.tick();
+        }
+        Ok(())
+    }
+}
+
+/// An ask `above_bps` over `best_ask_raw`, raised to the venue's price
+/// step (an ask is placed at its step's ceiling, spec §1.4).
+fn ask_above_raw(best_ask_raw: i64, above_bps: u32) -> i64 {
+    let raised = i128::from(best_ask_raw) * i128::from(10_000 + above_bps);
+    let raised = i64::try_from((raised + 9_999) / 10_000).unwrap_or(i64::MAX);
+    let step = spot_price_step_raw(raised);
+    raised.saturating_add(step - 1) / step * step
+}
+
+/// `rest-replace`'s prices over the first quote, from what the node holds:
+/// `open` orders on the instrument, the free balances of its quote and base
+/// currencies. The BUY `below_bps` under the best bid, then
+/// `REPLACE_STEP_BPS` further; the SELL `below_bps` over the best ask, then
+/// `REPLACE_STEP_BPS` further, then twice that; each on the venue's price
+/// step, `QTY` each. `Err`: why nothing is sent.
+fn plan_replace(
+    below_bps: u32,
+    quote: &QuoteTick,
+    open: usize,
+    free_quote: Option<Money>,
+    free_base: Option<Money>,
+) -> Result<Quotes, String> {
+    if open != 0 {
+        return Err(format!(
+            "the node holds {open} open order(s) on {INSTRUMENT_ID}: not sent"
+        ));
+    }
+    let (best_bid, best_ask) = (
+        price_to_raw(quote.bid_price.as_f64()),
+        price_to_raw(quote.ask_price.as_f64()),
+    );
+    let bid_raw = |extra: u32| bid_below_raw(best_bid, below_bps + extra);
+    let ask_raw = |extra: u32| ask_above_raw(best_ask, below_bps + extra);
+    if bid_raw(0) <= 0 || bid_raw(0) >= best_ask {
+        return Err(format!(
+            "a bid at {} raw is not under the best ask {best_ask}: not sent",
+            bid_raw(0)
+        ));
+    }
+    let exponent = -(PRICE_PRECISION as i8);
+    let price = |raw: i64| {
+        Price::from_mantissa_exponent_checked(raw, exponent, quote.bid_price.precision).ok()
+    };
+    let top = ask_raw(2 * REPLACE_STEP_BPS);
+    let px = top as f64 / DF as f64;
+    if QTY * px > MAX_NOTIONAL_USD {
+        return Err(format!(
+            "{QTY} × {px} is above {MAX_NOTIONAL_USD} USD: not sent"
+        ));
+    }
+    let (Ok(qty), Some(bid0), Some(bid1), Some(ask0), Some(ask1), Some(ask2)) = (
+        Quantity::new_checked(QTY, quote.bid_size.precision),
+        price(bid_raw(0)),
+        price(bid_raw(REPLACE_STEP_BPS)),
+        price(ask_raw(0)),
+        price(ask_raw(REPLACE_STEP_BPS)),
+        price(top),
+    ) else {
+        return Err("a price or the quantity is none Nautilus holds: not sent".to_owned());
+    };
+    let Some(free_quote) = free_quote else {
+        return Err(format!(
+            "the node holds no balance of the quote currency in {ACCOUNT_ID}: not sent"
+        ));
+    };
+    if free_quote.as_decimal() < qty.as_decimal() * bid0.as_decimal() {
+        return Err(format!(
+            "free {free_quote} does not cover the {qty} × {bid0} the BUY locks: not sent"
+        ));
+    }
+    let Some(free_base) = free_base else {
+        return Err(format!(
+            "the node holds no balance of the base currency in {ACCOUNT_ID}: not sent"
+        ));
+    };
+    if free_base.as_decimal() < qty.as_decimal() {
+        return Err(format!(
+            "free {free_base} does not cover the {qty} the SELL locks: not sent"
+        ));
+    }
+    Ok(Quotes {
+        qty,
+        bid: [bid0, bid1],
+        ask: [ask0, ask1, ask2],
+    })
+}
+
+/// The venue order ids of `side`'s steps (`bid` or `ask`), as its
+/// `OrderAccepted` and `OrderUpdated` lines name them, in order.
+fn venue_order_ids(steps: &[String], side: &str) -> Vec<String> {
+    steps
+        .iter()
+        .filter_map(|s| {
+            let mut words = s.split(' ');
+            (words.next() == Some(side)).then_some(())?;
+            match words.next() {
+                Some("Accepted" | "Updated") => words.next().map(str::to_owned),
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+/// `Err`: why `run` does not pass `rest-replace` (module doc).
+fn verdict_replace(run: &Run) -> Result<(), String> {
+    if !run.submitted {
+        return Err(format!(
+            "no two-sided quote within {RUN_WAIT:?}: nothing sent"
+        ));
+    }
+    let kinds = |side: &str| -> Vec<String> {
+        run.steps
+            .iter()
+            .filter_map(|s| s.strip_prefix(side)?.strip_prefix(' '))
+            .map(|s| s.split([' ', '(']).next().unwrap_or(s).to_owned())
+            .collect()
+    };
+    let mut why = Vec::new();
+    for (side, want) in [
+        ("bid", &["Submitted", "Accepted", "Updated", "Canceled"][..]),
+        (
+            "ask",
+            &["Submitted", "Accepted", "Updated", "Updated", "Canceled"],
+        ),
+    ] {
+        let got = kinds(side);
+        if got != want {
+            why.push(format!("{side} events {got:?}, expected {want:?}"));
+        }
+        let ids = venue_order_ids(&run.steps, side);
+        let distinct: std::collections::BTreeSet<&String> = ids.iter().collect();
+        if distinct.len() != ids.len() {
+            why.push(format!(
+                "{side} venue order ids {ids:?}: an update kept an id"
+            ));
+        }
+    }
+    if !run.fills.is_empty() {
+        why.push(format!(
+            "{} fill(s) of orders that were to rest and be cancelled",
+            run.fills.len()
+        ));
+    }
+    let closed = run.pair.len() == 2
+        && run
+            .pair
+            .iter()
+            .all(|(_, status, filled)| *status == OrderStatus::Canceled && filled.is_zero());
+    if !closed {
+        why.push(format!("the orders ended {:?}", run.pair));
+    }
+    why.extend(run.problems.iter().cloned());
+    if let Some(cleanup) = &run.cleanup {
+        why.push(format!("clean-up: {cleanup}"));
+    }
+    if !run.done {
+        why.push("the node stopped before the orders' end".to_owned());
+    }
+    if why.is_empty() {
+        Ok(())
+    } else {
+        Err(why.join("; "))
     }
 }
 
@@ -710,6 +1287,7 @@ fn verdict(rung: Rung, run: &Run) -> Result<(), String> {
         Rung::RestCancel { .. } | Rung::RestMassCancel { .. } | Rung::RestTouch { .. } => {
             return verdict_rest(rung, run)
         }
+        Rung::RestReplace { .. } => return verdict_replace(run),
     };
     if ok {
         Ok(())
@@ -750,17 +1328,31 @@ async fn run(rung: Rung, cli: &CliArgs) -> anyhow::Result<(Run, anyhow::Result<(
         )?
         .build()?;
     let seen = Rc::new(RefCell::new(Run::default()));
-    node.add_strategy(OneOrder {
-        core: StrategyCore::new(StrategyConfig {
-            strategy_id: Some(StrategyId::from("ONE-001")),
-            ..Default::default()
-        }),
-        rung,
-        instrument_id: InstrumentId::from(INSTRUMENT_ID),
-        sent: false,
-        phase: None,
-        run: seen.clone(),
-    })?;
+    let core = StrategyCore::new(StrategyConfig {
+        strategy_id: Some(StrategyId::from("ONE-001")),
+        ..Default::default()
+    });
+    let instrument_id = InstrumentId::from(INSTRUMENT_ID);
+    match rung {
+        Rung::RestReplace { below_bps } => node.add_strategy(Replacer {
+            core,
+            below_bps,
+            instrument_id,
+            sent: false,
+            quotes: None,
+            stage: None,
+            seen: 0,
+            run: seen.clone(),
+        })?,
+        _ => node.add_strategy(OneOrder {
+            core,
+            rung,
+            instrument_id,
+            sent: false,
+            phase: None,
+            run: seen.clone(),
+        })?,
+    }
 
     let handle = node.handle();
     let watch = seen.clone();
@@ -807,6 +1399,15 @@ fn parse(argv: &[String]) -> anyhow::Result<(CliArgs, Rung)> {
                 Rung::RestMassCancel { below_bps: b }
             }
         }
+        "rest-replace" => {
+            let b = below_bps.unwrap_or(REST_BELOW_BPS);
+            anyhow::ensure!(
+                (REST_BELOW_BPS_MIN..=REPLACE_BELOW_BPS_MAX).contains(&b),
+                "--below-bps {b}: rest-replace takes {REST_BELOW_BPS_MIN} ≤ b ≤ \
+                 {REPLACE_BELOW_BPS_MAX}"
+            );
+            Rung::RestReplace { below_bps: b }
+        }
         "rest-touch" => {
             let s = wait_secs.unwrap_or(TOUCH_WAIT_SECS);
             anyhow::ensure!(
@@ -827,8 +1428,11 @@ fn parse(argv: &[String]) -> anyhow::Result<(CliArgs, Rung)> {
     };
     anyhow::ensure!(
         below_bps.is_none()
-            || matches!(rung, Rung::RestCancel { .. } | Rung::RestMassCancel { .. }),
-        "--below-bps is accepted by rest-cancel and rest-mass-cancel only"
+            || matches!(
+                rung,
+                Rung::RestCancel { .. } | Rung::RestMassCancel { .. } | Rung::RestReplace { .. }
+            ),
+        "--below-bps is accepted by rest-cancel, rest-mass-cancel and rest-replace only"
     );
     anyhow::ensure!(
         wait_secs.is_none() || matches!(rung, Rung::RestTouch { .. }),
@@ -872,6 +1476,17 @@ async fn main() -> ExitCode {
         let keypair = cli.value("--keypair").unwrap_or_default();
         for line in rest_lines(&seen, keypair, !why.is_empty()) {
             println!("{line}");
+        }
+    }
+    if let Rung::RestReplace { .. } = rung {
+        for (cid, status, filled) in &seen.pair {
+            println!("{cid}: {status}, {filled} filled");
+        }
+        if !why.is_empty() && seen.submitted {
+            println!(
+                "if an order still rests, read what the wallet has resting with \
+                 `drv-exec-live gate0` and remove it with `drv-spot-order cancel`"
+            );
         }
     }
     println!("drv-node {}: {:?}", cli.subcommand(), seen.steps);
@@ -1138,6 +1753,8 @@ mod tests {
             fills,
             cleanup: None,
             wait_end: None,
+            pair: Vec::new(),
+            problems: Vec::new(),
         }
     }
 
@@ -1458,6 +2075,141 @@ mod tests {
         assert!(
             !lines.iter().any(|l| l.contains("removed with")),
             "{lines:?}"
+        );
+    }
+
+    const REPLACE: Rung = Rung::RestReplace { below_bps: 500 };
+
+    #[test]
+    fn rest_replace_takes_below_bps_from_200_to_600_and_no_other_flag() {
+        assert_eq!(keyed_rung(&["rest-replace"]).expect("default"), REPLACE);
+        for (b, below_bps) in [("200", 200), ("600", 600)] {
+            assert_eq!(
+                keyed_rung(&["rest-replace", "--below-bps", b]).expect(b),
+                Rung::RestReplace { below_bps }
+            );
+        }
+        for refused in [
+            &["rest-replace", "--below-bps", "199"][..],
+            &["rest-replace", "--below-bps", "601"],
+            &["rest-replace", "--wait-secs", "30"],
+            &["rest-replace", "--qty", "0.02"],
+        ] {
+            assert!(keyed_rung(refused).is_err(), "{refused:?}");
+        }
+    }
+
+    fn wsol(amount: f64) -> Option<Money> {
+        Some(Money::new(amount, token_currency("WSOL", 9)))
+    }
+
+    #[test]
+    fn rest_replace_plans_a_bid_under_and_an_ask_over_the_touch_each_moving_out() {
+        let q = quote("76.000000000", "76.100000000");
+        let quotes = plan_replace(500, &q, 0, usdc(5.0), wsol(1.0)).expect("planned");
+        let shown = |ps: &[Price]| ps.iter().map(ToString::to_string).collect::<Vec<_>>();
+        assert_eq!(quotes.qty, Quantity::from("0.020000000"));
+        // 500 and 600 bps under 76.0, on the 0.005 step.
+        assert_eq!(shown(&quotes.bid), ["72.200000000", "71.440000000"]);
+        // 500, 600 and 700 bps over 76.1, raised to the 0.005 step: 79.905,
+        // 80.666 and 81.427.
+        assert_eq!(
+            shown(&quotes.ask),
+            ["79.905000000", "80.670000000", "81.430000000"]
+        );
+        let refusal = |open: usize, free_quote, free_base| {
+            plan_replace(500, &q, open, free_quote, free_base).expect_err("a refusal")
+        };
+        assert!(refusal(1, usdc(5.0), wsol(1.0)).contains("open order"));
+        // The BUY locks 0.02 × 72.2 = 1.444 of the quote currency.
+        assert!(plan_replace(500, &q, 0, usdc(1.444), wsol(0.02)).is_ok());
+        assert!(refusal(0, usdc(1.443_999), wsol(1.0)).contains("does not cover"));
+        assert!(refusal(0, None, wsol(1.0)).contains("quote currency"));
+        // The SELL locks 0.02 of the base currency.
+        assert!(refusal(0, usdc(5.0), wsol(0.019_999)).contains("the SELL locks"));
+        assert!(refusal(0, usdc(5.0), None).contains("base currency"));
+        // Above the spend cap at its last price: 0.02 at 250 × 1.07.
+        let dear = quote("250.000000000", "250.500000000");
+        assert!(plan_replace(500, &dear, 0, usdc(50.0), wsol(1.0))
+            .expect_err("a refusal")
+            .contains("above 4 USD"));
+    }
+
+    /// A `rest-replace` run that sent its orders and ended with `steps` and
+    /// the node holding both orders `status` with nothing filled.
+    fn replaced(steps: &[&str], status: OrderStatus) -> Run {
+        let none = Quantity::from(NONE_FILLED);
+        Run {
+            steps: steps.iter().map(|s| (*s).to_owned()).collect(),
+            done: true,
+            submitted: true,
+            pair: vec![
+                (BID.to_owned(), status, none),
+                (ASK.to_owned(), status, none),
+            ],
+            ..Run::default()
+        }
+    }
+
+    const REPLACED: [&str; 9] = [
+        "bid Submitted",
+        "ask Submitted",
+        "bid Accepted 0-700",
+        "ask Accepted 0-701",
+        "bid Updated 0-800 71.440000000",
+        "ask Updated 0-801 80.670000000",
+        "ask Updated 0-802 81.430000000",
+        "bid Canceled 0-800",
+        "ask Canceled 0-802",
+    ];
+
+    #[test]
+    fn rest_replace_passes_on_each_order_moving_to_new_ids_then_canceled() {
+        let ok = replaced(&REPLACED, OrderStatus::Canceled);
+        assert_eq!(verdict(REPLACE, &ok), Ok(()));
+        assert_eq!(
+            venue_order_ids(&ok.steps, "ask"),
+            ["0-701", "0-801", "0-802"]
+        );
+
+        let mut kept_id = REPLACED;
+        kept_id[6] = "ask Updated 0-801 81.430000000";
+        let why = verdict(REPLACE, &replaced(&kept_id, OrderStatus::Canceled)).expect_err("kept");
+        assert!(why.contains("an update kept an id"), "{why}");
+
+        let short: Vec<&str> = REPLACED
+            .iter()
+            .copied()
+            .filter(|s| *s != "ask Updated 0-802 81.430000000")
+            .collect();
+        let why = verdict(REPLACE, &replaced(&short, OrderStatus::Canceled)).expect_err("short");
+        assert!(why.contains("ask events"), "{why}");
+
+        let why = verdict(REPLACE, &replaced(&REPLACED, OrderStatus::Accepted)).expect_err("open");
+        assert!(why.contains("the orders ended"), "{why}");
+
+        let mut wrong = replaced(&REPLACED, OrderStatus::Canceled);
+        wrong
+            .problems
+            .push("the cache names None under 0-700, not O-DRV-BID".to_owned());
+        wrong.cleanup = Some("O-DRV-ASK modify rejected: cancel_all_orders sent".to_owned());
+        let why = verdict(REPLACE, &wrong).expect_err("problems");
+        assert!(
+            why.contains("the cache names") && why.contains("clean-up"),
+            "{why}"
+        );
+
+        let nothing = Run::default();
+        assert!(verdict(REPLACE, &nothing)
+            .expect_err("no quote")
+            .contains("nothing sent"));
+        let refused = Run {
+            refused: Some("free 1 USDC does not cover".to_owned()),
+            ..Run::default()
+        };
+        assert_eq!(
+            verdict(REPLACE, &refused),
+            Err("free 1 USDC does not cover".to_owned())
         );
     }
 }

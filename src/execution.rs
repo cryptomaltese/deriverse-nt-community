@@ -155,7 +155,9 @@
 //!   instrument account ([`HISTORY_SCAN_MAX`]). A full page whose oldest
 //!   entry is past `base.slot` is not scanned. Else each entry with `err =
 //!   null`, a slot in the window and a signature not yet applied is read
-//!   and applied, oldest first. No `base`: no scan.
+//!   and applied, oldest first; one that gives an event is logged at
+//!   `info` with its signature and slot (`[log:scan-apply]`). No `base`: no
+//!   scan.
 //! - Re-base ([`rebase`]): `remaining` moves by the difference and the
 //!   entry's `OrderStatusReport` is sent, unless the read's is the one as
 //!   of its head less the entry's first fills of the journal past that
@@ -3087,8 +3089,9 @@ impl Runner {
     /// [`HISTORY_SCAN_MAX`] entries. A full page whose oldest entry is past
     /// `base.slot` is not scanned. Else each entry with `err = null`, a slot
     /// in the window and a signature not yet applied is read and applied,
-    /// oldest first; one that cannot be read is skipped, logged at error. An
-    /// instrument with no `base` is not scanned.
+    /// oldest first, one that gives an event logged at info with its
+    /// signature and slot; one that cannot be read is skipped, logged at
+    /// error. An instrument with no `base` is not scanned.
     async fn scan(&self, meta: &InstrMeta, read: &OrderState) {
         let t = &self.transport;
         let instr_id = meta.instr_id;
@@ -3215,18 +3218,29 @@ impl Runner {
         );
     }
 
-    /// [`Self::apply_tx`] of a transaction the scan handed over, at once,
-    /// then one spec §1.8 read when it gave an event.
+    /// [`Self::apply_tx`] of a transaction the scan handed over, at once;
+    /// when it gave an event, one `info` line naming its signature, its slot
+    /// and how many events, then one spec §1.8 read.
     async fn apply_and_read(
         &self,
         tx: (&str, u64, &[String], Option<u32>),
         feeder: Feeder,
         ts: UnixNanos,
     ) {
+        let (signature, slot, ..) = tx;
         let applied = self.apply_tx(tx, feeder, false, ts);
-        if matches!(applied, ControlFlow::Break(Some(a)) if !a.effects.is_empty()) {
-            self.reader.read_and_emit_logged().await;
+        let ControlFlow::Break(Some(a)) = applied else {
+            return;
+        };
+        if a.effects.is_empty() {
+            return;
         }
+        log::info!(
+            "deriverse: scan applied tx {signature} at slot {slot}: {} event(s) of ours \
+             [log:scan-apply]",
+            a.effects.len()
+        );
+        self.reader.read_and_emit_logged().await;
     }
 
     /// The comparison after the scan (spec §1.9 Settle); when `read` still

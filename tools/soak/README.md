@@ -10,8 +10,8 @@ lose, and the dust sizes of the example config.
 
 | Script | Does |
 |---|---|
-| `dry.sh <binary> <config>` | one `dry-run`: reads the venue's quotes and the reference, sends nothing; prints the tuning summary |
-| `live.sh <binary> <config> <keypair> <label> <timeout_s>` | `rebalance`, then `run` (stopped by Ctrl-C after `timeout_s` if still running), then `cancel-all`; prints each step's exit and last lines, and the run's summary |
+| `dry.sh <binary> <config>` | one `dry-run`: reads the venue's quotes and the reference, sends nothing; prints the tuning summary; exits with the dry run's code |
+| `live.sh <binary> <config> <keypair> <label> <timeout_s>` | `rebalance`, then `run`, then `cancel-all`; a step still running after its time gets one SIGINT (the quoter's exit, with its mass cancel; SIGKILL 150 s later) and keeps the quoter's own exit code; prints each step's exit and last lines, and the run's summary; exits non-zero when a step failed |
 | `watch-run.sh <launch log> <pid> <max_s>` | waits for a background `live.sh` to end (or `max_s`), then prints the run's counts, its last equity line, the reconcile and the WARN/ERROR lines |
 | `replace_digest.py <run dir> <stdout> <stderr>` | what the run's modifies did, its fills, transactions and fees, and its profit and loss in bps of volume |
 
@@ -102,7 +102,11 @@ total = spread at fill + markout + commission + network
 ```
 
 each term `10⁴ × its USD / (buy notional + sell notional)`, from
-`summary.json` (`pnl_usd`, `buy`, `sell`); a rebate is a negative commission.
+`summary.json`: `pnl_usd.total`, `.spread_at_fill`, `.markout`,
+`.fees.commission` and `.fees.network`, over `buy` and `sell`. The two fee
+terms are signed as profit: `fees.commission` is minus the commission paid, so
+a maker rebate makes it positive, and `fees.network` is minus the network
+fees.
 
 A clean soak shows:
 
@@ -114,7 +118,9 @@ A clean soak shows:
   `modify_rejected` explained by its reason (`DERIVERSE_NOT_RESTING`: the order
   was filled or cancelled first);
 - nothing outstanding at the end, and `cancel-all` finding nothing to cancel;
-- the adapter's WARN and ERROR lines each explained (a reconnect, a cut log).
+- the WARN and ERROR lines each explained (a reconnect, a cut log). The
+  scripts read both of a step's streams: a NautilusTrader node writes ERROR
+  lines to stderr and every other line, WARN included, to stdout.
 
 Each transaction costs 5,000 lamports of base fee plus the priority fee,
 `priority_fee_microlamports × compute_unit_limit / 10⁶` lamports: 400 at the

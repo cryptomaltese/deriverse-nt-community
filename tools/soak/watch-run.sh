@@ -4,7 +4,9 @@
 # gone, or after <max_s> seconds (a checkpoint), whichever is first; then
 # prints the launcher log's tail, the run's event counts, its last equity
 # line, the reconcile (the start plus the fills against the strategy's
-# inventory and the venue account's SOL) and the distinct WARN/ERROR lines.
+# inventory and the venue account's SOL) and the distinct WARN/ERROR lines of
+# the run's stdout and stderr (a NautilusTrader node writes ERROR to stderr,
+# every other line, WARN included, to stdout).
 # On a finished run (the process gone) it reports at once.
 #
 # usage: watch-run.sh <launch log> <pid> <max_s>
@@ -27,7 +29,7 @@ import json,sys,collections
 D=sys.argv[1]
 ev=[json.loads(l) for l in open(D+'/events.jsonl')]
 k=collections.Counter(e["kind"] for e in ev)
-print("events:",{x:k[x] for x in ("submit","accepted","modify","updated","modify_rejected","cancel","canceled","filled","cancel_rejected","cancel_denied","rejected","denied","pause","mass_cancel","stale","fair_gap_pause","stop") if k.get(x)})
+print("events:",{x:k[x] for x in ("submit","accepted","modify","updated","modify_rejected","modify_timeout","cancel","canceled","cancel_timeout","filled","cancel_rejected","cancel_denied","rejected","denied","pause","mass_cancel","stale","fair_gap_pause","stop") if k.get(x)})
 eq=[json.loads(l) for l in open(D+'/equity.jsonl')]
 l=eq[-1]; print("last equity:",{x:l.get(x) for x in ("phase","account_sol","account_usdc","inventory_sol","pnl_usd","open_orders","ref_age_s")})
 fills=[e for e in ev if e["kind"]=="filled"]
@@ -42,6 +44,7 @@ if tr:
 PY
 E=$(ls -t "$R"/*-run.err 2>/dev/null | head -n 1)
 if [ -n "$E" ]; then
-  echo "--- stderr $E: $(wc -l < "$E") lines, ERROR $(grep -a -c ERROR "$E"), WARN $(grep -a -c WARN "$E")"
-  grep -a 'ERROR\|WARN' "$E" | sed 's/\x1b\[[0-9;]*m//g; s/^[^ ]* //' | cut -c1-200 | sed 's/tx [1-9A-HJ-NP-Za-km-z]\{40,\}/tx <sig>/; s/slot [0-9]*/slot N/g' | sort | uniq -c | sort -rn | head -n 8
+  O="${E%.err}.out"
+  echo "--- $O and $E: ERROR $(cat "$O" "$E" 2>/dev/null | grep -a -c ERROR), WARN $(cat "$O" "$E" 2>/dev/null | grep -a -c WARN)"
+  cat "$O" "$E" 2>/dev/null | grep -a 'ERROR\|WARN' | sed 's/\x1b\[[0-9;]*m//g; s/^[^ ]* //' | cut -c1-200 | sed 's/tx [1-9A-HJ-NP-Za-km-z]\{40,\}/tx <sig>/; s/slot [0-9]*/slot N/g' | sort | uniq -c | sort -rn | head -n 8
 fi

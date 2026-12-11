@@ -155,6 +155,9 @@
 - **`getTransaction` counts the venue program's instructions**, top-level and inner, each
   program read through the message's account keys and `meta.loadedAddresses`; none when the
   reply holds no inner instructions.
+- **A transaction the scan applies that gives an event is logged at `info`**, `deriverse: scan
+  applied tx <signature> at slot <slot>: <n> event(s) of ours [log:scan-apply]`; one that gives
+  none, such as another trader's transaction with no line of ours, logs nothing.
 - **A reconcile check is a divergence only at a slot newer than the last the feed applied.**
   The data client's check of each instrument every `reconcile_interval_secs` compares the top
   prices it reads with the last quote's. A check that found other prices was counted in

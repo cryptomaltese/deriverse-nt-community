@@ -606,7 +606,8 @@ poll of each ledger entry; the hint; the scan.
   scanned: nothing is applied. Else each entry with `err = null`, a slot in
   the window and a signature not yet applied: `getTransaction`, then Apply,
   oldest first, a signature of the ledger as its entry's (Submit, Cancel);
-  one that cannot be read is skipped, logged at `error`. A page that cannot
+  one whose apply gives an event is logged at `info` with its signature and
+  slot; one that cannot be read is skipped, logged at `error`. A page that cannot
   be read applies nothing, one `error`.
 - Re-base on `R` against the table as of `head`, then `base = (s, head)`;
   an entry a report of `seq_no ≥ head` made or removed stays as that report

@@ -5694,6 +5694,16 @@ fn drops_holding(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// The info records this thread logged of a transaction the scan applied
+/// that gave an event (spec §1.9 Scan).
+fn scan_applies() -> Vec<String> {
+    captured_logs()
+        .into_iter()
+        .filter(|(level, msg)| *level == log::Level::Info && msg.contains("[log:scan-apply]"))
+        .map(|(_, msg)| msg)
+        .collect()
+}
+
 /// A connected client whose table holds bid 700 of the cached order
 /// `O-REST` (0.1 at `PX`, 0.06 remaining), with `base = (900, 5 000)`.
 async fn with_a_cached_order_on_chain(
@@ -5727,21 +5737,40 @@ fn maker_usdc(trade_id: &str, qty: &str, px: &str, commission: &str) -> FillShow
 /// of our resting order. The next read differs from the table; it is
 /// settled one interval after it was taken, the scan of `(base.slot, s]`
 /// applies the swap, and its line is the order's one maker `OrderFilled`:
-/// trade id `{instr}-{seq_no}-M`, the rebate as a negative commission. The
+/// trade id `{instr}-{seq_no}-M`, the rebate as a negative commission, and
+/// one `info` line names the swap and its slot. Another trader's swap in the
+/// window, with no line of ours, is read and gives nothing, and no line. The
 /// comparison then agrees and `base` is the read.
 #[tokio::test(start_paused = true)]
 async fn a_fill_that_no_hint_named_is_found_by_the_scan_one_interval_later() {
     let primary = primary_address().await;
     let rpc = Arc::new(ScriptedRpc::mainnet());
     let (client, mut rx, _cache) = with_a_cached_order_on_chain(&rpc).await;
+    capture_logs();
     landed(
         &rpc,
         "SWAP",
         905,
         swap_logs(700, 0, 10_000_000, 56, 5_000, false),
     );
-    page(&rpc, &[("SWAP", 905)]);
-    script_order_state(&rpc, &primary, 910, 5_003, &[(700, 0, 50_000_000, PX_RAW)]);
+    let theirs = PlaceSwapOrderReport {
+        tag: log_type::SWAP_ORDER,
+        instr_id: InstrId(0),
+        seq_no: 5_004,
+        ..Default::default()
+    };
+    let fees = SpotFeesReport {
+        seq_no: 5_006,
+        ..fees_report(450)
+    };
+    let other = program_data_lines(&[
+        bytemuck::bytes_of(&theirs),
+        bytemuck::bytes_of(&fill_report(30_000_000, 5_005)),
+        bytemuck::bytes_of(&fees),
+    ]);
+    landed(&rpc, "OTHER", 907, other);
+    page(&rpc, &[("OTHER", 907), ("SWAP", 905)]);
+    script_order_state(&rpc, &primary, 910, 5_007, &[(700, 0, 50_000_000, PX_RAW)]);
 
     // The first interval takes the read. It is not settled yet.
     tokio::time::sleep(PASS + A_LITTLE).await;
@@ -5773,9 +5802,12 @@ async fn a_fill_that_no_hint_named_is_found_by_the_scan_one_interval_later() {
         table.entries[&(0, 700)],
         entry(0, PX_RAW, QTY_RAW, 50_000_000)
     );
-    assert_eq!(table.base[&0], (910, 5_003));
+    assert_eq!(table.base[&0], (910, 5_007));
     assert_eq!(rpc.calls(Method::GetSignaturesForAddress), 1);
-    assert_eq!(rpc.transaction_calls(), ["SWAP"]);
+    assert_eq!(rpc.transaction_calls(), ["SWAP", "OTHER"]);
+    let applied =
+        ["deriverse: scan applied tx SWAP at slot 905: 1 event(s) of ours [log:scan-apply]"];
+    assert_eq!(scan_applies(), applied);
 
     // Settled: later passes read, agree, and scan nothing.
     tokio::time::sleep(3 * PASS).await;
@@ -5783,7 +5815,8 @@ async fn a_fill_that_no_hint_named_is_found_by_the_scan_one_interval_later() {
         .iter()
         .all(|e| matches!(e, ExecutionEvent::Account(_))));
     assert_eq!(rpc.calls(Method::GetSignaturesForAddress), 1);
-    assert_eq!(rpc.transaction_calls(), ["SWAP"]);
+    assert_eq!(rpc.transaction_calls(), ["SWAP", "OTHER"]);
+    assert_eq!(scan_applies(), applied);
 }
 
 /// Spec §1.9 Apply and Scan: a transaction is applied only with `err =

@@ -889,7 +889,7 @@ pub struct DeriverseExecClientConfig {
     pub http_timeout_secs: u64,             // default 15; 0 is Err at connect
     pub priority_fee_microlamports: u64,    // default 1_000 (compute_unit_price)
     pub compute_unit_limit: u32,        // budget includes crank CU
-    pub signature_poll_interval_ms: u64,    // §1.6 status poll wait; 0 is read as 1
+    pub signature_poll_interval_ms: u64,    // §1.6 status poll wait, §1.9 Hint read and take-off wait; 0 is read as 1
     pub market_slippage_bps: u32,       // MARKET bound P_mkt, §1.4; 10 000 or more is Err
     pub order_state_interval_secs: u64, // §1.9 Read; 0 is read as 1; past the clock's range is Err
     pub memo_tag: bool,                 // §1.6 step 1; default false

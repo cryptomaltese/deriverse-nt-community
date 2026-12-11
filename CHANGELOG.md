@@ -18,8 +18,13 @@
   `OrderFilled`, with its trade id and rebate, followed by `OrderCanceled`. `OrderCanceled` for
   such a cancel, and every other event of its transaction, can come up to
   (`HINT_ATTEMPTS` − 1) × `signature_poll_interval_ms` later (1 s at the defaults); with no fill
-  in that time, the last hand-over sends the status report as before. Each hand-over that waits,
-  and the one that ends the wait, is logged at `info` with `[log:take-off-wait]`.
+  in that time, the last hand-over sends the status report as before. A cancel or a mass cancel
+  of the same order sent during the wait is answered as one sent before a cancel's confirmation
+  arrives always was: the venue refuses a second cancel as not resting
+  (`OrderCancelRejected(DERIVERSE_NOT_RESTING)`), and a mass cancel, whose transaction holds no
+  line for the order, answers `OrderCancelRejected(DERIVERSE_PROGRAM_ERROR: no cancel report)`
+  for it; the first cancel's `OrderCanceled` comes at the end of its wait. Each hand-over that
+  waits, and the one that ends the wait, is logged at `info` with `[log:take-off-wait]`.
 - **An `AccountState` could mix two chain states (0.1.0 to 0.2.2).** The account-state read
   took the ClientPrimary account (the Token rows and the `SpotOrders` rows) in one
   `getAccountInfo`, then each orders row's `SpotClientInfo` (available and in-orders tokens) in

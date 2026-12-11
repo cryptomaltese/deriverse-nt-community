@@ -293,9 +293,7 @@ async fn main() -> anyhow::Result<()> {
                         last_valid_block_height: lvbh,
                     },
                 )
-                .map_err(|holder| {
-                    anyhow::anyhow!("transaction identical to in-flight {holder}'s")
-                })?;
+                .map_err(|refusal| anyhow::anyhow!("{refusal}"))?;
             println!("sig: {}", tx.signature_base58());
             // Ledger prune discipline (Invariant 11): TERMINAL outcomes only
             // — landed-but-failed, IOC (fills or dies, never rests), expiry,

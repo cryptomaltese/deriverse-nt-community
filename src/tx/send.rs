@@ -92,58 +92,122 @@ pub struct TxRecord {
 /// local label; the execution client keys by `ClientOrderId`. A record
 /// marked terminal stays, refusing its signature, until a block-height read
 /// passes its `last_valid_block_height`; a record not marked terminal stays
-/// until it is pruned by key.
+/// until it is pruned by key. The ledger keeps the highest block height it
+/// was shown, and refuses a record whose `last_valid_block_height` is below
+/// it: a signature it held is never admitted again after a height read
+/// passed it.
 #[derive(Debug, Default)]
 pub struct TxLedger<K: Eq + Hash + Clone> {
+    inner: Mutex<Records<K>>,
+}
+
+#[derive(Debug)]
+struct Records<K> {
     /// Each record, and whether it is marked terminal.
-    inner: Mutex<HashMap<K, (TxRecord, bool)>>,
+    by_key: HashMap<K, (TxRecord, bool)>,
+    /// The highest block height shown to the ledger; it only grows.
+    block_height: u64,
+}
+
+impl<K> Default for Records<K> {
+    fn default() -> Self {
+        Self {
+            by_key: HashMap::new(),
+            block_height: 0,
+        }
+    }
+}
+
+impl<K> Records<K> {
+    /// A block height read at `block_height`: the ledger's height rises to
+    /// it, and every terminal record whose `last_valid_block_height` is
+    /// below the ledger's height is dropped.
+    fn show(&mut self, block_height: u64) {
+        self.block_height = self.block_height.max(block_height);
+        let height = self.block_height;
+        self.by_key
+            .retain(|_, (r, terminal)| !*terminal || r.last_valid_block_height >= height);
+    }
+}
+
+/// Why [`TxLedger::insert_before_send`] refused a record; nothing was
+/// inserted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Refusal<K> {
+    /// Another key's record, terminal or not, holds the same signature (an
+    /// identical transaction).
+    Identical(K),
+    /// The record's `last_valid_block_height` is below `block_height`, the
+    /// highest block height the ledger was shown: its blockhash is expired,
+    /// and the transaction can never land.
+    Expired {
+        last_valid_block_height: u64,
+        block_height: u64,
+    },
+}
+
+impl<K: std::fmt::Display> std::fmt::Display for Refusal<K> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Identical(holder) => write!(f, "transaction identical to {holder}'s"),
+            Self::Expired {
+                last_valid_block_height,
+                block_height,
+            } => write!(
+                f,
+                "blockhash expired: its last valid block height {last_valid_block_height} is \
+                 below block height {block_height}, already read"
+            ),
+        }
+    }
 }
 
 /// Solana `MAX_PROCESSING_AGE` (spec §4): a `getLatestBlockhash` answer's
 /// `last_valid_block_height` is the answering bank's block height plus this.
 const MAX_PROCESSING_AGE: u64 = 150;
 
-/// Drop every terminal record whose `last_valid_block_height` is below
-/// `block_height`, a block height read.
-fn drop_passed<K>(inner: &mut HashMap<K, (TxRecord, bool)>, block_height: u64) {
-    inner.retain(|_, (r, terminal)| !*terminal || r.last_valid_block_height >= block_height);
-}
-
 impl<K: Eq + Hash + Clone> TxLedger<K> {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            inner: Mutex::new(HashMap::new()),
+            inner: Mutex::new(Records::default()),
         }
     }
 
     /// MUST be called before the send hits the wire (Invariant 11). The
     /// record's blockhash read shows block height `last_valid_block_height −
-    /// MAX_PROCESSING_AGE`; the terminal records that height passed are
-    /// pruned first. `Err(holder)`, nothing inserted: another key's record,
-    /// terminal or not, holds the same signature (an identical
-    /// transaction). The prune, the check and the insert share one lock.
-    pub fn insert_before_send(&self, key: K, record: TxRecord) -> Result<(), K> {
+    /// MAX_PROCESSING_AGE`, which the ledger is shown first. Refused, nothing
+    /// inserted: `Expired`, the record's `last_valid_block_height` is below
+    /// the highest block height the ledger was shown; `Identical(holder)`,
+    /// another key's record, terminal or not, holds the same signature. The
+    /// checks, the height and the insert share one lock.
+    pub fn insert_before_send(&self, key: K, record: TxRecord) -> Result<(), Refusal<K>> {
         let mut inner = self.inner.lock().expect("ledger lock");
-        drop_passed(
-            &mut inner,
+        if record.last_valid_block_height < inner.block_height {
+            return Err(Refusal::Expired {
+                last_valid_block_height: record.last_valid_block_height,
+                block_height: inner.block_height,
+            });
+        }
+        inner.show(
             record
                 .last_valid_block_height
                 .saturating_sub(MAX_PROCESSING_AGE),
         );
         if let Some(holder) = inner
+            .by_key
             .iter()
             .find(|(k, (r, _))| **k != key && r.signature == record.signature)
             .map(|(k, _)| k.clone())
         {
-            return Err(holder);
+            return Err(Refusal::Identical(holder));
         }
-        inner.insert(key, (record, false));
+        inner.by_key.insert(key, (record, false));
         Ok(())
     }
 
     pub fn bind_order_id(&self, key: &K, venue_order_id: i64) {
-        if let Some((r, _)) = self.inner.lock().expect("ledger lock").get_mut(key) {
+        if let Some((r, _)) = self.inner.lock().expect("ledger lock").by_key.get_mut(key) {
             r.venue_order_id = Some(venue_order_id);
         }
     }
@@ -151,15 +215,16 @@ impl<K: Eq + Hash + Clone> TxLedger<K> {
     /// Mark the key's record terminal: [`Self::entries`] omits it, and it
     /// stays until a block-height read passes its `last_valid_block_height`.
     pub fn mark_terminal(&self, key: &K) {
-        if let Some((_, terminal)) = self.inner.lock().expect("ledger lock").get_mut(key) {
+        if let Some((_, terminal)) = self.inner.lock().expect("ledger lock").by_key.get_mut(key) {
             *terminal = true;
         }
     }
 
-    /// A block height read at `block_height`: every terminal record whose
-    /// `last_valid_block_height` is below it is pruned.
+    /// A block height read at `block_height`: the ledger is shown it, and
+    /// every terminal record whose `last_valid_block_height` is below the
+    /// highest height shown is pruned.
     pub fn prune_passed(&self, block_height: u64) {
-        drop_passed(&mut self.inner.lock().expect("ledger lock"), block_height);
+        self.inner.lock().expect("ledger lock").show(block_height);
     }
 
     /// Remove the key's record.
@@ -167,6 +232,7 @@ impl<K: Eq + Hash + Clone> TxLedger<K> {
         self.inner
             .lock()
             .expect("ledger lock")
+            .by_key
             .remove(key)
             .map(|(r, _)| r)
     }
@@ -176,6 +242,7 @@ impl<K: Eq + Hash + Clone> TxLedger<K> {
         self.inner
             .lock()
             .expect("ledger lock")
+            .by_key
             .get(key)
             .map(|(r, _)| r.clone())
     }
@@ -184,7 +251,7 @@ impl<K: Eq + Hash + Clone> TxLedger<K> {
     #[must_use]
     pub fn holds_signature(&self, signature: &str) -> bool {
         let inner = self.inner.lock().expect("ledger lock");
-        inner.values().any(|(r, _)| r.signature == signature)
+        inner.by_key.values().any(|(r, _)| r.signature == signature)
     }
 
     /// Every entry not marked terminal, in no particular order.
@@ -193,6 +260,7 @@ impl<K: Eq + Hash + Clone> TxLedger<K> {
         self.inner
             .lock()
             .expect("ledger lock")
+            .by_key
             .iter()
             .filter(|(_, (_, terminal))| !terminal)
             .map(|(k, (r, _))| (k.clone(), r.clone()))
@@ -201,7 +269,7 @@ impl<K: Eq + Hash + Clone> TxLedger<K> {
 
     #[must_use]
     pub fn len(&self) -> usize {
-        self.inner.lock().expect("ledger lock").len()
+        self.inner.lock().expect("ledger lock").by_key.len()
     }
 
     #[must_use]
@@ -1648,17 +1716,60 @@ mod tests {
         assert!(ledger.is_empty());
     }
 
-    /// A terminal record refuses its signature until a block-height read
-    /// passes its lvbh: a later insert's blockhash (height = its lvbh −
-    /// MAX_PROCESSING_AGE) or `prune_passed`. A record not marked terminal
-    /// is never pruned by height.
-    #[test]
-    fn terminal_record_refuses_its_signature_until_a_height_read_passes_its_lvbh() {
-        let record = |signature: &str, lvbh: u64| TxRecord {
+    fn record(signature: &str, lvbh: u64) -> TxRecord {
+        TxRecord {
             signature: signature.to_string(),
             venue_order_id: None,
             last_valid_block_height: lvbh,
-        };
+        }
+    }
+
+    /// The ledger refuses a record whose lvbh is below the highest block
+    /// height it was shown (`prune_passed`, or an insert's blockhash at its
+    /// lvbh − MAX_PROCESSING_AGE), and admits one at or above it; a lower
+    /// height shown later lowers nothing.
+    #[test]
+    fn a_record_below_a_height_shown_is_refused_and_the_height_only_grows() {
+        let ledger: TxLedger<&str> = TxLedger::new();
+        ledger.prune_passed(200);
+        ledger.prune_passed(150);
+        assert_eq!(
+            ledger.insert_before_send("below", record("x", 199)),
+            Err(Refusal::Expired {
+                last_valid_block_height: 199,
+                block_height: 200
+            })
+        );
+        assert!(ledger.is_empty(), "nothing inserted");
+        ledger.insert_before_send("at", record("y", 200)).unwrap();
+
+        // A blockhash read at height 250, then one from a node behind it.
+        ledger
+            .insert_before_send("fresh", record("z", 400))
+            .unwrap();
+        ledger
+            .insert_before_send("behind", record("v", 300))
+            .unwrap();
+        assert_eq!(
+            ledger.insert_before_send("stale", record("w", 249)),
+            Err(Refusal::Expired {
+                last_valid_block_height: 249,
+                block_height: 250
+            })
+        );
+        ledger
+            .insert_before_send("valid", record("u", 250))
+            .unwrap();
+        assert_eq!(ledger.len(), 4);
+    }
+
+    /// A terminal record refuses its signature until a block-height read
+    /// passes its lvbh: a later insert's blockhash (height = its lvbh −
+    /// MAX_PROCESSING_AGE) or `prune_passed`; that height then refuses the
+    /// same bytes as expired. A record not marked terminal is never pruned
+    /// by height.
+    #[test]
+    fn a_signature_is_refused_by_its_record_then_by_the_height_that_passed_it() {
         let ledger: TxLedger<&str> = TxLedger::new();
         ledger.insert_before_send("done", record("s", 100)).unwrap();
         ledger
@@ -1671,7 +1782,7 @@ mod tests {
         );
         assert_eq!(
             ledger.insert_before_send("again", record("s", 100)),
-            Err("done")
+            Err(Refusal::Identical("done"))
         );
 
         // Blockhash at height 100 = lvbh: not passed.
@@ -1680,7 +1791,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             ledger.insert_before_send("again", record("s", 100)),
-            Err("done")
+            Err(Refusal::Identical("done"))
         );
         // Blockhash at height 101: passed.
         ledger
@@ -1688,15 +1799,20 @@ mod tests {
             .unwrap();
         assert!(ledger.get(&"done").is_none());
         assert!(ledger.get(&"pending").is_some());
-        ledger
-            .insert_before_send("again", record("s", 100))
-            .unwrap();
+        assert_eq!(
+            ledger.insert_before_send("again", record("s", 100)),
+            Err(Refusal::Expired {
+                last_valid_block_height: 100,
+                block_height: 101
+            })
+        );
 
-        ledger.mark_terminal(&"again");
-        ledger.prune_passed(100);
-        assert!(ledger.get(&"again").is_some(), "height 100 = lvbh");
-        ledger.prune_passed(101);
-        assert!(ledger.get(&"again").is_none());
+        ledger.insert_before_send("late", record("l", 300)).unwrap();
+        ledger.mark_terminal(&"late");
+        ledger.prune_passed(300);
+        assert!(ledger.get(&"late").is_some(), "height 300 = lvbh");
+        ledger.prune_passed(301);
+        assert!(ledger.get(&"late").is_none());
         assert!(ledger.get(&"pending").is_some());
     }
 }

@@ -47,7 +47,13 @@
   `context.slot`, and a `BlockhashNotFound` taken as pending. For code that builds on this
   crate's types: `SolanaRpc` has `resend_transaction`, `get_latest_blockhash` yields the reply's
   `context.slot` third, and `TxSender::submit_and_confirm` returns `SubmitOutcome`, a send
-  answered with another signature being polled inside it.
+  answered with another signature being polled inside it. A signature is now sent at most once:
+  the ledger keeps the highest block height it has read and refuses, before any send, a
+  transaction whose last valid block height is below it, with
+  `DERIVERSE_SUBMIT_ERROR: blockhash expired: …`. Before, an endpoint that served an expired
+  blockhash again could have an order sign the bytes of an earlier order that had landed, and
+  a send reply that left the outcome unknown had the new order polled to that earlier landing
+  (`TxLedger::insert_before_send` returns `tx::send::Refusal`).
 - **An `AccountState` could mix two chain states (0.1.0 to 0.2.2).** The account-state read
   took the ClientPrimary account (the Token rows and the `SpotOrders` rows) in one
   `getAccountInfo`, then each orders row's `SpotClientInfo` (available and in-orders tokens) in

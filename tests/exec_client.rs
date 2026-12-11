@@ -2020,16 +2020,18 @@ async fn each_order_is_signed_against_a_blockhash_read_for_it() {
     );
 }
 
+/// Spec Invariant 11: `O-EXP`'s expiry proof reads a block height past the
+/// lvbh of every send here (one scripted blockhash), which prunes `O-DONE`'s
+/// terminal entry. `O-AGAIN`, the same order on the same blockhash, signs
+/// `O-DONE`'s bytes: refused before any send, as expired.
 #[tokio::test]
-async fn identical_order_admitted_again_once_a_height_read_passes_the_terminal_lvbh() {
+async fn an_identical_order_is_refused_unsent_once_an_expiry_proof_passed_its_lvbh() {
     let spot = spot_id().await;
     let rpc = Arc::new(ScriptedRpc::mainnet());
     let done = SendScript::confirmed(
         TX_SLOT,
         program_data_lines(&[bytemuck::bytes_of(&place_report(100_000_000))]),
     );
-    // Send 1's expiry proof reads block height BLOCKHASH_LVBH + 1, past the
-    // lvbh of every send here (one scripted blockhash).
     rpc.set_send_scripts(vec![done, SendScript::expires()]);
     let (client, mut rx, cache) = connected(rpc.clone()).await;
     let done_shape = [
@@ -2050,21 +2052,93 @@ async fn identical_order_admitted_again_once_a_height_read_passes_the_terminal_l
         [("Submitted", None), ("Canceled", None)]
     );
 
-    // The same bytes again: the ledger no longer refuses them, and the
-    // endpoint does, as a node does for a blockhash past its last valid
-    // height. (A signature lands once, and is applied once.)
-    rpc.push_send(Err(SendError::Definitive {
-        reason: "Blockhash not found".to_string(),
-        err: None,
-    }));
-    submit(&client, &cache, &ioc_buy("O-AGAIN", spot, qty()));
+    let again = ioc_buy("O-AGAIN", spot, qty());
+    submit(&client, &cache, &again);
+    let signature = tx_signature(&rpc.sent()[0]);
+    assert_eq!(
+        rejected_reason(&settled(&client, &mut rx).await, again.client_order_id()),
+        format!(
+            "{DERIVERSE_SUBMIT_ERROR}: blockhash expired: its last valid block height \
+             {BLOCKHASH_LVBH} is below block height {}, already read ({signature})",
+            BLOCKHASH_LVBH + 1
+        )
+    );
+    assert_eq!(rpc.sent().len(), 2, "nothing sent for O-AGAIN");
+}
+
+/// Spec Invariant 11: a signature is sent at most once. `O-DONE` lands; the
+/// blockhash read for `O-NEXT` shows a block height past `O-DONE`'s
+/// `last_valid_block_height`, which prunes its terminal entry; then the
+/// endpoint serves `O-DONE`'s blockhash again, and `O-AGAIN`, the same order,
+/// signs `O-DONE`'s bytes. They are refused before any send: a node would
+/// answer them `BlockhashNotFound`, and the searched status read would find
+/// `O-DONE`'s landing under their signature.
+#[tokio::test(start_paused = true)]
+async fn the_same_bytes_on_a_blockhash_a_height_read_passed_are_refused_unsent() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let next = bs58::encode([0x6b_u8; 32]).into_string();
+    rpc.set_blockhashes(Seq::of([
+        (blockhash(), BLOCKHASH_LVBH),
+        (next, BLOCKHASH_LVBH + 151),
+        (blockhash(), BLOCKHASH_LVBH),
+    ]));
+    let done_logs = program_data_lines(&[bytemuck::bytes_of(&place_report(100_000_000))]);
+    // A node's answers to `O-DONE`'s bytes sent again: the cache read has
+    // nothing, the height is past their lvbh, and the ledger read finds the
+    // landing.
+    let mut again = SendScript::confirmed(TX_SLOT, done_logs.clone());
+    again.status = Seq::of([None]);
+    again.epoch = Seq::of([(SLOT_A, BLOCKHASH_LVBH + 1)]);
+    again.searched = Seq::of([(SLOT_A + 1, Some(confirmed_status(TX_SLOT, None)))]);
+    rpc.set_send_scripts(vec![
+        SendScript::confirmed(TX_SLOT, done_logs),
+        SendScript::confirmed_err(TX_SLOT + 5, vec![], Some(instruction_error(2, 131))),
+        again,
+    ]);
+    rpc.push_send(Ok(()));
+    rpc.push_send(Ok(()));
+    rpc.push_send(Err(blockhash_not_found()));
+    let (client, mut rx, cache) = connected(rpc.clone()).await;
+    submit(&client, &cache, &ioc_buy("O-DONE", spot, qty()));
+    assert_eq!(
+        shape(&settled(&client, &mut rx).await),
+        [
+            ("Submitted", None),
+            ("Accepted", vid(VID)),
+            ("Canceled", vid(VID))
+        ]
+    );
+    let done = tx_signature(&rpc.sent()[0]);
+    submit(
+        &client,
+        &cache,
+        &ioc_buy("O-NEXT", spot, Quantity::from("0.200000000")),
+    );
     assert_eq!(
         shape(&settled(&client, &mut rx).await),
         [("Submitted", None), ("Rejected", None)]
     );
-    let sent = rpc.sent();
-    assert_eq!(sent.len(), 3);
-    assert_eq!(sent[2], sent[0], "O-DONE's signed bytes, sent again");
+
+    let again = ioc_buy("O-AGAIN", spot, qty());
+    submit(&client, &cache, &again);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let events = settled(&client, &mut rx).await;
+    assert_eq!(
+        rejected_reason(&events, again.client_order_id()),
+        format!(
+            "{DERIVERSE_SUBMIT_ERROR}: blockhash expired: its last valid block height \
+             {BLOCKHASH_LVBH} is below block height {}, already read ({done})",
+            BLOCKHASH_LVBH + 1
+        )
+    );
+    assert_eq!(rpc.sent().len(), 2, "nothing sent for O-AGAIN");
+    assert_eq!(rpc.calls(Method::ResendTransaction), 0);
+    assert_eq!(
+        rpc.calls(Method::GetLatestBlockhash),
+        3,
+        "one read, no retry"
+    );
 }
 
 #[tokio::test]

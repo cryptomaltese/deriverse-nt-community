@@ -34,7 +34,7 @@
 //!
 //! | Outcome | NT events | Ledger (Inv 11) |
 //! |---|---|---|
-//! | pre-send failure: MARKET with no two-sided book; a book read, blockhash or build error (a transaction identical to a ledger entry's included) | `OrderRejected(DERIVERSE_NO_QUOTE)` / `OrderRejected(DERIVERSE_SUBMIT_ERROR: <e>)`; nothing sent | none |
+//! | pre-send failure: MARKET with no two-sided book; a book read, blockhash or build error (a transaction identical to a ledger entry's, and one whose `last_valid_block_height` is below the ledger's block height, included) | `OrderRejected(DERIVERSE_NO_QUOTE)` / `OrderRejected(DERIVERSE_SUBMIT_ERROR: <e>)`; nothing sent | none |
 //! | `Rejected{err}` or `Confirmed{err}`, `err` = [`NO_TRADE_IOC`] at index [`FIRST_VENUE_IX`] (`{"InstructionError":[2,{"Custom":210}]}`); ahead of the rows below | `OrderCanceled`, no venue order id | terminal |
 //! | `Rejected{reason}` | `OrderRejected(reason)`, the endpoint's text (spec §2.1) | terminal |
 //! | `Expired` | `OrderCanceled`, no venue order id | pruned |
@@ -60,7 +60,7 @@
 //! | Outcome | NT events | Ledger |
 //! |---|---|---|
 //! | not connected | `OrderCancelDenied(DERIVERSE_SUBMIT_ERROR: not connected)`; nothing sent | none |
-//! | pre-send failure: a blockhash or build error, a signature equal to another entry's | `OrderCancelRejected(DERIVERSE_SUBMIT_ERROR: <e>)`; nothing sent | none |
+//! | pre-send failure: a blockhash or build error, a signature equal to another entry's or a `last_valid_block_height` below the ledger's block height | `OrderCancelRejected(DERIVERSE_SUBMIT_ERROR: <e>)`; nothing sent | none |
 //! | `Confirmed{err: None}` | after the take-off wait (Fill path): `OrderCanceled` per tag-13 or tag-17 line, or the entry's `CANCELED` report in its place when the line left less than the table held; a target with no such line in a whole transaction, `OrderCancelRejected(DERIVERSE_PROGRAM_ERROR: no cancel report)`; in one not whole (spec §1.5), or with null logs: nothing, error logged | terminal; retained when not whole or null |
 //! | `Rejected{err}` or `Confirmed{err}`, `err` = one of [`NOT_RESTING_CODES`] at index [`FIRST_VENUE_IX`] | `OrderCancelRejected(DERIVERSE_NOT_RESTING)` | terminal |
 //! | any other `Rejected{reason}` | `OrderCancelRejected(reason)` | terminal |
@@ -77,6 +77,9 @@
 //! then. The reads: a later operation's blockhash (block height = its
 //! `last_valid_block_height` − 150, Solana `MAX_PROCESSING_AGE`) and an
 //! `Expired` proof (block height > that entry's `last_valid_block_height`).
+//! The ledger keeps the highest of them and refuses a transaction whose
+//! `last_valid_block_height` is below it, as expired: a signature it held is
+//! never sent again.
 //!
 //! The table moves only by an applied report, by a `connect` that finds
 //! it empty and by a re-base; `stop`, `disconnect` and `dispose` keep it. A
@@ -2319,8 +2322,8 @@ impl Runner {
             // The entry and the submit's order go in under one lock: a
             // transaction the ledger holds as a submit has its order.
             let mut resting = self.reader.resting.lock().expect("resting lock");
-            if let Err(holder) = self.ledger.insert_before_send(op.clone(), record) {
-                let e = anyhow::anyhow!("transaction identical to {holder}'s ({signature})");
+            if let Err(refusal) = self.ledger.insert_before_send(op.clone(), record) {
+                let e = anyhow::anyhow!("{refusal} ({signature})");
                 return Err(submit_error(&e));
             }
             if let (Operation::Submit(client_order_id), Some(order)) = (op, own) {
@@ -2364,11 +2367,13 @@ impl Runner {
     }
 
     /// The pruned rows: the expiry proof read a block height past the
-    /// entry's `last_valid_block_height`.
+    /// entry's `last_valid_block_height`. The ledger is shown that height
+    /// before the entry goes, so its signature is refused throughout.
     fn prune_expired(&self, op: &Operation) {
-        if let Some(r) = self.ledger.prune_terminal(op) {
+        if let Some(r) = self.ledger.get(op) {
             self.ledger.prune_passed(r.last_valid_block_height + 1);
         }
+        self.ledger.prune_terminal(op);
     }
 
     /// The spec §1.9 Submit row of a sent order's outcome; every event

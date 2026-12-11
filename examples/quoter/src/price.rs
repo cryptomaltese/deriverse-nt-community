@@ -95,7 +95,8 @@ pub struct QuoteInput {
     pub skew_k_bps: f64,
     pub venue_bid: i64,
     pub venue_ask: i64,
-    /// The strategy's own live orders (pending, resting or cancelling).
+    /// The strategy's own live orders (pending, resting, modifying or
+    /// cancelling).
     pub own_bid: Option<i64>,
     pub own_ask: Option<i64>,
 }
@@ -138,7 +139,7 @@ mod tests {
 
     #[test]
     fn an_ask_is_raised_to_its_step_and_a_price_on_the_step_stays() {
-        // Under 100 the step is 0.005; past 100 it is 0.01.
+        // From 50 to 100 the step is 0.005; from 100 to 200 it is 0.01.
         assert_eq!(ask_on_step(px("62.0155")), px("62.020"));
         assert_eq!(ask_on_step(px("62.020")), px("62.020"));
         assert_eq!(ask_on_step(px("62.020000001")), px("62.025"));

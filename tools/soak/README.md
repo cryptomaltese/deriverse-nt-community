@@ -82,10 +82,9 @@ cancel; a second one stops the node at once. `drv-quoter cancel-all --keypair
 The run's directory holds `events.jsonl`, `fills.jsonl`, `equity.jsonl` and
 `summary.json` (their fields: the quoter's [README](../../examples/quoter/README.md),
 "Run directory"). The last stdout line of `run` is
-`QUOTER <reason> pnl_usd=<x> fills=<n>`; its exit is 0 iff the reason is
-`duration` or `interrupted`, nothing is outstanding and the node stopped clean.
-An order still outstanding is printed with the `drv-spot-order cancel` command
-that removes it.
+`QUOTER <reason> pnl_usd=<x> fills=<n>`, and its exit code is 0 for a clean
+end; that page states both, and how an order still outstanding is printed
+with the command that removes it.
 
 `watch-run.sh` prints the reconcile: the wallet's SOL when trading began
 (`inventory0_sol` of the `trading` event), plus the fills up to the last equity

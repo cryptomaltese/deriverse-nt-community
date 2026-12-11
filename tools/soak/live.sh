@@ -6,6 +6,8 @@
 # then SIGKILL 150 s later; its exit code is the quoter's. The script exits
 # non-zero when a step failed. A NautilusTrader node writes ERROR lines to
 # stderr and every other line, WARN included, to stdout: both are counted.
+# With HYPERLIQUID_PK set the script runs nothing: `run` would refuse to start
+# (the quoter takes no Hyperliquid key) after `rebalance` had traded.
 #
 # usage: live.sh <binary> <config> <keypair> <label> <timeout_s>
 #   work directory: $QUOTER_DIR, else the current directory (runs/ lands there)
@@ -14,6 +16,7 @@ BIN="${1:?binary}"; CFG="${2:?config}"; K="${3:?keypair}"; LABEL="${4:?label}"; 
 R="${QUOTER_DIR:-$PWD}"
 cd "$R" || exit 1
 TS=$(date -u +%Y%m%dT%H%M%SZ); P="$R/$LABEL-$TS"
+[ -z "${HYPERLIQUID_PK+set}" ] || { echo "LIVE stop: HYPERLIQUID_PK is set and drv-quoter run refuses to start with it; unset it. Nothing was run"; exit 1; }
 echo "live start $TS label $LABEL binary $(sha256sum "$BIN" | cut -c1-12) config $(sha256sum "$CFG" | cut -c1-12)"
 step() { n=$1; t=$2; shift 2; timeout --foreground --preserve-status -s INT -k 150 "$t" "$BIN" "$@" > "$P-$n.out" 2> "$P-$n.err"; e=$?; echo "$n exit=$e at $(date -u +%T)Z: $(tail -n 3 "$P-$n.out" | tr '\n' ' ' | cut -c1-500)"; echo "  stdout and stderr: $(cat "$P-$n.out" "$P-$n.err" | grep -a -c '\[ERROR\]') ERROR, $(cat "$P-$n.out" "$P-$n.err" | grep -a -c '\[WARN\]') WARN"; return $e; }
 step rebalance 400 rebalance --config "$CFG" --keypair "$K" || { echo "LIVE stop: rebalance did not end clean; nothing else was run"; exit 1; }

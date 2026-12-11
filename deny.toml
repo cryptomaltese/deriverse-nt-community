@@ -8,10 +8,13 @@ ignore = [
     # through elliptic-curve 0.13, the ECDSA stack `nautilus-hyperliquid` signs
     # orders with; elliptic-curve 0.13 requires crypto-bigint ^0.5 and the fix
     # is in 0.7.9, so no lock update removes it. In this workspace only
-    # `examples/quoter` depends on that crate, and it adds the Hyperliquid
-    # data client alone: no key (`drv-quoter` refuses to start while
-    # `HYPERLIQUID_PK` is set), so no secret reaches that arithmetic.
-    # `deriverse-nt` itself does not depend on it. Remove this entry when the
-    # locked `nautilus-hyperliquid` no longer brings crypto-bigint 0.5.
-    { id = "RUSTSEC-2026-0387", reason = "locked through nautilus-hyperliquid's signing stack; examples/quoter adds its data client alone, without a key" },
+    # `examples/quoter` depends on that crate, and its binary `drv-quoter`
+    # adds the Hyperliquid data client alone, without a key: its `dry-run` and
+    # `run`, the two commands that add that client, end in error while
+    # `HYPERLIQUID_PK` is set, the one variable that client reads a mainnet
+    # key from. No secret reaches that arithmetic. `deriverse-nt` itself does
+    # not depend on it. Remove this entry when the locked
+    # `nautilus-hyperliquid` no longer brings crypto-bigint 0.5, and revisit
+    # it before the quoter adds a Hyperliquid client that holds a key.
+    { id = "RUSTSEC-2026-0387", reason = "locked through nautilus-hyperliquid's signing stack; drv-quoter adds its data client alone, without a key" },
 ]

@@ -235,7 +235,7 @@ mod tests {
     }
 
     #[test]
-    fn a_hyperliquid_key_in_the_environment_is_refused_by_its_variable_s_name() {
+    fn a_key_is_refused_by_its_variable_s_name_and_no_key_is_admitted() {
         assert!(refuse_key(false).is_ok());
         let msg = format!("{:#}", refuse_key(true).expect_err("refused"));
         assert!(msg.contains("HYPERLIQUID_PK"), "{msg}");

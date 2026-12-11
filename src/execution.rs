@@ -75,12 +75,15 @@
 //! one `SpotQuotesReplace` per command, one quote per member in member
 //! order, logged as `deriverse tx: replace of <venue order id>[,…]
 //! signature=… lvbh=… blockhash=… context_slot=…`. A member's entry is the
-//! one its command names, as a cancel's. The deny rows, in this order,
+//! one its command names, as a cancel's. A command the deny rows admit
+//! reserves its members' entries in the same step under the `resting` lock;
+//! the reservation ends at its ledger insert, or when its task ends before
+//! it. The deny rows, in this order,
 //! synchronous, nothing built or sent, one `OrderModifyDenied` per member
 //! under its own command: not connected; members on two instruments, more
 //! than 12, two naming one entry; a trigger price; no entry, or its order
 //! absent from the cache or closed (`DERIVERSE_NOT_RESTING`); a member of an
-//! open replace ([`DERIVERSE_MODIFY_IN_FLIGHT`]); a new quantity at or below
+//! open replace or of a reservation ([`DERIVERSE_MODIFY_IN_FLIGHT`]); a new quantity at or below
 //! the filled one; post-only and plain members together. A member a
 //! per-member row denies denies the batch, the others `DERIVERSE_NO_MODIFY:
 //! another member was denied`. Every event below carries the member's
@@ -2272,6 +2275,54 @@ struct Resting {
     /// was dropped for an entry the re-base would take off (spec §1.9
     /// Settle).
     marked: BTreeSet<u32>,
+    /// The entries a replace's command reserved and whose ledger entry is
+    /// not inserted yet (spec §1.9 Replace, the reservation): a modify of
+    /// one is denied in flight. The check and the reservation are one step
+    /// under this lock; the ledger entry cannot exist before the
+    /// transaction's signature does.
+    reserved: BTreeSet<OrderKey>,
+}
+
+/// A replace the deny rows admit (spec §1.9 Replace): the replace, its
+/// order type, its quotes (`Err`: a price that is no `i64` count of
+/// `1/DF`), the reservation of its members' entries, and the transport.
+type Admitted = (
+    Replace,
+    u8,
+    anyhow::Result<Vec<QuoteArgs>>,
+    Reservation,
+    Arc<Transport>,
+);
+
+/// A replace's reservation of its members' entries (spec §1.9 Replace),
+/// held by its task: released under the lock that inserts its ledger
+/// entry ([`Self::release`]), else when it is dropped, on every other way
+/// the task ends before that insert (a pre-send failure, an abort).
+struct Reservation {
+    resting: Arc<Mutex<Resting>>,
+    keys: Vec<OrderKey>,
+}
+
+impl Reservation {
+    /// Release the entries under the `resting` lock the caller holds.
+    fn release(mut self, resting: &mut Resting) {
+        for key in self.keys.drain(..) {
+            resting.reserved.remove(&key);
+        }
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        if self.keys.is_empty() {
+            return;
+        }
+        if let Ok(mut resting) = self.resting.lock() {
+            for key in &self.keys {
+                resting.reserved.remove(key);
+            }
+        }
+    }
 }
 
 /// A transaction the hint keeps (spec §1.9 Hint): as `getTransaction`
@@ -2294,6 +2345,31 @@ impl Resting {
         placed
             .or_else(|| self.registered.get(key).copied())
             .or_else(|| self.cached.get(key).map(|c| c.order))
+    }
+
+    /// The entry a command names (spec §1.9 Table, the entry lookup): the
+    /// one `venue_order_id` names; else the one `cached`, the venue order
+    /// id of the cached order of `client_order_id`, names; else the one
+    /// whose order is `client_order_id`; else none.
+    fn entry_named(
+        &self,
+        venue_order_id: Option<VenueOrderId>,
+        cached: Option<VenueOrderId>,
+        client_order_id: Option<ClientOrderId>,
+    ) -> Option<OrderKey> {
+        let entries = &self.table.entries;
+        let rests = |id: Option<VenueOrderId>| {
+            id.as_ref()
+                .and_then(order_key)
+                .filter(|key| entries.contains_key(key))
+        };
+        rests(venue_order_id).or_else(|| rests(cached)).or_else(|| {
+            let id = client_order_id?;
+            entries
+                .keys()
+                .copied()
+                .find(|key| self.order_of(key).is_some_and(|o| o.client_order_id == id))
+        })
     }
 
     /// The quantity of an order a read finds resting for `remaining` and
@@ -2591,7 +2667,7 @@ impl Runner {
     async fn run_submit(self, order: OrderAny, meta: InstrMeta, wire_qty_raw: i64) {
         let op = Operation::Submit(order.client_order_id());
         let sent = match self.order_ix(&order, &meta, wire_qty_raw).await {
-            Ok(ix) => self.send(&op, ix, meta.instr_id, Some(&order)).await,
+            Ok(ix) => self.send(&op, ix, meta.instr_id, Some(&order), None).await,
             Err(reason) => Err(reason),
         };
         let ts = self.clock.get_time_ns();
@@ -2607,7 +2683,7 @@ impl Runner {
         let sent = match self.cancel_ix(&cancel) {
             Ok((ix, instr_id)) => {
                 let op = Operation::Cancel(cancel.clone());
-                self.send(&op, ix, instr_id, None).await
+                self.send(&op, ix, instr_id, None, None).await
             }
             Err(e) => Err(submit_error(&e)),
         };
@@ -2638,12 +2714,14 @@ impl Runner {
     /// A replace's send path (spec §1.9 Replace): build its
     /// `SpotQuotesReplace` of `quotes` (one per member, in member order;
     /// `Err`: a price that is no `i64` count of `1/DF`), sign, record, send,
-    /// confirm, then the outcome's events.
+    /// confirm, then the outcome's events. `reservation` ends at its ledger
+    /// insert, or before its events when the send fails before that.
     async fn run_replace(
         self,
         replace: Replace,
         order_type: u8,
         quotes: anyhow::Result<Vec<QuoteArgs>>,
+        reservation: Reservation,
     ) {
         let ix = quotes.and_then(|quotes| {
             self.builder()
@@ -2652,9 +2730,13 @@ impl Runner {
         let sent = match ix {
             Ok(ix) => {
                 let op = Operation::Replace(replace.clone());
-                self.send(&op, ix, replace.instr_id, None).await
+                self.send(&op, ix, replace.instr_id, None, Some(reservation))
+                    .await
             }
-            Err(e) => Err(submit_error(&e)),
+            Err(e) => {
+                drop(reservation);
+                Err(submit_error(&e))
+            }
         };
         let ts = self.clock.get_time_ns();
         match sent {
@@ -2830,7 +2912,10 @@ impl Runner {
     /// log `deriverse tx: … signature=… lvbh=… blockhash=… context_slot=…`
     /// (a submit as `client_order_id=…`; `context_slot` the blockhash read's),
     /// then send and confirm it (spec §1.6): its
-    /// signature and its outcome. `own`: a submit's order. `Err`: the spec
+    /// signature and its outcome. `own`: a submit's order. `reservation`: a
+    /// replace's, released under the lock of the insert, whether the ledger
+    /// takes the entry or refuses it, and dropped when the send fails before
+    /// the insert. `Err`: the spec
     /// §1.9 pre-send reason of a blockhash or build error (a reply that is no
     /// blockhash read, [`check_blockhash_read`], included), of a signature
     /// another entry holds, or of a `last_valid_block_height` below the
@@ -2842,6 +2927,7 @@ impl Runner {
         ix: Instruction,
         instr_id: u32,
         own: Option<&OrderAny>,
+        reservation: Option<Reservation>,
     ) -> Result<(String, SubmitOutcome), String> {
         let t = &self.transport;
         let signed = async {
@@ -2866,7 +2952,12 @@ impl Runner {
             // The entry and the submit's order go in under one lock: a
             // transaction the ledger holds as a submit has its order.
             let mut resting = self.reader.resting.lock().expect("resting lock");
-            if let Err(refusal) = self.ledger.insert_before_send(op.clone(), record) {
+            let inserted = self.ledger.insert_before_send(op.clone(), record);
+            // From here the ledger answers for a replace's members.
+            if let Some(reservation) = reservation {
+                reservation.release(&mut resting);
+            }
+            if let Err(refusal) = inserted {
                 let e = anyhow::anyhow!("{refusal} ({signature})");
                 return Err(submit_error(&e));
             }
@@ -4741,27 +4832,18 @@ impl DeriverseExecutionClient {
         venue_order_id: Option<VenueOrderId>,
         client_order_id: Option<ClientOrderId>,
     ) -> Option<OrderKey> {
-        let cached = client_order_id.and_then(|id| {
-            self.core
-                .cache()
-                .order(&id)
-                .and_then(|o| o.venue_order_id())
-        });
+        let cached = self.cached_venue_order_id(client_order_id);
         let resting = self.resting.lock().expect("resting lock");
-        let entries = &resting.table.entries;
-        let rests = |id: Option<VenueOrderId>| {
-            id.as_ref()
-                .and_then(order_key)
-                .filter(|key| entries.contains_key(key))
-        };
-        rests(venue_order_id).or_else(|| rests(cached)).or_else(|| {
-            let id = client_order_id?;
-            entries.keys().copied().find(|key| {
-                resting
-                    .order_of(key)
-                    .is_some_and(|o| o.client_order_id == id)
-            })
-        })
+        resting.entry_named(venue_order_id, cached, client_order_id)
+    }
+
+    /// The venue order id of the cache's order of `client_order_id`.
+    fn cached_venue_order_id(
+        &self,
+        client_order_id: Option<ClientOrderId>,
+    ) -> Option<VenueOrderId> {
+        let id = client_order_id?;
+        self.core.cache().order(&id)?.venue_order_id()
     }
 
     /// One `cancel_order` (spec §1.9 Cancel). The entry is the one the
@@ -4911,34 +4993,83 @@ impl DeriverseExecutionClient {
     /// the entry's; `new_price` the command's price, else the entry's;
     /// `new_qty` the command's quantity less what the order filled, else
     /// the entry's `remaining`; `old_id` the entry's; `order_type` 3 when
-    /// the members are post-only.
+    /// the members are post-only. The entry lookup, the deny rows that read
+    /// the table and the ledger, and the reservation of the members'
+    /// entries are one step under the `resting` lock.
     fn replace(&self, command_id: UUID4, modifies: &[ModifyOrder]) {
         if modifies.is_empty() {
             return;
         }
         let ts = self.clock.get_time_ns();
-        let keys: Vec<Option<OrderKey>> = modifies
-            .iter()
-            .map(|m| self.entry_of(m.venue_order_id, Some(m.client_order_id)))
-            .collect();
-        let deny = |reasons: Vec<String>| {
-            for ((m, key), reason) in modifies.iter().zip(&keys).zip(reasons) {
-                self.emitter.emit_order_modify_denied_event(
-                    m.strategy_id,
-                    m.instrument_id,
-                    m.client_order_id,
-                    key.map(venue_order_id).or(m.venue_order_id),
-                    &reason,
-                    ts,
-                    Some(m.command_id),
-                );
-            }
+        // The cache, read on the node's thread: each member's cached venue
+        // order id, and its order when open: whether post-only.
+        let cached: Vec<(Option<VenueOrderId>, Option<bool>)> = {
+            let cache = self.core.cache();
+            modifies
+                .iter()
+                .map(|m| {
+                    let order = cache.order(&m.client_order_id);
+                    let open = order.as_ref().filter(|o| !o.is_closed());
+                    (
+                        order.as_ref().and_then(|o| o.venue_order_id()),
+                        open.map(|o| o.is_post_only()),
+                    )
+                })
+                .collect()
         };
+        let (keys, verdict) = {
+            let mut resting = self.resting.lock().expect("resting lock");
+            let keys: Vec<Option<OrderKey>> = modifies
+                .iter()
+                .zip(&cached)
+                .map(|(m, (vid, _))| {
+                    resting.entry_named(m.venue_order_id, *vid, Some(m.client_order_id))
+                })
+                .collect();
+            let verdict = self.admit_replace(&mut resting, command_id, modifies, &keys, &cached);
+            (keys, verdict)
+        };
+        let reasons = match verdict {
+            Ok((replace, order_type, quotes, reservation, transport)) => {
+                let runner = self.runner(transport);
+                self.tasks
+                    .spawn(runner.run_replace(replace, order_type, quotes, reservation));
+                return;
+            }
+            Err(reasons) => reasons,
+        };
+        for ((m, key), reason) in modifies.iter().zip(&keys).zip(reasons) {
+            self.emitter.emit_order_modify_denied_event(
+                m.strategy_id,
+                m.instrument_id,
+                m.client_order_id,
+                key.map(venue_order_id).or(m.venue_order_id),
+                &reason,
+                ts,
+                Some(m.command_id),
+            );
+        }
+    }
+
+    /// The deny rows of a replace (spec §1.9 Replace) over `keys`, the
+    /// entries the members name, and `cached`, each member's cached venue
+    /// order id and, for an open order, whether it is post-only; read under
+    /// the `resting` lock the caller holds. `Ok`: the replace, its order
+    /// type, its quotes (`Err`: a price that is no `i64` count of `1/DF`),
+    /// the reservation of its members' entries, made here, and the
+    /// transport. `Err`: one reason per member.
+    fn admit_replace(
+        &self,
+        resting: &mut Resting,
+        command_id: UUID4,
+        modifies: &[ModifyOrder],
+        keys: &[Option<OrderKey>],
+        cached: &[(Option<VenueOrderId>, Option<bool>)],
+    ) -> Result<Admitted, Vec<String>> {
         let every = |reason: String| vec![reason; modifies.len()];
         let no = |detail: &str| format!("{DERIVERSE_NO_MODIFY}: {detail}");
         let Some(transport) = &self.transport else {
-            deny(every(format!("{DERIVERSE_SUBMIT_ERROR}: not connected")));
-            return;
+            return Err(every(format!("{DERIVERSE_SUBMIT_ERROR}: not connected")));
         };
         let found: Vec<OrderKey> = keys.iter().flatten().copied().collect();
         let instruments: HashSet<InstrumentId> = modifies.iter().map(|m| m.instrument_id).collect();
@@ -4954,9 +5085,10 @@ impl DeriverseExecutionClient {
             None
         };
         if let Some(which) = batch {
-            deny(every(no(which)));
-            return;
+            return Err(every(no(which)));
         }
+        // In flight: a member of an open replace of the ledger, or an entry
+        // a replace reserved before its ledger entry.
         let in_flight: Vec<ClientOrderId> = open_replaces(&self.ledger, &self.anomalies)
             .into_iter()
             .flat_map(|r| r.members.into_iter().map(|m| m.order.client_order_id))
@@ -4965,67 +5097,67 @@ impl DeriverseExecutionClient {
         let mut members = Vec::new();
         let mut quotes = Vec::new();
         let mut post_only = HashSet::new();
-        {
-            let resting = self.resting.lock().expect("resting lock");
-            let cache = self.core.cache();
-            for (m, key) in modifies.iter().zip(&keys) {
-                let order = cache.order(&m.client_order_id).filter(|o| !o.is_closed());
-                let rests = key.and_then(|key| {
-                    let entry = *resting.table.entries.get(&key)?;
-                    Some((key, entry, transport.ctxs.get(&key.0)?.asset_decs))
-                });
-                let reason = match (rests, order) {
-                    _ if m.trigger_price.is_some() => Some(no("trigger price")),
-                    (Some(_), Some(_)) if in_flight.contains(&m.client_order_id) => {
-                        Some(DERIVERSE_MODIFY_IN_FLIGHT.to_owned())
+        for ((m, key), (_, open)) in modifies.iter().zip(keys).zip(cached) {
+            let rests = key.and_then(|key| {
+                let entry = *resting.table.entries.get(&key)?;
+                Some((key, entry, transport.ctxs.get(&key.0)?.asset_decs))
+            });
+            let reason = match (rests, open) {
+                _ if m.trigger_price.is_some() => Some(no("trigger price")),
+                (Some((key, ..)), Some(_))
+                    if in_flight.contains(&m.client_order_id)
+                        || resting.reserved.contains(&key) =>
+                {
+                    Some(DERIVERSE_MODIFY_IN_FLIGHT.to_owned())
+                }
+                (Some((key, entry, decs)), Some(is_post_only)) => {
+                    let filled = entry.quantity - entry.remaining;
+                    let qty = m
+                        .quantity
+                        .map_or(entry.remaining, |q| qty_to_raw(q.as_f64(), decs) - filled);
+                    if qty <= 0 {
+                        Some(no("quantity at or below the filled quantity"))
+                    } else {
+                        post_only.insert(*is_post_only);
+                        members.push(Member {
+                            command_id: m.command_id,
+                            order: Ident {
+                                strategy_id: m.strategy_id,
+                                instrument_id: m.instrument_id,
+                                client_order_id: m.client_order_id,
+                            },
+                            old: key,
+                        });
+                        let price = m.price.map_or(Ok(entry.price), price_raw);
+                        quotes.push(price.map(|price_raw| QuoteArgs {
+                            side: entry.side,
+                            price_raw,
+                            qty_raw: qty,
+                            old_id: key.1,
+                        }));
+                        None
                     }
-                    (Some((key, entry, decs)), Some(order)) => {
-                        let filled = entry.quantity - entry.remaining;
-                        let qty = m
-                            .quantity
-                            .map_or(entry.remaining, |q| qty_to_raw(q.as_f64(), decs) - filled);
-                        if qty <= 0 {
-                            Some(no("quantity at or below the filled quantity"))
-                        } else {
-                            post_only.insert(order.is_post_only());
-                            members.push(Member {
-                                command_id: m.command_id,
-                                order: Ident {
-                                    strategy_id: m.strategy_id,
-                                    instrument_id: m.instrument_id,
-                                    client_order_id: m.client_order_id,
-                                },
-                                old: key,
-                            });
-                            let price = m.price.map_or(Ok(entry.price), price_raw);
-                            quotes.push(price.map(|price_raw| QuoteArgs {
-                                side: entry.side,
-                                price_raw,
-                                qty_raw: qty,
-                                old_id: key.1,
-                            }));
-                            None
-                        }
-                    }
-                    _ => Some(DERIVERSE_NOT_RESTING.to_owned()),
-                };
-                reasons.push(reason);
-            }
+                }
+                _ => Some(DERIVERSE_NOT_RESTING.to_owned()),
+            };
+            reasons.push(reason);
         }
         if reasons.iter().any(Option::is_some) {
             let other = no("another member was denied");
-            deny(
-                reasons
-                    .into_iter()
-                    .map(|r| r.unwrap_or_else(|| other.clone()))
-                    .collect(),
-            );
-            return;
+            return Err(reasons
+                .into_iter()
+                .map(|r| r.unwrap_or_else(|| other.clone()))
+                .collect());
         }
         if post_only.len() > 1 {
-            deny(every(no("one order type per replace")));
-            return;
+            return Err(every(no("one order type per replace")));
         }
+        let reserved: Vec<OrderKey> = members.iter().map(|m| m.old).collect();
+        resting.reserved.extend(reserved.iter().copied());
+        let reservation = Reservation {
+            resting: Arc::clone(&self.resting),
+            keys: reserved,
+        };
         let replace = Replace {
             command_id,
             instr_id: members.first().map_or(0, |m| m.old.0),
@@ -5033,9 +5165,13 @@ impl DeriverseExecutionClient {
         };
         let order_type = if post_only.contains(&true) { 3 } else { 0 };
         let quotes = quotes.into_iter().collect();
-        let runner = self.runner(Arc::clone(transport));
-        self.tasks
-            .spawn(runner.run_replace(replace, order_type, quotes));
+        Ok((
+            replace,
+            order_type,
+            quotes,
+            reservation,
+            Arc::clone(transport),
+        ))
     }
 
     /// Abort and drain the task registry, end the websocket client, empty

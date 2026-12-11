@@ -1,6 +1,18 @@
 # Changelog
 
-## Unreleased
+## 0.4.0 (2026-12-12)
+
+The venue's quote replace, and a strategy that uses it. `modify_order` and `modify_orders` now
+move resting orders, in one transaction for up to 12 orders of one instrument that lands or
+fails whole; on 0.3.0 every modify was denied. A requote of both sides is one transaction where
+a cancel and a new order per side took four. `examples/quoter` is the two-sided post-only
+quoter the adapter was soaked with, with the scripts of that soak (`tools/soak`); the README's
+Execution section says what ran. For a strategy that does not modify orders nothing changes
+but one fix, a reconnect's warning that fired for every order pending a cancel.
+Code that matches `execution::Role` or `execution::Effect` exhaustively, copies a `Role`, calls
+`execution::rebase`, or reads `DERIVERSE_NO_MODIFY` as the reason of every modify needs a
+change (Changed, below). The repository is now a Cargo workspace; the adapter's dependencies
+are unchanged.
 
 ### Added
 

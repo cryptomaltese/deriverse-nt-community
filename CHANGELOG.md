@@ -1,6 +1,23 @@
 # Changelog
 
-## Unreleased
+## 0.4.0 (2026-12-13)
+
+The venue's quote replace, and a strategy that uses it. `modify_order` and `modify_orders` now
+move resting orders, in one transaction for up to 12 orders of one instrument that lands or
+fails whole; on 0.3.0 every modify was denied. A requote of both sides is one transaction where
+a cancel and a new order per side took four. `examples/quoter` is the two-sided post-only
+quoter the adapter was soaked with, with the scripts of that soak (`tools/soak`); the README's
+Execution section says what ran. For a strategy that does not modify orders, what changes is
+under Fixed and in the last two entries of Changed: an order filled by a swap whose log lines
+the runtime cut is now reported `FILLED` where it stayed open in the node (two cases, both
+seen on mainnet); an order-state read with an order quantity below zero, or an order met
+twice, is refused whole; a mass cancel that sends nothing for an order the node holds open
+warns; and a reconnect's warning no longer fires for every order pending a cancel.
+Code that matches `execution::Role` or `execution::Effect` exhaustively, copies a `Role`, calls
+`execution::rebase`, builds an `execution::OrderState`, `Rebased` or `OrderTable` field by
+field, or reads `DERIVERSE_NO_MODIFY` as the reason of every modify needs a change (Changed,
+below). The repository is now a Cargo workspace; the adapter's dependencies
+are unchanged.
 
 ### Added
 
@@ -73,7 +90,9 @@
   `TakenOffShort(OrderKey, Entry)`.** Code that matches either enum exhaustively, or copies a
   `Role`, needs a change. `execution::rebase` takes the entries it keeps for open replaces
   (`deferred`), and its `open_submit` flag is `open_placement`. `TxLedger::records` lists every
-  record, terminal or not.
+  record, terminal or not. `execution::OrderState` gains `filled`, `execution::Rebased` gains
+  `filled`, `filled_by_count` and `count_ahead`, and `execution::OrderTable` gains `counted`:
+  code that builds one of them field by field needs a change.
 - **`DERIVERSE_NO_MODIFY` carries a detail** (`DERIVERSE_NO_MODIFY: <detail>`), and is the reason
   of a modify the quote replace cannot carry, no longer of every modify.
 - **An order's status reports state its whole quantity across a replace**: what its earlier
@@ -129,11 +148,12 @@
   as before, and the error line states the count. While the old order of a replace in flight is
   among the orders the read lacks, the count decides nothing at that read: an entry that goes
   there goes with no event. What the count is ahead by, up to the number of such orders, is
-  kept for the read after, where it counts for whichever entries that read lacks. A settled read whose count is not the client's own, with
-  no such entry, logs one info line (`[log:filled-count-ahead]`). The count is the wallet's: an
-  order that is no entry of the client's (one placed by another program, or one of a submit
-  not yet applied), filled in full in the same interval as an entry that left for another
-  reason, is taken for that entry. Seen on mainnet on 2026-12-13, a swap of 109 log lines
+  kept for the read after, where it counts for whichever entries that read lacks. A settled
+  read whose count is not the client's own, with no such entry, logs one info line
+  (`[log:filled-count-ahead]`). The count is the wallet's: an order that is no entry of the
+  client's (one placed by another program, or one of a submit not yet applied), filled in full
+  in the same interval as an entry that left for another reason, is taken for that entry. Seen
+  on mainnet on 2026-12-13, a swap of 109 log lines
   ([#69](https://github.com/cryptomaltese/deriverse-nt-community/issues/69)); the venue's
   counting was measured there with dust orders the same day. Not run on mainnet yet: the rule
   itself. Not counted by the venue: an order filled in part whose remainder it removes.

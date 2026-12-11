@@ -146,7 +146,7 @@ its own preflight simulation (Invariant 15):
 | `SpotQuotesReplace` whose new orders the client's free balance does not cover, each old order's funds freed first | `InsufficientFunds` (132); the instruction fails whole |
 | `SpotQuotesReplace`, each quote | its old order goes; a new order, of a new `order_id`, is placed as a `NewSpotOrder` with `ioc = 0` and the instruction's `order_type`; its tag-10 line carries `order_type = 0` whatever the instruction's |
 | `SpotQuotesReplace` whose least ask price is not above its greatest bid price | `CrossQuotesParams` (323, `errors.rs:838`); the instruction fails whole |
-| `SpotQuotesReplace`, its lines | one tag-13 line per quote, in quote order; then one group per quote: its tag-10 line; when it trades, its tag-11 lines and one tag-15 line after the last of them; a tag-12 line when some of it rests. The groups are read as side 0's first, then side 1's, each side in quote order (§1.9 Apply) |
+| `SpotQuotesReplace`, its lines | one tag-13 line per quote, in quote order; then one group per quote: its tag-10 line; when it trades, its tag-11 lines and one tag-15 line after the last of them; a tag-12 line when some of it rests |
 
 Quantities are `CappedI64`; scaling splits per instruction:
 order `amount`/`qty` fields scale by `10^asset_token_decs_count` (kit
@@ -311,11 +311,9 @@ A transaction goes through, in order (reference:
 Send errors (`SubmitOutcome`). A reply of status below 500 whose JSON-RPC
 `error` has `data.err` `"BlockhashNotFound"` leaves the transaction
 `Pending` by `BlockhashNotFound`. Of every other reply the HTTP status is
-read first. A reply with
-status 401, 403 or 429 is read as a refusal made before any node saw the
-transaction: `Rejected{reason}`, reason as below when its body carries a
-JSON-RPC `error`, else `HTTP <status>: <body excerpt>` (§2.1), and the send
-is not repeated. A reply with status ≥ 500 leaves the transaction `Pending`
+read first. A reply with status 401, 403 or 429 is `Rejected{reason}`,
+reason as below when its body carries a JSON-RPC `error`, else `HTTP
+<status>: <body excerpt>` (§2.1), and the send is not repeated. A reply with status ≥ 500 leaves the transaction `Pending`
 (Invariant 5), whatever its body holds. Of any other reply the body is read:
 a JSON-RPC `error` member (preflight or program error) is `Rejected{reason}`,
 reason = the error as endpoint text (§2.1); an undecodable body, one with
@@ -534,9 +532,12 @@ instrument, and per member, in quote order, its `ModifyOrder`'s id, its
 order and its entry's key. Every `OrderModifyDenied` and
 `OrderModifyRejected` of a member carries `causation_id` = its
 `ModifyOrder`'s id and `venue_order_id` = its entry's, else the command's.
-The deny rows are read in this order; the first a member meets is its
-reason; a member row denies every other member with `DERIVERSE_NO_MODIFY:
-another member was denied`; nothing is built or sent:
+The deny rows are read in this order; a command they deny is neither built
+nor sent. Rows 1 and 2: the first met denies every member with its reason.
+Rows 3 to 7: a member's reason is the first of them its own condition
+meets; when a member meets one, every member that meets none is denied
+`DERIVERSE_NO_MODIFY: another member was denied`, and row 8 is not read.
+Row 8, met, denies every member with its reason:
 
 | # | Condition | Of | Reason |
 |---|---|---|---|
@@ -544,9 +545,10 @@ another member was denied`; nothing is built or sent:
 | 2 | members' commands or entries on two instruments; more than `MAX_QUOTE_ORDERS` (drv-models: 12) members; two members naming one entry | batch | `DERIVERSE_NO_MODIFY: members on two instruments`, `…: more than 12 members`, `…: two members naming one entry` |
 | 3 | `trigger_price` | member | `DERIVERSE_NO_MODIFY: trigger price` |
 | 4 | no entry, or its order absent from the cache or closed | member | `DERIVERSE_NOT_RESTING` |
-| 5 | the order has an open replace (Table), or its entry is reserved | member | `DERIVERSE_MODIFY_IN_FLIGHT` |
-| 6 | `new_qty ≤ 0` | member | `DERIVERSE_NO_MODIFY: quantity at or below the filled quantity` |
-| 7 | post-only and not post-only members | batch | `DERIVERSE_NO_MODIFY: one order type per replace` |
+| 5 | its entry's instrument outside the directory | member | `DERIVERSE_NO_MODIFY: instrument outside the directory` |
+| 6 | the order has an open replace (Table), or its entry is reserved | member | `DERIVERSE_MODIFY_IN_FLIGHT` |
+| 7 | `new_qty ≤ 0` | member | `DERIVERSE_NO_MODIFY: quantity at or below the filled quantity` |
+| 8 | post-only and not post-only members | batch | `DERIVERSE_NO_MODIFY: one order type per replace` |
 
 A command the deny rows admit reserves its members' entries. The entry
 lookup, the deny rows and the reservation are one step over one state of
@@ -669,9 +671,10 @@ poll of each ledger entry; the hint; the scan.
   the client last read. A `connect`
   with an empty table takes the read as the table, the orders of an
   instrument with an open placement (Table) left out: per order of `R`,
-  `quantity` = the `P.qty` of the submit that placed it, else the quantity
-  of the cache's order under its `VenueOrderId` at the last cache read
-  (Table), when that is ≥ `remaining`; else `remaining`; `base = (s, head)`,
+  `quantity` = the first that is ≥ `remaining` of the `P.qty` of the submit
+  that placed it or `carried + P.qty` of the replace that did (Apply), and
+  the quantity of the cache's order under its `VenueOrderId` at the last
+  cache read (Table); else `remaining`; `base = (s, head)`,
   for an instrument whose orders are left out too, and the instrument is
   unmarked. A read Settle would drop
   is not taken as the table. A read that fails at `connect` is `connect`'s
@@ -720,19 +723,23 @@ poll of each ledger entry; the hint; the scan.
     at `connect` (Read), and one `OrderStatusReport` of it is sent.
 
 Bound: a fill of an entry in a transaction at slot `f` is an `OrderFilled`,
-the report in its place (Table), or inside a re-base's report, by the
-settling of the first read at a slot ≥ `f`, or of the read after it when
-Settle drops that one: `3 · order_state_interval_secs` after the endpoint
-serves `f` at `commitment`, plus the scan's reads, each bounded by §2.1.
-Outside it: a fill whose line the client does not read (at or after a cut,
-§1.5; below its instrument's `base.head`, Apply; in a transaction the scan
-skips, or that a page it does not scan lists) of an entry that rests no
-more at those reads, which is in no event (Re-base, the second bullet);
-and fills whose lines the client does not read, of an entry a re-base
-leaves by its first bullet's condition (their sum equal to that of the
-entry's first fills in the journal past the read's head), which are in a
-later re-base's report, or in no event when the entry rests no more at the
-reads after it. With the hint, a `getTransaction` of it that returns the transaction,
+the report in its place (Table), or inside a re-base's report or a
+replace's take-off report (Apply, at `C_i`), by the settling of the first
+read at a slot ≥ `f`, or of the read after it when Settle drops that one:
+`3 · order_state_interval_secs` after the endpoint serves `f` at
+`commitment`, plus the scan's reads, each bounded by §2.1; of the old order
+of a member of a replace open at that settling, its `C_i` read, by the
+replace's apply. Outside it: a fill whose line the client does not read (at
+or after a cut, §1.5; below its instrument's `base.head`, Apply; in a
+transaction the scan skips, or that a page it does not scan lists) of an
+entry that rests no more at those reads and that no `C_i` the client reads
+names, which is in no event (Re-base, the second bullet); and fills whose
+lines the client does not read, of an entry a re-base leaves by its first
+bullet's condition (their sum equal to that of the entry's first fills in
+the journal past the read's head), which are in a later re-base's report or
+a replace's take-off report, or in no event when the entry rests no more at
+the reads after it and no `C_i` the client reads names it. With the hint,
+a `getTransaction` of it that returns the transaction,
 and every order the client's lines of it name an entry when it is read, it
 is one notification and up to
 `HINT_ATTEMPTS` `getTransaction` reads, `signature_poll_interval_ms` apart,
@@ -763,10 +770,12 @@ OrderStatusReport of an entry:
                              filled_qty = quantity − the line's qty at
                              0 ≤ qty < remaining, else quantity − remaining;
                              of a replace's C_i that left less (Apply):
-                             PARTIALLY_FILLED, filled_qty = quantity − C_i.qty
+                             filled_qty = quantity − C_i.qty, FILLED at
+                             C_i.qty = 0, else PARTIALLY_FILLED
 OrderStatusReport of a held order (Apply):
-                    as an entry's, with side, price, quantity = P's, CANCELED,
-                    filled_qty = P.qty − the held line's qty
+                    as an entry's, with side, price = P's, quantity = P.qty
+                    (a replace member's: its held arm's, Apply), CANCELED,
+                    filled_qty = quantity − the held line's qty
 OrderStatusReport of a cached order that is no entry (Apply):
                     venue_order_id, client_order_id, side, quantity = the cached
                     order's; LIMIT, GTC, no price; CANCELED,
@@ -1084,8 +1093,8 @@ its quantity × price exceeds 6 USD without `--allow-large`, or, without
 `--marketable`, when its price is less than 200 bps
 (`common::resting::REST_BELOW_BPS_MIN`) behind that read's level-0 price of
 its own side: a bid above `bid·(10 000 − 200) / 10 000`, an ask below
-`ask·(10 000 + 200) / 10 000`. It keeps no ledger entry. It prints the
-signature, then the outcome: `Confirmed` with its slot and `err`, the venue
+`ask·(10 000 + 200) / 10 000`. It prints the signature, then the outcome:
+`Confirmed` with its slot and `err`, the venue
 program's `consumed <n> of <m> compute units`, with `err` one line saying the
 transaction failed and none of its report lines took effect, and each tag-10,
 11, 12, 13 and 15 report of the transaction's venue lines with its fields, in
@@ -1158,10 +1167,9 @@ the adapter authenticates the venue, not the Strategy.
 5. A sent transaction is `Pending` until `Confirmed` or expiry is proven
    per §1.6 step 7; no code path treats "not yet visible" as "not landed",
    and a node closes no unacknowledged order of this client
-   (`retain_unresolved_submissions`, §2.4). A modify the node times out is
-   restored to its status (§1.9 Replace); the replace's outcome, later,
-   still applies. The proof's soundness and its
-   residual assumption: [`expiry-proof.md`](expiry-proof.md).
+   (`retain_unresolved_submissions`, §2.4; a modify the node times out:
+   §1.9 Replace). The proof's soundness and its residual assumption:
+   [`expiry-proof.md`](expiry-proof.md).
 6. Every §1.4 DENIED row is synchronous, builds no transaction and emits no
    `OrderSubmitted`;
    every §1.9 `OrderRejected` carries `due_post_only = false`; no flag or TIF
@@ -1203,7 +1211,7 @@ the adapter authenticates the venue, not the Strategy.
     (§1.6 step 7) that entry's `last_valid_block_height + 1`. A transaction
     whose `last_valid_block_height` is below it is never inserted, and none
     is sent before its insert; a resend (§1.6 step 7) is of an inserted
-    transaction and ends at its own `slot_A`.
+    transaction.
 12. The configured wallet holds only venue capital + fee-level SOL.
 13. A new order's wire quantity is `qty_to_raw(order.quantity(),
     asset_token_decs_count)` (its refusal at `≤ 0`: §1.4 DENIED row); a
@@ -1273,7 +1281,7 @@ the adapter authenticates the venue, not the Strategy.
 | `INSTR_SNAPSHOT_LEN` | 2344 bytes (`INSTR_HEADER_LEN + 4·MARKET_DEPTH·16`) | derived |
 | `compute_unit_limit` default | 400_000 | adapter default |
 | `signature_poll_interval_ms` default | 500 ms | adapter default |
-| `REBROADCAST_INTERVAL_MS` | 2 000 ms | least wait from a transaction's last send to its resend (§1.6 step 7); agave's `DEFAULT_RETRY_RATE_MS` |
+| `REBROADCAST_INTERVAL_MS` | 2 000 ms | least wait from a transaction's last send to its resend (§1.6 step 7) |
 | `ROOTING_MARGIN_SLOTS` | 512 slots | expiry proof slot gate (§1.6 step 7, Invariant 5) |
 | `RECONNECT_DELAY_MIN`, `RECONNECT_DELAY_MAX` | 250 ms, 10 s | websocket reconnect delay (§2.1) |
 | `CONNECT_TIMEOUT` | 10 s | one websocket connect: TCP, TLS and the upgrade (§2.1) |

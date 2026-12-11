@@ -86,9 +86,11 @@
 //! open replace or of a reservation ([`DERIVERSE_MODIFY_IN_FLIGHT`]); a new quantity at or below
 //! the filled one; post-only and plain members together. A member a
 //! per-member row denies denies the batch, the others `DERIVERSE_NO_MODIFY:
-//! another member was denied`. Every event below carries the member's
-//! command id as `causation_id` and, but `OrderUpdated`, its old venue
-//! order id.
+//! another member was denied`. A member's `OrderModifyDenied`,
+//! `OrderModifyRejected` and `OrderUpdated` carry its `ModifyOrder`'s id as
+//! `causation_id`; the denial and the rejection name its old venue order id
+//! (its entry's, else the command's), `OrderUpdated` its new one. Its taker
+//! `OrderFilled`s and the old entry's status report carry no causation.
 //!
 //! | Outcome | NT events, each member | Ledger |
 //! |---|---|---|

@@ -38,6 +38,7 @@ use nautilus_common::messages::DataEvent;
 use nautilus_common::msgbus::{self, TypedHandler};
 use nautilus_core::time::get_atomic_clock_realtime;
 use nautilus_core::UnixNanos;
+use nautilus_live::config::LiveExecutionEngineConfig;
 use nautilus_live::node::LiveNode;
 use nautilus_model::data::{Data, QuoteTick};
 use nautilus_model::enums::OrderSide;
@@ -51,7 +52,9 @@ use deriverse_nt::data::instrument_from_meta;
 use deriverse_nt::rpc::SendError;
 use deriverse_nt::tx::accounts::{resolve_directory, VenueContext};
 use deriverse_nt::tx::keys::signer_pubkey;
-use drv_models::log::{log_type, SpotMassCancelReport, SpotPlaceMassCancelReport};
+use drv_models::log::{
+    log_type, SpotMassCancelReport, SpotOrderCancelReport, SpotPlaceMassCancelReport,
+};
 use drv_models::new_types::client::ClientId as VenueClientId;
 use drv_models::new_types::instrument::InstrId;
 
@@ -66,8 +69,8 @@ use deriverse_quoter::run::{strategy_core, QUOTER_ID};
 use deriverse_quoter::runlog::{RunLog, Writer};
 
 use common::{
-    account_id, program_data_lines, script_order_state_holding, signing_key, trader_id, HintFeed,
-    Resting, ScriptedRpc, SendScript, Seq, BLOCKHASH_LVBH,
+    account_id, confirmed_status, program_data_lines, script_order_state_holding, signing_key,
+    trader_id, HintFeed, Resting, ScriptedRpc, SendScript, Seq, BLOCKHASH_LVBH,
 };
 
 use common::node::{
@@ -92,11 +95,16 @@ const R0: f64 = 76.75;
 /// a basis that does not move, a one-step requote by replace; `pause_move_bps`
 /// as given.
 fn test_config(pause_move_bps: f64) -> Config {
+    test_config_by(pause_move_bps, "replace")
+}
+
+/// [`test_config`], requoting by `requote_by`.
+fn test_config_by(pause_move_bps: f64, requote_by: &str) -> Config {
     let text = format!(
         "quantity_sol = 0.05\ntarget_sol = 1.0\nband_sol = 0.5\n\
          loss_total_usd = 100.0\nloss_hour_usd = 100.0\nrebalance_max_sol = 1.0\n\
          duration_s = 86400\nskew_bps = 0.0\nbasis_half_life_s = 1e9\nwarmup_s = 0.0\n\
-         requote_steps = 1\nrequote_by = \"replace\"\nmin_action_gap_ms = 0\n\
+         requote_steps = 1\nrequote_by = \"{requote_by}\"\nmin_action_gap_ms = 0\n\
          pause_move_bps = {pause_move_bps:?}\npause_window_s = 2.0\npause_calm_s = 3600.0\n\
          ref_stale_s = 3600.0\nvenue_stale_s = 3600.0\nanswer_wait_s = 3600.0\n\
          tick_ms = 3600000\nexit_wait_s = 3600.0\nstart_wait_s = 3600.0\n\
@@ -305,6 +313,21 @@ fn mass_cancel_logs(orders: &[i64], seq_no: i64) -> Vec<String> {
     program_data_lines(&reports)
 }
 
+/// The logs of our cancel of our order `order_id` on `side`, `Q` left: its
+/// line at `seq_no`.
+fn cancel_logs_on(order_id: i64, side: u8, seq_no: i64) -> Vec<String> {
+    let line = SpotOrderCancelReport {
+        tag: log_type::SPOT_ORDER_CANCEL,
+        side,
+        client_id: VenueClientId(65),
+        order_id,
+        qty: Q,
+        seq_no,
+        ..Default::default()
+    };
+    program_data_lines(&[bytemuck::bytes_of(&line)])
+}
+
 /// What an order-state read finds from now on: `orders` resting, at `slot`
 /// and sequence head `head`, and `sol` (raw) of SOL in the wallet's row.
 fn rests(venue: &Venue, slot: u64, head: i64, orders: &[Resting], sol: i64) {
@@ -337,6 +360,16 @@ struct Run {
 /// USDC and `SOL0`, the two scripted data clients, and the quoter, its run
 /// log under the test target's temporary directory, in `test`.
 async fn stage(test: &str, cfg: Config, sends: Vec<SendScript>) -> (LiveNode, Run) {
+    stage_with(test, cfg, sends, LiveExecutionEngineConfig::default()).await
+}
+
+/// [`stage`] with the node's execution engine at `exec_engine`.
+async fn stage_with(
+    test: &str,
+    cfg: Config,
+    sends: Vec<SendScript>,
+    exec_engine: LiveExecutionEngineConfig,
+) -> (LiveNode, Run) {
     let rpc = Arc::new(ScriptedRpc::mainnet());
     let dir = resolve_directory(
         &ScriptedRpc::mainnet(),
@@ -379,6 +412,7 @@ async fn stage(test: &str, cfg: Config, sends: Vec<SendScript>) -> (LiveNode, Ru
     };
     let mut node = LiveNode::builder(trader_id(), Environment::Live)
         .expect("builder")
+        .with_exec_engine_config(exec_engine)
         .add_data_client(Some("DERIVERSE".to_owned()), deriverse, deriverse_cfg)
         .expect("venue quotes")
         .add_data_client(
@@ -973,4 +1007,95 @@ async fn a_reference_move_pauses_quoting_with_one_mass_cancel() {
     assert_eq!(summary["mass_cancels"], 2);
     assert_eq!(summary["submits"], 2);
     assert_eq!(run.venue.rpc.sent().len(), 3);
+}
+
+/// By cancel, R moves the ask; its cancel does not confirm before the node's
+/// in-flight check gives up (here shortened): `OrderCancelRejected` naming
+/// `INFLIGHT_TIMEOUT`. That is no refusal: the side stays cancelling, a
+/// `cancel_timeout` line is written and counted, and nothing more is sent
+/// for the ask. The cancel then lands: `OrderCanceled`, and the replacement
+/// rests.
+#[tokio::test(start_paused = true)]
+async fn a_cancel_the_node_times_out_leaves_the_side_cancelling_until_the_cancel_lands() {
+    let _one_node = ONE_NODE.lock().await;
+    let cfg = test_config_by(1000.0, "cancel");
+    let start = desired(&cfg, R0, SOL0, (None, None));
+    let (bid0, ask0) = (start.bid.expect("bid").0, start.ask.expect("ask").0);
+    let (delta, _) = one_sided_move(&cfg, SOL0, (Some(bid0), Some(ask0)), OrderSide::Sell);
+    let ask1 = desired(&cfg, R0 + delta, SOL0, (Some(bid0), None))
+        .ask
+        .expect("ask")
+        .0;
+    let mut late = SendScript::confirmed(912, cancel_logs_on(701, 1, 5_004));
+    let mut statuses = vec![None; 16];
+    statuses.push(Some(confirmed_status(912, None)));
+    late.status = Seq::of(statuses);
+    let mut sends = first_two(&cfg);
+    sends.push(late);
+    sends.push(SendScript::confirmed(
+        914,
+        rest_logs(702, 1, Q, ask1, 5_005),
+    ));
+    sends.push(SendScript::confirmed(
+        916,
+        mass_cancel_logs(&[700, 702], 5_020),
+    ));
+    let exec_engine = LiveExecutionEngineConfig {
+        reconciliation_startup_delay_secs: 0.0,
+        inflight_check_interval_ms: 100,
+        inflight_check_threshold_ms: 300,
+        inflight_check_retries: 2,
+        ..Default::default()
+    };
+    let (mut node, mut run) = stage_with("cancel-timeout", cfg, sends, exec_engine).await;
+    let ts0 = realtime_ns();
+
+    let ran = play(&mut node, async {
+        both_rest(&run, ts0).await;
+        let ask = orders_on(&run.seen, OrderSide::Sell)[0].clone();
+        reference_tick(R0 + delta, ts0 + 500_000_000);
+        assert!(decide_until(|| kinds(&run.seen, &ask).contains(&"CancelRejected")).await);
+        assert!(decide_until(|| kinds(&run.seen, &ask).contains(&"Canceled")).await);
+        rests(&run.venue, 913, 5_005, &[(700, 0, Q, bid0)], SOL0);
+        let reask_accepted = || {
+            let asks = orders_on(&run.seen, OrderSide::Sell);
+            asks.len() == 2 && kinds(&run.seen, &asks[1]).contains(&"Accepted")
+        };
+        assert!(decide_until(reask_accepted).await, "the replacement rests");
+        rests(
+            &run.venue,
+            915,
+            5_007,
+            &[(700, 0, Q, bid0), (702, 1, Q, ask1)],
+            SOL0,
+        );
+        interrupt_and_exit(&run).await;
+        rests(&run.venue, 917, 5_023, &[], SOL0);
+    })
+    .await;
+    ran.expect("node run");
+    let summary = ended(node, &mut run);
+    let (seen, run_dir) = (&run.seen, &run.run_dir);
+
+    let asks = orders_on(seen, OrderSide::Sell);
+    assert_eq!(asks.len(), 2, "{asks:?}");
+    assert_eq!(
+        shown(seen, &asks[0]),
+        [
+            "Initialized",
+            "Submitted",
+            "Accepted",
+            "CancelRejected",
+            "Canceled"
+        ]
+    );
+    let timeouts = events_of(run_dir, "cancel_timeout");
+    assert_eq!(timeouts.len(), 1, "{timeouts:?}");
+    assert_eq!(timeouts[0]["reason"], "INFLIGHT_TIMEOUT");
+    assert!(events_of(run_dir, "cancel_rejected").is_empty());
+    assert_eq!(summary["cancel_timeouts"], 1);
+    assert_eq!(summary["cancels_refused"], 0);
+    assert_eq!(summary["cancels"], 1);
+    assert_eq!(summary["submits"], 3);
+    assert_eq!(run.venue.rpc.sent().len(), 5);
 }

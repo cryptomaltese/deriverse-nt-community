@@ -19,7 +19,8 @@ use crate::cli::{self, Command};
 use crate::config;
 use crate::gate::{AdmitAll, QuoteGate};
 use crate::harness::{
-    build_node, clean_end, drive, outstanding_lines, outstanding_orders, ACCOUNT_ID, INSTRUMENT_ID,
+    build_node, clean_end, drive, outstanding_lines, outstanding_orders, say_err, say_out,
+    ACCOUNT_ID, INSTRUMENT_ID,
 };
 use crate::oneshot::{OneShot, Report, Task};
 use crate::quoter::{Outcome, Quoter, QuoterArgs};
@@ -151,18 +152,21 @@ async fn quote(
     let ended = drive(&mut node, &|| watch.borrow().done, &interrupt, grace).await;
     let open = outstanding_orders(&node, &StrategyId::from(QUOTER_ID));
     drop(node);
+    // From here every write ignores its own failure (a closed pipe): the
+    // summary and the exit code still come.
     // Printed before the writer's close, which can wait on the disk.
     if !dry_run {
         for line in outstanding_lines(&open, keypair_text.as_deref()) {
-            println!("{line}");
+            say_out(&line);
         }
     }
     let log_flushed = writer.close(runlog::CLOSE_WAIT);
     if !log_flushed {
-        eprintln!(
-            "run log: the writer did not end within {:?}; queued lines may be missing",
+        say_err(&format!(
+            "run log: not every line was written and flushed (a write failed, or the writer \
+             did not end within {:?}); log_dropped counts the lines lost",
             runlog::CLOSE_WAIT
-        );
+        ));
     }
     let log_dropped = writer.dropped();
 
@@ -186,34 +190,36 @@ async fn quote(
     };
     summary["log_dropped"] = json!(log_dropped);
     summary["log_flushed"] = json!(log_flushed);
-    if let Err(e) = runlog::write_summary(&run_dir, &summary) {
-        eprintln!("{e:#}");
-    }
+    let summary_written = match runlog::write_summary(&run_dir, &summary) {
+        Ok(()) => true,
+        Err(e) => {
+            say_err(&format!("{e:#}"));
+            false
+        }
+    };
     if let Err(e) = &ended {
-        println!("node: {e:#}");
+        say_out(&format!("node: {e:#}"));
     }
     if let Some(detail) = &out.detail {
-        println!("detail: {detail}");
+        say_out(&format!("detail: {detail}"));
     }
     if dry_run {
         if let Some(tuning) = summary.get("tuning").filter(|t| !t.is_null()) {
-            println!("TUNING {tuning}");
+            say_out(&format!("TUNING {tuning}"));
         }
     }
-    let dropped_note = if log_dropped > 0 {
-        format!(" log_dropped={log_dropped}")
-    } else {
-        String::new()
-    };
-    println!(
-        "QUOTER {reason} pnl_usd={:.6} fills={}{dropped_note}",
-        out.pnl_usd, out.fills
-    );
+    say_out(&last_line(
+        reason,
+        out.pnl_usd,
+        out.fills,
+        log_dropped,
+        summary_written,
+    ));
     let normal = matches!(
         out.reason,
         Some(StopReason::Duration | StopReason::Interrupted)
     );
-    if clean_end(normal, &open, &ended) {
+    if clean_end(normal, &open, &ended) && summary_written {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
@@ -258,24 +264,45 @@ async fn oneshot(task: Task, keypair: &Path, endpoint: &EndpointArgs) -> ExitCod
     .await;
     let open = outstanding_orders(&node, &StrategyId::from(strategy_id.as_str()));
     drop(node);
+    // From here every write ignores its own failure, as in `quote`.
     let r = report.borrow();
     for line in &r.lines {
-        println!("{line}");
+        say_out(line);
     }
     let keypair_text = keypair.display().to_string();
     for line in outstanding_lines(&open, Some(&keypair_text)) {
-        println!("{line}");
+        say_out(&line);
     }
     if let Err(e) = &ended {
-        println!("node: {e:#}");
+        say_out(&format!("node: {e:#}"));
     }
     let ok = clean_end(r.done && r.ok, &open, &ended);
-    println!("{name} {}", if ok { "ok" } else { "failed" });
+    say_out(&format!("{name} {}", if ok { "ok" } else { "failed" }));
     if ok {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
     }
+}
+
+/// The last stdout line of `dry-run` and `run`: the reason, pnl and fills,
+/// then ` log_dropped=<n>` when lines were lost and ` summary=unwritten` when
+/// `summary.json` could not be written.
+fn last_line(
+    reason: &str,
+    pnl_usd: f64,
+    fills: u64,
+    log_dropped: u64,
+    summary_written: bool,
+) -> String {
+    let mut line = format!("QUOTER {reason} pnl_usd={pnl_usd:.6} fills={fills}");
+    if log_dropped > 0 {
+        line.push_str(&format!(" log_dropped={log_dropped}"));
+    }
+    if !summary_written {
+        line.push_str(" summary=unwritten");
+    }
+    line
 }
 
 /// Runs the command `argv` (as the process got it) names, with `seams`;
@@ -322,5 +349,26 @@ pub async fn run_cli(argv: &[String], seams: Seams) -> ExitCode {
             oneshot(task, &keypair, &endpoint).await
         }
         Command::CancelAll { keypair } => oneshot(Task::CancelAll, &keypair, &endpoint).await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_last_line_says_a_dropped_line_and_a_summary_not_written() {
+        assert_eq!(
+            last_line("duration", -0.25, 7, 0, true),
+            "QUOTER duration pnl_usd=-0.250000 fills=7"
+        );
+        assert_eq!(
+            last_line("interrupted", 0.0, 0, 3, true),
+            "QUOTER interrupted pnl_usd=0.000000 fills=0 log_dropped=3"
+        );
+        assert_eq!(
+            last_line("duration", 0.0, 0, 3, false),
+            "QUOTER duration pnl_usd=0.000000 fills=0 log_dropped=3 summary=unwritten"
+        );
     }
 }

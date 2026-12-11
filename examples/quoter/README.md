@@ -83,7 +83,10 @@ mass cancel; a cancelling side's modify answer leaves it cancelling (an
 `OrderCanceled`, `OrderExpired` and a fill that closes the order → none (from
 modifying too; a fill that does not close it leaves the state). A refused
 cancel (`OrderCancelRejected`, `OrderCancelDenied`) → resting when the node's
-order is open, else none. c = the larger of the side's refused cancels in a
+order is open, else none; `OrderCancelRejected` with reason
+`INFLIGHT_TIMEOUT` (the node's in-flight check giving up; the cancel can still
+land) is no refusal: it leaves the side cancelling, its wait counted from the
+cancel. c = the larger of the side's refused cancels in a
 row while the node held its order open (a submit and the side's none reset it)
 and its refused modifies in a row (a submit, an `OrderAccepted`, an
 `OrderUpdated` and the side's none reset it).
@@ -98,7 +101,7 @@ side's last submit, cancel or modify:
 | none, its last order cancelled for a requote | price p | submit at p |
 | none, otherwise | price p | submit at p when now − last ≥ gap (or never acted) |
 | resting at p₀ | none | cancel when now − last ≥ gap |
-| resting at p₀ | price p, size q | when \|p₀ − p\| ≥ `requote_steps` · step(p) and now − last ≥ gap: by `cancel`, cancel for a requote; by `replace`, modify to price p and quantity f + q, f = the node's filled quantity of the order |
+| resting at p₀ | price p, size q | when \|p₀ − p\| ≥ `requote_steps` · step(p) and now − last ≥ gap: by `cancel`, cancel for a requote; by `replace`, modify to price p and quantity f + q, f = the node's filled quantity of the order when the modify is sent (a fill of the old order that lands after it is not netted by the venue: Invariant 3) |
 | pending, cancelling, modifying | any | hold |
 
 The modifies of one decision go out as one call: `modify_order` for one side,
@@ -137,7 +140,9 @@ strategy caused (each submit, cancel and modify call, each mass cancel while an
 order is open, less each `OrderDenied` and `OrderCancelDenied`, and one per
 modify call when `OrderModifyDenied` answers its last order out; an order is
 out from the call until its `OrderUpdated`, its refusal other than
-`INFLIGHT_TIMEOUT`, or its close). Split: pnl = spread +
+`INFLIGHT_TIMEOUT`, or its close), counted from the start of trading: the
+clearing mass cancels of `--cancel-resting` before it are in `mass_cancels`,
+not in `transactions` or the network fee. Split: pnl = spread +
 markout − commission − network, spread = Σ σ·q·(F_fill − p), markout =
 Σ σ·q·(F − F_fill), F_fill = F at the fill's arrival.
 
@@ -222,9 +227,11 @@ the instrument (as in the exit, for the command's strategy) with its status and
 `drv-spot-order cancel --keypair <k> --instr <i> --side bid|ask --order-id <n>`
 (from its venue order id `<i>-<n>`; the adapter's tool); `run` prints them
 before the run log's writer is closed. A list that is not empty makes the exit
-code non-zero. A first SIGINT/SIGTERM sets the strategy's interrupt; a second
-one, or `exit_wait_s` + 30 s after the first (30 s for `rebalance` and
-`cancel-all`), stops the node at once.
+code non-zero. A first SIGINT/SIGTERM sets the strategy's interrupt, before
+anything is written of it; a second one, or `exit_wait_s` + 30 s after the
+first (30 s for `rebalance` and `cancel-all`), stops the node at once. From the
+signal to the process's exit, a write to stdout or stderr that fails (a closed
+pipe) is ignored: the stop, the summary and the exit code still come.
 
 **Run directory** (`dry-run`, `run`): `runs/<YYYYMMDDTHHMMSSZ>/` under the
 working directory, holding:
@@ -234,7 +241,9 @@ working directory, holding:
   also trade id, liquidity side, commission and `reconciliation`; for
   `updated` the event's venue order id, `new_price` and `new_quantity`; for
   `modify_rejected`, `modify_denied` and `modify_timeout` (an
-  `OrderModifyRejected` with reason `INFLIGHT_TIMEOUT`) the reason), per
+  `OrderModifyRejected` with reason `INFLIGHT_TIMEOUT`), and for
+  `cancel_rejected`, `cancel_denied` and `cancel_timeout` (an
+  `OrderCancelRejected` with reason `INFLIGHT_TIMEOUT`), the reason), per
   submit, cancel and mass cancel (with its reason), per modify (one line per
   order: client order id, side, `price` before, `desired`, `quantity` = the
   whole quantity asked, `filled`, `together` = sent with the other side), per
@@ -252,7 +261,9 @@ working directory, holding:
   (orders), modify transactions (calls), modify rejects (`OrderModifyRejected`
   and `OrderModifyDenied`, time-outs aside), modify time-outs
   (`OrderModifyRejected` with reason `INFLIGHT_TIMEOUT`), cancels, cancels
-  refused, mass cancels, pauses, fair-value gap pauses, stale suspensions,
+  refused (time-outs aside), cancel time-outs (`OrderCancelRejected` with
+  reason `INFLIGHT_TIMEOUT`), mass cancels, pauses, fair-value gap pauses,
+  stale suspensions,
   rejected, denied, pnl split (total, spread at fill, markout, fees), the
   orders outstanding at the end, the node's end, `log_dropped`, `log_flushed`,
   and in `dry-run` the tuning summary.
@@ -281,20 +292,26 @@ working directory, holding:
 
 The strategy queues each line of the three `.jsonl` files into a bounded queue
 of 16 384 lines and never waits on it; a writer thread writes and flushes each
-line. A full queue drops the line and counts it (`log_dropped`). At the end
-the process waits at most 60 s for the writer to write what is queued and
-flush (`log_flushed`: it did).
+line. A full queue drops the line and counts it (`log_dropped`), and so does
+a write that fails. At the end the process waits at most 60 s for the writer
+to write what is queued and flush (`log_flushed`: it did, and no write or
+flush failed).
 
 The last stdout line of `dry-run` and `run` is
 `QUOTER <reason> pnl_usd=<x> fills=<n>`, followed by ` log_dropped=<n>` when
-n > 0; exit 0 iff the reason is `duration` or `interrupted`, nothing is
-outstanding at the end and the node stopped clean.
+n > 0 and by ` summary=unwritten` when `summary.json` could not be written;
+exit 0 iff the reason is `duration` or `interrupted`, nothing is outstanding
+at the end, the node stopped clean and the summary was written.
 
 **Config:** one TOML file, every key in [`config/example.toml`](config/example.toml),
 which is a dust setup. Required, no default: `quantity_sol` (≥ 0.02),
 `target_sol`, `band_sol` (> 0, ≤ `target_sol`), `loss_total_usd`,
-`loss_hour_usd`, `rebalance_max_sol`, `duration_s` (each > 0). An unknown key,
-a missing required key or a value out of range refuses the file.
+`loss_hour_usd`, `rebalance_max_sol`, `duration_s` (each > 0). `exit_wait_s`
+is at most 86 400 s, `tick_ms` and `min_action_gap_ms` at most 86 400 000 ms.
+An unknown key, a missing required key or a value out of range refuses the
+file. A file that is not TOML of these keys is refused by its path, the line
+and column where it fails and toml's message; no line of the file is
+printed.
 
 **Seams** (the library `deriverse_quoter`). A binary calls
 `run_cli(argv, Seams { reference, gate })`; `drv-quoter` passes
@@ -320,7 +337,11 @@ a missing required key or a value out of range refuses the file.
 2. Every order is LIMIT GTC post-only; a bid is below the touch's ask and an
    ask above its bid, the strategy's own live orders included.
 3. No bid when I ≥ T + W, no ask when I ≤ T − W; a filled order moves I at
-   most to its edge.
+   most to its edge, except by `replace`: a fill of the old order that lands
+   after the replace was sent is not netted by the venue (the root README,
+   "Replacing quotes"), so the new order rests at the size asked before that
+   fill, and I can pass the edge by at most that fill, under one order's
+   quantity.
 4. At most one live order per side; one action (submit, cancel or modify) per
    side per `min_action_gap_ms` except the submit that completes a requote; no
    cancel or modify of a side while its modify is unanswered.
@@ -366,7 +387,8 @@ outstanding at the end) and `tests/node.rs` (the quoter in a `LiveNode` over
 the adapter's scripted RPC: both sides quoted and moved by one
 `modify_orders`, a stop's mass cancel; a fill, a one-sided `modify_order` and
 the account reconciled with the start plus the fills; a modify refused because
-its order was just filled; a reference move's pause). Live behaviour is
+its order was just filled; a reference move's pause; a cancel the node times
+out, which leaves the side cancelling until the cancel lands). Live behaviour is
 accepted by mainnet runs: `dry-run`, then `run` with dust, then a soak
 ([`tools/soak`](../../tools/soak/README.md)).
 

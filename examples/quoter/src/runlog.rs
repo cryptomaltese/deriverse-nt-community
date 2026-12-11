@@ -2,10 +2,10 @@
 //! `events.jsonl`, `fills.jsonl`, `equity.jsonl`; `summary.json` at exit.
 //! Lines go through a bounded queue to a writer thread, which writes and
 //! flushes each: the strategy's thread never waits on the disk. A full queue
-//! drops the line and counts it.
+//! drops the line and counts it, and so does a write that fails.
 
 use std::fs::File;
-use std::io::{LineWriter, Write as _};
+use std::io::{LineWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError};
@@ -79,6 +79,8 @@ pub struct Writer {
     done: Receiver<()>,
     handle: Option<JoinHandle<()>>,
     dropped: Arc<AtomicU64>,
+    /// A write or a flush failed.
+    failed: Arc<AtomicBool>,
 }
 
 impl RunLog {
@@ -96,28 +98,7 @@ impl RunLog {
             Ok(LineWriter::new(file))
         };
         let files = [open(NAMES[0])?, open(NAMES[1])?, open(NAMES[2])?];
-        let (tx, rx) = sync_channel(QUEUE_LINES);
-        let (done_tx, done) = std::sync::mpsc::channel();
-        let closing = Arc::new(AtomicBool::new(false));
-        let dropped = Arc::new(AtomicU64::new(0));
-        let flag = closing.clone();
-        let handle = std::thread::Builder::new()
-            .name("drv-quoter-runlog".to_owned())
-            .spawn(move || write_loop(&rx, files, &flag, &done_tx))
-            .map_err(|e| anyhow::anyhow!("run log writer: {e}"))?;
-        Ok((
-            Self {
-                dir,
-                tx,
-                dropped: dropped.clone(),
-            },
-            Writer {
-                closing,
-                done,
-                handle: Some(handle),
-                dropped,
-            },
-        ))
+        start(dir, files)
     }
 
     #[must_use]
@@ -150,14 +131,15 @@ impl RunLog {
 }
 
 impl Writer {
-    /// Lines dropped so far: the queue was full (or the writer gone).
+    /// Lines dropped so far: the queue was full (or the writer gone), or
+    /// the line's write failed.
     #[must_use]
     pub fn dropped(&self) -> u64 {
         self.dropped.load(Ordering::Relaxed)
     }
 
     /// Has the writer write and flush what is queued and end, waiting at
-    /// most `wait`; `true` when it did.
+    /// most `wait`; `true` when it did and no write or flush failed.
     pub fn close(&mut self, wait: Duration) -> bool {
         self.closing.store(true, Ordering::Release);
         let ended = self.done.recv_timeout(wait).is_ok();
@@ -166,27 +148,70 @@ impl Writer {
                 let _ = h.join();
             }
         }
-        ended
+        ended && !self.failed.load(Ordering::Acquire)
     }
+}
+
+/// The run log over `files` (events, fills, equity) of `dir`: the queue and
+/// the writer thread.
+fn start<W: Write + Send + 'static>(
+    dir: PathBuf,
+    files: [W; 3],
+) -> anyhow::Result<(RunLog, Writer)> {
+    let (tx, rx) = sync_channel(QUEUE_LINES);
+    let (done_tx, done) = std::sync::mpsc::channel();
+    let closing = Arc::new(AtomicBool::new(false));
+    let dropped = Arc::new(AtomicU64::new(0));
+    let failed = Arc::new(AtomicBool::new(false));
+    let lost = Lost {
+        dropped: dropped.clone(),
+        failed: failed.clone(),
+    };
+    let flag = closing.clone();
+    let handle = std::thread::Builder::new()
+        .name("drv-quoter-runlog".to_owned())
+        .spawn(move || write_loop(&rx, files, &flag, &done_tx, &lost))
+        .map_err(|e| anyhow::anyhow!("run log writer: {e}"))?;
+    Ok((
+        RunLog {
+            dir,
+            tx,
+            dropped: dropped.clone(),
+        },
+        Writer {
+            closing,
+            done,
+            handle: Some(handle),
+            dropped,
+            failed,
+        },
+    ))
+}
+
+/// Where the writer counts what it could not write.
+struct Lost {
+    dropped: Arc<AtomicU64>,
+    failed: Arc<AtomicBool>,
 }
 
 /// The writer: each queued line to its file, until closing and the queue
 /// empty (or every sender gone); then a flush.
-fn write_loop(
+fn write_loop<W: Write>(
     rx: &Receiver<(Target, String)>,
-    mut files: [LineWriter<File>; 3],
+    mut files: [W; 3],
     closing: &AtomicBool,
     done: &Sender<()>,
+    lost: &Lost,
 ) {
     loop {
         if closing.load(Ordering::Acquire) {
             while let Ok((target, line)) = rx.try_recv() {
-                write_line(&mut files, target, &line);
+                write_line(&mut files, target, &line, lost);
             }
             break;
         }
         match rx.recv_timeout(WRITER_POLL) {
-            Ok((target, line)) => write_line(&mut files, target, &line),
+            Ok((target, line)) => write_line(&mut files, target, &line, lost),
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
         }
@@ -194,16 +219,20 @@ fn write_loop(
     for (file, name) in files.iter_mut().zip(NAMES) {
         if let Err(e) = file.flush() {
             log::error!("cannot flush {name}: {e}");
+            lost.failed.store(true, Ordering::Release);
         }
     }
     let _ = done.send(());
 }
 
-/// A failed write is logged, not fatal: the run keeps its exit path.
-fn write_line(files: &mut [LineWriter<File>; 3], target: Target, line: &str) {
+/// A failed write is logged and counted as a dropped line, not fatal: the
+/// run keeps its exit path.
+fn write_line<W: Write>(files: &mut [W; 3], target: Target, line: &str, lost: &Lost) {
     let i = target.index();
     if let Err(e) = writeln!(files[i], "{line}") {
         log::error!("cannot write {}: {e}", NAMES[i]);
+        lost.dropped.fetch_add(1, Ordering::Relaxed);
+        lost.failed.store(true, Ordering::Release);
     }
 }
 
@@ -253,6 +282,29 @@ mod tests {
         drop(rx);
         log.fill(&json!({}));
         assert_eq!(dropped.load(Ordering::Relaxed), 4);
+    }
+
+    /// A file that refuses every write and every flush.
+    struct Broken;
+
+    impl Write for Broken {
+        fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::ErrorKind::StorageFull.into())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Err(std::io::ErrorKind::StorageFull.into())
+        }
+    }
+
+    #[test]
+    fn a_line_that_fails_to_write_is_dropped_and_the_close_says_not_flushed() {
+        let (mut log, mut writer) =
+            start(PathBuf::new(), [Broken, Broken, Broken]).expect("started");
+        log.event(&json!({"e": 1}));
+        log.fill(&json!({"f": 1}));
+        assert!(!writer.close(Duration::from_secs(30)), "flushed");
+        assert_eq!(writer.dropped(), 2);
     }
 
     #[test]

@@ -58,17 +58,19 @@ impl Default for SideState {
     }
 }
 
-/// The reason of the node's own `OrderModifyRejected` when its in-flight
-/// check gives up on a modify (nautilus-live 0.69.0,
-/// `src/execution/manager.rs:132`, emitted at line 2138 under the
+/// The reason of the node's own `OrderModifyRejected` or
+/// `OrderCancelRejected` when its in-flight check gives up on a modify or a
+/// cancel (nautilus-live 0.69.0, `src/execution/manager.rs:132`, emitted at
+/// line 2138 for an order pending an update or a cancel, under the
 /// `RetainUnresolved` recovery policy the adapter requires).
 pub const INFLIGHT_TIMEOUT: &str = "INFLIGHT_TIMEOUT";
 
-/// Whether a modify's refusal (`OrderModifyRejected` when `rejected`, else
-/// `OrderModifyDenied`) with `reason` is the node's in-flight time-out: the
-/// modify is not answered yet, and the side stays modifying.
+/// Whether a modify's or a cancel's refusal (the node's rejection when
+/// `rejected`, else a denial) with `reason` is the node's in-flight
+/// time-out: the command is not answered yet, and the side stays modifying,
+/// or cancelling.
 #[must_use]
-pub fn modify_timed_out(rejected: bool, reason: &str) -> bool {
+pub fn inflight_timed_out(rejected: bool, reason: &str) -> bool {
     rejected && reason == INFLIGHT_TIMEOUT
 }
 
@@ -213,8 +215,10 @@ impl SideState {
     }
 
     /// A mass cancel goes out at `now_ns`: a resting or modifying order is
-    /// cancelling (not for a requote), a pending one stays pending; no
-    /// replacement is due.
+    /// cancelling (not for a requote), a pending one stays pending, and a side
+    /// with no order has no replacement due. A side already cancelling stays
+    /// so: when its cancel was for a requote, the replacement is still due at
+    /// its `OrderCanceled`.
     pub fn mass_cancel_sent(&mut self, now_ns: u64) {
         if let OrderState::Modifying { price } = self.state {
             self.state = OrderState::Resting { price };
@@ -541,9 +545,9 @@ mod tests {
     fn the_node_s_in_flight_time_out_leaves_the_side_modifying_since_its_modify() {
         // Only the node's own rejection with that reason is a time-out; a
         // denial (nothing sent) and any other reason are refusals.
-        assert!(modify_timed_out(true, "INFLIGHT_TIMEOUT"));
-        assert!(!modify_timed_out(true, "DERIVERSE_EXPIRED"));
-        assert!(!modify_timed_out(false, "INFLIGHT_TIMEOUT"));
+        assert!(inflight_timed_out(true, "INFLIGHT_TIMEOUT"));
+        assert!(!inflight_timed_out(true, "DERIVERSE_EXPIRED"));
+        assert!(!inflight_timed_out(false, "INFLIGHT_TIMEOUT"));
         let mut s = resting();
         assert!(s.modify_sent(T0 + 2_000));
         // The time-out moves nothing: the side holds, waits since its modify,
@@ -595,6 +599,78 @@ mod tests {
         let state = |now: u64| {
             let (since, what) = s.waiting().expect("waiting");
             assert_eq!(what, "modify");
+            State {
+                interrupted: false,
+                pnl: 0.0,
+                pnl_hour: 0.0,
+                rejects_in_row: 0,
+                cancel_refused_in_row: most_refused_in_row(&[s, SideState::default()]),
+                waiting_s: now.saturating_sub(since) as f64 / 1e9,
+                elapsed_s: 1.0,
+            }
+        };
+        assert_eq!(stop_reason(&state(sent + 120_000_000_000), &limits), None);
+        assert_eq!(
+            stop_reason(&state(sent + 120_100_000_000), &limits),
+            Some(StopReason::NoAnswer)
+        );
+    }
+
+    #[test]
+    fn the_node_s_in_flight_time_out_of_a_cancel_leaves_the_side_cancelling_since_its_cancel() {
+        // A cancel's time-out is the node's rejection with that reason; a
+        // denial and any other reason are refusals.
+        assert!(inflight_timed_out(true, "INFLIGHT_TIMEOUT"));
+        assert!(!inflight_timed_out(true, "DERIVERSE_NOT_RESTING"));
+        assert!(!inflight_timed_out(false, "INFLIGHT_TIMEOUT"));
+        let mut s = resting();
+        assert!(s.cancel_sent(T0 + 2_000, true));
+        // The time-out moves nothing (no call): the side holds, waits since
+        // its cancel, and has no refusal counted.
+        let held = s;
+        assert_eq!(held.view(), SideView::Cancelling);
+        assert_eq!(held.waiting(), Some((T0 + 2_000, "cancel")));
+        assert_eq!(held.refused_in_row(), 0);
+        let p = plan(
+            T0 + 60_000_000_000,
+            [held.view(), SideState::default().view()],
+            [Some((Q - 5_000_000, 150_000_000)), None],
+            [0, 0],
+            2,
+            2_000,
+            RequoteBy::Cancel,
+        );
+        assert_eq!(p.actions, [Action::Hold, Action::Hold]);
+        // The cancel lands late: none, its replacement due.
+        s.canceled();
+        assert_eq!(s.state, OrderState::None);
+        assert!(s.replace);
+        // A late refusal with another reason is an ordinary one: resting at
+        // the node's price, one refused.
+        let mut refused = held;
+        refused.cancel_refused(true, Some(P));
+        assert_eq!(refused.state, OrderState::Resting { price: P });
+        assert_eq!(refused.cancels_refused, 1);
+    }
+
+    #[test]
+    fn a_side_held_by_a_cancel_time_out_stops_on_no_answer_counted_from_its_cancel() {
+        use crate::stops::{stop_reason, Limits, State, StopReason};
+        let limits = Limits {
+            loss_total_usd: 15.0,
+            loss_hour_usd: 5.0,
+            max_rejects_in_row: 5,
+            max_cancel_refused_in_row: 5,
+            answer_wait_s: 120.0,
+            duration_s: 14_400.0,
+        };
+        let sent = 1_000_000_000_000;
+        let mut s = resting();
+        assert!(s.cancel_sent(sent, false));
+        // The node's time-out moves nothing (no call).
+        let state = |now: u64| {
+            let (since, what) = s.waiting().expect("waiting");
+            assert_eq!(what, "cancel");
             State {
                 interrupted: false,
                 pnl: 0.0,

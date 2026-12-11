@@ -110,9 +110,10 @@ pub struct SignatureStatus {
 /// Send-error split (spec §1.6): a definitive RPC error response (preflight
 /// or program error; skip_preflight = false) is terminal — reason the node's
 /// text ([`endpoint_text`]), `err` the simulation's transaction error (`error.data.err`, as
-/// `SignatureStatus.err`) when the node returns one; a transport-level
-/// failure is UNKNOWN (the tx may have reached the leader) and resolves only
-/// via the Pending/expiry path (Invariant 5).
+/// `SignatureStatus.err`) when the node returns one — but one whose `err` is
+/// `"BlockhashNotFound"`, which forwarded nothing and stays Pending; a
+/// transport-level failure is UNKNOWN (the tx may have reached the leader)
+/// and resolves only via the Pending/expiry path (Invariant 5).
 #[derive(Debug)]
 pub enum SendError {
     Definitive {
@@ -159,8 +160,9 @@ pub trait SolanaRpc: Send + Sync {
         memcmp_offset0_base58: &str,
         data_slice: Option<(u64, u64)>,
     ) -> anyhow::Result<Vec<(String, Vec<u8>)>>;
-    /// `(blockhash_base58, last_valid_block_height)`.
-    async fn get_latest_blockhash(&self) -> anyhow::Result<(String, u64)>;
+    /// `(blockhash_base58, last_valid_block_height, context_slot)`, the
+    /// last the reply's `context.slot` (0 when the reply has none).
+    async fn get_latest_blockhash(&self) -> anyhow::Result<(String, u64, u64)>;
     async fn get_block_height(&self) -> anyhow::Result<u64>;
     /// `getEpochInfo` → `(absolute_slot, block_height)` — one atomic
     /// response, so BOTH readings come from the same answering node. The
@@ -191,6 +193,10 @@ pub trait SolanaRpc: Send + Sync {
     ) -> anyhow::Result<(u64, Option<SignatureStatus>)>;
     /// `sendTransaction` (base64, skipPreflight = false).
     async fn send_transaction(&self, tx_base64: &str) -> Result<String, SendError>;
+    /// `sendTransaction` of a transaction already sent (base64,
+    /// skipPreflight = true, maxRetries = 0): a resend (spec §1.6 step 7),
+    /// whose reply no outcome reads.
+    async fn resend_transaction(&self, tx_base64: &str) -> Result<String, SendError>;
     /// `(slot, err, log_messages, venue_instructions)` of a confirmed
     /// transaction, of version 0 or 1 (spec §2.1); `Ok(None)` if the node does not (yet) know the
     /// signature. `meta.logMessages` is null when

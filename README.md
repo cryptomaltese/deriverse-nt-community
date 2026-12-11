@@ -495,6 +495,14 @@ by the `program_id` override) the client takes the socket for dead and
 reconnects: one error line each time and a short gap in the notifications,
 while the periodic read of the order accounts still finds a fill.
 
+Orders, cancels and mass cancels go out by `sendTransaction`, preflighted at
+the client's commitment. While no status read finds a sent transaction, the
+client sends it again, the same signed bytes, with `skipPreflight: true` and
+`maxRetries: 0`, 2 s or more after its last send, until it reads the block
+height past the transaction's `last_valid_block_height`; the reply to such a
+resend decides nothing. A send refused at preflight with `Blockhash not
+found` is no reject: the transaction is resent at the next poll.
+
 ```rust
 let data_config = DeriverseDataClientConfig {
     rpc_url: Some("https://my-private-rpc.example.com".into()),

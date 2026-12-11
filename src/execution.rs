@@ -23,8 +23,8 @@
 //! MARKET: `P_mkt` over a fresh book read), signs one `NewSpotOrder`
 //! (`edge_price = 0`; (LIMIT, GTC): `ioc = 0`, and `order_type = 3` when
 //! post-only; any other order: `ioc = 1`, `order_type = 0`), inserts its
-//! ledger entry, logs `deriverse tx: client_order_id=… signature=… lvbh=…`,
-//! then sends and confirms it (spec §1.6).
+//! ledger entry, logs `deriverse tx: client_order_id=… signature=… lvbh=…
+//! blockhash=… context_slot=…`, then sends and confirms it (spec §1.6).
 //!
 //! Every event of one outcome, and every spec §1.8 `AccountState`, carries
 //! one `ts_event`: the wall-clock time at which the response resolving it
@@ -48,7 +48,8 @@
 //! order's. None, or one that names no entry of the table:
 //! `OrderCancelDenied(DERIVERSE_NOT_RESTING)`, nothing sent. Else one
 //! `SpotOrderCancel { side, instr_id, order_id }` of the entry, logged as
-//! `deriverse tx: cancel of <venue order id> signature=… lvbh=…`.
+//! `deriverse tx: cancel of <venue order id> signature=… lvbh=… blockhash=…
+//! context_slot=…`.
 //! `cancel_all_orders` targets the entries of the command's instrument, of
 //! its side when it names one, with or without a known order: none,
 //! nothing; with a side, one cancel per entry; with none, one
@@ -2282,8 +2283,9 @@ impl Runner {
 
     /// Sign `ix`, an instruction on instrument `instr_id`, against a
     /// blockhash read for it, insert the transaction as `op`'s ledger entry,
-    /// log `deriverse tx: … signature=… lvbh=…` (a submit as
-    /// `client_order_id=…`), then send and confirm it (spec §1.6): its
+    /// log `deriverse tx: … signature=… lvbh=… blockhash=… context_slot=…`
+    /// (a submit as `client_order_id=…`; `context_slot` the blockhash read's),
+    /// then send and confirm it (spec §1.6): its
     /// signature and its outcome. `own`: a submit's order. `Err`: the spec
     /// §1.9 pre-send reason of a blockhash or build error, or of a signature
     /// another entry holds; nothing was sent and `op` has no entry. A send
@@ -2301,12 +2303,12 @@ impl Runner {
                 .luts
                 .get(&instr_id)
                 .with_context(|| format!("instrument {instr_id} is not in the venue directory"))?;
-            let (hash, lvbh) = t.rpc.get_latest_blockhash().await?;
+            let (hash, lvbh, hash_slot) = t.rpc.get_latest_blockhash().await?;
             let lut = std::slice::from_ref(lut);
             let tx = self.builder().build_signed_tx(&[ix], &t.key, &hash, lut)?;
-            anyhow::Ok((tx, lvbh))
+            anyhow::Ok((tx, hash, lvbh, hash_slot))
         };
-        let (tx, lvbh) = signed.await.map_err(|e| submit_error(&e))?;
+        let (tx, hash, lvbh, hash_slot) = signed.await.map_err(|e| submit_error(&e))?;
         let signature = tx.signature_base58();
         let record = TxRecord {
             signature: signature.clone(),
@@ -2331,14 +2333,11 @@ impl Runner {
             Operation::Submit(client_order_id) => format!("client_order_id={client_order_id}"),
             Operation::Cancel(cancel) => cancel.to_string(),
         };
-        log::info!("deriverse tx: {what} signature={signature} lvbh={lvbh}");
-        let outcome = match t.sender.submit_and_confirm(&tx, lvbh).await {
-            Ok(outcome) => outcome,
-            Err(e) => {
-                log::warn!("deriverse: {op} send of {signature} failed ({e:#}): polling it");
-                t.sender.poll_to_outcome(&signature, lvbh).await.into()
-            }
-        };
+        log::info!(
+            "deriverse tx: {what} signature={signature} lvbh={lvbh} blockhash={hash} \
+             context_slot={hash_slot}"
+        );
+        let outcome = t.sender.submit_and_confirm(&tx, lvbh).await;
         Ok((signature, outcome))
     }
 

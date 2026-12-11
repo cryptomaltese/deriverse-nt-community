@@ -25,6 +25,29 @@
   line for the order, answers `OrderCancelRejected(DERIVERSE_PROGRAM_ERROR: no cancel report)`
   for it; the first cancel's `OrderCanceled` comes at the end of its wait. Each hand-over that
   waits, and the one that ends the wait, is logged at `info` with `[log:take-off-wait]`.
+- **An order refused at preflight with `Blockhash not found` was rejected, and a transaction
+  that did not land waited out its expiry proof (0.1.0 to 0.2.2).** The client sent each
+  transaction once, preflighted, and left resending to the endpoint. A send whose preflight ran
+  on a node that did not hold the transaction's blockhash, though the blockhash was current, was
+  answered `Transaction simulation failed: Blockhash not found`, with nothing forwarded, and the
+  order took `OrderRejected`. A transaction that did not land stayed unseen until the expiry
+  proof, about 141 s at mainnet slot times, and its order then took `OrderCanceled` (a cancel,
+  `OrderCancelRejected(DERIVERSE_EXPIRED)`). While a transaction's latest status read
+  finds nothing and the height proof of its expiry has not been read, the client now sends it
+  again, the same signed bytes, as `sendTransaction` with `skipPreflight: true` and
+  `maxRetries: 0`, at the first poll 2 s (`tx::send::REBROADCAST_INTERVAL_MS`) or more after its
+  last send; a status seen and then gone resumes the resends. One resend of a transaction is in
+  flight at most, no poll waits for one, and a resend's reply decides nothing. A send answered
+  with `error.data.err` `"BlockhashNotFound"` leaves the transaction pending, resent at the
+  first poll: it lands, or its expiry is proven. Every other error reply to a send is rejected
+  as before. Cancels and mass cancels are resent alike; the poll restarted at `connect` resends
+  nothing, and a transaction seen at its first status read costs no extra call. The `deriverse
+  tx:` line also carries the blockhash and the `context.slot` of the read that gave it, and the
+  client logs at `info` each resend, the height proof's `slot_A`, the expiry proof's
+  `context.slot`, and a `BlockhashNotFound` taken as pending. For code that builds on this
+  crate's types: `SolanaRpc` has `resend_transaction`, `get_latest_blockhash` yields the reply's
+  `context.slot` third, and `TxSender::submit_and_confirm` returns `SubmitOutcome`, a send
+  answered with another signature being polled inside it.
 - **An `AccountState` could mix two chain states (0.1.0 to 0.2.2).** The account-state read
   took the ClientPrimary account (the Token rows and the `SpotOrders` rows) in one
   `getAccountInfo`, then each orders row's `SpotClientInfo` (available and in-orders tokens) in

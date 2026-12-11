@@ -31,7 +31,9 @@
 //! sends; `SendScript::default()` when none is set). `get_signature_status`,
 //! `get_signature_status_searched` and `get_transaction` read the script of
 //! the signature they name; `get_epoch_info`, which names none, reads the
-//! script of the latest `get_signature_status` signature.
+//! script of the latest `get_signature_status` signature. Each
+//! `resend_transaction` records the base64 it was sent and takes the next
+//! resend result (empty ⇒ `Ok`); it moves no script.
 
 #![allow(dead_code)] // each test crate mounting this module uses a subset
 
@@ -84,6 +86,8 @@ pub const USDC_TOKEN_ID: u32 = 1;
 pub const WSOL_TOKEN_ID: u32 = 2;
 /// `last_valid_block_height` of the scripted blockhash.
 pub const BLOCKHASH_LVBH: u64 = 340_000_000;
+/// `context.slot` of every scripted `getLatestBlockhash` reply.
+pub const BLOCKHASH_SLOT: u64 = 359_999_800;
 /// `getEpochInfo.absoluteSlot` of the default scripts (slot_A).
 pub const SLOT_A: u64 = 360_000_000;
 /// Slot of the default confirmed transaction.
@@ -128,6 +132,7 @@ pub enum Method {
     GetSignatureStatus,
     GetSignatureStatusSearched,
     SendTransaction,
+    ResendTransaction,
     GetTransaction,
     GetMultipleAccounts,
     GetSignaturesForAddress,
@@ -239,6 +244,8 @@ struct State {
     blockhashes: Option<Seq<(String, u64)>>,
     send_results: VecDeque<Result<(), SendError>>,
     sent: Vec<String>,
+    resend_results: VecDeque<Result<(), SendError>>,
+    resent: Vec<String>,
     templates: Vec<SendScript>,
     live: HashMap<String, SendScript>,
     /// The signature of every `get_signature_status` call, in order.
@@ -450,6 +457,12 @@ impl ScriptedRpc {
         self.st().send_results.push_back(result);
     }
 
+    /// Queue a `resend_transaction` result: resends take them in order; an
+    /// empty queue answers `Ok`.
+    pub fn push_resend(&self, result: Result<(), SendError>) {
+        self.st().resend_results.push_back(result);
+    }
+
     /// Confirm scripts by send index (module doc).
     pub fn set_send_scripts(&self, scripts: Vec<SendScript>) {
         self.st().templates = scripts;
@@ -511,6 +524,12 @@ impl ScriptedRpc {
     #[must_use]
     pub fn sent(&self) -> Vec<String> {
         self.st().sent.clone()
+    }
+
+    /// The base64 of every `resend_transaction` call, whatever its result.
+    #[must_use]
+    pub fn resent(&self) -> Vec<String> {
+        self.st().resent.clone()
     }
 
     /// The `context.slot` of the next order-state `get_multiple_accounts`
@@ -643,17 +662,18 @@ impl SolanaRpc for ScriptedRpc {
         Ok(answer)
     }
 
-    async fn get_latest_blockhash(&self) -> anyhow::Result<(String, u64)> {
+    async fn get_latest_blockhash(&self) -> anyhow::Result<(String, u64, u64)> {
         let mut st = self.st();
         let fails = st.blockhash_fails;
         st.answered(Method::GetLatestBlockhash);
         if fails {
             anyhow::bail!("scripted getLatestBlockhash failure");
         }
-        Ok(match st.blockhashes.as_mut() {
+        let (hash, lvbh) = match st.blockhashes.as_mut() {
             Some(answers) => answers.next(),
             None => (blockhash(), BLOCKHASH_LVBH),
-        })
+        };
+        Ok((hash, lvbh, BLOCKHASH_SLOT))
     }
 
     async fn get_block_height(&self) -> anyhow::Result<u64> {
@@ -713,6 +733,19 @@ impl SolanaRpc for ScriptedRpc {
         st.live.insert(sig.clone(), script);
         let answer = st.send_results.pop_front().unwrap_or(Ok(())).map(|()| sig);
         st.answered(Method::SendTransaction);
+        answer
+    }
+
+    async fn resend_transaction(&self, tx_base64: &str) -> Result<String, SendError> {
+        let mut st = self.st();
+        st.resent.push(tx_base64.to_string());
+        let sig = tx_signature(tx_base64);
+        let answer = st
+            .resend_results
+            .pop_front()
+            .unwrap_or(Ok(()))
+            .map(|()| sig);
+        st.answered(Method::ResendTransaction);
         answer
     }
 

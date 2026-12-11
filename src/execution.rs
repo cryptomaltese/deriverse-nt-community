@@ -268,7 +268,7 @@ use std::time::Duration;
 
 use anyhow::Context;
 use async_trait::async_trait;
-use drv_models::log::SpotFillOrderReport;
+use drv_models::log::{SpotFillOrderReport, SpotOrderCancelReport, SpotPlaceOrderReport};
 use drv_models::state::spots::spot_infos::SpotClientInfo;
 use drv_models::state::types::AssetRecord;
 use ed25519_dalek::SigningKey;
@@ -392,13 +392,15 @@ pub struct OrderTable {
 }
 
 /// What the ledger holds an applied transaction as (spec §1.9 Apply).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Role {
     /// The submit of an order. `wire_price`: the LIMIT price sent, raw;
     /// `None` for a MARKET order, which is sent with `ioc = 1`.
     Submit { wire_price: Option<i64> },
     /// A cancel or a mass cancel.
     Cancel,
+    /// A replace: the order each quote replaces, in quote order.
+    Replace(Vec<OrderKey>),
     /// No entry of the ledger.
     Other,
 }
@@ -417,11 +419,28 @@ pub struct Fill {
 }
 
 /// One NT event of an applied transaction (spec §1.9), in emission order.
-/// The first four are the submit's own order's; the last two an entry's.
+/// `Accepted`, `Updated` and a submit's `Filled`, `Canceled` and
+/// `CanceledShort` are the submit's own order's; `Replaced`, and a replace's
+/// `Filled`, `Canceled` and `CanceledShort` under its `new`, a replace
+/// member's; the others an entry's.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Effect {
     /// `OrderAccepted(P.order_id)`.
     Accepted(OrderKey),
+    /// A replace member's `OrderUpdated`: its order moves from venue order
+    /// `old` to `new`, `P`'s, of whole quantity `quantity` (what `old` had
+    /// filled, `carried`, plus `P.qty`) at `price` (`P.price`), raw.
+    Replaced {
+        old: OrderKey,
+        new: OrderKey,
+        quantity: i64,
+        price: i64,
+    },
+    /// A replace's take-off line left less of `old` than the table held
+    /// (`C.qty < remaining`): fills the client has not applied came before
+    /// it. The entry's `OrderStatusReport` as an open order, the entry with
+    /// `remaining` the line's `qty`.
+    TakenOffShort(OrderKey, Entry),
     /// `OrderFilled`, taker.
     Filled(OrderKey, Fill),
     /// `OrderUpdated(price = P.price)`: the order rests at another price
@@ -564,11 +583,14 @@ pub struct Rebased {
 ///   `remaining` moves by the difference, unless the read's is the one as
 ///   of `head` less its first k ≥ 1 fills of `seq_no ≥ head` in `seq_no`
 ///   order (`left_by_fills_past`).
-/// - An entry the read does not hold goes.
+/// - An entry the read does not hold goes, unless `deferred` names it: the
+///   old order of a member of an open replace, which that replace's own
+///   take-off line takes off.
 /// - An order of the read that the table as of `head` does not hold, and
 ///   that no movement of the journal names, becomes an entry, `quantity =
-///   quantity_of(key, remaining)`, unless `open_submit`: a submit on the
-///   instrument is still to be applied, and may be the one that placed it.
+///   quantity_of(key, remaining)`, unless `open_placement`: a submit or a
+///   replace on the instrument is still to be applied, and may be the one
+///   that placed it.
 ///
 /// The journal keeps the movements of `seq_no ≥ head`, which the next
 /// settle may undo.
@@ -577,7 +599,8 @@ pub fn rebase(
     journal: &mut Vec<Move>,
     instr_id: u32,
     read: &OrderState,
-    open_submit: bool,
+    open_placement: bool,
+    deferred: &[OrderKey],
     quantity_of: impl Fn(&OrderKey, i64) -> i64,
 ) -> Rebased {
     let mut out = Rebased::default();
@@ -623,7 +646,7 @@ pub fn rebase(
             None => {
                 let untouched =
                     !table.entries.contains_key(&key) && !journal.iter().any(|m| m.key == key);
-                if untouched && open_submit {
+                if untouched && open_placement {
                     out.left_out.push(key);
                 } else if untouched {
                     let entry = Entry {
@@ -639,7 +662,7 @@ pub fn rebase(
             }
         }
     }
-    for key in going(table, &held, read) {
+    for key in going(table, &held, read, deferred) {
         if let Some(entry) = table.entries.remove(&key) {
             out.gone.push((key, entry));
         }
@@ -670,11 +693,17 @@ fn left_by_fills_past(journal: &[Move], key: OrderKey, head: i64, was: i64, read
 
 /// The entries a re-base on `read` takes off (spec §1.9 Re-base, the
 /// second bullet): each that `held`, the table as of the read's head,
-/// holds and the read does not, and that the table still holds.
-fn going(table: &OrderTable, held: &BTreeMap<OrderKey, Entry>, read: &OrderState) -> Vec<OrderKey> {
+/// holds and the read does not, and that the table still holds, but those
+/// `deferred` names: the old orders of open replaces.
+fn going(
+    table: &OrderTable,
+    held: &BTreeMap<OrderKey, Entry>,
+    read: &OrderState,
+    deferred: &[OrderKey],
+) -> Vec<OrderKey> {
     held.keys()
         .filter(|key| !read.orders.iter().any(|o| o.order_id == key.1))
-        .filter(|key| table.entries.contains_key(key))
+        .filter(|key| table.entries.contains_key(key) && !deferred.contains(key))
         .copied()
         .collect()
 }
@@ -738,6 +767,15 @@ pub struct Applied {
 /// | no submit, null logs | `anomaly`; no line is read |
 /// | no submit, not whole | `anomaly`, naming the cut and the venue invocations that do not close before it; its lines are read by the rows of any transaction |
 /// | any transaction: a tag-11 or tag-14 line of `c` with no instrument (spec §1.5), or a tag-11 line naming an entry that does not admit it | one text in `errors`; the other lines are read |
+/// | a replace of old orders `o_1…o_n`, whole: each `C_i` names an entry; `n` tag-10 lines; each `P_i` with `ioc = 0` on `C_i`'s side; each `F_i` convertible; `N_i` iff `P_i.qty − Σ F_i.qty > 0`, with `N_i.qty` equal to it; `fees_i` convertible | per line, in log order: at `C_i` the entry `o_i` goes, with `TakenOffShort` when `C_i` left less than its `remaining`, one text in `errors` when more; at `P_i`, `Replaced` with `quantity = carried_i + P_i.qty`, `carried_i` = `o_i`'s `quantity − C_i.qty`; per `F_i`, `Filled` under `P_i`'s order (`fees_i` on the last); at `N_i`, the entry `{P_i.side, P_i.price, carried_i + P_i.qty, N_i.qty}`, or, for a held order, `Canceled` or `CanceledShort` in its place |
+/// | a replace, any other logs (null: no line is read) | `anomaly`: each `C_i` takes its entry off as above; each member with `P_i` on its side, `Replaced` (`carried_i` from its entry, `quantity − remaining`, without `C_i`) and one `Filled` per convertible `F_i`; no entry |
+///
+/// A replace's lines: `C_i` = the tag-13 line naming `o_i`, read whatever
+/// its `client_id` and `seq_no`, never by the fifth row; the tag-10 lines in
+/// log order are the members' sorted by side, bids first, then in quote
+/// order, a member's side being its `C_i`'s, else its entry's; `P_i`'s
+/// group = `P_i`, the tag-11 lines `F_i` up to the next tag-10 line, a
+/// tag-12 line `N_i` among them, and `fees_i` = Σ their tag-15 `fees`.
 ///
 /// The fourth and fifth rows do not read a line whose `seq_no` is below its
 /// instrument's `base.head`. The caller applies a transaction once, by
@@ -843,25 +881,78 @@ pub fn apply(
     out.effects.extend(own_key.map(Effect::Accepted));
     out.placed = place.map(|p| ((p.instr_id.0, p.order_id), p.qty));
     let of_ledger = role == Role::Cancel;
+    // A replace's members, and whether its lines are its first row's.
+    let mut quotes = match &role {
+        Role::Replace(olds) => quotes(table, olds, &reports, ctxs, &mut anomalies),
+        _ => Vec::new(),
+    };
+    let whole = anomalies.is_empty();
     // The tag-16 line the lines below it are under: its client and instrument.
     let mut mass = None;
     for (i, (event, instr)) in reports.iter().enumerate() {
         match event {
-            DeriverseLogEvent::SpotPlaceOrder(_) | DeriverseLogEvent::SwapOrder(_) => mass = None,
+            DeriverseLogEvent::SpotPlaceOrder(p) => {
+                mass = None;
+                let placing = quotes.iter_mut().find_map(|q| {
+                    let g = q.group.as_mut().filter(|g| g.at == i)?;
+                    Some((q.old, q.carried, g))
+                });
+                if let Some((old, carried, group)) = placing {
+                    let new = group.new_order();
+                    group.held = table.canceled.remove(&new);
+                    out.effects.push(Effect::Replaced {
+                        old,
+                        new,
+                        quantity: carried.saturating_add(p.qty),
+                        price: p.price,
+                    });
+                }
+            }
+            DeriverseLogEvent::SwapOrder(_) => mass = None,
             DeriverseLogEvent::SpotFillOrder(f) => {
                 if let (Some(key), true) = (own_key, place_at.is_some_and(|at| i > at)) {
                     if let Some(Some(fill)) = taker.next() {
                         out.effects.push(Effect::Filled(key, fill));
                     }
                 }
+                let quoted = quotes.iter().find_map(|q| {
+                    let g = q.group.as_ref()?;
+                    let (_, fill) = g.fills.iter().find(|(at, _)| *at == i)?;
+                    Some((g.new_order(), fill.clone()?))
+                });
+                if let Some((new, fill)) = quoted {
+                    out.effects.push(Effect::Filled(new, fill));
+                }
                 if c == Some(f.client_id.0) {
                     maker_fill(table, f, *instr, ctxs, &mut out);
                 }
             }
+            DeriverseLogEvent::SpotNewOrder(n) if whole => {
+                let resting = quotes.iter_mut().find_map(|q| {
+                    let g = q.group.as_mut().filter(|g| g.rests == Some(i))?;
+                    Some((q.carried, g))
+                });
+                if let Some((carried, group)) = resting {
+                    let p = group.place;
+                    let rested = Entry {
+                        side: p.side,
+                        price: p.price,
+                        quantity: carried.saturating_add(p.qty),
+                        remaining: n.qty,
+                    };
+                    let key = group.new_order();
+                    rest(table, key, rested, n.seq_no, group.held.take(), &mut out);
+                }
+            }
             DeriverseLogEvent::SpotOrderCancel(r) => {
                 mass = None;
-                let (key, ours) = ((r.instr_id.0, r.order_id), c == Some(r.client_id.0));
-                cancel_line(table, key, (r.qty, r.seq_no), of_ledger, ours, &mut out);
+                match quotes.iter().find(|q| q.take_off == Some(i)) {
+                    Some(q) => take_off(table, q.old, r, &mut out),
+                    None => {
+                        let (key, ours) = ((r.instr_id.0, r.order_id), c == Some(r.client_id.0));
+                        cancel_line(table, key, (r.qty, r.seq_no), of_ledger, ours, &mut out);
+                    }
+                }
             }
             DeriverseLogEvent::SpotOrderRevoke(r) if c == Some(r.client_id.0) => match instr {
                 Some(instr_id) => {
@@ -887,7 +978,8 @@ pub fn apply(
     }
 
     let Role::Submit { wire_price } = role else {
-        out.anomaly = unread;
+        // No submit: the cut or null logs, and a replace's other causes.
+        out.anomaly = (!anomalies.is_empty()).then(|| anomalies.join("; "));
         return out;
     };
     // A cancel of the ledger, applied before this submit, took its order off.
@@ -896,59 +988,17 @@ pub fn apply(
         out.anomaly = Some(anomalies.join("; "));
         return out;
     }
-    match (place, rests, held) {
-        (Some(p), Some(n), Some((left, left_at))) => {
+    match (place, rests) {
+        (Some(p), Some(n)) => {
             let key = (p.instr_id.0, p.order_id);
-            // No entry is made. As of a head between its `N` and the held
-            // line, the order rested with what `N` left.
             let rested = Entry {
                 side: p.side,
                 price: p.price,
                 quantity: p.qty,
                 remaining: n.qty,
             };
-            for (seq_no, moved) in [(n.seq_no, Moved::Made), (left_at, Moved::Gone(rested))] {
-                out.moves.push(Move { seq_no, key, moved });
-            }
-            if (0..n.qty).contains(&left) {
-                // Fills the client has not applied came before the cancel.
-                let reported = Entry {
-                    remaining: left,
-                    ..rested
-                };
-                out.effects.push(Effect::CanceledShort(key, reported));
-            } else {
-                if left != n.qty {
-                    out.errors.push(format!(
-                        "{} was cancelled with {left} left by its line, and its own submit \
-                         left {} of it",
-                        venue_order_id(key),
-                        n.qty
-                    ));
-                }
-                out.effects.push(Effect::Canceled(own_key));
-            }
-        }
-        (Some(p), Some(n), None) => {
-            let key = (p.instr_id.0, p.order_id);
-            let entry = Entry {
-                side: p.side,
-                price: p.price,
-                quantity: p.qty,
-                remaining: n.qty,
-            };
-            let mut moved = |moved| {
-                out.moves.push(Move {
-                    seq_no: n.seq_no,
-                    key,
-                    moved,
-                });
-            };
-            if let Some(old) = table.entries.insert(key, entry) {
-                moved(Moved::Gone(old));
-            }
-            moved(Moved::Made);
-            if wire_price != Some(p.price) {
+            let entry = rest(table, key, rested, n.seq_no, held, &mut out);
+            if entry && wire_price != Some(p.price) {
                 let update = ctxs
                     .get(&key.0)
                     .with_context(|| format!("instrument {} not in the venue directory", key.0))
@@ -971,13 +1021,263 @@ pub fn apply(
                 }
             }
         }
-        (Some(p), None, _) if filled < i128::from(p.qty) => {
+        (Some(p), None) if filled < i128::from(p.qty) => {
             out.effects.push(Effect::Canceled(own_key));
         }
-        (Some(_), None, _) => {}
-        (None, _, _) => out.effects.push(Effect::Canceled(None)),
+        (Some(_), None) => {}
+        (None, _) => out.effects.push(Effect::Canceled(None)),
     }
     out
+}
+
+/// A placed order `key` rests as `rested`, its `N` at `n_seq_no` (spec §1.9
+/// Apply, the first row and the replace rows); `true` when it became an
+/// entry. `held`: a cancel of the ledger, applied before, took it off,
+/// leaving `(qty, seq_no)`. Then no entry is made, and its cancel follows:
+/// `CanceledShort` when the held line left less than `N` did, else
+/// `Canceled`, one text in `errors` when it left more. As of a head between
+/// its `N` and the held line it rested as `rested`: `out.moves` holds its
+/// making and its leaving.
+fn rest(
+    table: &mut OrderTable,
+    key: OrderKey,
+    rested: Entry,
+    n_seq_no: i64,
+    held: Option<(i64, i64)>,
+    out: &mut Applied,
+) -> bool {
+    let Some((left, left_at)) = held else {
+        if let Some(old) = table.entries.insert(key, rested) {
+            out.moves.push(Move {
+                seq_no: n_seq_no,
+                key,
+                moved: Moved::Gone(old),
+            });
+        }
+        out.moves.push(Move {
+            seq_no: n_seq_no,
+            key,
+            moved: Moved::Made,
+        });
+        return true;
+    };
+    for (seq_no, moved) in [(n_seq_no, Moved::Made), (left_at, Moved::Gone(rested))] {
+        out.moves.push(Move { seq_no, key, moved });
+    }
+    if (0..rested.remaining).contains(&left) {
+        // Fills the client has not applied came before the cancel.
+        let reported = Entry {
+            remaining: left,
+            ..rested
+        };
+        out.effects.push(Effect::CanceledShort(key, reported));
+    } else {
+        if left != rested.remaining {
+            out.errors.push(format!(
+                "{} was cancelled with {left} left by its line, and its own placement left {} \
+                 of it",
+                venue_order_id(key),
+                rested.remaining
+            ));
+        }
+        out.effects.push(Effect::Canceled(Some(key)));
+    }
+    false
+}
+
+/// One member of a replace (spec §1.9 Apply, the replace rows): the order
+/// its quote replaces, and its lines.
+struct Quote {
+    old: OrderKey,
+    /// `C`: the index of its take-off line.
+    take_off: Option<usize>,
+    /// Its side: its take-off line's, else its entry's.
+    side: Option<u8>,
+    /// What the old order had filled.
+    carried: i64,
+    /// Its place group, when it has one on its side.
+    group: Option<Group>,
+}
+
+/// A replace's place group: `P`, and the indexes of its lines.
+struct Group {
+    /// `P`'s index.
+    at: usize,
+    place: SpotPlaceOrderReport,
+    /// Each tag-11 line's index, and its taker fill when it converts.
+    fills: Vec<(usize, Option<Fill>)>,
+    /// The index of the `N` its quote admits.
+    rests: Option<usize>,
+    /// The new order is held: a cancel of the ledger, applied before, took
+    /// it off (set at `P`).
+    held: Option<(i64, i64)>,
+}
+
+impl Group {
+    fn new_order(&self) -> OrderKey {
+        (self.place.instr_id.0, self.place.order_id)
+    }
+}
+
+/// A replace's members and their lines (spec §1.9 Apply, the replace rows):
+/// `C_i` the tag-13 line naming `olds[i]`; the tag-10 lines in log order
+/// are the members' sorted by side, bids first, each side in quote order;
+/// a group runs to the next tag-10 line. Every reason its lines are not its
+/// first row's goes to `anomalies`.
+fn quotes(
+    table: &OrderTable,
+    olds: &[OrderKey],
+    reports: &[(DeriverseLogEvent, Option<u32>)],
+    ctxs: &HashMap<u32, InstrCtx>,
+    anomalies: &mut Vec<String>,
+) -> Vec<Quote> {
+    let mut quotes: Vec<Quote> = olds
+        .iter()
+        .map(|old| {
+            let take_off = reports.iter().position(|(e, _)| {
+                matches!(e, DeriverseLogEvent::SpotOrderCancel(r)
+                    if (r.instr_id.0, r.order_id) == *old)
+            });
+            let line = take_off.and_then(|at| match reports[at].0 {
+                DeriverseLogEvent::SpotOrderCancel(r) => Some(r),
+                _ => None,
+            });
+            let entry = table.entries.get(old);
+            let id = venue_order_id(*old);
+            match (line, entry) {
+                (None, _) => anomalies.push(format!("no take-off line of {id}")),
+                (Some(_), None) => {
+                    anomalies.push(format!("the take-off line of {id} names no entry"))
+                }
+                (Some(_), Some(_)) => {}
+            }
+            let carried = match (line, entry) {
+                (Some(r), Some(e)) => e.quantity.saturating_sub(r.qty),
+                (None, Some(e)) => e.quantity - e.remaining,
+                (_, None) => 0,
+            };
+            Quote {
+                old: *old,
+                take_off,
+                side: line.map(|r| r.side).or(entry.map(|e| e.side)),
+                carried,
+                group: None,
+            }
+        })
+        .collect();
+    let places: Vec<usize> = (0..reports.len())
+        .filter(|&at| matches!(reports[at].0, DeriverseLogEvent::SpotPlaceOrder(_)))
+        .collect();
+    if places.len() != quotes.len() {
+        anomalies.push(format!(
+            "{} SpotPlaceOrder line(s) for {} quotes",
+            places.len(),
+            quotes.len()
+        ));
+    }
+    let mut by_side: Vec<usize> = (0..quotes.len())
+        .filter(|&i| quotes[i].side.is_some())
+        .collect();
+    by_side.sort_by_key(|&i| quotes[i].side);
+    for (g, (&at, &i)) in places.iter().zip(&by_side).enumerate() {
+        let DeriverseLogEvent::SpotPlaceOrder(p) = reports[at].0 else {
+            continue;
+        };
+        let new = venue_order_id((p.instr_id.0, p.order_id));
+        let quote = &mut quotes[i];
+        if quote.side != Some(p.side) {
+            anomalies.push(format!(
+                "the group of {new} is on side {}: it is not its member's, {} on side {:?}",
+                p.side,
+                venue_order_id(quote.old),
+                quote.side
+            ));
+            continue;
+        }
+        if p.ioc != 0 {
+            anomalies.push(format!("the place line of {new} has ioc = {}", p.ioc));
+        }
+        let span = (at + 1)..places.get(g + 1).copied().unwrap_or(reports.len());
+        let mut fill_at = Vec::new();
+        let mut lines = Vec::new();
+        let (mut fees, mut new_order) = (0_i128, None);
+        for j in span {
+            match reports[j].0 {
+                DeriverseLogEvent::SpotFillOrder(f) => {
+                    fill_at.push(j);
+                    lines.push(f);
+                }
+                DeriverseLogEvent::SpotNewOrder(n) if new_order.is_none() => {
+                    new_order = Some((j, n));
+                }
+                DeriverseLogEvent::SpotFees(f) => fees += i128::from(f.fees),
+                _ => {}
+            }
+        }
+        let fills = own_fills(&lines, fees, p.instr_id.0, ctxs, anomalies);
+        let left = i128::from(p.qty) - lines.iter().map(|f| i128::from(f.qty)).sum::<i128>();
+        let rests = match new_order {
+            Some((j, n)) if left > 0 && i128::from(n.qty) == left => Some(j),
+            Some((_, n)) => {
+                anomalies.push(format!(
+                    "SpotNewOrder for {} in the group of {new}: its quote admits one only for \
+                     the {left} it left",
+                    n.qty
+                ));
+                None
+            }
+            None if left > 0 => {
+                anomalies.push(format!("no SpotNewOrder for the {left} left of {new}"));
+                None
+            }
+            None => None,
+        };
+        quote.group = Some(Group {
+            at,
+            place: p,
+            fills: fill_at.into_iter().zip(fills).collect(),
+            rests,
+            held: None,
+        });
+    }
+    quotes
+}
+
+/// A replace's take-off line of `key` (spec §1.9 Apply, the replace rows):
+/// the entry goes, with `TakenOffShort` when the line left less than its
+/// `remaining` (fills the client has not applied came before it), one text
+/// in `errors` when it left more. What a settle undoes is the entry as the
+/// table held it.
+fn take_off(
+    table: &mut OrderTable,
+    key: OrderKey,
+    line: &SpotOrderCancelReport,
+    out: &mut Applied,
+) {
+    let Some(entry) = table.entries.remove(&key) else {
+        return;
+    };
+    out.moves.push(Move {
+        seq_no: line.seq_no,
+        key,
+        moved: Moved::Gone(entry),
+    });
+    if (0..entry.remaining).contains(&line.qty) {
+        let reported = Entry {
+            remaining: line.qty,
+            ..entry
+        };
+        out.effects.push(Effect::TakenOffShort(key, reported));
+    } else if line.qty != entry.remaining {
+        out.errors.push(format!(
+            "{} was taken off by its replace with {} left (seq_no {}), and the table held {} of \
+             it",
+            venue_order_id(key),
+            line.qty,
+            line.seq_no,
+            entry.remaining
+        ));
+    }
 }
 
 /// Why a transaction with a cut is not whole (spec §1.5), naming the cut
@@ -2775,7 +3075,7 @@ impl Runner {
             apply(
                 table,
                 c,
-                role,
+                role.clone(),
                 logs,
                 venue_instructions,
                 &t.program_id,
@@ -2895,6 +3195,13 @@ impl Runner {
                 (Effect::EntryCanceledShort(key, left), _) => {
                     let order = resting.order_of(key);
                     self.send_entry_report(*key, left, order, Stated::Canceled, ts);
+                }
+                (Effect::TakenOffShort(key, left), _) => {
+                    let order = resting.order_of(key);
+                    self.send_entry_report(*key, left, order, Stated::Open, ts);
+                }
+                (effect @ Effect::Replaced { .. }, _) => {
+                    log::error!("{at}: no order to name: {effect:?} is not emitted");
                 }
                 (Effect::NoEntryCanceled(key, left), _) => {
                     let id = venue_order_id(*key);
@@ -3273,7 +3580,7 @@ impl Runner {
             resting.prune_applied();
             return;
         }
-        let going = going(table, &held, read);
+        let going = going(table, &held, read, &[]);
         if !going.is_empty() && marked.insert(instr_id) {
             let entries: Vec<String> = going
                 .iter()
@@ -3295,9 +3602,15 @@ impl Runner {
              {})",
             read.slot, read.head
         );
-        let rebased = rebase(table, journal, instr_id, read, open, |key, remaining| {
-            quantity_of(placed, cached, key, remaining)
-        });
+        let rebased = rebase(
+            table,
+            journal,
+            instr_id,
+            read,
+            open,
+            &[],
+            |key, remaining| quantity_of(placed, cached, key, remaining),
+        );
         for e in &rebased.errors {
             log::error!("{at}: {e}");
         }
@@ -4848,6 +5161,19 @@ mod tests {
             .iter()
             .map(|e| match e {
                 Effect::Accepted(k) => format!("Accepted {}", venue_order_id(*k)),
+                Effect::Replaced {
+                    old,
+                    new,
+                    quantity,
+                    price,
+                } => format!(
+                    "Replaced {} {} {quantity} {price}",
+                    venue_order_id(*old),
+                    venue_order_id(*new)
+                ),
+                Effect::TakenOffShort(k, left) => {
+                    format!("TakenOffShort {} {}", venue_order_id(*k), left.remaining)
+                }
                 Effect::Filled(k, f) => format!("Filled {} {}", venue_order_id(*k), fill(f)),
                 Effect::Updated {
                     key,
@@ -5333,7 +5659,15 @@ mod tests {
             fill(13, 690, 1_000, 76_000_000_000, 11),
             new_order(2_000, 12),
         ]);
-        let out = apply(&mut table, Some(C), role, &lines, None, PROGRAM_ID, &ctxs());
+        let out = apply(
+            &mut table,
+            Some(C),
+            role.clone(),
+            &lines,
+            None,
+            PROGRAM_ID,
+            &ctxs(),
+        );
         assert_eq!(
             shown(&out),
             [
@@ -5443,7 +5777,7 @@ mod tests {
             let out = apply(
                 &mut entries,
                 Some(C),
-                role,
+                role.clone(),
                 &cut,
                 count,
                 PROGRAM_ID,
@@ -6023,7 +6357,7 @@ mod tests {
         // went that no applied report took. The fill at 21 is past the head.
         let (mut t, mut journal) = moved_table();
         let r = read(77, 21, &[(700, 0, 2_400), (690, 1, 500), (691, 0, 800)]);
-        let out = rebase(&mut t, &mut journal, 0, &r, false, |_, q| q);
+        let out = rebase(&mut t, &mut journal, 0, &r, false, &[], |_, q| q);
         assert_eq!(out.reported, [(0, 700)]);
         assert_eq!((out.made, out.gone, out.errors), (vec![], vec![], vec![]));
         assert_eq!(remaining(&t.entries), [(700, 1_400)]);
@@ -6048,7 +6382,7 @@ mod tests {
     fn a_re_base_drops_what_the_read_lacks_and_takes_what_the_table_lacks() {
         let (mut t, mut journal) = moved_table();
         let r = read(77, 42, &[(705, 1, 40)]);
-        let out = rebase(&mut t, &mut journal, 0, &r, false, |key, q| {
+        let out = rebase(&mut t, &mut journal, 0, &r, false, &[], |key, q| {
             assert_eq!((*key, q), ((0, 705), 40));
             100
         });
@@ -6081,7 +6415,7 @@ mod tests {
     fn a_re_base_makes_no_entry_while_a_submit_on_the_instrument_is_open() {
         let (mut t, mut journal) = moved_table();
         let r = read(77, 42, &[(700, 0, 2_000), (705, 1, 40)]);
-        let out = rebase(&mut t, &mut journal, 0, &r, true, |_, q| q);
+        let out = rebase(&mut t, &mut journal, 0, &r, true, &[], |_, q| q);
         let left_out = Rebased {
             left_out: vec![(0, 705)],
             ..Default::default()
@@ -6089,7 +6423,7 @@ mod tests {
         assert_eq!(out, left_out, "left out, and counted for the warn");
         assert_eq!(remaining(&t.entries), [(700, 2_000)]);
         assert_eq!(t.base[&0], (77, 42), "the read is settled all the same");
-        let out = rebase(&mut t, &mut journal, 0, &r, false, |_, q| q);
+        let out = rebase(&mut t, &mut journal, 0, &r, false, &[], |_, q| q);
         assert_eq!(out.made, [(0, 705)]);
     }
 
@@ -6102,7 +6436,7 @@ mod tests {
         // less than the table did.
         let (mut t, mut journal) = moved_table();
         let r = read(77, 11, &[(690, 1, 300), (691, 0, 800)]);
-        let out = rebase(&mut t, &mut journal, 0, &r, false, |_, q| q);
+        let out = rebase(&mut t, &mut journal, 0, &r, false, &[], |_, q| q);
         assert_eq!(out, Rebased::default());
         assert_eq!(
             remaining(&t.entries),
@@ -6138,11 +6472,11 @@ mod tests {
         let at = |left| read(77, 21, &[(700, 0, left), (690, 1, 500), (691, 0, 800)]);
         for left in [2_000, 1_700, 1_500] {
             let (mut t, mut journal) = (t.clone(), journal.clone());
-            let out = rebase(&mut t, &mut journal, 0, &at(left), false, |_, q| q);
+            let out = rebase(&mut t, &mut journal, 0, &at(left), false, &[], |_, q| q);
             assert_eq!(out, Rebased::default(), "{left}");
             assert_eq!(remaining(&t.entries), [(700, 1_500)], "{left}");
         }
-        let out = rebase(&mut t, &mut journal, 0, &at(1_800), false, |_, q| q);
+        let out = rebase(&mut t, &mut journal, 0, &at(1_800), false, &[], |_, q| q);
         assert_eq!(out.reported, [(0, 700)]);
         assert_eq!(remaining(&t.entries), [(700, 300)]);
     }
@@ -6157,12 +6491,12 @@ mod tests {
     fn a_re_base_makes_no_entry_of_an_order_a_movement_of_the_journal_names() {
         let (mut t, mut journal) = moved_table();
         let r = read(77, 42, &[(700, 0, 2_000), (690, 1, 500), (691, 0, 800)]);
-        let out = rebase(&mut t, &mut journal, 0, &r, false, |_, q| q);
+        let out = rebase(&mut t, &mut journal, 0, &r, false, &[], |_, q| q);
         assert_eq!(out, Rebased::default());
         assert_eq!(remaining(&t.entries), [(700, 2_000)]);
         assert!(journal.is_empty(), "settled at head 42");
         let r = read(78, 42, &[(700, 0, 2_000), (691, 0, 800)]);
-        let out = rebase(&mut t, &mut journal, 0, &r, false, |_, q| q);
+        let out = rebase(&mut t, &mut journal, 0, &r, false, &[], |_, q| q);
         assert_eq!(out.made, [(0, 691)]);
     }
 
@@ -6174,7 +6508,7 @@ mod tests {
         // fill of 1 000 past the head leaves 2 000, and 2 000 − 2 100 < 0.
         let (mut t, mut journal) = moved_table();
         let r = read(77, 21, &[(700, 0, 900), (690, 1, 500), (691, 0, 800)]);
-        let out = rebase(&mut t, &mut journal, 0, &r, false, |_, q| q);
+        let out = rebase(&mut t, &mut journal, 0, &r, false, &[], |_, q| q);
         assert_eq!((out.reported, out.errors.len()), (vec![], 1));
         assert!(out.errors[0].contains("0-700"), "{}", out.errors[0]);
         assert_eq!(remaining(&t.entries), [(700, 2_000)]);
@@ -6239,7 +6573,7 @@ mod tests {
         let (mut t, mut journal) = held_then_submitted(1_200);
         let between = read(77, 15, &[(701, 0, 1_200)]);
         assert!(!agrees(&as_of(&t, &journal, 0, 15), 0, &between));
-        let out = rebase(&mut t, &mut journal, 0, &between, false, |_, q| q);
+        let out = rebase(&mut t, &mut journal, 0, &between, false, &[], |_, q| q);
         assert_eq!(out, Rebased::default());
         assert!(t.entries.is_empty());
         assert_eq!(t.base[&0], (77, 15));
@@ -6433,7 +6767,7 @@ mod tests {
                 let out = apply(
                     &mut entries,
                     Some(C),
-                    role,
+                    role.clone(),
                     &lines,
                     count,
                     PROGRAM_ID,
@@ -6449,12 +6783,648 @@ mod tests {
 
             let mut entries = table(&[(690, 0, 1)]);
             let before = entries.clone();
-            let out = apply(&mut entries, Some(C), role, &[], None, PROGRAM_ID, &ctxs());
+            let out = apply(
+                &mut entries,
+                Some(C),
+                role.clone(),
+                &[],
+                None,
+                PROGRAM_ID,
+                &ctxs(),
+            );
             assert_eq!(out.effects, vec![], "{role:?}");
             let reason = out.anomaly.expect("an anomaly");
             assert!(reason.contains("no log messages"), "{reason}");
             assert_eq!(entries, before);
         }
+    }
+
+    // ── A replace of the ledger (spec §1.9 Apply, the replace rows) ─────
+
+    /// Tag 10 of a replace's quote: our new order `order_id` on `side`, `qty`
+    /// at `price`, `ioc = 0`.
+    fn quote(order_id: i64, side: u8, qty: i64, price: i64, seq_no: i64) -> String {
+        line(&SpotPlaceOrderReport {
+            tag: log_type::SPOT_PLACE_ORDER,
+            side,
+            client_id: ClientId(C),
+            order_id,
+            qty,
+            price,
+            seq_no,
+            ..Default::default()
+        })
+    }
+
+    /// Tag 13 of a replace: the take-off of our order `order_id` on `side`
+    /// of instrument 0, which left `qty` of it.
+    fn take_off(order_id: i64, side: u8, qty: i64, seq_no: i64) -> String {
+        line(&SpotOrderCancelReport {
+            tag: log_type::SPOT_ORDER_CANCEL,
+            side,
+            client_id: ClientId(C),
+            instr_id: InstrId(0),
+            order_id,
+            qty,
+            seq_no,
+            ..Default::default()
+        })
+    }
+
+    /// Tag 12 on `side`: `qty` of the quote before it rests.
+    fn rests(side: u8, qty: i64, seq_no: i64) -> String {
+        line(&SpotNewOrderReport {
+            tag: log_type::SPOT_NEW_ORDER,
+            side,
+            qty,
+            seq_no,
+            ..Default::default()
+        })
+    }
+
+    /// `logs` applied as our replace of instrument 0's orders `olds`, in
+    /// quote order.
+    fn replace_on(table: &mut OrderTable, olds: &[i64], logs: &[String]) -> Applied {
+        let role = Role::Replace(olds.iter().map(|o| (0, *o)).collect());
+        apply(table, Some(C), role, logs, None, PROGRAM_ID, &ctxs())
+    }
+
+    /// The log lines of a whole `getTransaction` reply.
+    fn reply_logs(reply: &str) -> Vec<String> {
+        let v: serde_json::Value = serde_json::from_str(reply).expect("reply json");
+        assert!(v["result"]["meta"]["err"].is_null());
+        v["result"]["meta"]["logMessages"]
+            .as_array()
+            .expect("logMessages")
+            .iter()
+            .map(|l| l.as_str().expect("log line").to_string())
+            .collect()
+    }
+
+    /// An entry of instrument 0 resting whole: `(order_id, side, qty,
+    /// price)`.
+    fn whole_entry((order_id, side, qty, price): (i64, u8, i64, i64)) -> (OrderKey, Entry) {
+        let entry = Entry {
+            side,
+            price,
+            quantity: qty,
+            remaining: qty,
+        };
+        ((0, order_id), entry)
+    }
+
+    /// Spec §1.9 Apply, the replace rows, on the replies of the mainnet runs
+    /// of 2026-12-11 (`tests/fixtures/mainnet_tx/`): a bid (run 1, run 3b at
+    /// a post-only price the venue moved to the best bid, run 8 at a size
+    /// that locks the whole balance), an ask as quote 0 and a bid as quote 1
+    /// (run 2: the take-off lines in quote order, the place groups bids
+    /// first), two bids (run 2b: the groups in quote order), and a bid that
+    /// crosses and fills whole against the pool (run 10: 13, 10, 11, 15, no
+    /// 12). Each old entry goes; each member moves to the order of the group
+    /// of its side, at the price and of the quantity its lines carry; a
+    /// quote that rests becomes an entry. No cancel, no anomaly.
+    #[test]
+    fn the_mainnet_replaces_move_each_member_to_the_order_its_group_places() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/mainnet_tx/");
+        let runs: [(&str, Vec<(i64, u8, i64, i64)>, Vec<&str>, Vec<(i64, u8, i64, i64)>); 6] = [
+            (
+                "5BVEwCi2HXyQJCiuL92fRywR3LRVdnAPtXByBumSDSjTu2uE2zMMR8TeiMHCjNJfgN1xGDqUufaYmxHhrn2FxGJz",
+                vec![(171_371_209, 0, 20_000_000, 54_405_000_000)],
+                vec!["Replaced 0-171371209 0-171371409 20000000 53830000000"],
+                vec![(171_371_409, 0, 20_000_000, 53_830_000_000)],
+            ),
+            (
+                "2RrjAbzf2TF2rgeKj9YqjE3uTqh1kT1u91YndWYvSiTstuNE6ikLESf6hJtfxWUmR4H1yS9aWrwwD8tu6tMJhqFL",
+                vec![
+                    (171_371_563, 1, 20_000_000, 60_160_000_000),
+                    (171_371_409, 0, 20_000_000, 53_830_000_000),
+                ],
+                vec![
+                    "Replaced 0-171371409 0-171371667 20000000 53255000000",
+                    "Replaced 0-171371563 0-171371668 20000000 60765000000",
+                ],
+                vec![
+                    (171_371_667, 0, 20_000_000, 53_255_000_000),
+                    (171_371_668, 1, 20_000_000, 60_765_000_000),
+                ],
+            ),
+            (
+                "2VhnWK4ehgLCVnqHmLaqeWdBLv5zqn8QE4eaRohkTepcL1wKQdCdrSh1qsMFgf2fpoK2zkCD6NjmbyzNPsyzAuQ8",
+                vec![
+                    (171_371_885, 0, 20_000_000, 52_900_000_000),
+                    (171_371_886, 0, 20_000_000, 53_600_000_000),
+                ],
+                vec![
+                    "Replaced 0-171371885 0-171371971 20000000 53300000000",
+                    "Replaced 0-171371886 0-171371972 20000000 52600000000",
+                ],
+                vec![
+                    (171_371_971, 0, 20_000_000, 53_300_000_000),
+                    (171_371_972, 0, 20_000_000, 52_600_000_000),
+                ],
+            ),
+            (
+                "27LxHpK3k6TPjR8e8dfCCg4DU9NCHSW6jBXLHa2iKmXgkjsJX23oHn7CkuesPZCsBuM3SESGQbJp8ASCQ1PzTUFs",
+                vec![(171_372_088, 0, 20_000_000, 52_750_000_000)],
+                vec!["Replaced 0-171372088 0-171372654 20000000 57265000000"],
+                vec![(171_372_654, 0, 20_000_000, 57_265_000_000)],
+            ),
+            (
+                "3YRP799yS73FFxW2Ma8CYm9MeKmqin1CjUpEdygWmyzYHdVjxWCUMrNe3yXbnpN5NwSX4jAZjSw4anvU856XCt3t",
+                vec![(171_374_085, 0, 1_850_000_000, 54_415_000_000)],
+                vec!["Replaced 0-171374085 0-171374086 1850000000 54000000000"],
+                vec![(171_374_086, 0, 1_850_000_000, 54_000_000_000)],
+            ),
+            (
+                "2DxHYGj7BTPNZC8UFFCPG8wkVaCzBFTWjsU7ztKqtcuxBxtxNX2DbYA7av3nUgN9JpNF6ufuNvCMMuWJx119Msq2",
+                vec![(171_371_971, 0, 20_000_000, 53_300_000_000)],
+                vec![
+                    "Replaced 0-171371971 0-171373202 20000000 57400000000",
+                    "Filled 0-171373202 0-521027736 0.020000000 57.275650000 0.00010500 USDC",
+                ],
+                vec![],
+            ),
+        ];
+        for (signature, before, effects, after) in runs {
+            let reply = std::fs::read_to_string(format!("{dir}{signature}.json")).expect("fixture");
+            let mut t = OrderTable {
+                entries: before.iter().copied().map(whole_entry).collect(),
+                ..Default::default()
+            };
+            let olds: Vec<i64> = before.iter().map(|o| o.0).collect();
+            let out = replace_on(&mut t, &olds, &reply_logs(&reply));
+            assert_eq!(shown(&out), effects, "{signature}");
+            assert_eq!((&out.anomaly, &out.errors), (&None, &vec![]), "{signature}");
+            let entries: BTreeMap<OrderKey, Entry> =
+                after.iter().copied().map(whole_entry).collect();
+            assert_eq!(t.entries, entries, "{signature}");
+            let gone = out
+                .moves
+                .iter()
+                .filter(|m| matches!(m.moved, Moved::Gone(_)))
+                .map(|m| m.key.1);
+            assert_eq!(
+                gone.collect::<Vec<_>>(),
+                olds,
+                "{signature}: in quote order"
+            );
+            let made = out.moves.iter().filter(|m| m.moved == Moved::Made);
+            assert_eq!(made.count(), after.len(), "{signature}");
+        }
+    }
+
+    /// The pairing rule for more than two quotes of mixed sides: the place
+    /// groups come bids first, then asks, each side in quote order. Quotes
+    /// ask 700, bid 701, ask 702: groups bid (701's), ask (700's), ask
+    /// (702's). A group whose side is not its member's is the anomaly row.
+    #[test]
+    fn a_replace_pairs_its_place_groups_bids_first_then_asks_each_in_quote_order() {
+        let mut t = OrderTable {
+            entries: [(700, 1, 10, 80), (701, 0, 20, 70), (702, 1, 30, 81)]
+                .into_iter()
+                .map(whole_entry)
+                .collect(),
+            ..Default::default()
+        };
+        let lines = logs(&[
+            take_off(700, 1, 10, 20),
+            take_off(701, 0, 20, 21),
+            take_off(702, 1, 30, 22),
+            quote(811, 0, 21, 71, 23),
+            rests(0, 21, 24),
+            quote(810, 1, 11, 82, 25),
+            rests(1, 11, 26),
+            quote(812, 1, 31, 83, 27),
+            rests(1, 31, 28),
+        ]);
+        let out = replace_on(&mut t, &[700, 701, 702], &lines);
+        assert_eq!(
+            shown(&out),
+            [
+                "Replaced 0-701 0-811 21 71",
+                "Replaced 0-700 0-810 11 82",
+                "Replaced 0-702 0-812 31 83",
+            ]
+        );
+        assert_eq!((out.anomaly, out.errors), (None, vec![]));
+        assert_eq!(order_ids(&t), [810, 811, 812]);
+    }
+
+    /// Spec §1.9 Table, an entry's `quantity`: the new order carries what
+    /// its old order filled, `carried = quantity − C.qty`. Entry 700: 3 000,
+    /// of which 1 000 filled by an applied fill. Its take-off line leaves
+    /// 2 000: the order's whole quantity is 1 000 + `P.qty`. Leaves 1 500 (a
+    /// fill of 500 no feeder applied came first): the old entry's report as
+    /// an open order with 1 500 left, before the `Replaced`, and 1 500 +
+    /// `P.qty`. Leaves 2 001: one error. What a settle undoes is the entry as
+    /// the table held it.
+    #[test]
+    fn a_replaced_order_carries_what_its_old_order_filled() {
+        let was = Entry {
+            side: 0,
+            price: 76_000_000_000,
+            quantity: 3_000,
+            remaining: 2_000,
+        };
+        for (left, effects, quantity, errors) in [
+            (
+                2_000,
+                vec!["Replaced 0-700 0-800 3500 77500000000"],
+                3_500,
+                0,
+            ),
+            (
+                1_500,
+                vec![
+                    "TakenOffShort 0-700 1500",
+                    "Replaced 0-700 0-800 4000 77500000000",
+                ],
+                4_000,
+                0,
+            ),
+            (
+                2_001,
+                vec!["Replaced 0-700 0-800 3499 77500000000"],
+                3_499,
+                1,
+            ),
+        ] {
+            let mut t = OrderTable {
+                entries: BTreeMap::from([((0, 700), was)]),
+                ..Default::default()
+            };
+            let lines = logs(&[
+                take_off(700, 0, left, 20),
+                quote(800, 0, 2_500, PRICE, 21),
+                rests(0, 2_500, 22),
+            ]);
+            let out = replace_on(&mut t, &[700], &lines);
+            assert_eq!(shown(&out), effects, "left {left}");
+            assert_eq!(out.errors.len(), errors, "left {left}: {:?}", out.errors);
+            assert_eq!(out.anomaly, None);
+            if let Effect::TakenOffShort(_, reported) = &out.effects[0] {
+                assert_eq!(
+                    *reported,
+                    Entry {
+                        remaining: left,
+                        ..was
+                    }
+                );
+            }
+            let made = Entry {
+                side: 0,
+                price: PRICE,
+                quantity,
+                remaining: 2_500,
+            };
+            assert_eq!(t.entries, BTreeMap::from([((0, 800), made)]), "left {left}");
+            let moves = [
+                Move {
+                    seq_no: 20,
+                    key: (0, 700),
+                    moved: Moved::Gone(was),
+                },
+                Move {
+                    seq_no: 22,
+                    key: (0, 800),
+                    moved: Moved::Made,
+                },
+            ];
+            assert_eq!(out.moves, moves, "left {left}");
+        }
+    }
+
+    /// A quote that crosses: the tag-11 lines of its group are its taker
+    /// fills, under its new order, and the tag-15 fees of its group ride its
+    /// last fill. The other member's group has none.
+    #[test]
+    fn a_crossing_quote_s_fills_and_fees_are_its_own_group_s() {
+        let mut t = table(&[(700, 0, 3_000), (701, 1, 2_000)]);
+        let lines = logs(&[
+            take_off(700, 0, 3_000, 20),
+            take_off(701, 1, 2_000, 21),
+            quote(800, 0, 3_000, PRICE, 22),
+            fill(13, 690, 1_000, 76_000_000_000, 23),
+            fill(0, 0, 500, 76_100_000_000, 24),
+            fees(7, 25),
+            rests(0, 1_500, 26),
+            quote(801, 1, 2_000, PRICE + 1_000_000_000, 27),
+            rests(1, 2_000, 28),
+        ]);
+        let out = replace_on(&mut t, &[700, 701], &lines);
+        assert_eq!(
+            shown(&out),
+            [
+                "Replaced 0-700 0-800 3000 77500000000",
+                "Filled 0-800 0-23 0.000001000 76.000000000 0.00000000 USDC",
+                "Filled 0-800 0-24 0.000000500 76.100000000 0.00000700 USDC",
+                "Replaced 0-701 0-801 2000 78500000000",
+            ]
+        );
+        assert_eq!((out.anomaly, out.errors), (None, vec![]));
+        let remaining: Vec<(i64, i64, i64)> = t
+            .entries
+            .iter()
+            .map(|(k, e)| (k.1, e.quantity, e.remaining))
+            .collect();
+        assert_eq!(remaining, [(800, 3_000, 1_500), (801, 2_000, 2_000)]);
+    }
+
+    /// An own match: a quote that crosses our own resting ask 690. Its line
+    /// is the quote's taker fill and the entry's maker fill (Apply, the
+    /// fourth row), in that order.
+    #[test]
+    fn a_replace_s_quote_matched_against_an_own_entry_fills_both() {
+        let mut t = table(&[(700, 0, 3_000), (690, 1, 1_000)]);
+        let lines = logs(&[
+            take_off(700, 0, 3_000, 20),
+            quote(800, 0, 3_000, PRICE, 21),
+            fill_of_ours(1, 690, 1_000, 9, 22),
+            rests(0, 2_000, 23),
+        ]);
+        let out = replace_on(&mut t, &[700], &lines);
+        assert_eq!(
+            shown(&out),
+            [
+                "Replaced 0-700 0-800 3000 77500000000",
+                "Filled 0-800 0-22 0.000001000 76.000000000 0.00000000 USDC",
+                "EntryFilled 0-690 0-22-M 0.000001000 76.000000000 -0.00000900 USDC",
+            ]
+        );
+        assert_eq!((out.anomaly, out.errors), (None, vec![]));
+        assert_eq!(order_ids(&t), [800]);
+    }
+
+    /// Spec §1.9 Apply, the replace rows: a cancel of the ledger applied
+    /// before the replace took the new order off (held). The member moves to
+    /// it, its fills follow, then its `OrderCanceled`, or the order's
+    /// `CANCELED` report when the held line left less than `N` did. No
+    /// entry; as of a head between its `N` and the held line it rested.
+    #[test]
+    fn a_held_new_order_is_canceled_after_its_fills_and_makes_no_entry() {
+        let filled = "Filled 0-800 0-22 0.000001000 76.000000000 0.00000000 USDC";
+        for (left, last, errors) in [
+            (2_000, "Canceled 0-800", 0),
+            (1_200, "CanceledShort 0-800 1200", 0),
+            (2_001, "Canceled 0-800", 1),
+        ] {
+            let mut t = table(&[(700, 0, 3_000)]);
+            t.canceled.insert((0, 800), (left, 40));
+            let lines = logs(&[
+                take_off(700, 0, 3_000, 20),
+                quote(800, 0, 3_000, PRICE, 21),
+                fill(13, 690, 1_000, 76_000_000_000, 22),
+                rests(0, 2_000, 23),
+            ]);
+            let out = replace_on(&mut t, &[700], &lines);
+            assert_eq!(
+                shown(&out),
+                ["Replaced 0-700 0-800 3000 77500000000", filled, last],
+                "left {left}"
+            );
+            assert_eq!(out.errors.len(), errors, "left {left}: {:?}", out.errors);
+            assert_eq!(out.anomaly, None);
+            assert_eq!(t, OrderTable::default(), "left {left}");
+            let rested = Entry {
+                side: 0,
+                price: PRICE,
+                quantity: 3_000,
+                remaining: 2_000,
+            };
+            if let Effect::CanceledShort(_, reported) = &out.effects[2] {
+                assert_eq!(
+                    *reported,
+                    Entry {
+                        remaining: left,
+                        ..rested
+                    }
+                );
+            }
+            let moved: Vec<(i64, i64, Moved)> = out
+                .moves
+                .iter()
+                .map(|m| (m.seq_no, m.key.1, m.moved))
+                .collect();
+            let was = table(&[(700, 0, 3_000)]).entries[&(0, 700)];
+            assert_eq!(
+                moved,
+                [
+                    (20, 700, Moved::Gone(was)),
+                    (23, 800, Moved::Made),
+                    (40, 800, Moved::Gone(rested)),
+                ]
+            );
+        }
+    }
+
+    /// Spec §1.9 Apply, the replace's anomaly row, cause by cause, on a bid
+    /// 700 (3 000) and an ask 701 (2 000) replaced by 800 and 801. Null
+    /// logs: no line is read. Any other cause: each take-off line read takes
+    /// its entry off, each member with its group moves to its new order
+    /// (`Replaced`) with the fills the mapping converts, and no entry is
+    /// made. A group whose side is not its member's is no member's.
+    #[test]
+    fn each_anomaly_cause_retains_the_replace_and_moves_what_its_lines_read() {
+        let c0 = take_off(700, 0, 3_000, 20);
+        let c1 = take_off(701, 1, 2_000, 21);
+        let p0 = quote(800, 0, 3_000, PRICE, 22);
+        let n0 = rests(0, 3_000, 23);
+        let p1 = quote(801, 1, 2_000, PRICE, 24);
+        let n1 = rests(1, 2_000, 25);
+        let r0 = "Replaced 0-700 0-800 3000 77500000000";
+        let r1 = "Replaced 0-701 0-801 2000 77500000000";
+        let ioc = line(&SpotPlaceOrderReport {
+            tag: log_type::SPOT_PLACE_ORDER,
+            ioc: 1,
+            side: 1,
+            client_id: ClientId(C),
+            order_id: 801,
+            qty: 2_000,
+            price: PRICE,
+            seq_no: 24,
+            ..Default::default()
+        });
+        let no_price = fill(13, 690, 1_000, i64::MIN, 30);
+        let both = || table(&[(700, 0, 3_000), (701, 1, 2_000)]);
+        let cases: Vec<(&str, OrderTable, Vec<String>, Vec<&str>, &str, Vec<i64>)> = vec![
+            (
+                "null logs",
+                both(),
+                vec![],
+                vec![],
+                "no log messages",
+                vec![700, 701],
+            ),
+            (
+                "no take-off of 701",
+                both(),
+                logs(&[c0.clone(), p0.clone(), n0.clone(), p1.clone(), n1.clone()]),
+                vec![r0, "Replaced 0-701 0-801 2000 77500000000"],
+                "no take-off line of 0-701",
+                vec![701],
+            ),
+            (
+                "a take-off naming no entry",
+                table(&[(700, 0, 3_000)]),
+                logs(&[
+                    c0.clone(),
+                    c1.clone(),
+                    p0.clone(),
+                    n0.clone(),
+                    p1.clone(),
+                    n1.clone(),
+                ]),
+                vec![r0, r1],
+                "names no entry",
+                vec![],
+            ),
+            (
+                "one place line for two quotes",
+                both(),
+                logs(&[c0.clone(), c1.clone(), p0.clone(), n0.clone()]),
+                vec![r0],
+                "1 SpotPlaceOrder line(s) for 2 quotes",
+                vec![],
+            ),
+            (
+                "ioc",
+                both(),
+                logs(&[
+                    c0.clone(),
+                    c1.clone(),
+                    p0.clone(),
+                    n0.clone(),
+                    ioc,
+                    n1.clone(),
+                ]),
+                vec![r0, r1],
+                "ioc",
+                vec![],
+            ),
+            (
+                "sides crossed",
+                both(),
+                logs(&[
+                    c0.clone(),
+                    c1.clone(),
+                    quote(800, 1, 3_000, PRICE, 22),
+                    rests(1, 3_000, 23),
+                    quote(801, 0, 2_000, PRICE, 24),
+                    rests(0, 2_000, 25),
+                ]),
+                vec![],
+                "is not its member's",
+                vec![],
+            ),
+            (
+                "an N the quote does not admit",
+                both(),
+                logs(&[
+                    c0.clone(),
+                    c1.clone(),
+                    p0.clone(),
+                    rests(0, 2_999, 23),
+                    p1.clone(),
+                    n1.clone(),
+                ]),
+                vec![r0, r1],
+                "SpotNewOrder",
+                vec![],
+            ),
+            (
+                "no N",
+                both(),
+                logs(&[c0.clone(), c1.clone(), p0.clone(), p1.clone(), n1.clone()]),
+                vec![r0, r1],
+                "no SpotNewOrder",
+                vec![],
+            ),
+            (
+                "a fill not convertible",
+                both(),
+                logs(&[
+                    c0.clone(),
+                    c1.clone(),
+                    p0.clone(),
+                    no_price,
+                    rests(0, 2_000, 31),
+                    p1.clone(),
+                    n1.clone(),
+                ]),
+                vec![r0, r1],
+                "unmappable SpotFillOrder",
+                vec![],
+            ),
+            (
+                "not whole",
+                both(),
+                truncated(&[c0.clone(), c1.clone(), p0.clone(), n0.clone()]),
+                vec![r0],
+                "do not close",
+                vec![],
+            ),
+        ];
+        for (case, mut t, lines, effects, anomaly, left) in cases {
+            let role = Role::Replace(vec![(0, 700), (0, 701)]);
+            let out = apply(&mut t, Some(C), role, &lines, Some(1), PROGRAM_ID, &ctxs());
+            assert_eq!(shown(&out), effects, "{case}");
+            let reason = out.anomaly.unwrap_or_else(|| panic!("{case}: an anomaly"));
+            assert!(reason.contains(anomaly), "{case}: {reason}");
+            assert_eq!(order_ids(&t), left, "{case}: no entry made");
+            assert!(out.moves.iter().all(|m| m.moved != Moved::Made), "{case}");
+        }
+    }
+
+    /// Spec §1.9 Settle across a replace: as of a head before its take-off
+    /// lines the table holds the old orders; between its take-off lines and
+    /// a quote's `N`, neither; past the `N`s, the new ones.
+    #[test]
+    fn the_table_as_of_a_head_undoes_a_replace_s_moves() {
+        let mut t = table(&[(700, 0, 3_000), (701, 1, 2_000)]);
+        let lines = logs(&[
+            take_off(700, 0, 3_000, 20),
+            take_off(701, 1, 2_000, 21),
+            quote(800, 0, 3_000, PRICE, 22),
+            rests(0, 3_000, 23),
+            quote(801, 1, 2_000, PRICE, 24),
+            rests(1, 2_000, 25),
+        ]);
+        let journal = replace_on(&mut t, &[700, 701], &lines).moves;
+        let at = |head| remaining(&as_of(&t, &journal, 0, head));
+        assert_eq!(at(20), [(700, 3_000), (701, 2_000)]);
+        assert_eq!(at(21), [(701, 2_000)]);
+        assert_eq!(at(22), []);
+        assert_eq!(at(24), [(800, 3_000)]);
+        assert_eq!(at(26), [(800, 3_000), (801, 2_000)]);
+        let agree = |r: &OrderState| agrees(&as_of(&t, &journal, 0, r.head), 0, r);
+        assert!(agree(&read(9, 20, &[(700, 0, 3_000), (701, 1, 2_000)])));
+        assert!(agree(&read(9, 26, &[(800, 0, 3_000), (801, 1, 2_000)])));
+    }
+
+    /// Spec §1.9 Re-base, the deferral: a read made after a replace landed
+    /// and before it was applied lacks the old orders and holds the new
+    /// ones. While the replace is open, an old order it names stays as it
+    /// is, with no error, and a new order is left out (an open placement):
+    /// nothing goes. Without the deferral the old entries would go.
+    #[test]
+    fn a_re_base_keeps_the_old_orders_of_an_open_replace() {
+        let r = read(77, 26, &[(800, 0, 3_000), (801, 1, 2_000)]);
+        let deferred = [(0, 700), (0, 701)];
+        let mut t = table(&[(700, 0, 3_000), (701, 1, 2_000)]);
+        let mut journal = Vec::new();
+        let out = rebase(&mut t, &mut journal, 0, &r, true, &deferred, |_, q| q);
+        let left_out = Rebased {
+            left_out: vec![(0, 800), (0, 801)],
+            ..Default::default()
+        };
+        assert_eq!(out, left_out);
+        assert_eq!(order_ids(&t), [700, 701]);
+        assert_eq!(t.base[&0], (77, 26));
+        // Not deferred: they go.
+        let mut t = table(&[(700, 0, 3_000), (701, 1, 2_000)]);
+        let out = rebase(&mut t, &mut journal, 0, &r, true, &[], |_, q| q);
+        assert_eq!(out.gone.len(), 2);
+        assert!(t.entries.is_empty());
     }
 
     // ── spot_balances ──────────────────────────────────────────────────

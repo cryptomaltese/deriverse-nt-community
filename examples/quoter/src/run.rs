@@ -39,7 +39,6 @@ pub const QUOTER_ID: &str = "QUOTER-001";
 pub struct Seams {
     /// Builds the reference; called by `dry-run` and `run`, before the node
     /// is built.
-    // CHECK(build): clippy's type_complexity on this field.
     pub reference: Box<dyn FnOnce() -> anyhow::Result<Box<dyn Reference>>>,
     pub gate: Box<dyn QuoteGate>,
 }
@@ -49,7 +48,6 @@ impl Default for Seams {
     /// client, and a gate that admits both sides.
     fn default() -> Self {
         Self {
-            // CHECK(build): the closure's return type, written out for inference.
             reference: Box::new(|| -> anyhow::Result<Box<dyn Reference>> {
                 Ok(Box::new(HyperliquidPerp::sol()))
             }),
@@ -117,8 +115,6 @@ async fn quote(
     let outcome = Rc::new(RefCell::new(Outcome::default()));
     let grace = Duration::from_secs_f64(cfg.exit_wait_s + 30.0);
 
-    // CHECK(build): the borrow of `reference` ends with build_node, before the
-    // closure moves it into the strategy.
     let built = build_node(endpoint, keypair, Some(reference.as_ref())).and_then(|mut node| {
         let strategy = Quoter::new(
             strategy_core(QUOTER_ID),
@@ -300,7 +296,17 @@ pub async fn run_cli(argv: &[String], seams: Seams) -> ExitCode {
             config,
             keypair,
             cancel_resting,
-        } => quote(false, &config, Some(&keypair), cancel_resting, &endpoint, seams).await,
+        } => {
+            quote(
+                false,
+                &config,
+                Some(&keypair),
+                cancel_resting,
+                &endpoint,
+                seams,
+            )
+            .await
+        }
         Command::Rebalance { config, keypair } => {
             let cfg = match config::load(&config) {
                 Ok(c) => c,

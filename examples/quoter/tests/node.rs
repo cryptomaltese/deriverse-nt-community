@@ -11,8 +11,6 @@
 //! the quoter decides on each venue quote the test pushes, and on nothing
 //! else. Expected prices come from the quoter's own `desired_orders`.
 
-// CHECK(build): `mod node;` inside tests/common/mod.rs resolves to
-// tests/common/node.rs when the module is mounted by a path attribute.
 #[path = "../../../tests/common/mod.rs"]
 mod common;
 
@@ -69,7 +67,7 @@ use deriverse_quoter::runlog::{RunLog, Writer};
 
 use common::{
     account_id, program_data_lines, script_order_state_holding, signing_key, trader_id, HintFeed,
-    Resting, ScriptedRpc, SendScript,
+    Resting, ScriptedRpc, SendScript, Seq, BLOCKHASH_LVBH,
 };
 
 use common::node::{
@@ -168,7 +166,11 @@ impl DataClient for ScriptedQuotes {
     fn subscribe_quotes(&mut self, cmd: SubscribeQuotes) -> anyhow::Result<()> {
         let client = self.client_id.to_string();
         let mut seen = self.subscribed.0.borrow_mut();
-        seen.extend(cmd.instrument_ids.iter().map(|id| (client.clone(), id.to_string())));
+        seen.extend(
+            cmd.instrument_ids
+                .iter()
+                .map(|id| (client.clone(), id.to_string())),
+        );
         Ok(())
     }
 }
@@ -226,7 +228,6 @@ fn realtime_ns() -> u64 {
 
 /// Sends `quote` into the node, as a data client does.
 fn send_quote(quote: QuoteTick) {
-    // CHECK(build): `EventSender::send` returns a `Result`.
     get_data_event_sender()
         .send(DataEvent::Data(Data::Quote(quote)))
         .expect("the node takes data");
@@ -307,7 +308,14 @@ fn mass_cancel_logs(orders: &[i64], seq_no: i64) -> Vec<String> {
 /// What an order-state read finds from now on: `orders` resting, at `slot`
 /// and sequence head `head`, and `sol` (raw) of SOL in the wallet's row.
 fn rests(venue: &Venue, slot: u64, head: i64, orders: &[Resting], sol: i64) {
-    script_order_state_holding(&venue.rpc, &venue.primary, slot, head, orders, [sol, 0, 0, 0]);
+    script_order_state_holding(
+        &venue.rpc,
+        &venue.primary,
+        slot,
+        head,
+        orders,
+        [sol, 0, 0, 0],
+    );
 }
 
 // ── The node ──
@@ -345,8 +353,13 @@ async fn stage(test: &str, cfg: Config, sends: Vec<SendScript>) -> (LiveNode, Ru
     };
     rests(&venue, 900, 5_000, &[], SOL0);
     rpc.set_send_scripts(sends);
+    // A fresh blockhash per read, as a chain gives: an order the quoter sends
+    // again at the same price and size (a bid after its fill) signs other
+    // bytes, which the client's ledger takes as another transaction.
+    let blockhashes = (1..=200_u8).map(|k| (bs58::encode([k; 32]).into_string(), BLOCKHASH_LVBH));
+    rpc.set_blockhashes(Seq::of(blockhashes));
 
-    // CHECK(build): the data engine routes the venue's subscription by the
+    // The data engine routes the venue's subscription by the
     // client's venue and the reference's by client id; a quote needs no
     // instrument in the cache (nautilus-data `engine/dispatch.rs`).
     let subscribed = Subscribed::default();
@@ -368,7 +381,11 @@ async fn stage(test: &str, cfg: Config, sends: Vec<SendScript>) -> (LiveNode, Ru
         .expect("builder")
         .add_data_client(Some("DERIVERSE".to_owned()), deriverse, deriverse_cfg)
         .expect("venue quotes")
-        .add_data_client(Some(HYPERLIQUID_CLIENT.to_owned()), hyperliquid, hyperliquid_cfg)
+        .add_data_client(
+            Some(HYPERLIQUID_CLIENT.to_owned()),
+            hyperliquid,
+            hyperliquid_cfg,
+        )
         .expect("reference ticks")
         .add_exec_client(
             None,
@@ -525,7 +542,10 @@ fn one_sided_move(
 fn ended(mut node: LiveNode, run: &mut Run) -> Value {
     node.dispose();
     drop(node);
-    assert!(run.writer.close(Duration::from_secs(10)), "the run log flushed");
+    assert!(
+        run.writer.close(Duration::from_secs(10)),
+        "the run log flushed"
+    );
     let summary = run.outcome.borrow().summary.clone();
     summary.expect("a summary")
 }
@@ -540,7 +560,10 @@ async fn both_rest(run: &Run, ts0: u64) -> (i64, i64) {
         let seen = run.subscribed.0.borrow();
         seen.iter().any(|(client, _)| client == HYPERLIQUID_CLIENT)
     };
-    assert!(until(subscribed).await, "the strategy subscribed the reference");
+    assert!(
+        until(subscribed).await,
+        "the strategy subscribed the reference"
+    );
     reference_tick(R0, ts0);
     let accepted = |side| {
         let ids = orders_on(&run.seen, side);
@@ -548,14 +571,23 @@ async fn both_rest(run: &Run, ts0: u64) -> (i64, i64) {
             .is_some_and(|id| kinds(&run.seen, id).contains(&"Accepted"))
     };
     assert!(decide_until(|| accepted(OrderSide::Buy) && accepted(OrderSide::Sell)).await);
-    rests(&run.venue, 907, 5_004, &[(700, 0, Q, bid), (701, 1, Q, ask)], SOL0);
+    rests(
+        &run.venue,
+        907,
+        5_004,
+        &[(700, 0, Q, bid), (701, 1, Q, ask)],
+        SOL0,
+    );
     (bid, ask)
 }
 
 /// Interrupts the quoter, as Ctrl-C does, and decides until its exit ends.
 async fn interrupt_and_exit(run: &Run) {
     run.interrupt.store(true, Relaxed);
-    assert!(decide_until(|| run.outcome.borrow().done).await, "the exit ended");
+    assert!(
+        decide_until(|| run.outcome.borrow().done).await,
+        "the exit ended"
+    );
 }
 
 /// The sends of the two first orders, at the prices `desired` gives at R0.
@@ -593,7 +625,10 @@ async fn both_sides_rest_one_modify_orders_moves_both_and_a_stop_is_one_mass_can
             5_004,
         ),
     ));
-    sends.push(SendScript::confirmed(914, mass_cancel_logs(&[800, 801], 5_020)));
+    sends.push(SendScript::confirmed(
+        914,
+        mass_cancel_logs(&[800, 801], 5_020),
+    ));
     let (mut node, mut run) = stage("both-sides", cfg, sends).await;
     let ts0 = realtime_ns();
 
@@ -606,7 +641,13 @@ async fn both_sides_rest_one_modify_orders_moves_both_and_a_stop_is_one_mass_can
                 .is_some_and(|id| kinds(&run.seen, id).contains(&"Updated"))
         };
         assert!(decide_until(|| updated(OrderSide::Buy) && updated(OrderSide::Sell)).await);
-        rests(&run.venue, 911, 5_010, &[(800, 0, Q, bid1), (801, 1, Q, ask1)], SOL0);
+        rests(
+            &run.venue,
+            911,
+            5_010,
+            &[(800, 0, Q, bid1), (801, 1, Q, ask1)],
+            SOL0,
+        );
         interrupt_and_exit(&run).await;
         rests(&run.venue, 915, 5_023, &[], SOL0);
     })
@@ -630,7 +671,10 @@ async fn both_sides_rest_one_modify_orders_moves_both_and_a_stop_is_one_mass_can
     }
     let modifies = events_of(run_dir, "modify");
     assert_eq!(modifies.len(), 2);
-    assert!(modifies.iter().all(|m| m["together"] == true), "{modifies:?}");
+    assert!(
+        modifies.iter().all(|m| m["together"] == true),
+        "{modifies:?}"
+    );
     assert_eq!(summary["reason"], "interrupted");
     assert_eq!(summary["submits"], 2);
     assert_eq!(summary["modifies"], 2);
@@ -660,16 +704,26 @@ async fn a_fill_a_one_sided_modify_and_the_account_reconciles_with_the_start_plu
     let start = desired(&cfg, R0, SOL0, (None, None));
     let (bid0, ask0) = (start.bid.expect("bid").0, start.ask.expect("ask").0);
     let sol1 = SOL0 + Q;
-    let rebid = desired(&cfg, R0, sol1, (None, Some(ask0))).bid.expect("bid").0;
+    let rebid = desired(&cfg, R0, sol1, (None, Some(ask0)))
+        .bid
+        .expect("bid")
+        .0;
     let (delta, moved) = one_sided_move(&cfg, sol1, (Some(rebid), Some(ask0)), OrderSide::Sell);
     let ask1 = moved.ask.expect("ask").0;
     let mut sends = first_two(&cfg);
-    sends.push(SendScript::confirmed(911, rest_logs(702, 0, Q, rebid, 5_008)));
+    sends.push(SendScript::confirmed(
+        911,
+        rest_logs(702, 0, Q, rebid, 5_008),
+    ));
     sends.push(SendScript::confirmed(
         915,
         replace_lines(&[(701, 1, Q)], &[(801, 1, Q, ask1)], 5_010),
     ));
-    sends.push(SendScript::confirmed(920, mass_cancel_logs(&[702, 801], 5_020)));
+    // After the reads of the 31 s wait (one slot each, from 916).
+    sends.push(SendScript::confirmed(
+        930,
+        mass_cancel_logs(&[702, 801], 5_020),
+    ));
     let (mut node, mut run) = stage("fill-and-modify", cfg, sends).await;
     let ts0 = realtime_ns();
 
@@ -683,17 +737,32 @@ async fn a_fill_a_one_sided_modify_and_the_account_reconciles_with_the_start_plu
             let bids = orders_on(&run.seen, OrderSide::Buy);
             bids.len() == 2 && kinds(&run.seen, &bids[1]).contains(&"Accepted")
         };
-        assert!(decide_until(rebid_accepted).await, "a new bid after the fill");
-        rests(&run.venue, 912, 5_010, &[(702, 0, Q, rebid), (701, 1, Q, ask0)], SOL0);
+        assert!(
+            decide_until(rebid_accepted).await,
+            "a new bid after the fill"
+        );
+        rests(
+            &run.venue,
+            912,
+            5_010,
+            &[(702, 0, Q, rebid), (701, 1, Q, ask0)],
+            SOL0,
+        );
         reference_tick(R0 + delta, ts0 + 500_000_000);
         let ask = orders_on(&run.seen, OrderSide::Sell)[0].clone();
         assert!(decide_until(|| kinds(&run.seen, &ask).contains(&"Updated")).await);
-        rests(&run.venue, 916, 5_013, &[(702, 0, Q, rebid), (801, 1, Q, ask1)], sol1);
+        rests(
+            &run.venue,
+            916,
+            5_013,
+            &[(702, 0, Q, rebid), (801, 1, Q, ask1)],
+            sol1,
+        );
         // The account-state read, every 30 s, finds the wallet's SOL after
         // the fill.
         tokio::time::sleep(Duration::from_secs(31)).await;
         interrupt_and_exit(&run).await;
-        rests(&run.venue, 921, 5_023, &[], sol1);
+        rests(&run.venue, 931, 5_023, &[], sol1);
     })
     .await;
     ran.expect("node run");
@@ -745,8 +814,14 @@ async fn a_fill_a_one_sided_modify_and_the_account_reconciles_with_the_start_plu
     let account = last["account_sol"].as_f64().expect("account_sol");
     assert!((inv0 - 1.0).abs() < 1e-9, "{inv0}");
     assert!((fills - 0.05).abs() < 1e-9, "{fills}");
-    assert!((inv0 + fills - inventory).abs() < 1e-9, "{inv0} + {fills} != {inventory}");
-    assert!((inventory - account).abs() < 1e-9, "{inventory} != {account}");
+    assert!(
+        (inv0 + fills - inventory).abs() < 1e-9,
+        "{inv0} + {fills} != {inventory}"
+    );
+    assert!(
+        (inventory - account).abs() < 1e-9,
+        "{inventory} != {account}"
+    );
 }
 
 /// Another trader's swap fills the ask whole; before its notification, R
@@ -769,8 +844,14 @@ async fn a_modify_refused_because_the_order_was_just_filled_leaves_the_order_to_
     let mut sends = first_two(&cfg);
     // The modify: refused at its send (`push_send` below), never confirmed.
     sends.push(SendScript::default());
-    sends.push(SendScript::confirmed(912, rest_logs(702, 1, Q, reask, 5_008)));
-    sends.push(SendScript::confirmed(914, mass_cancel_logs(&[700, 702], 5_020)));
+    sends.push(SendScript::confirmed(
+        912,
+        rest_logs(702, 1, Q, reask, 5_008),
+    ));
+    sends.push(SendScript::confirmed(
+        914,
+        mass_cancel_logs(&[700, 702], 5_020),
+    ));
     let (mut node, mut run) = stage("refused-modify", cfg, sends).await;
     run.venue.rpc.push_send(Ok(()));
     run.venue.rpc.push_send(Ok(()));
@@ -798,8 +879,17 @@ async fn a_modify_refused_because_the_order_was_just_filled_leaves_the_order_to_
             let asks = orders_on(&run.seen, OrderSide::Sell);
             asks.len() == 2 && kinds(&run.seen, &asks[1]).contains(&"Accepted")
         };
-        assert!(decide_until(reask_accepted).await, "a new ask after the fill");
-        rests(&run.venue, 913, 5_010, &[(700, 0, Q, bid0), (702, 1, Q, reask)], sol1);
+        assert!(
+            decide_until(reask_accepted).await,
+            "a new ask after the fill"
+        );
+        rests(
+            &run.venue,
+            913,
+            5_010,
+            &[(700, 0, Q, bid0), (702, 1, Q, reask)],
+            sol1,
+        );
         interrupt_and_exit(&run).await;
         rests(&run.venue, 915, 5_023, &[], sol1);
     })
@@ -840,7 +930,10 @@ async fn a_reference_move_pauses_quoting_with_one_mass_cancel() {
     let _one_node = ONE_NODE.lock().await;
     let cfg = test_config(5.0);
     let mut sends = first_two(&cfg);
-    sends.push(SendScript::confirmed(910, mass_cancel_logs(&[700, 701], 5_020)));
+    sends.push(SendScript::confirmed(
+        910,
+        mass_cancel_logs(&[700, 701], 5_020),
+    ));
     let (mut node, mut run) = stage("pause", cfg, sends).await;
     let ts0 = realtime_ns();
 

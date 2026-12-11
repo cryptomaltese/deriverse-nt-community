@@ -43,9 +43,12 @@ use nautilus_live::config::LiveExecutionEngineConfig;
 use nautilus_live::node::{LiveNode, NodeRunMode};
 use nautilus_model::accounts::AccountAny;
 use nautilus_model::enums::{LiquiditySide, OmsType, OrderSide, OrderStatus, TimeInForce};
-use nautilus_model::events::{OrderAccepted, OrderEventAny, OrderFilled, OrderSubmitted};
+use nautilus_model::events::{
+    OrderAccepted, OrderEventAny, OrderFilled, OrderModifyRejected, OrderSubmitted,
+};
 use nautilus_model::identifiers::{
     AccountId, ClientId, ClientOrderId, InstrumentId, StrategyId, TraderId, Venue as NtVenue,
+    VenueOrderId,
 };
 use nautilus_model::orders::{LimitOrder, Order, OrderAny};
 use nautilus_model::types::{AccountBalance, MarginBalance, Price, Quantity};
@@ -58,6 +61,7 @@ use deriverse_nt::data::instrument_from_meta;
 use deriverse_nt::decode::logs::LOG_TRUNCATED;
 use deriverse_nt::execution::{venue_order_id, DeriverseExecutionClient};
 use deriverse_nt::factories::DeriverseExecutionClientFactory;
+use deriverse_nt::rpc::SendError;
 use deriverse_nt::tx::accounts::{resolve_directory, VenueContext};
 use deriverse_nt::tx::keys::signer_pubkey;
 use drv_models::log::{
@@ -80,6 +84,9 @@ const QTY: &str = "0.100000000";
 const QTY_RAW: i64 = 100_000_000;
 const PX: &str = "76.720000000";
 const PX_RAW: i64 = 76_720_000_000;
+/// A `Requoter`'s bid: 0.05, raw.
+const QTY_RQ: &str = "0.050000000";
+const QTY_RQ_RAW: i64 = 50_000_000;
 /// The rebate every scripted maker fill pays, raw: 0.000056 USDC.
 const REBATE_RAW: i64 = 56;
 const REBATE: &str = "-0.00005600 USDC";
@@ -520,6 +527,102 @@ impl DataActor for Rester {
     }
 }
 
+/// What a `Requoter` does: it rests each of `bids`, `(client order id,
+/// price)`, a LIMIT GTC BUY of `QTY_RQ`; once every one is accepted, one
+/// requote of them at `to`, a price per bid in that order (`modify_order`
+/// for one bid, `modify_orders` for more); at a modify's rejection, one
+/// requote at `again`, when it names prices.
+#[derive(Clone, Debug)]
+struct Requote {
+    bids: Vec<(&'static str, &'static str)>,
+    to: Vec<&'static str>,
+    again: Vec<&'static str>,
+}
+
+/// A strategy that rests bids and requotes them (spec §1.9 Replace).
+struct Requoter {
+    core: StrategyCore,
+    instrument_id: InstrumentId,
+    plan: Requote,
+    accepted: usize,
+    notes: Notes,
+}
+
+impl Requoter {
+    fn requote(&mut self, prices: &[&str]) {
+        let to: Vec<(ClientOrderId, Price)> = self
+            .plan
+            .bids
+            .iter()
+            .zip(prices)
+            .map(|((cid, _), px)| (ClientOrderId::from(*cid), Price::from(*px)))
+            .collect();
+        let sent = match to[..] {
+            [(cid, px)] => self.modify_order(cid, None, Some(px), None, None, None),
+            _ => {
+                let updates = to.into_iter().map(|(cid, px)| (cid, None, Some(px), None));
+                self.modify_orders(updates.collect(), None, None)
+            }
+        };
+        if let Err(e) = sent {
+            self.notes.borrow_mut().push(format!("requote: {e:#}"));
+        }
+    }
+}
+
+nautilus_strategy!(Requoter, {
+    fn on_order_accepted(&mut self, _event: OrderAccepted) {
+        self.accepted += 1;
+        if self.accepted == self.plan.bids.len() {
+            let to = self.plan.to.clone();
+            self.requote(&to);
+        }
+    }
+
+    fn on_order_modify_rejected(&mut self, _event: OrderModifyRejected) {
+        let again = std::mem::take(&mut self.plan.again);
+        if !again.is_empty() {
+            self.requote(&again);
+        }
+    }
+});
+
+impl fmt::Debug for Requoter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Requoter")
+            .field("plan", &self.plan)
+            .finish_non_exhaustive()
+    }
+}
+
+impl DataActor for Requoter {
+    fn on_start(&mut self) -> anyhow::Result<()> {
+        self.notes.borrow_mut().push("started".to_owned());
+        for (cid, px) in self.plan.bids.clone() {
+            let order = self.order().limit(
+                self.instrument_id,
+                OrderSide::Buy,
+                Quantity::from(QTY_RQ),
+                Price::from(px),
+                Some(TimeInForce::Gtc),
+                None,
+                Some(false),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(ClientOrderId::from(cid)),
+            );
+            self.submit_order(order, None, None, None)?;
+        }
+        Ok(())
+    }
+}
+
 /// Every order event the node published, in order.
 type Seen = Rc<RefCell<Vec<OrderEventAny>>>;
 
@@ -537,6 +640,8 @@ struct Setup {
     /// `CID` as a persistent cache restores it: accepted under instrument
     /// 0's venue order id of this order id, nothing filled.
     restored: Option<i64>,
+    /// A `Requoter` in the `Rester`'s place.
+    requote: Option<Requote>,
 }
 
 impl Default for Setup {
@@ -548,6 +653,7 @@ impl Default for Setup {
             plan: Plan::Watch,
             slow_peer: None,
             restored: None,
+            requote: None,
         }
     }
 }
@@ -617,15 +723,25 @@ async fn stage(setup: Setup) -> Staged {
         restore(&cache, instrument_id, order_id);
     }
     let notes = Notes::default();
-    node.add_strategy(Rester {
-        core: StrategyCore::new(StrategyConfig {
-            strategy_id: Some(StrategyId::from(STRATEGY)),
-            ..Default::default()
+    let core = StrategyCore::new(StrategyConfig {
+        strategy_id: Some(StrategyId::from(STRATEGY)),
+        ..Default::default()
+    });
+    match setup.requote {
+        Some(plan) => node.add_strategy(Requoter {
+            core,
+            instrument_id,
+            plan,
+            accepted: 0,
+            notes: notes.clone(),
         }),
-        instrument_id,
-        plan: setup.plan,
-        notes: notes.clone(),
-    })
+        None => node.add_strategy(Rester {
+            core,
+            instrument_id,
+            plan: setup.plan,
+            notes: notes.clone(),
+        }),
+    }
     .expect("strategy");
 
     let seen = Seen::default();
@@ -747,6 +863,8 @@ fn kind(event: &OrderEventAny) -> &'static str {
         OrderEventAny::CancelDenied(_) => "CancelDenied",
         OrderEventAny::CancelRejected(_) => "CancelRejected",
         OrderEventAny::Updated(_) => "Updated",
+        OrderEventAny::PendingUpdate(_) => "PendingUpdate",
+        OrderEventAny::ModifyRejected(_) => "ModifyRejected",
         OrderEventAny::Filled(_) => "Filled",
         OrderEventAny::FillVoided(_) => "FillVoided",
         _ => "Other",
@@ -2169,4 +2287,442 @@ async fn pinned_the_node_s_open_order_check_and_an_order_whose_entry_a_re_base_r
         assert_eq!(reasons, closed_as.into_iter().collect::<Vec<_>>());
         assert_eq!((node.scans, node.sent), (2, 1));
     }
+}
+
+// ── Spec §1.9 Replace: a strategy's modify inside the node ──
+
+/// The logs of our bid `order_id` resting whole, `qty` at `price`: its
+/// place line at `seq_no`, its new-order line after it.
+fn bid_logs(order_id: i64, qty: i64, price: i64, seq_no: i64) -> Vec<String> {
+    let place = SpotPlaceOrderReport {
+        tag: log_type::SPOT_PLACE_ORDER,
+        client_id: VenueClientId(65),
+        order_id,
+        qty,
+        price,
+        seq_no,
+        ..Default::default()
+    };
+    let new = SpotNewOrderReport {
+        tag: log_type::SPOT_NEW_ORDER,
+        qty,
+        seq_no: seq_no + 1,
+        ..Default::default()
+    };
+    program_data_lines(&[bytemuck::bytes_of(&place), bytemuck::bytes_of(&new)])
+}
+
+/// The logs of our replace of bids `olds`, each `(order_id, left)`, by bids
+/// `news`, each `(order_id, qty, price)`, each resting whole: the take-off
+/// lines from `seq_no`, then each quote's place and new-order lines.
+fn bid_replace_logs(olds: &[(i64, i64)], news: &[(i64, i64, i64)], seq_no: i64) -> Vec<String> {
+    let mut lines: Vec<Vec<u8>> = Vec::new();
+    let mut seq = seq_no;
+    for (order_id, left) in olds {
+        let take_off = SpotOrderCancelReport {
+            tag: log_type::SPOT_ORDER_CANCEL,
+            client_id: VenueClientId(65),
+            order_id: *order_id,
+            qty: *left,
+            seq_no: seq,
+            ..Default::default()
+        };
+        lines.push(bytemuck::bytes_of(&take_off).to_vec());
+        seq += 1;
+    }
+    for (order_id, qty, price) in news {
+        let place = SpotPlaceOrderReport {
+            tag: log_type::SPOT_PLACE_ORDER,
+            client_id: VenueClientId(65),
+            order_id: *order_id,
+            qty: *qty,
+            price: *price,
+            seq_no: seq,
+            ..Default::default()
+        };
+        let new = SpotNewOrderReport {
+            tag: log_type::SPOT_NEW_ORDER,
+            qty: *qty,
+            seq_no: seq + 1,
+            ..Default::default()
+        };
+        lines.push(bytemuck::bytes_of(&place).to_vec());
+        lines.push(bytemuck::bytes_of(&new).to_vec());
+        seq += 2;
+    }
+    let lines: Vec<&[u8]> = lines.iter().map(Vec::as_slice).collect();
+    program_data_lines(&lines)
+}
+
+/// The reason of each `OrderModifyRejected` of `cid`.
+fn modify_rejections(seen: &Seen, cid: &str) -> Vec<String> {
+    let cid = ClientOrderId::from(cid);
+    let seen = seen.borrow();
+    seen.iter()
+        .filter_map(|e| match e {
+            OrderEventAny::ModifyRejected(r) if r.client_order_id == cid => {
+                Some(r.reason.to_string())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// The client order id the node's cache holds under a venue order id.
+fn named(cache: &Rc<RefCell<Cache>>, venue_order_id: &str) -> Option<String> {
+    let cache = cache.borrow();
+    let cid = cache.client_order_id(&VenueOrderId::from(venue_order_id))?;
+    Some(cid.to_string())
+}
+
+/// Spec §1.9 Replace inside a node: a strategy rests two bids and moves
+/// both with one `modify_orders`. Each order keeps its client order id and
+/// moves to its new venue order id by `OrderUpdated`; the cache resolves
+/// the old id and the new one to it; the node creates no external order. A
+/// maker fill of the new order is the order's, under the new id. The node's
+/// open-order checks, every 2 s, reconcile the client's reports of the new
+/// orders with no event; the reads settle equal.
+#[tokio::test(start_paused = true)]
+async fn modify_orders_moves_each_order_to_its_new_venue_order_id_and_keeps_the_old_as_alias() {
+    let _one_node = ONE_NODE.lock().await;
+    let (b1, b2) = ("O-B1", "O-B2");
+    let replace = bid_replace_logs(
+        &[(700, QTY_RQ_RAW), (701, QTY_RQ_RAW)],
+        &[
+            (800, QTY_RQ_RAW, 76_600_000_000),
+            (801, QTY_RQ_RAW, 76_580_000_000),
+        ],
+        5_004,
+    );
+    let setup = Setup {
+        exec_engine: LiveExecutionEngineConfig {
+            open_check_interval_secs: Some(2.0),
+            ..Default::default()
+        },
+        sends: vec![
+            SendScript::confirmed(905, bid_logs(700, QTY_RQ_RAW, PX_RAW, 5_000)),
+            SendScript::confirmed(906, bid_logs(701, QTY_RQ_RAW, 76_700_000_000, 5_002)),
+            SendScript::confirmed(915, replace),
+        ],
+        requote: Some(Requote {
+            bids: vec![(b1, PX), (b2, "76.700000000")],
+            to: vec!["76.600000000", "76.580000000"],
+            again: vec![],
+        }),
+        ..Default::default()
+    };
+    let Staged {
+        mut node,
+        venue,
+        seen,
+        notes,
+        cache,
+    } = stage(setup).await;
+
+    let ran = play(&mut node, async {
+        until(|| kinds(&seen, b2).contains(&"Updated")).await;
+        venue.rests(
+            920,
+            5_010,
+            &[
+                (800, 0, QTY_RQ_RAW, 76_600_000_000),
+                (801, 0, QTY_RQ_RAW, 76_580_000_000),
+            ],
+        );
+        let swap = swap_logs(800, 76_600_000_000, 20_000_000, 5_010);
+        venue.lands("SWAP", 925, &swap);
+        venue.rests(
+            930,
+            5_013,
+            &[
+                (800, 0, 30_000_000, 76_600_000_000),
+                (801, 0, QTY_RQ_RAW, 76_580_000_000),
+            ],
+        );
+        venue.hints("SWAP", 925, &swap);
+        until(|| kinds(&seen, b1).contains(&"Filled")).await;
+        tokio::time::sleep(TWO_PASSES).await;
+    })
+    .await;
+
+    let moved = [
+        "Initialized",
+        "Submitted",
+        "Accepted",
+        "PendingUpdate",
+        "Updated",
+    ];
+    let mut b1_kinds = moved.to_vec();
+    b1_kinds.push("Filled");
+    assert_eq!(kinds(&seen, b1), b1_kinds);
+    assert_eq!(kinds(&seen, b2), moved);
+    assert_eq!(
+        held(&cache),
+        [
+            held_as(
+                b1,
+                STRATEGY,
+                800,
+                OrderStatus::PartiallyFilled,
+                QTY_RQ,
+                "0.020000000"
+            ),
+            held_as(
+                b2,
+                STRATEGY,
+                801,
+                OrderStatus::Accepted,
+                QTY_RQ,
+                "0.000000000"
+            ),
+        ]
+    );
+    for (id, cid) in [("0-700", b1), ("0-800", b1), ("0-701", b2), ("0-801", b2)] {
+        assert_eq!(named(&cache, id).as_deref(), Some(cid), "{id}");
+    }
+    assert_eq!(
+        fills(&seen, b1),
+        [maker("0-5011-M", "0.020000000", "76.600000000")]
+    );
+    assert_eq!(*notes.borrow(), ["started"]);
+    ran.expect("node run");
+    node.dispose();
+}
+
+/// Spec §1.9 Replace, §2: a fill of the old order that no feeder applied
+/// came before the replace; its take-off line says 0.03 was left of 0.05.
+/// At its last hand-over the client sends the old order's report,
+/// `PARTIALLY_FILLED`, then `OrderUpdated`: the node books the gap as one
+/// inferred fill under the old venue order id, then moves the order to the
+/// new one, whose quantity is what filled plus the new order's (0.07). The
+/// new id stays current, and the reads after it settle with no second
+/// fill.
+#[tokio::test(start_paused = true)]
+async fn a_gap_its_take_off_line_shows_is_one_inferred_fill_under_the_old_id_before_the_update() {
+    let _one_node = ONE_NODE.lock().await;
+    let replace = bid_replace_logs(
+        &[(700, 30_000_000)],
+        &[(800, QTY_RQ_RAW, 76_600_000_000)],
+        5_004,
+    );
+    let setup = Setup {
+        sends: vec![
+            SendScript::confirmed(905, bid_logs(700, QTY_RQ_RAW, PX_RAW, 5_000)),
+            SendScript::confirmed(915, replace),
+        ],
+        requote: Some(Requote {
+            bids: vec![(CID, PX)],
+            to: vec!["76.600000000"],
+            again: vec![],
+        }),
+        ..Default::default()
+    };
+    let Staged {
+        mut node,
+        venue,
+        seen,
+        cache,
+        ..
+    } = stage(setup).await;
+
+    let ran = play(&mut node, async {
+        until(|| kinds(&seen, CID).contains(&"Updated")).await;
+        venue.rests(920, 5_007, &[(800, 0, QTY_RQ_RAW, 76_600_000_000)]);
+        tokio::time::sleep(TWO_PASSES).await;
+    })
+    .await;
+
+    assert_eq!(
+        kinds(&seen, CID),
+        [
+            "Initialized",
+            "Submitted",
+            "Accepted",
+            "PendingUpdate",
+            "Filled",
+            "Updated"
+        ]
+    );
+    let filled = fills_of(&seen, CID);
+    assert_eq!(filled.len(), 1, "{filled:?}");
+    assert_eq!(
+        (
+            filled[0].venue_order_id.to_string(),
+            filled[0].last_qty.to_string(),
+            filled[0].reconciliation
+        ),
+        ("0-700".to_owned(), "0.020000000".to_owned(), true)
+    );
+    assert_eq!(
+        held(&cache),
+        [held_as(
+            CID,
+            STRATEGY,
+            800,
+            OrderStatus::PartiallyFilled,
+            "0.070000000",
+            "0.020000000"
+        )]
+    );
+    ran.expect("node run");
+    node.dispose();
+}
+
+/// Spec §1.9 Replace, §4: a replace refused at preflight (132) rejects the
+/// modify; the node returns the order to `ACCEPTED`, and the strategy's
+/// next modify, at another price (the same one would sign the same
+/// transaction, which the ledger refuses), moves it.
+#[tokio::test(start_paused = true)]
+async fn a_rejected_modify_restores_the_order_and_the_next_one_moves_it() {
+    let _one_node = ONE_NODE.lock().await;
+    let replace = bid_replace_logs(
+        &[(700, QTY_RQ_RAW)],
+        &[(800, QTY_RQ_RAW, 76_600_000_000)],
+        5_004,
+    );
+    let setup = Setup {
+        sends: vec![
+            SendScript::confirmed(905, bid_logs(700, QTY_RQ_RAW, PX_RAW, 5_000)),
+            SendScript::default(),
+            SendScript::confirmed(915, replace),
+        ],
+        requote: Some(Requote {
+            bids: vec![(CID, PX)],
+            to: vec!["76.610000000"],
+            again: vec!["76.600000000"],
+        }),
+        ..Default::default()
+    };
+    let Staged {
+        mut node,
+        venue,
+        seen,
+        cache,
+        ..
+    } = stage(setup).await;
+    venue.rpc.push_send(Ok(()));
+    venue.rpc.push_send(Err(SendError::Definitive {
+        reason: "custom program error: 0x84".to_owned(),
+        err: Some(serde_json::json!({"InstructionError": [2, {"Custom": 132}]})),
+    }));
+
+    let ran = play(&mut node, async {
+        until(|| kinds(&seen, CID).contains(&"Updated")).await;
+        venue.rests(920, 5_007, &[(800, 0, QTY_RQ_RAW, 76_600_000_000)]);
+        tokio::time::sleep(TWO_PASSES).await;
+    })
+    .await;
+
+    assert_eq!(
+        kinds(&seen, CID),
+        [
+            "Initialized",
+            "Submitted",
+            "Accepted",
+            "PendingUpdate",
+            "ModifyRejected",
+            "PendingUpdate",
+            "Updated"
+        ]
+    );
+    assert_eq!(
+        modify_rejections(&seen, CID),
+        ["custom program error: 0x84"]
+    );
+    assert_eq!(
+        held(&cache),
+        [held_as(
+            CID,
+            STRATEGY,
+            800,
+            OrderStatus::Accepted,
+            QTY_RQ,
+            "0.000000000"
+        )]
+    );
+    ran.expect("node run");
+    node.dispose();
+}
+
+/// Spec §1.9 Replace, Invariant 5: the node times a modify out, at its
+/// in-flight check (here shortened), with `OrderModifyRejected` naming
+/// `INFLIGHT_TIMEOUT`, and returns the order to `ACCEPTED`; the replace,
+/// landing later, still moves the order to its new venue order id.
+#[tokio::test(start_paused = true)]
+async fn a_modify_the_node_times_out_is_restored_and_its_late_replace_still_moves_it() {
+    let _one_node = ONE_NODE.lock().await;
+    let mut late = SendScript::confirmed(
+        915,
+        bid_replace_logs(
+            &[(700, QTY_RQ_RAW)],
+            &[(800, QTY_RQ_RAW, 76_600_000_000)],
+            5_004,
+        ),
+    );
+    let mut status = vec![None; 16];
+    status.push(Some(confirmed_status(915, None)));
+    late.status = Seq::of(status);
+    let setup = Setup {
+        exec_engine: LiveExecutionEngineConfig {
+            reconciliation_startup_delay_secs: 0.0,
+            inflight_check_interval_ms: 100,
+            inflight_check_threshold_ms: 300,
+            inflight_check_retries: 2,
+            ..Default::default()
+        },
+        sends: vec![
+            SendScript::confirmed(905, bid_logs(700, QTY_RQ_RAW, PX_RAW, 5_000)),
+            late,
+        ],
+        requote: Some(Requote {
+            bids: vec![(CID, PX)],
+            to: vec!["76.600000000"],
+            again: vec![],
+        }),
+        ..Default::default()
+    };
+    let Staged {
+        mut node,
+        venue,
+        seen,
+        cache,
+        ..
+    } = stage(setup).await;
+
+    let ran = play(&mut node, async {
+        until(|| kinds(&seen, CID).contains(&"Updated")).await;
+        venue.rests(920, 5_007, &[(800, 0, QTY_RQ_RAW, 76_600_000_000)]);
+        tokio::time::sleep(TWO_PASSES).await;
+    })
+    .await;
+
+    assert_eq!(
+        kinds(&seen, CID),
+        [
+            "Initialized",
+            "Submitted",
+            "Accepted",
+            "PendingUpdate",
+            "ModifyRejected",
+            "Updated"
+        ]
+    );
+    let rejected = modify_rejections(&seen, CID);
+    assert!(
+        rejected.len() == 1 && rejected[0].contains("INFLIGHT_TIMEOUT"),
+        "{rejected:?}"
+    );
+    assert_eq!(
+        held(&cache),
+        [held_as(
+            CID,
+            STRATEGY,
+            800,
+            OrderStatus::Accepted,
+            QTY_RQ,
+            "0.000000000"
+        )]
+    );
+    ran.expect("node run");
+    node.dispose();
 }

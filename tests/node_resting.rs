@@ -28,7 +28,6 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::Context;
 use solana_pubkey::Pubkey;
 
 use nautilus_common::actor::DataActor;
@@ -40,7 +39,7 @@ use nautilus_common::factories::{ClientConfig, ExecutionClientFactory};
 use nautilus_common::msgbus::{self, TypedHandler};
 use nautilus_core::{Params, UnixNanos, UUID4};
 use nautilus_live::config::LiveExecutionEngineConfig;
-use nautilus_live::node::{LiveNode, NodeRunMode};
+use nautilus_live::node::LiveNode;
 use nautilus_model::accounts::AccountAny;
 use nautilus_model::enums::{LiquiditySide, OmsType, OrderSide, OrderStatus, TimeInForce};
 use nautilus_model::events::{
@@ -59,8 +58,7 @@ use deriverse_nt::common::consts::{PROGRAM_ID, PROGRAM_VERSION};
 use deriverse_nt::config::DeriverseExecClientConfig;
 use deriverse_nt::data::instrument_from_meta;
 use deriverse_nt::decode::logs::LOG_TRUNCATED;
-use deriverse_nt::execution::{venue_order_id, DeriverseExecutionClient};
-use deriverse_nt::factories::DeriverseExecutionClientFactory;
+use deriverse_nt::execution::venue_order_id;
 use deriverse_nt::rpc::SendError;
 use deriverse_nt::tx::accounts::{resolve_directory, VenueContext};
 use deriverse_nt::tx::keys::signer_pubkey;
@@ -73,9 +71,13 @@ use drv_models::new_types::client::ClientId as VenueClientId;
 use drv_models::new_types::instrument::InstrId;
 
 use common::{
-    account_id, confirmed_status, instr0_pubkey, program_data_lines, script_order_state,
-    script_order_state_holding, signing_key, trader_id, venue_invocations, HintFeed, Method,
-    Resting, ScriptedRpc, SendScript, Seq,
+    account_id, confirmed_status, instr0_pubkey, program_data_lines, script_order_state_holding,
+    signing_key, trader_id, HintFeed, Method, Resting, ScriptedRpc, SendScript, Seq,
+};
+
+use common::node::{
+    fills_of, kind, kinds, play, replace_lines, rest_logs, swap_logs, until, HintedFactory, Seen,
+    Venue, REBATE_RAW,
 };
 
 /// The strategy's one order: a LIMIT GTC BUY of `QTY` at `PX`.
@@ -88,8 +90,6 @@ const PX_RAW: i64 = 76_720_000_000;
 /// A `Requoter`'s bid: 0.05, raw.
 const QTY_RQ: &str = "0.050000000";
 const QTY_RQ_RAW: i64 = 50_000_000;
-/// The rebate every scripted maker fill pays, raw: 0.000056 USDC.
-const REBATE_RAW: i64 = 56;
 const REBATE: &str = "-0.00005600 USDC";
 /// Two order-state intervals of the default config and a little more: a
 /// read taken after a change is settled by then (spec §1.9 Settle).
@@ -100,43 +100,6 @@ const TWO_PASSES: Duration = Duration::from_millis(10_500);
 static ONE_NODE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 // ── The venue ──
-
-/// The scripted chain, and the client's log subscription.
-struct Venue {
-    rpc: Arc<ScriptedRpc>,
-    feed: HintFeed,
-    /// The wallet's ClientPrimary account.
-    primary: String,
-}
-
-impl Venue {
-    /// What an order-state read of instrument 0 finds from now on: the
-    /// instrument's sequence head and the wallet's resting orders, at `slot`
-    /// (each later read one slot on).
-    fn rests(&self, slot: u64, head: i64, orders: &[Resting]) {
-        script_order_state(&self.rpc, &self.primary, slot, head, orders);
-    }
-
-    /// A transaction this client did not send has landed at `slot`:
-    /// `getTransaction` serves it.
-    fn lands(&self, signature: &str, slot: u64, logs: &[String]) {
-        let read = Some((slot, None, logs.to_vec(), venue_invocations(logs)));
-        self.rpc.set_transaction(signature, Seq::of([read]));
-    }
-
-    /// Its notification reaches the client's log subscription (spec §1.9
-    /// Hint).
-    fn hints(&self, signature: &str, slot: u64, logs: &[String]) {
-        let read = self.feed.notify(signature, slot, logs.to_vec());
-        assert!(read, "the client reads its log subscription");
-    }
-
-    /// The `getTransaction` reads of `signature` so far.
-    fn reads_of(&self, signature: &str) -> usize {
-        let calls = self.rpc.transaction_calls();
-        calls.iter().filter(|s| *s == signature).count()
-    }
-}
 
 /// The logs of our order `order_id` resting whole, `QTY_RAW` at `PX_RAW`:
 /// its place report at `seq_no` and its new-order report after it.
@@ -160,40 +123,6 @@ fn resting_logs(order_id: i64, seq_no: i64) -> Vec<String> {
         ..Default::default()
     };
     program_data_lines(&[bytemuck::bytes_of(&place), bytemuck::bytes_of(&new)])
-}
-
-/// The logs of another trader's swap on instrument 0 that fills `qty` of
-/// our bid `order_id` at `price` and pays it `REBATE_RAW`: the swap's head
-/// at `seq_no`, the fill at `seq_no + 1`, the taker's fees at `seq_no + 2`.
-fn swap_logs(order_id: i64, price: i64, qty: i64, seq_no: i64) -> Vec<String> {
-    let head = PlaceSwapOrderReport {
-        tag: log_type::SWAP_ORDER,
-        instr_id: InstrId(0),
-        seq_no,
-        ..Default::default()
-    };
-    let fill = SpotFillOrderReport {
-        tag: log_type::SPOT_FILL_ORDER,
-        side: 0,
-        client_id: VenueClientId(65),
-        order_id,
-        qty,
-        price,
-        rebates: REBATE_RAW,
-        seq_no: seq_no + 1,
-        ..Default::default()
-    };
-    let fees = SpotFeesReport {
-        tag: log_type::SPOT_FEES,
-        fees: 450,
-        seq_no: seq_no + 2,
-        ..Default::default()
-    };
-    program_data_lines(&[
-        bytemuck::bytes_of(&head),
-        bytemuck::bytes_of(&fill),
-        bytemuck::bytes_of(&fees),
-    ])
 }
 
 /// The logs of our cancel of `order_id`: its tag-13 line at `seq_no`, which
@@ -291,51 +220,6 @@ fn routed_swap_logs_cut(order_id: i64, qty: i64, seq_no: i64) -> Vec<String> {
 }
 
 // ── The node ──
-
-/// The factory's client: over the scripted RPC and the test signer, its
-/// log notifications from the feed.
-struct HintedFactory {
-    rpc: Arc<ScriptedRpc>,
-    feed: HintFeed,
-}
-
-impl fmt::Debug for HintedFactory {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("HintedFactory")
-    }
-}
-
-impl ExecutionClientFactory for HintedFactory {
-    fn create(
-        &self,
-        trader_id: TraderId,
-        name: &str,
-        config: &dyn ClientConfig,
-        cache: CacheView,
-        _clock: Rc<RefCell<dyn Clock>>,
-    ) -> anyhow::Result<Box<dyn ExecutionClient>> {
-        let cfg = config
-            .as_any()
-            .downcast_ref::<DeriverseExecClientConfig>()
-            .context("a DeriverseExecClientConfig")?
-            .clone();
-        let core = DeriverseExecutionClientFactory::new(account_id()).core(trader_id, name, cache);
-        let feed = self.feed.clone();
-        Ok(Box::new(
-            DeriverseExecutionClient::new(core, cfg)?
-                .with_rpc(self.rpc.clone(), signing_key())
-                .with_hints(move || feed.subscribe()),
-        ))
-    }
-
-    fn name(&self) -> &str {
-        "DERIVERSE"
-    }
-
-    fn config_type(&self) -> &str {
-        "DeriverseExecClientConfig"
-    }
-}
 
 /// Another venue's execution client, whose `connect` takes `connect`: what
 /// keeps a node's connect phase open while this crate's client, connected,
@@ -647,9 +531,6 @@ impl DataActor for Requoter {
     }
 }
 
-/// Every order event the node published, in order.
-type Seen = Rc<RefCell<Vec<OrderEventAny>>>;
-
 /// What a test builds its node from.
 struct Setup {
     exec_engine: LiveExecutionEngineConfig,
@@ -861,70 +742,7 @@ fn restore(cache: &Rc<RefCell<Cache>>, instrument_id: InstrumentId, order_id: i6
     .expect("accepted");
 }
 
-/// Run `node` while `script` plays, then stop it; the run's result.
-async fn play(node: &mut LiveNode, script: impl Future<Output = ()>) -> anyhow::Result<()> {
-    let handle = node.handle();
-    let driver = async {
-        script.await;
-        handle.stop();
-    };
-    tokio::join!(node.run_with_mode(NodeRunMode::Hosted), driver).0
-}
-
-/// Wait, 60 s of the node's clock at most, until `cond` holds; whether it
-/// did. A test asserts once its node has stopped.
-async fn until(mut cond: impl FnMut() -> bool) -> bool {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
-    while !cond() {
-        if tokio::time::Instant::now() >= deadline {
-            return false;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    true
-}
-
 // ── What a test reads ──
-
-fn kind(event: &OrderEventAny) -> &'static str {
-    match event {
-        OrderEventAny::Initialized(_) => "Initialized",
-        OrderEventAny::Denied(_) => "Denied",
-        OrderEventAny::Submitted(_) => "Submitted",
-        OrderEventAny::Accepted(_) => "Accepted",
-        OrderEventAny::Rejected(_) => "Rejected",
-        OrderEventAny::Canceled(_) => "Canceled",
-        OrderEventAny::PendingCancel(_) => "PendingCancel",
-        OrderEventAny::CancelDenied(_) => "CancelDenied",
-        OrderEventAny::CancelRejected(_) => "CancelRejected",
-        OrderEventAny::Updated(_) => "Updated",
-        OrderEventAny::PendingUpdate(_) => "PendingUpdate",
-        OrderEventAny::ModifyRejected(_) => "ModifyRejected",
-        OrderEventAny::Filled(_) => "Filled",
-        OrderEventAny::FillVoided(_) => "FillVoided",
-        _ => "Other",
-    }
-}
-
-/// The kinds of `cid`'s events, in order.
-fn kinds(seen: &Seen, cid: &str) -> Vec<&'static str> {
-    let cid = ClientOrderId::from(cid);
-    let seen = seen.borrow();
-    let of_order = seen.iter().filter(|e| e.client_order_id() == cid);
-    of_order.map(kind).collect()
-}
-
-/// The `OrderFilled`s of `cid`, in order.
-fn fills_of(seen: &Seen, cid: &str) -> Vec<OrderFilled> {
-    let cid = ClientOrderId::from(cid);
-    let seen = seen.borrow();
-    seen.iter()
-        .filter_map(|e| match e {
-            OrderEventAny::Filled(f) if f.client_order_id == cid => Some(f.clone()),
-            _ => None,
-        })
-        .collect()
-}
 
 /// `(trade_id, last_qty, last_px, liquidity_side, commission,
 /// reconciliation)` of one `OrderFilled`, as displayed: `reconciliation` is
@@ -2332,28 +2150,6 @@ fn bid_logs(order_id: i64, qty: i64, price: i64, seq_no: i64) -> Vec<String> {
     rest_logs(order_id, 0, qty, price, seq_no)
 }
 
-/// [`bid_logs`] of an order on `side`.
-fn rest_logs(order_id: i64, side: u8, qty: i64, price: i64, seq_no: i64) -> Vec<String> {
-    let place = SpotPlaceOrderReport {
-        tag: log_type::SPOT_PLACE_ORDER,
-        side,
-        client_id: VenueClientId(65),
-        order_id,
-        qty,
-        price,
-        seq_no,
-        ..Default::default()
-    };
-    let new = SpotNewOrderReport {
-        tag: log_type::SPOT_NEW_ORDER,
-        side,
-        qty,
-        seq_no: seq_no + 1,
-        ..Default::default()
-    };
-    program_data_lines(&[bytemuck::bytes_of(&place), bytemuck::bytes_of(&new)])
-}
-
 /// The logs of our replace of bids `olds`, each `(order_id, left)`, by bids
 /// `news`, each `(order_id, qty, price)`, each resting whole: the take-off
 /// lines from `seq_no`, then each quote's place and new-order lines.
@@ -2361,56 +2157,6 @@ fn bid_replace_logs(olds: &[(i64, i64)], news: &[(i64, i64, i64)], seq_no: i64) 
     let olds: Vec<(i64, u8, i64)> = olds.iter().map(|(o, l)| (*o, 0, *l)).collect();
     let news: Vec<(i64, u8, i64, i64)> = news.iter().map(|(o, q, p)| (*o, 0, *q, *p)).collect();
     replace_lines(&olds, &news, seq_no)
-}
-
-/// The logs of our replace of `olds`, each `(order_id, side, left)`, by
-/// `news`, each `(order_id, side, qty, price)`, in the order the venue logs
-/// their groups (bids first), each resting whole: the take-off lines from
-/// `seq_no`, then each quote's place and new-order lines.
-fn replace_lines(
-    olds: &[(i64, u8, i64)],
-    news: &[(i64, u8, i64, i64)],
-    seq_no: i64,
-) -> Vec<String> {
-    let mut lines: Vec<Vec<u8>> = Vec::new();
-    let mut seq = seq_no;
-    for (order_id, side, left) in olds {
-        let take_off = SpotOrderCancelReport {
-            tag: log_type::SPOT_ORDER_CANCEL,
-            side: *side,
-            client_id: VenueClientId(65),
-            order_id: *order_id,
-            qty: *left,
-            seq_no: seq,
-            ..Default::default()
-        };
-        lines.push(bytemuck::bytes_of(&take_off).to_vec());
-        seq += 1;
-    }
-    for (order_id, side, qty, price) in news {
-        let place = SpotPlaceOrderReport {
-            tag: log_type::SPOT_PLACE_ORDER,
-            side: *side,
-            client_id: VenueClientId(65),
-            order_id: *order_id,
-            qty: *qty,
-            price: *price,
-            seq_no: seq,
-            ..Default::default()
-        };
-        let new = SpotNewOrderReport {
-            tag: log_type::SPOT_NEW_ORDER,
-            side: *side,
-            qty: *qty,
-            seq_no: seq + 1,
-            ..Default::default()
-        };
-        lines.push(bytemuck::bytes_of(&place).to_vec());
-        lines.push(bytemuck::bytes_of(&new).to_vec());
-        seq += 2;
-    }
-    let lines: Vec<&[u8]> = lines.iter().map(Vec::as_slice).collect();
-    program_data_lines(&lines)
 }
 
 /// The reason of each `OrderModifyRejected` of `cid`.

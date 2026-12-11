@@ -339,7 +339,7 @@ Reading market data needs no wallet, no key and no venue account. Three steps.
 
 ```toml
 [dependencies]
-deriverse-nt = { git = "https://github.com/cryptomaltese/deriverse-nt-community", tag = "v0.3.0" }
+deriverse-nt = { git = "https://github.com/cryptomaltese/deriverse-nt-community", tag = "v0.4.0" }
 ```
 
 The Nautilus crates are the published `0.69.0` line (`2.0.0rc10`) from
@@ -736,6 +736,31 @@ down: no notification named it, and it was `OrderFilled` about 6 s later,
 when the next settled order-state read ran the scan; three cancels of the
 order were answered `DERIVERSE_NOT_RESTING` meanwhile
 ([#56](https://github.com/cryptomaltese/deriverse-nt-community/issues/56)).
+
+With its requotes sent as quote replaces (`modify_order` for one side,
+`modify_orders` for both; [Replacing quotes](#replacing-quotes)), at commit
+`dc372b3` it ran four hours on 2026-12-11: 1,617 orders, 3,888 order moves in
+2,959 replace transactions, and 1,454 fills, every one `OrderFilled`, maker,
+with its trade id, and the fills summed to the change of the venue account's
+WSOL to the unit. 3,469 moves were answered by an `OrderUpdated` at the price
+and quantity asked, 0.89 s after the modify at the median and 3.97 s at the
+longest; the node timed none out. 248 were refused `DERIVERSE_NOT_RESTING`,
+their order filled or cancelled first, and 171 had their order close with the
+modify out. Of 929 two-sided replaces, 157 were refused whole because one of
+the two orders had just been filled. 18 transactions not seen 2 s after
+their send were sent again and all landed. The endpoint reset the WebSocket
+three times, and no fill was left to the scan.
+
+[`examples/quoter`](#quoter-example) itself (`drv-quoter` at commit `a05702a`,
+its reference price from NautilusTrader's Hyperliquid data client in the same
+node) then ran four hours: 737 orders, 2,830 order moves in 2,208 replace
+transactions, and 740 fills, every one `OrderFilled`, maker, with its trade
+id; the fills summed to the change of the venue account's WSOL to the unit,
+and nothing rested after its exit. 2,503 moves were answered at the price and
+quantity asked. In 19 the order came back larger than asked, by a fill that
+landed after the replace was sent, and in 10 the venue rested a post-only
+quote that would have crossed one to three price steps away. The endpoint
+reset the WebSocket five times, and no fill was left to the scan.
 
 A `getMultipleAccounts` reply of this endpoint is not always of one moment.
 An `AccountState` read from such a reply can hold a total off by a resting

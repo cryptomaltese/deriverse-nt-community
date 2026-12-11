@@ -31,7 +31,10 @@ unless it is `#[ignore]`d with a reason string.
 
 - CI must be green: the `build-test` job checks formatting (`cargo fmt --all --
   --check`) and lint (`cargo clippy --workspace --all-targets --locked -- -D
-  warnings`), builds every target of the workspace and runs its tests. The `advisories` job checks the locked dependencies against the
+  warnings`), builds every target of the workspace, checks the adapter alone
+  (`cargo check -p deriverse-nt --all-targets --locked`, so a dependency of the
+  quoter cannot supply a feature the adapter's manifest lacks) and runs the
+  tests. The `advisories` job checks the locked dependencies against the
   RustSec database, which changes on its own: if it fails on a pull request
   that moves no dependency, that is for a maintainer to sort out.
 - On a first contribution, CI runs once a maintainer has approved the run.

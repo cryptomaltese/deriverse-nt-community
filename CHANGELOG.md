@@ -59,8 +59,9 @@
 
 - **The repository is a Cargo workspace**, `examples/quoter` its second member. `cargo build` and
   `cargo test` at the root select the adapter alone, as before; CI builds, lints and tests
-  `--workspace`, and checks the advisories of the whole workspace's dependencies. The adapter's
-  dependencies are unchanged.
+  `--workspace`, checks the adapter alone (`cargo check -p deriverse-nt --all-targets`), and
+  checks the advisories of the whole workspace's dependencies. The adapter's dependencies are
+  unchanged.
 - **The `LiveNode` test harness moved from `tests/node_resting.rs` to `tests/common/node.rs`**, so
   that the quoter's tests mount the same one; `swap_logs_on` fills an order on either side.
 - **`execution::Role` gains `Replace(Vec<OrderKey>)` and is no longer `Copy`;

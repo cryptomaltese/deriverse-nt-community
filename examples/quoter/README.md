@@ -7,21 +7,23 @@ a reference price from NautilusTrader's own Hyperliquid data client in the same
 node. It logs every order event, fill and markout of a run, for judging the
 adapter's execution afterwards. It is a starting point for a strategy on the
 adapter and the harness of a soak test ([`tools/soak`](../../tools/soak/README.md)).
-This file is its spec.
+The sections Model to Scope are its spec; Build and the figures measured on
+mainnet follow it.
 
 ## Model
 
-Units: prices USD, raw prices USD × 10⁹ (the adapter's `DF`); quantities SOL,
+Units: prices USD, raw prices USD × the adapter's `DF`; quantities SOL,
 nano-SOL = SOL × 10⁹; time UNIX ns.
 
 **Reference.** R = (bid + ask) / 2 of the latest sample of the run's
-`Reference` (Seams, below), both prices finite and > 0, bid ≤ ask; recv = the
-sample's receive time, ts = its source's time of it. age(R) = now − min(recv,
-ts). R is fresh iff age(R) ≤ `ref_stale_s`. The default reference is the latest
-`QuoteTick` of `SOL-USD-PERP.HYPERLIQUID` from the Hyperliquid data client:
-recv = its `ts_init` (the client's receive time), ts = its `ts_event`
-(Hyperliquid's time). Every quote the strategy receives of another instrument
-than its own goes to the reference and makes no decision.
+`Reference` (Seams, below); recv = the sample's receive time, ts = its
+source's time of it. age(R) = now − min(recv, ts). R is fresh iff age(R) ≤
+`ref_stale_s`. The default reference (Constants) takes as a sample each
+`QuoteTick` of its instrument whose prices are finite and > 0 with bid ≤ ask,
+and drops any other, keeping the sample it has: recv = the tick's `ts_init`
+(the client's receive time), ts = its `ts_event` (Hyperliquid's time). Every
+quote the strategy receives of another instrument than its own goes to the
+reference and makes no decision.
 
 **Venue.** The touch (b_v, a_v) of the last `QuoteTick` of the instrument, and
 its age = now − its arrival at the strategy. m_v = (b_v + a_v) / 2.
@@ -30,7 +32,7 @@ its age = now − its arrival at the strategy. m_v = (b_v + a_v) / 2.
 
 - Observation x = m_v − R, taken iff R is fresh, age(venue) ≤ `venue_stale_s`,
   b_v < a_v, and neither b_v nor a_v equals the price of one of the strategy's
-  live orders (pending, resting or cancelling).
+  live orders (pending, resting, modifying or cancelling).
 - B: the first x sets B; each later x at Δt after the previous one:
   B ← B + (1 − 2^(−Δt / `basis_half_life_s`)) · (x − B).
 - Warm: B set and now − (time of its first x) ≥ `warmup_s`.
@@ -45,20 +47,21 @@ basis warms. In `dry-run`, I = T.
 **Skew.** s = k · clamp((I − T) / W, −1, 1), k = `skew_bps`.
 
 **Desired prices.** h = `half_spread_bps`; step(p) = the adapter's
-`spot_price_step_raw(p)` (0.005 up to 100, 0.01 above).
+`spot_price_step_raw(p)`, the venue's price step at p.
 
-- bid₀ = ⌊F · (1 − (h + s)/10⁴)⌋ on step(bid₀), ask₀ = ⌈F · (1 + (h − s)/10⁴)⌉
-  on step(ask₀), after rounding F·(…) to the nearest raw unit.
+- x_b = F · (1 − (h + s)/10⁴) and x_a = F · (1 + (h − s)/10⁴), each rounded
+  to the nearest raw unit; bid₀ = ⌊x_b⌋ on step(x_b), ask₀ = ⌈x_a⌉ on
+  step(x_a).
 - The touch: b = max(b_v, own live bid price), a = min(a_v, own live ask
   price).
 - bid = bid₀ if bid₀ < a, else the highest step price < a; ask = ask₀ if
   ask₀ > b, else the lowest step price > b.
 - No quotes when b ≥ a, bid ≤ 0 or bid ≥ ask.
 
-**Sizes.** Q = `quantity_sol`, min = 0.02, inc = the instrument's size
-increment. bid size = ⌊min(Q, T + W − I) / inc⌋ · inc, ask size = ⌊min(Q, I −
-(T − W)) / inc⌋ · inc; a side whose size is < min has no order. So at or beyond
-the upper edge no bid rests, at or beyond the lower edge no ask rests.
+**Sizes.** Q = `quantity_sol`, min = the venue minimum order (Constants), inc
+= the instrument's size increment. bid size = ⌊min(Q, T + W − I) / inc⌋ · inc,
+ask size = ⌊min(Q, I − (T − W)) / inc⌋ · inc; a side whose size is < min has
+no order.
 
 **Gate.** At each decision that prices quotes, the run's `QuoteGate` (Seams)
 sees the proposal: now, F, R, the venue's touch, I, and each side's desired
@@ -66,8 +69,8 @@ price and size, or none. It admits each side or withholds it; a withheld side
 has no desired order at that decision. A `gate` event is written when its
 answer changes. The default admits both sides.
 
-**Orders.** Every order is LIMIT, GTC, post-only, of its side's size at its
-side's desired price. One order per side at a time.
+**Orders.** Every order of `run` is LIMIT, GTC, post-only, of its side's size
+at its side's desired price. One order per side at a time.
 
 **Side state.** none → pending (submitted) → resting (accepted; price updated
 by `OrderUpdated`) → cancelling (cancel sent) → none; resting → modifying
@@ -75,8 +78,9 @@ by `OrderUpdated`) → cancelling (cancel sent) → none; resting → modifying
 `OrderUpdated`'s price, or at its price before the modify (the node's price
 when it has one) on `OrderModifyDenied` or on `OrderModifyRejected` with any
 reason but `INFLIGHT_TIMEOUT`, with last = that answer's arrival.
-`OrderModifyRejected` with reason `INFLIGHT_TIMEOUT` (the node's in-flight
-check giving up; the replace can still land) leaves the side modifying. A
+`OrderModifyRejected` with reason `INFLIGHT_TIMEOUT` (the root README,
+"Replacing quotes") is no refusal: it leaves the side modifying, its wait
+counted from the modify. A
 mass cancel takes a resting or modifying side to cancelling, with last = the
 mass cancel; a cancelling side's modify answer leaves it cancelling (an
 `OrderUpdated` moves its live price). `OrderRejected`, `OrderDenied`,
@@ -84,9 +88,8 @@ mass cancel; a cancelling side's modify answer leaves it cancelling (an
 modifying too; a fill that does not close it leaves the state). A refused
 cancel (`OrderCancelRejected`, `OrderCancelDenied`) → resting when the node's
 order is open, else none; `OrderCancelRejected` with reason
-`INFLIGHT_TIMEOUT` (the node's in-flight check giving up; the cancel can still
-land) is no refusal: it leaves the side cancelling, its wait counted from the
-cancel. c = the larger of the side's refused cancels in a
+`INFLIGHT_TIMEOUT` is no refusal: it leaves the side cancelling, its wait
+counted from the cancel. c = the larger of the side's refused cancels in a
 row while the node held its order open (a submit and the side's none reset it)
 and its refused modifies in a row (a submit, an `OrderAccepted`, an
 `OrderUpdated` and the side's none reset it).
@@ -98,25 +101,24 @@ side's last submit, cancel or modify:
 
 | State | Desired | Action |
 |---|---|---|
-| none, its last order cancelled for a requote | price p | submit at p |
+| none, its last order cancelled for a requote, with a price desired at every decision that priced quotes since its `OrderCanceled` and no mass cancel since | price p | submit at p |
 | none, otherwise | price p | submit at p when now − last ≥ gap (or never acted) |
 | resting at p₀ | none | cancel when now − last ≥ gap |
-| resting at p₀ | price p, size q | when \|p₀ − p\| ≥ `requote_steps` · step(p) and now − last ≥ gap: by `cancel`, cancel for a requote; by `replace`, modify to price p and quantity f + q, f = the node's filled quantity of the order when the modify is sent (a fill of the old order that lands after it is not netted by the venue: Invariant 3) |
+| resting at p₀ | price p, size q | when \|p₀ − p\| ≥ `requote_steps` · step(p) and now − last ≥ gap: by `cancel`, cancel for a requote; by `replace`, modify to price p and quantity f + q, f = the node's filled quantity of the order when the modify is sent (Invariant 3) |
 | pending, cancelling, modifying | any | hold |
 
 The modifies of one decision go out as one call: `modify_order` for one side,
-`modify_orders` for both (one transaction). A decision's desired bid is below
-its desired ask (Desired prices), so a two-sided modify never asks a bid at or
-above its ask (the venue's error 323).
+`modify_orders` for both (one transaction).
 
 While paused or stale, the desired price of each side is none: an order that
 rests is cancelled when now − last ≥ gap.
 
-**Pause.** R's fresh samples (time = ts) over the last `pause_window_s`, one
-per decision that finds R changed: a breach is (max − min)/min · 10⁴ >
-`pause_move_bps`. A breach while not paused starts a pause: one mass cancel.
-The pause ends when now − last breach ≥ `pause_calm_s`. While paused: no
-submit.
+**Pause.** Each decision that finds a fresh R with a new receive time adds a
+sample (time = its ts) and evaluates the breach there, over the samples
+within `pause_window_s` before that ts, itself included: (max − min)/min · 10⁴
+> `pause_move_bps`. A breach while not paused starts a pause: one mass cancel.
+The pause ends when now − the last breaching sample's ts ≥ `pause_calm_s`.
+While paused: no submit.
 
 **Fair-value gap.** g = |F − m_v| / m_v · 10⁴, at each decision while trading
 with F defined and age(venue) ≤ `venue_stale_s`. g > `max_fair_gap_bps` while
@@ -125,7 +127,8 @@ such g ≥ `pause_calm_s`. While it holds: no submit.
 
 **Stale.** R not fresh, or age(venue) > `venue_stale_s` (or no venue quote):
 one mass cancel when it becomes so; while it stays so, no submit; quoting
-resumes when both are fresh.
+resumes when both are fresh. It is followed from the first decision of
+trading: a run that enters trading stale starts a stale suspension there.
 
 **Suspension starts.** A pause, a fair-value gap pause and a stale
 suspension each log and count their start on the decision where it occurs (a
@@ -133,7 +136,8 @@ pause also while warming); the starts of one decision send one mass cancel
 between them (none while warming).
 
 **Profit and loss.** At fair value F (the last defined F):
-pnl = cash + (I − I₀) · F − n · 5 400 · 10⁻⁹ · F, cash = Σ (−σ·p·q) − Σ
+pnl = cash + (I − I₀) · F − n · L · 10⁻⁹ · F, L = the lamports per transaction
+(Constants), cash = Σ (−σ·p·q) − Σ
 commission (a rebate is a negative commission; a commission in the base
 currency × F, × the fill's price while no F is defined), n = transactions the
 strategy caused (each submit, cancel and modify call, each mass cancel while an
@@ -149,14 +153,15 @@ markout − commission − network, spread = Σ σ·q·(F_fill − p), markout =
 **Stops**, checked in this order at each decision while trading, each ending
 the run with its reason: Ctrl-C or SIGTERM (`interrupted`, also in every other
 phase); pnl < −`loss_total_usd` (`loss_total`); pnl − pnl(now − 1 h) <
-−`loss_hour_usd`, pnl(t) the sample at or just before t, 0 at start
+−`loss_hour_usd`, pnl(t) the sample at or just before t, pnl being sampled
+at the decisions of trading, at most once a second, and 0 at its start
 (`loss_hour`); more than `max_rejects_in_row` `OrderRejected` + `OrderDenied`
 with no `OrderAccepted` between (`rejects`); c of either side >
 `max_cancel_refused_in_row` (`cancel_refused`); a side pending for more than
 `answer_wait_s` since its submit, cancelling for more than `answer_wait_s`
 since its cancel or the mass cancel that took it, or modifying for more than
 `answer_wait_s` since its modify (`no_answer`, the detail naming the side and
-its order); now − start ≥ `duration_s` (`duration`).
+its order); now − start ≥ `duration_s` (`duration`, also while warming).
 Also `open_orders_at_start`, `not_ready`, `bad_reference` (the start check),
 `node_stopped`, `panic`, `error` (a strategy callback's panic or error).
 
@@ -165,7 +170,7 @@ node's cache, the account's base and quote balances (`run`), a venue quote of
 age ≤ `venue_stale_s`, and R fresh; past it with any missing → `not_ready`,
 naming each. Then, in `run`, the open-orders check (`open_orders_at_start`,
 `--cancel-resting`); then warm-up. When B warms: |B| / R · 10⁴ >
-`max_basis_bps` → `bad_reference`; no base balance → `not_ready`. The start
+`max_basis_bps` → `bad_reference`; in `run`, no base balance → `not_ready`. The start
 check passes when the run enters trading. Before it passes, a stop, a signal
 included, sends nothing (no mass cancel, from the strategy or from
 `on_stop`); in `run`, a stop with no detail of its own takes one that says
@@ -175,7 +180,8 @@ times).
 **Exit** (`run`): one `cancel_all_orders` of the instrument with no side (the
 adapter's `SpotMassCancel`), then at each decision, before its markouts and
 equity line: nothing outstanding → end; an order open that no mass cancel
-sent yet covered → another mass cancel (3 at most); `exit_wait_s` after the
+sent yet covered → another mass cancel (up to the mass cancels per exit,
+Constants); `exit_wait_s` after the
 stop → end. Outstanding: every order of the strategy on the instrument that
 the node's cache does not hold as closed (`INITIALIZED` and `SUBMITTED`
 included), and every order open or in flight on the instrument. The node
@@ -190,11 +196,12 @@ says no mass cancel could be sent and the run ends as any other.
 fills, then writes the missing markouts, the equity line and the summary; a
 panic in one of those three is logged and the others are still written.
 
-**Markouts.** For each fill at price p, quantity q, side σ, at each horizon
-H ∈ {5, 30, 300} s after the fill (its `ts_event` when ≤ now and ≥ now −
+**Markouts.** For each fill at price p, quantity q, side σ, at each markout
+horizon H (Constants) after the fill (its `ts_event` when ≤ now and ≥ now −
 600 s, else its arrival): F and m_v at the first decision at or after the
 horizon; markout = σ·(v − p)/p · 10⁴ bps and σ·(v − p)·q USD for v ∈ {F, m_v}.
-A horizon not reached at the end is missing.
+An F undefined at that decision gives no F markout for the horizon. A
+horizon not reached at the end is missing.
 
 **Decisions** run on every `QuoteTick` of the instrument and on a one-shot
 timer re-armed every `tick_ms`. Phases: starting → (clearing) → warming →
@@ -211,22 +218,23 @@ drv-quoter cancel-all --keypair <path>
 
 Every command also takes `--rpc-url <url>`, `--ws-url <url>`,
 `--api-key-file <path>` (the Deriverse endpoints; the Hyperliquid client runs at
-its mainnet defaults), and is parsed by the adapter's `CliArgs`: a flag the
-command does not take, `--flag=value` or a missing required flag refuses the
-line (exit 2).
+its mainnet defaults), and is parsed by the adapter's `CliArgs` (the root
+README, "Operator tools"); a line it refuses exits 2.
 
 | Command | Node | Does |
 |---|---|---|
-| `dry-run` | the Deriverse data client and the reference's clients | the model in full; each decision while trading writes a `quote` line (F, R, B, s, desired prices and sizes, venue touch); sends nothing; ends with the tuning summary |
-| `run` | the same and the Deriverse execution client | refuses to start (`open_orders_at_start`, nothing sent) when the node's cache holds an open or in-flight order on the instrument; with `--cancel-resting`, one mass cancel first and its answer waited for `exit_wait_s` (an order still open then: `open_orders_at_start`) |
-| `rebalance` | the Deriverse data and execution clients | one MARKET IOC order of ⌊\|T − balance\| / inc⌋ · inc toward T (balance = the base currency's total); nothing under 0.02; refused above `rebalance_max_sol`, or when the node holds an order on the instrument; prints each fill and the order's end |
-| `cancel-all` | the Deriverse data and execution clients | one mass cancel of the instrument, waited for 120 s (another for an order that rested after it, 3 at most) |
+| `dry-run` | the Deriverse data client and the reference's clients | the model in full; each decision that prices quotes writes a `quote` line (F, R, B, s, desired prices and sizes, venue touch); sends nothing; ends with the tuning summary |
+| `run` | the same and the Deriverse execution client | refuses to start (`open_orders_at_start`, nothing sent) when the node's cache holds an open or in-flight order on the instrument; with `--cancel-resting`, mass cancels first, sent as the Exit sends them, and waited for `exit_wait_s` (an order still open then: `open_orders_at_start`) |
+| `rebalance` | the Deriverse data and execution clients | one MARKET IOC order of ⌊\|T − balance\| / inc⌋ · inc toward T (balance = the base currency's total); nothing under the venue minimum order; refused above `rebalance_max_sol`, or when the node holds an order on the instrument; prints each fill and the order's end |
+| `cancel-all` | the Deriverse data and execution clients | one mass cancel of the instrument, waited for the `cancel-all` wait (another for an order that rested after it, up to the mass cancels per exit) |
 
 `run`, `rebalance` and `cancel-all` end by printing each order outstanding on
 the instrument (as in the exit, for the command's strategy) with its status and
 `drv-spot-order cancel --keypair <k> --instr <i> --side bid|ask --order-id <n>`
-(from its venue order id `<i>-<n>`; the adapter's tool); `run` prints them
-before the run log's writer is closed. A list that is not empty makes the exit
+(from its venue order id `<i>-<n>`; the adapter's tool), or, for an order
+with no venue order id yet, with its status and `drv-exec-live gate0`, which
+reads what the wallet has resting; `run` prints them before the run log's
+writer is closed. A list that is not empty makes the exit
 code non-zero. A first SIGINT/SIGTERM sets the strategy's interrupt, before
 anything is written of it; a second one, or `exit_wait_s` + 30 s after the
 first (30 s for `rebalance` and `cancel-all`), stops the node at once. From the
@@ -236,7 +244,8 @@ pipe) is ignored: the stop, the summary and the exit code still come.
 **Run directory** (`dry-run`, `run`): `runs/<YYYYMMDDTHHMMSSZ>/` under the
 working directory, holding:
 
-- `events.jsonl`: one line per order event the strategy receives (kind, client
+- `events.jsonl`: one line per order event the strategy receives,
+  `OrderInitialized`, `OrderPendingUpdate` and `OrderPendingCancel` aside (kind, client
   and venue order id, side, price, quantity, status, `ts_event`; for a fill
   also trade id, liquidity side, commission and `reconciliation`; for
   `updated` the event's venue order id, `new_price` and `new_quantity`; for
@@ -253,7 +262,7 @@ working directory, holding:
 - `fills.jsonl`: one line per fill, written when its last horizon passes or at
   the end: side, price, quantity, F and m_v at the fill, and per horizon the
   markouts or `missing`;
-- `equity.jsonl`: every 10 s and at the end: phase, I, cash, F, R, age(R), B,
+- `equity.jsonl`: at the equity cadence (Constants) and at the end: phase, I, cash, F, R, age(R), B,
   pnl, open orders, the venue touch, the account's SOL and USDC;
 - `summary.json` at the end: reason, `requote_by`, `reference`, fills, volume
   and notional by side, rebates, commission, network fees, transactions,
@@ -291,20 +300,22 @@ working directory, holding:
 - `modifies_live`: the orders those modifies replace.
 
 The strategy queues each line of the three `.jsonl` files into a bounded queue
-of 16 384 lines and never waits on it; a writer thread writes and flushes each
-line. A full queue drops the line and counts it (`log_dropped`), and so does
-a write that fails. At the end the process waits at most 60 s for the writer
-to write what is queued and flush (`log_flushed`: it did, and no write or
+(the run log queue, Constants) and never waits on it; a writer thread writes
+and flushes each line. A full queue drops the line and counts it
+(`log_dropped`), and so does a write that fails. At the end the process waits
+at most the writer wait (Constants) for the writer to write what is queued
+and flush (`log_flushed`: it did, and no write or
 flush failed).
 
-The last stdout line of `dry-run` and `run` is
+A `dry-run` or `run` whose config is refused writes the refusal to stderr and
+exits 2. The last stdout line of every other `dry-run` and `run` is
 `QUOTER <reason> pnl_usd=<x> fills=<n>`, followed by ` log_dropped=<n>` when
 n > 0 and by ` summary=unwritten` when `summary.json` could not be written;
 exit 0 iff the reason is `duration` or `interrupted`, nothing is outstanding
 at the end, the node stopped clean and the summary was written.
 
 **Config:** one TOML file, every key in [`config/example.toml`](config/example.toml),
-which is a dust setup. Required, no default: `quantity_sol` (≥ 0.02),
+which is a dust setup. Required, no default: `quantity_sol` (≥ the venue minimum order),
 `target_sol`, `band_sol` (> 0, ≤ `target_sol`), `loss_total_usd`,
 `loss_hour_usd`, `rebalance_max_sol`, `duration_s` (each > 0). `exit_wait_s`
 is at most 86 400 s, `tick_ms` and `min_action_gap_ms` at most 86 400 000 ms.
@@ -324,8 +335,9 @@ printed.
   `RefQuote { bid, ask, recv_ns, ts_ns }`), `name()` (in the start line and the
   summary). The strategy reads R only through `latest()`, at decisions.
   Default: `HyperliquidPerp`, which adds `HyperliquidDataClientFactory` with
-  `HyperliquidDataClientConfig::default()` (mainnet, no key) under client id
-  `HYPERLIQUID` and subscribes `SOL-USD-PERP.HYPERLIQUID` on it.
+  `HyperliquidDataClientConfig::default()` (mainnet, no key) under the
+  default reference's client id and subscribes its instrument on it
+  (Constants).
 - `trait QuoteGate`: `admit(&Proposal) -> Admit { bid, ask }` (Gate, above).
   Default: `AdmitAll`.
 
@@ -334,32 +346,26 @@ printed.
 1. Nothing is sent before the start check passes but the mass cancels of
    `--cancel-resting`; `run` without `--cancel-resting` sends nothing when
    the node holds an order on the instrument.
-2. Every order is LIMIT GTC post-only; a bid is below the touch's ask and an
-   ask above its bid, the strategy's own live orders included.
+2. A bid of `run` is below the touch's ask and an ask above its bid, the
+   strategy's own live orders included.
 3. No bid when I ≥ T + W, no ask when I ≤ T − W; a filled order moves I at
-   most to its edge, except by `replace`: a fill of the old order that lands
-   after the replace was sent is not netted by the venue (the root README,
-   "Replacing quotes"), so the new order rests at the size asked before that
-   fill, and I can pass the edge by at most that fill, under one order's
-   quantity.
-4. At most one live order per side; one action (submit, cancel or modify) per
-   side per `min_action_gap_ms` except the submit that completes a requote; no
-   cancel or modify of a side while its modify is unanswered.
-   By `replace`, a modify asks the order's whole quantity (filled + desired),
-   one decision's modifies go out as one call, and never with the bid at or
-   above the ask.
+   most to its edge, except by `replace`, where a fill of the old order that
+   races the replace (the root README, "Replacing quotes") lets I pass the
+   edge by at most that fill, under one order's quantity.
+4. One action (submit, cancel or modify) per side per `min_action_gap_ms`
+   except the submit that completes a requote; no cancel or modify of a side
+   while its modify is unanswered; a two-sided modify never asks a bid at or
+   above its ask.
 5. No order is sent while paused (either pause), while R or the venue quote
    is stale, before warm-up or after a stop.
-6. Every stop of `run` after the start check has passed sends a mass cancel;
-   every end of `run`, `rebalance` and `cancel-all` prints every order
-   outstanding with its status and removal command.
+6. Every stop of `run` after the start check has passed sends a mass cancel,
+   or says in its detail that none could be sent (Exit).
 7. `manage_stop` is off: no stop path sends a market order.
 8. No code of this crate reads, prints or logs a keypair's content. Its path
    goes to the adapter's config and loader, and into the removal commands
    printed and written to `summary.json`.
-9. A panic or error in a strategy callback ends in the exit of rule 6.
-10. The gate removes a side's quote or leaves it; it never adds, moves or
-    resizes one.
+9. A panic or error in a strategy callback, a `Reference`'s `on_quote`
+   included, ends in the exit of rule 6.
 
 ## Constants
 
@@ -379,18 +385,10 @@ printed.
 
 ## Acceptance
 
-`cargo test --locked -p deriverse-quoter`: the unit tests in `src/` (price and
-the desired orders, inventory, fair, requote, side, pause, stops, start, the
-phase rules of the quoter, ledger and the fill's entry, markout, exit,
-rebalance, config, cli, reference, gate, runlog, tuning, the orders
-outstanding at the end) and `tests/node.rs` (the quoter in a `LiveNode` over
-the adapter's scripted RPC: both sides quoted and moved by one
-`modify_orders`, a stop's mass cancel; a fill, a one-sided `modify_order` and
-the account reconciled with the start plus the fills; a modify refused because
-its order was just filled; a reference move's pause; a cancel the node times
-out, which leaves the side cancelling until the cancel lands). Live behaviour is
-accepted by mainnet runs: `dry-run`, then `run` with dust, then a soak
-([`tools/soak`](../../tools/soak/README.md)).
+`cargo test --locked -p deriverse-quoter`: the unit tests beside each module
+of `src/`, `tests/node.rs` (the quoter in a `LiveNode` over the adapter's
+scripted RPC) and `tests/cli.rs` (the binary as a process). Live behaviour:
+mainnet runs with [`tools/soak`](../../tools/soak/README.md).
 
 ## Delegated
 
@@ -398,10 +396,17 @@ None: no rule of another spec changes. The adapter's behaviour (order mapping,
 replace, cancel and mass cancel, fill reports, account state) is the root
 [README](../../README.md)'s; the Hyperliquid data client's is NautilusTrader's.
 
+## Scope
+
+In: the four commands above on mainnet `WSOL-USDC.DERIVERSE`. Out: other
+instruments, perpetuals, deposits and withdrawals (a first deposit is
+`drv-setup init-deposit`), restart recovery of a run's state, any change to the
+adapter.
+
 ## Build
 
-A member of the repository's Cargo workspace; Rust 1.100.0; `Cargo.lock` is
-the root's, build with `--locked`:
+A member of the repository's Cargo workspace, built as the root README's
+"Build and test" states:
 
 ```sh
 cargo build --release --locked -p deriverse-quoter
@@ -423,13 +428,6 @@ constant-time, on secret integers; no fixed version satisfies its dependent).
 client alone, without a key. The repository's `deny.toml` ignores the advisory,
 with that reason. A program that hands `run_cli` another `Reference`, or adds
 the Hyperliquid execution client, decides what that stack signs.
-
-## Scope
-
-In: the four commands above on mainnet `WSOL-USDC.DERIVERSE`. Out: other
-instruments, perpetuals, deposits and withdrawals (a first deposit is
-`drv-setup init-deposit`), restart recovery of a run's state, any change to the
-adapter.
 
 ## Measured on mainnet
 

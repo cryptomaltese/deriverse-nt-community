@@ -151,7 +151,13 @@ impl Tuning {
         );
         for ((side, price), action) in self.sides.iter_mut().zip(desired).zip(plan.actions) {
             match action {
-                Action::Hold => {}
+                // As the live quoter: a side no longer desired has no
+                // replacement due.
+                Action::Hold => {
+                    if price.is_none() {
+                        side.replace = false;
+                    }
+                }
                 Action::Submit => {
                     if let Some(p) = price {
                         if side.replace {
@@ -344,6 +350,28 @@ mod tests {
         t.decision(31 * S, [None, None], venue, 2, gap);
         assert_eq!(t.summary().requotes, 2);
         assert_eq!(t.summary().decisions, 11);
+    }
+
+    /// A replacement due on a side that a decision no longer desires is not
+    /// due after it, as in a live run: the side's next order waits for the
+    /// gap and is no part of the requote.
+    #[test]
+    fn a_replacement_no_longer_desired_is_not_due_at_a_later_decision() {
+        let gap = 2_000 * MS;
+        let venue = (px("61.900"), px("62.100"));
+        let mut t = Tuning::new(RequoteBy::Cancel);
+        let bid = |p: &str| [Some(px(p)), None];
+        t.decision(0, bid("61.980"), venue, 2, gap);
+        // The requote's cancel: one transaction.
+        t.decision(2 * S, bid("61.970"), venue, 2, gap);
+        assert_eq!(t.summary().requote_transactions, 1);
+        // No bid desired: the replacement is no longer due.
+        t.decision(2_500 * MS, [None, None], venue, 2, gap);
+        // Desired again inside the cancel's gap: nothing goes.
+        t.decision(3 * S, bid("61.970"), venue, 2, gap);
+        // Past the gap it is a plain submit: no requote transaction.
+        t.decision(4 * S, bid("61.970"), venue, 2, gap);
+        assert_eq!(t.summary().requote_transactions, 1);
     }
 
     #[test]

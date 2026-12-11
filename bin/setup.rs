@@ -185,7 +185,7 @@ async fn main() -> anyhow::Result<()> {
                 lut_slot,
                 custom_id: 0,
             })?;
-            let (blockhash, lvbh) = rpc.get_latest_blockhash().await?;
+            let (blockhash, lvbh, _) = rpc.get_latest_blockhash().await?;
             // First deposit touches no instrument accounts ⇒ no LUTs needed.
             let tx = builder.build_signed_tx(&[ix], &key, &blockhash, &[])?;
             println!(
@@ -196,7 +196,7 @@ async fn main() -> anyhow::Result<()> {
                 rpc: Arc::clone(&rpc),
                 poll_interval_ms: cfg.signature_poll_interval_ms,
             };
-            match sender.submit_and_confirm(&tx, lvbh).await? {
+            match sender.submit_and_confirm(&tx, lvbh).await {
                 SubmitOutcome::Confirmed {
                     slot, logs, err, ..
                 } => {

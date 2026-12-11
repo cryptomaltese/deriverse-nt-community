@@ -5,11 +5,18 @@
 //! last_valid_block_height, then a ledger-backed status re-check answered
 //! from `context.slot ≥ slot_A + ROOTING_MARGIN_SLOTS` with no status).
 //! Expiry is the only cancel-by-timeout the transport offers (Invariant 5).
+//! The poll that follows a send resends the transaction's bytes while it
+//! sees no status, until slot_A is recorded.
 
 use std::collections::HashMap;
+use std::convert::Infallible;
 use std::hash::Hash;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+use tokio::sync::Notify;
+use tokio::time::Instant;
 
 use crate::rpc::{SendError, SolanaRpc};
 use crate::tx::build::VersionedTransaction;
@@ -222,29 +229,66 @@ impl<K: Eq + Hash + Clone> TxLedger<K> {
 /// finalization.
 pub const ROOTING_MARGIN_SLOTS: u64 = 512;
 
+/// The least wait from a transaction's last send to its resend (spec §1.6
+/// step 7, §4): agave's own retry cadence, the send-transaction service's
+/// `DEFAULT_RETRY_RATE_MS`.
+pub const REBROADCAST_INTERVAL_MS: u64 = 2_000;
+
+/// `error.data.err` of a send refused at preflight by a node that does not
+/// hold the transaction's blockhash: nothing was forwarded (spec §1.6).
+const BLOCKHASH_NOT_FOUND: &str = "BlockhashNotFound";
+
+/// A sent transaction's signed bytes and its sends, which the poll that
+/// follows its send resends from.
+struct Sent<'a> {
+    bytes: &'a str,
+    /// The first send.
+    first: Instant,
+    /// The last send; `None` after a first send that forwarded nothing.
+    last: Option<Instant>,
+    /// Resends so far.
+    resends: u32,
+}
+
 pub struct TxSender<R: SolanaRpc + ?Sized> {
     pub rpc: Arc<R>,
     pub poll_interval_ms: u64,
 }
 
 impl<R: SolanaRpc + ?Sized> TxSender<R> {
-    /// Send, then poll to a terminal outcome. Error taxonomy (spec §1.6):
-    /// - definitive RPC error response → `Rejected` (reason the endpoint's text);
-    /// - transport-level send failure → the tx may have reached the leader:
-    ///   enter the Pending/expiry path, never a terminal event at send time.
+    /// Send, then poll to a terminal outcome, resending the same bytes
+    /// while the poll sees no status (spec §1.6). Error taxonomy:
+    /// - a definitive RPC error response → `Rejected` (reason the
+    ///   endpoint's text), but one whose `err` is `"BlockhashNotFound"`:
+    ///   nothing was forwarded, and the poll resends at its first iteration;
+    /// - a transport-level send failure, or a reply naming another
+    ///   signature → the tx may have reached the leader: enter the
+    ///   Pending/expiry path, never a terminal event at send time.
     pub async fn submit_and_confirm(
         &self,
         tx: &VersionedTransaction,
         last_valid_block_height: u64,
-    ) -> anyhow::Result<SubmitOutcome> {
+    ) -> SubmitOutcome {
         let signature = tx.signature_base58();
-        match self.rpc.send_transaction(&tx.base64()).await {
-            Ok(sig) => {
-                anyhow::ensure!(sig == signature, "node echoed foreign signature: {sig}");
+        let bytes = tx.base64();
+        let first = Instant::now();
+        let mut last = Some(first);
+        match self.rpc.send_transaction(&bytes).await {
+            Ok(sig) if sig == signature => {}
+            Ok(sig) => log::warn!(
+                "deriverse send of {signature}: the node echoed a foreign signature ({sig}); \
+                 outcome unknown — polling to expiry"
+            ),
+            Err(SendError::Definitive { err: Some(err), .. }) if err == BLOCKHASH_NOT_FOUND => {
+                log::info!(
+                    "deriverse tx: signature={signature} send refused at preflight: \
+                     {BLOCKHASH_NOT_FOUND}; pending"
+                );
+                last = None;
             }
             Err(SendError::Definitive { reason, err }) => {
                 let err = err.as_ref().map(ToString::to_string);
-                return Ok(SubmitOutcome::Rejected { reason, err });
+                return SubmitOutcome::Rejected { reason, err };
             }
             Err(SendError::Transport(e)) => {
                 log::warn!(
@@ -252,10 +296,15 @@ impl<R: SolanaRpc + ?Sized> TxSender<R> {
                 );
             }
         }
-        Ok(self
-            .poll_to_outcome(&signature, last_valid_block_height)
+        let sent = Sent {
+            bytes: &bytes,
+            first,
+            last,
+            resends: 0,
+        };
+        self.poll(&signature, last_valid_block_height, Some(sent))
             .await
-            .into())
+            .into()
     }
 
     /// Poll `getSignatureStatuses` until `confirmed`/`finalized` (then fetch
@@ -284,41 +333,111 @@ impl<R: SolanaRpc + ?Sized> TxSender<R> {
     /// cancellation is the caller's responsibility. Attended bins rely on
     /// operator interrupt; the execution client aborts the polling task at
     /// teardown, retains its ledger entry and restarts the poll at the next
-    /// `connect` (spec Invariant 17).
+    /// `connect` (spec Invariant 17). This poll holds no bytes and sends
+    /// nothing.
     pub async fn poll_to_outcome(
         &self,
         signature: &str,
         last_valid_block_height: u64,
     ) -> TxOutcome {
-        let mut slot_a = None;
-        loop {
-            match self
-                .poll_once(signature, last_valid_block_height, &mut slot_a)
-                .await
-            {
-                Ok(Some(outcome)) => return outcome,
-                Ok(None) => {}
-                Err(e) => log::warn!(
-                    "deriverse confirm poll transient failure for {signature} ({e}); \
-                     tx still in flight — retrying"
-                ),
+        self.poll(signature, last_valid_block_height, None).await
+    }
+
+    /// [`Self::poll_to_outcome`], resending `sent`'s bytes (spec §1.6 step
+    /// 7): after an iteration whose latest answered status read returned no
+    /// status, with slot_A not recorded, `REBROADCAST_INTERVAL_MS` or more
+    /// after the last send (at once after a send that forwarded nothing),
+    /// and no resend unanswered. A resend runs beside the poll, which never
+    /// waits for it; its reply is logged and read no further.
+    async fn poll(
+        &self,
+        signature: &str,
+        last_valid_block_height: u64,
+        mut sent: Option<Sent<'_>>,
+    ) -> TxOutcome {
+        let bytes = sent.as_ref().map(|s| s.bytes);
+        let unanswered = AtomicBool::new(false);
+        let resend = Notify::new();
+        let polls = async {
+            let mut slot_a = None;
+            let mut seen = false;
+            loop {
+                match self
+                    .poll_once(signature, last_valid_block_height, &mut slot_a, &mut seen)
+                    .await
+                {
+                    Ok(Some(outcome)) => return outcome,
+                    Ok(None) => {}
+                    Err(e) => log::warn!(
+                        "deriverse confirm poll transient failure for {signature} ({e}); \
+                         tx still in flight — retrying"
+                    ),
+                }
+                if let Some(s) = sent.as_mut() {
+                    let due = s.last.is_none_or(|last| {
+                        last.elapsed() >= Duration::from_millis(REBROADCAST_INTERVAL_MS)
+                    });
+                    if due && !seen && slot_a.is_none() && !unanswered.load(Ordering::SeqCst) {
+                        s.resends += 1;
+                        s.last = Some(Instant::now());
+                        log::info!(
+                            "deriverse tx: resend {} of signature={signature}, {} ms after its \
+                             first send",
+                            s.resends,
+                            s.first.elapsed().as_millis()
+                        );
+                        unanswered.store(true, Ordering::SeqCst);
+                        resend.notify_one();
+                    }
+                }
+                // 0 is read as 1 (spec §2.5), matching reconcile_interval_secs.
+                tokio::time::sleep(Duration::from_millis(self.poll_interval_ms.max(1))).await;
             }
-            // 0 is read as 1 (spec §2.5), matching reconcile_interval_secs.
-            tokio::time::sleep(Duration::from_millis(self.poll_interval_ms.max(1))).await;
+        };
+        let resends = async {
+            match bytes {
+                Some(bytes) => self.resends(signature, bytes, &unanswered, &resend).await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            biased;
+            outcome = polls => outcome,
+            never = resends => match never {},
+        }
+    }
+
+    /// Send `bytes` again, skipping preflight, at each notification of
+    /// `resend`, then clear `unanswered`. Its reply decides nothing.
+    async fn resends(
+        &self,
+        signature: &str,
+        bytes: &str,
+        unanswered: &AtomicBool,
+        resend: &Notify,
+    ) -> Infallible {
+        loop {
+            resend.notified().await;
+            let reply = self.rpc.resend_transaction(bytes).await;
+            log::debug!("deriverse tx: resend of signature={signature} answered: {reply:?}");
+            unanswered.store(false, Ordering::SeqCst);
         }
     }
 
     /// One poll iteration: `Ok(Some(_))` = proven outcome, `Ok(None)` = still
     /// in flight, `Err` = transient RPC failure (the outer loop retries).
     /// `slot_a` is `None` until the height proof; the iteration that makes
-    /// it records slot_A there, and every later iteration reads it.
+    /// it records slot_A there, and every later iteration reads it. `seen`
+    /// is whether the latest answered status read returned a status.
     async fn poll_once(
         &self,
         signature: &str,
         last_valid_block_height: u64,
         slot_a: &mut Option<u64>,
+        seen: &mut bool,
     ) -> anyhow::Result<Option<TxOutcome>> {
         let mut status = self.rpc.get_signature_status(signature).await?;
+        *seen = status.is_some();
         if status.is_none() {
             if slot_a.is_none() {
                 // One atomic response: height (vs lvbh, like units) and the
@@ -326,6 +445,10 @@ impl<R: SolanaRpc + ?Sized> TxSender<R> {
                 // acceptance gate below).
                 let (absolute_slot, block_height) = self.rpc.get_epoch_info().await?;
                 if block_height > last_valid_block_height {
+                    log::info!(
+                        "deriverse tx: signature={signature} block height {block_height} > \
+                         lvbh={last_valid_block_height}: slot_A={absolute_slot}"
+                    );
                     *slot_a = Some(absolute_slot);
                 }
             }
@@ -350,6 +473,10 @@ impl<R: SolanaRpc + ?Sized> TxSender<R> {
                     // lvbh: slots run tens of millions above block heights,
                     // so that gate is vacuous.)
                     None if node_slot >= slot_a.saturating_add(ROOTING_MARGIN_SLOTS) => {
+                        log::info!(
+                            "deriverse tx: signature={signature} expired: a searched read at \
+                             context.slot={node_slot} (slot_A={slot_a}) holds no status"
+                        );
                         return Ok(Some(TxOutcome::Expired));
                     }
                     None => {}
@@ -465,7 +592,7 @@ mod tests {
         ) -> anyhow::Result<Vec<(String, Vec<u8>)>> {
             unimplemented!("not used")
         }
-        async fn get_latest_blockhash(&self) -> anyhow::Result<(String, u64)> {
+        async fn get_latest_blockhash(&self) -> anyhow::Result<(String, u64, u64)> {
             unimplemented!("not used")
         }
         async fn get_block_height(&self) -> anyhow::Result<u64> {
@@ -499,6 +626,9 @@ mod tests {
             Ok((slot, status))
         }
         async fn send_transaction(&self, _t: &str) -> Result<String, SendError> {
+            unimplemented!("not used")
+        }
+        async fn resend_transaction(&self, _t: &str) -> Result<String, SendError> {
             unimplemented!("not used")
         }
         async fn get_transaction(&self, _s: &str) -> anyhow::Result<Option<TransactionRead>> {
@@ -714,7 +844,7 @@ mod tests {
         ) -> anyhow::Result<Vec<(String, Vec<u8>)>> {
             unimplemented!("not used")
         }
-        async fn get_latest_blockhash(&self) -> anyhow::Result<(String, u64)> {
+        async fn get_latest_blockhash(&self) -> anyhow::Result<(String, u64, u64)> {
             unimplemented!("not used")
         }
         async fn get_block_height(&self) -> anyhow::Result<u64> {
@@ -747,6 +877,9 @@ mod tests {
             ))
         }
         async fn send_transaction(&self, _t: &str) -> Result<String, SendError> {
+            unimplemented!("not used")
+        }
+        async fn resend_transaction(&self, _t: &str) -> Result<String, SendError> {
             unimplemented!("not used")
         }
         async fn get_transaction(&self, _s: &str) -> anyhow::Result<Option<TransactionRead>> {
@@ -844,7 +977,7 @@ mod tests {
         ) -> anyhow::Result<Vec<(String, Vec<u8>)>> {
             unimplemented!("not used")
         }
-        async fn get_latest_blockhash(&self) -> anyhow::Result<(String, u64)> {
+        async fn get_latest_blockhash(&self) -> anyhow::Result<(String, u64, u64)> {
             unimplemented!("not used")
         }
         async fn get_block_height(&self) -> anyhow::Result<u64> {
@@ -878,6 +1011,9 @@ mod tests {
             }
         }
         async fn send_transaction(&self, _t: &str) -> Result<String, SendError> {
+            unimplemented!("not used")
+        }
+        async fn resend_transaction(&self, _t: &str) -> Result<String, SendError> {
             unimplemented!("not used")
         }
         async fn get_transaction(&self, _s: &str) -> anyhow::Result<Option<TransactionRead>> {
@@ -924,6 +1060,322 @@ mod tests {
         );
     }
 
+    /// `lvbh` and slot_A of [`ResendRpc`].
+    const RESEND_LVBH: u64 = 340_000_000;
+    const RESEND_SLOT_A: u64 = 360_000_000;
+
+    /// Mock RPC for the resend rule (spec §1.6 step 7), on the paused clock
+    /// from its creation. The status read at time `t` is the last of
+    /// `statuses` that starts at or before `t` (ms); `getEpochInfo` shows the
+    /// block height past `RESEND_LVBH` from `height_past` on, at
+    /// `RESEND_SLOT_A`; the searched read answers one slot short of the
+    /// rooting margin until `proof`, at it after, with no status. The first
+    /// send answers `send` (none: the signature); each resend the next of
+    /// `resend_replies` (the signature when none is left), or never with
+    /// `resends_held`. Every send and resend is recorded with its time.
+    struct ResendRpc {
+        start: tokio::time::Instant,
+        signature: String,
+        statuses: Vec<(u64, Option<SignatureStatus>)>,
+        height_past: Duration,
+        proof: Duration,
+        send: Mutex<Option<Result<String, SendError>>>,
+        resend_replies: Mutex<std::collections::VecDeque<Result<String, SendError>>>,
+        resends_held: bool,
+        sends: Mutex<Vec<(Duration, String)>>,
+        resends: Mutex<Vec<(Duration, String)>>,
+    }
+
+    impl ResendRpc {
+        fn new(statuses: Vec<(u64, Option<SignatureStatus>)>) -> Self {
+            Self {
+                start: tokio::time::Instant::now(),
+                signature: resend_tx().signature_base58(),
+                statuses,
+                height_past: Duration::from_secs(3_600),
+                proof: Duration::from_secs(3_600),
+                send: Mutex::new(None),
+                resend_replies: Mutex::new(std::collections::VecDeque::new()),
+                resends_held: false,
+                sends: Mutex::new(Vec::new()),
+                resends: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn at(&self) -> Duration {
+            self.start.elapsed()
+        }
+
+        /// The ms of each resend, and whether each carried the first
+        /// send's bytes.
+        fn resend_ms(&self) -> Vec<u128> {
+            let sends = self.sends.lock().unwrap();
+            let resends = self.resends.lock().unwrap();
+            assert_eq!(sends.len(), 1, "one first send");
+            assert!(
+                resends.iter().all(|(_, bytes)| *bytes == sends[0].1),
+                "a resend carries the first send's bytes"
+            );
+            resends.iter().map(|(at, _)| at.as_millis()).collect()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl SolanaRpc for ResendRpc {
+        async fn get_account_info(
+            &self,
+            _p: &str,
+            _d: Option<(u64, u64)>,
+        ) -> anyhow::Result<Option<(u64, Vec<u8>)>> {
+            unimplemented!("not used")
+        }
+        async fn get_program_accounts(
+            &self,
+            _m: &str,
+            _d: Option<(u64, u64)>,
+        ) -> anyhow::Result<Vec<(String, Vec<u8>)>> {
+            unimplemented!("not used")
+        }
+        async fn get_latest_blockhash(&self) -> anyhow::Result<(String, u64, u64)> {
+            unimplemented!("not used")
+        }
+        async fn get_block_height(&self) -> anyhow::Result<u64> {
+            unimplemented!("not used")
+        }
+        async fn get_epoch_info(&self) -> anyhow::Result<(u64, u64)> {
+            let past = self.at() >= self.height_past;
+            Ok((RESEND_SLOT_A, RESEND_LVBH + u64::from(past)))
+        }
+        async fn get_slot(&self) -> anyhow::Result<u64> {
+            unimplemented!("not used")
+        }
+        async fn get_balance(&self, _p: &str) -> anyhow::Result<u64> {
+            unimplemented!("not used")
+        }
+        async fn get_signature_status(&self, _s: &str) -> anyhow::Result<Option<SignatureStatus>> {
+            let at = self.at().as_millis();
+            Ok(self
+                .statuses
+                .iter()
+                .rev()
+                .find(|(from, _)| u128::from(*from) <= at)
+                .and_then(|(_, status)| status.clone()))
+        }
+        async fn get_signature_status_searched(
+            &self,
+            _s: &str,
+        ) -> anyhow::Result<(u64, Option<SignatureStatus>)> {
+            let proven = self.at() >= self.proof;
+            let margin = ROOTING_MARGIN_SLOTS - u64::from(!proven);
+            Ok((RESEND_SLOT_A + margin, None))
+        }
+        async fn send_transaction(&self, t: &str) -> Result<String, SendError> {
+            self.sends.lock().unwrap().push((self.at(), t.to_string()));
+            let reply = self.send.lock().unwrap().take();
+            reply.unwrap_or_else(|| Ok(self.signature.clone()))
+        }
+        async fn resend_transaction(&self, t: &str) -> Result<String, SendError> {
+            self.resends
+                .lock()
+                .unwrap()
+                .push((self.at(), t.to_string()));
+            if self.resends_held {
+                std::future::pending::<()>().await;
+            }
+            let reply = self.resend_replies.lock().unwrap().pop_front();
+            reply.unwrap_or_else(|| Ok(self.signature.clone()))
+        }
+        async fn get_transaction(&self, _s: &str) -> anyhow::Result<Option<TransactionRead>> {
+            Ok(Some((
+                42,
+                None,
+                vec!["Program log: landed".to_string()],
+                Some(0),
+            )))
+        }
+        async fn get_multiple_accounts(
+            &self,
+            _p: &[String],
+        ) -> anyhow::Result<(u64, Vec<Option<Vec<u8>>>)> {
+            unimplemented!("not used")
+        }
+        async fn get_signatures_for_address(
+            &self,
+            _a: &str,
+            _l: usize,
+        ) -> anyhow::Result<Vec<SignatureEntry>> {
+            unimplemented!("not used")
+        }
+    }
+
+    /// The transaction the resend tests send.
+    fn resend_tx() -> VersionedTransaction {
+        VersionedTransaction {
+            signatures: vec![[7u8; 64]],
+            message: vec![0x80, 1, 2, 3],
+        }
+    }
+
+    fn status(confirmation_status: &str) -> Option<SignatureStatus> {
+        Some(SignatureStatus {
+            slot: 42,
+            confirmation_status: confirmation_status.to_string(),
+            err: None,
+        })
+    }
+
+    /// `submit_and_confirm` of [`resend_tx`] over `rpc`, polled every
+    /// 500 ms: its outcome, and when it came (ms).
+    async fn submit_polled(rpc: ResendRpc) -> (Arc<ResendRpc>, SubmitOutcome, u128) {
+        let rpc = Arc::new(rpc);
+        let sender = TxSender {
+            rpc: Arc::clone(&rpc),
+            poll_interval_ms: 500,
+        };
+        let outcome = sender.submit_and_confirm(&resend_tx(), RESEND_LVBH).await;
+        let at = rpc.at().as_millis();
+        (rpc, outcome, at)
+    }
+
+    fn is_confirmed(outcome: &SubmitOutcome) -> bool {
+        matches!(outcome, SubmitOutcome::Confirmed { slot: 42, .. })
+    }
+
+    /// A transaction no status read sees is sent again at the first poll
+    /// `REBROADCAST_INTERVAL_MS` after the last send, until slot_A is
+    /// recorded (9 s) and never after; `Expired` comes by the proof (15 s).
+    #[tokio::test(start_paused = true)]
+    async fn an_unseen_transaction_is_sent_again_every_interval_until_slot_a() {
+        let mut rpc = ResendRpc::new(vec![(0, None)]);
+        rpc.height_past = Duration::from_secs(9);
+        rpc.proof = Duration::from_secs(15);
+        let (rpc, outcome, at) = submit_polled(rpc).await;
+        assert_eq!((outcome, at), (SubmitOutcome::Expired, 15_000));
+        assert_eq!(rpc.resend_ms(), [2_000, 4_000, 6_000, 8_000]);
+    }
+
+    /// No latch: a status seen (processed) holds the resends back; read
+    /// absent again (its block skipped), the resends resume.
+    #[tokio::test(start_paused = true)]
+    async fn resending_resumes_when_a_seen_status_is_gone_again() {
+        let rpc = ResendRpc::new(vec![
+            (0, None),
+            (2_500, status("processed")),
+            (4_500, None),
+            (7_000, status("confirmed")),
+        ]);
+        let (rpc, outcome, at) = submit_polled(rpc).await;
+        assert!(is_confirmed(&outcome), "{outcome:?}");
+        assert_eq!(at, 7_000);
+        assert_eq!(rpc.resend_ms(), [2_000, 4_500, 6_500]);
+    }
+
+    /// A resend that never answers holds back the next resend, never the
+    /// poll: the outcome comes at the poll that sees it.
+    #[tokio::test(start_paused = true)]
+    async fn a_resend_that_never_answers_holds_back_no_poll_and_no_second_resend() {
+        let mut rpc = ResendRpc::new(vec![(0, None), (5_000, status("confirmed"))]);
+        rpc.resends_held = true;
+        let (rpc, outcome, at) = submit_polled(rpc).await;
+        assert!(is_confirmed(&outcome), "{outcome:?}");
+        assert_eq!(at, 5_000);
+        assert_eq!(rpc.resend_ms(), [2_000]);
+    }
+
+    /// A first send refused at preflight with `BlockhashNotFound` forwarded
+    /// nothing: the transaction is pending, never rejected, and is sent
+    /// again at the first poll, then at the interval.
+    #[tokio::test(start_paused = true)]
+    async fn a_blockhash_not_found_reply_is_pending_and_sent_again_at_the_first_poll() {
+        let rpc = ResendRpc::new(vec![(0, None), (3_000, status("confirmed"))]);
+        *rpc.send.lock().unwrap() = Some(Err(SendError::Definitive {
+            reason: "Transaction simulation failed: Blockhash not found".to_string(),
+            err: Some(serde_json::json!("BlockhashNotFound")),
+        }));
+        let (rpc, outcome, at) = submit_polled(rpc).await;
+        assert!(is_confirmed(&outcome), "{outcome:?}");
+        assert_eq!(at, 3_000);
+        assert_eq!(rpc.resend_ms(), [0, 2_000]);
+    }
+
+    /// A resend's reply enters no outcome: refused at preflight (already
+    /// processed) or failed in transport, the transaction still confirms.
+    #[tokio::test(start_paused = true)]
+    async fn a_resend_answered_with_an_error_changes_nothing() {
+        let rpc = ResendRpc::new(vec![(0, None), (5_000, status("confirmed"))]);
+        rpc.resend_replies.lock().unwrap().extend([
+            Err(SendError::Definitive {
+                reason: "Transaction simulation failed: This transaction has already been \
+                         processed"
+                    .to_string(),
+                err: Some(serde_json::json!("AlreadyProcessed")),
+            }),
+            Err(SendError::Transport("connection reset".to_string())),
+        ]);
+        let (rpc, outcome, at) = submit_polled(rpc).await;
+        assert!(is_confirmed(&outcome), "{outcome:?}");
+        assert_eq!(at, 5_000);
+        assert_eq!(rpc.resend_ms(), [2_000, 4_000]);
+    }
+
+    /// A send answered with another signature, or lost in transport, may
+    /// have been forwarded: its poll holds the bytes and resends from the
+    /// send.
+    #[tokio::test(start_paused = true)]
+    async fn a_send_of_unknown_outcome_is_sent_again_from_its_send() {
+        let replies = [
+            Ok("5foreignSignature".to_string()),
+            Err(SendError::Transport("operation timed out".to_string())),
+        ];
+        for reply in replies {
+            let rpc = ResendRpc::new(vec![(0, None), (3_000, status("confirmed"))]);
+            *rpc.send.lock().unwrap() = Some(reply);
+            let (rpc, outcome, at) = submit_polled(rpc).await;
+            assert!(is_confirmed(&outcome), "{outcome:?}");
+            assert_eq!(at, 3_000);
+            assert_eq!(rpc.resend_ms(), [2_000]);
+        }
+    }
+
+    /// A transaction a status read sees before `REBROADCAST_INTERVAL_MS`
+    /// has passed since its send is sent once: confirmed at its first read,
+    /// or processed from 1.5 s and confirmed at 2.5 s.
+    #[tokio::test(start_paused = true)]
+    async fn a_transaction_seen_within_the_interval_is_sent_once() {
+        let cases = [
+            vec![(0, status("confirmed"))],
+            vec![
+                (0, None),
+                (1_500, status("processed")),
+                (2_500, status("confirmed")),
+            ],
+        ];
+        for statuses in cases {
+            let (rpc, outcome, _) = submit_polled(ResendRpc::new(statuses)).await;
+            assert!(is_confirmed(&outcome), "{outcome:?}");
+            assert_eq!(rpc.resend_ms(), Vec::<u128>::new());
+        }
+    }
+
+    /// The poll with no bytes (the re-poll at `connect`) sends nothing.
+    #[tokio::test(start_paused = true)]
+    async fn a_poll_without_its_bytes_sends_nothing() {
+        let rpc = Arc::new(ResendRpc::new(vec![
+            (0, None),
+            (5_000, status("confirmed")),
+        ]));
+        let sender = TxSender {
+            rpc: Arc::clone(&rpc),
+            poll_interval_ms: 500,
+        };
+        let outcome = sender
+            .poll_to_outcome(&resend_tx().signature_base58(), RESEND_LVBH)
+            .await;
+        assert!(matches!(outcome, TxOutcome::Confirmed { slot: 42, .. }));
+        assert!(rpc.sends.lock().unwrap().is_empty());
+        assert!(rpc.resends.lock().unwrap().is_empty());
+    }
+
     /// Mock RPC for the lifecycle edges: the first
     /// `status_errors` status reads fail at transport level, then confirmed;
     /// the first `tx_lags` getTransaction reads return None, then serve.
@@ -950,7 +1402,7 @@ mod tests {
         ) -> anyhow::Result<Vec<(String, Vec<u8>)>> {
             unimplemented!("not used")
         }
-        async fn get_latest_blockhash(&self) -> anyhow::Result<(String, u64)> {
+        async fn get_latest_blockhash(&self) -> anyhow::Result<(String, u64, u64)> {
             unimplemented!("not used")
         }
         async fn get_block_height(&self) -> anyhow::Result<u64> {
@@ -982,6 +1434,9 @@ mod tests {
             unimplemented!("not used: cheap read never returns None here")
         }
         async fn send_transaction(&self, _t: &str) -> Result<String, SendError> {
+            unimplemented!("not used")
+        }
+        async fn resend_transaction(&self, _t: &str) -> Result<String, SendError> {
             unimplemented!("not used")
         }
         async fn get_transaction(&self, _s: &str) -> anyhow::Result<Option<TransactionRead>> {
@@ -1076,7 +1531,7 @@ mod tests {
         ) -> anyhow::Result<Vec<(String, Vec<u8>)>> {
             unimplemented!("not used")
         }
-        async fn get_latest_blockhash(&self) -> anyhow::Result<(String, u64)> {
+        async fn get_latest_blockhash(&self) -> anyhow::Result<(String, u64, u64)> {
             unimplemented!("not used")
         }
         async fn get_block_height(&self) -> anyhow::Result<u64> {
@@ -1105,6 +1560,9 @@ mod tests {
             unimplemented!("not used: cheap read never returns None here")
         }
         async fn send_transaction(&self, _t: &str) -> Result<String, SendError> {
+            unimplemented!("not used")
+        }
+        async fn resend_transaction(&self, _t: &str) -> Result<String, SendError> {
             unimplemented!("not used")
         }
         async fn get_transaction(&self, _s: &str) -> anyhow::Result<Option<TransactionRead>> {

@@ -245,6 +245,60 @@ impl DeriverseRpcClient {
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("rpc {method}: no result member"))
     }
+
+    /// POST one `sendTransaction` of `tx_base64` with `config`, sent once.
+    async fn send(&self, tx_base64: &str, config: Value) -> Result<String, SendError> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let body = json!({
+            "jsonrpc": "2.0", "id": id, "method": "sendTransaction", "params": [tx_base64, config],
+        });
+        let resp = self
+            .client
+            .request(
+                Method::POST,
+                self.rpc_url.clone(),
+                None,
+                self.auth_headers(),
+                Some(serde_json::to_vec(&body).map_err(|e| SendError::Transport(e.to_string()))?),
+                None,
+                None,
+            )
+            .await
+            .map_err(|e| SendError::Transport(e.to_string()))?;
+        let status = resp.status.as_u16();
+        if matches!(status, 401 | 403 | 429) {
+            // Refused at the door (credential, rate limit): no node saw the
+            // transaction. A reject now, never a retry and never Pending.
+            let rpc_error = serde_json::from_slice::<Value>(&resp.body)
+                .ok()
+                .and_then(|v| v.get("error").cloned());
+            return Err(match rpc_error {
+                Some(err) => definitive_reject(&err),
+                None => SendError::Definitive {
+                    reason: format!("HTTP {status}: {}", body_excerpt(&resp.body)),
+                    err: None,
+                },
+            });
+        }
+        if status >= 500 {
+            // Gateway/edge failure — the tx may still have reached the leader.
+            return Err(SendError::Transport(format!(
+                "HTTP {status}: {}",
+                body_excerpt(&resp.body)
+            )));
+        }
+        let v: Value = serde_json::from_slice(&resp.body)
+            .map_err(|e| SendError::Transport(format!("decode: {e}")))?;
+        if let Some(err) = v.get("error") {
+            return Err(definitive_reject(err));
+        }
+        // The signature, which the sender repeats in an error when it is
+        // not the transaction's.
+        v.get("result")
+            .and_then(Value::as_str)
+            .map(|signature| endpoint_text([signature], ENDPOINT_TEXT_CHARS))
+            .ok_or_else(|| SendError::Transport("sendTransaction: no result signature".into()))
+    }
 }
 
 /// A JSON-RPC `error` member's `message`, or the member itself as JSON when
@@ -361,7 +415,7 @@ impl SolanaRpc for DeriverseRpcClient {
         Ok(out)
     }
 
-    async fn get_latest_blockhash(&self) -> anyhow::Result<(String, u64)> {
+    async fn get_latest_blockhash(&self) -> anyhow::Result<(String, u64, u64)> {
         let result = self
             .call(
                 "getLatestBlockhash",
@@ -377,6 +431,7 @@ impl SolanaRpc for DeriverseRpcClient {
             v["lastValidBlockHeight"]
                 .as_u64()
                 .ok_or_else(|| anyhow::anyhow!("no lastValidBlockHeight"))?,
+            result["context"]["slot"].as_u64().unwrap_or_default(),
         ))
     }
 
@@ -455,60 +510,23 @@ impl SolanaRpc for DeriverseRpcClient {
     }
 
     async fn send_transaction(&self, tx_base64: &str) -> Result<String, SendError> {
-        let params = json!([tx_base64, {
-            "encoding": "base64",
-            "skipPreflight": false,
-            "preflightCommitment": self.commitment.as_str(),
-        }]);
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let body =
-            json!({"jsonrpc": "2.0", "id": id, "method": "sendTransaction", "params": params});
-        let resp = self
-            .client
-            .request(
-                Method::POST,
-                self.rpc_url.clone(),
-                None,
-                self.auth_headers(),
-                Some(serde_json::to_vec(&body).map_err(|e| SendError::Transport(e.to_string()))?),
-                None,
-                None,
-            )
-            .await
-            .map_err(|e| SendError::Transport(e.to_string()))?;
-        let status = resp.status.as_u16();
-        if matches!(status, 401 | 403 | 429) {
-            // Refused at the door (credential, rate limit): no node saw the
-            // transaction. A reject now, never a retry and never Pending.
-            let rpc_error = serde_json::from_slice::<Value>(&resp.body)
-                .ok()
-                .and_then(|v| v.get("error").cloned());
-            return Err(match rpc_error {
-                Some(err) => definitive_reject(&err),
-                None => SendError::Definitive {
-                    reason: format!("HTTP {status}: {}", body_excerpt(&resp.body)),
-                    err: None,
-                },
-            });
-        }
-        if status >= 500 {
-            // Gateway/edge failure — the tx may still have reached the leader.
-            return Err(SendError::Transport(format!(
-                "HTTP {status}: {}",
-                body_excerpt(&resp.body)
-            )));
-        }
-        let v: Value = serde_json::from_slice(&resp.body)
-            .map_err(|e| SendError::Transport(format!("decode: {e}")))?;
-        if let Some(err) = v.get("error") {
-            return Err(definitive_reject(err));
-        }
-        // The signature, which the sender repeats in an error when it is
-        // not the transaction's.
-        v.get("result")
-            .and_then(Value::as_str)
-            .map(|signature| endpoint_text([signature], ENDPOINT_TEXT_CHARS))
-            .ok_or_else(|| SendError::Transport("sendTransaction: no result signature".into()))
+        self.send(
+            tx_base64,
+            json!({
+                "encoding": "base64",
+                "skipPreflight": false,
+                "preflightCommitment": self.commitment.as_str(),
+            }),
+        )
+        .await
+    }
+
+    async fn resend_transaction(&self, tx_base64: &str) -> Result<String, SendError> {
+        self.send(
+            tx_base64,
+            json!({"encoding": "base64", "skipPreflight": true, "maxRetries": 0}),
+        )
+        .await
     }
 
     async fn get_transaction(&self, signature: &str) -> anyhow::Result<Option<TransactionRead>> {
@@ -1509,6 +1527,51 @@ mod tests {
         assert_eq!(
             proving["params"][1]["searchTransactionHistory"],
             json!(true)
+        );
+    }
+
+    /// A send is preflighted at the client's commitment; a resend of the
+    /// same bytes skips preflight and asks the node for no retries of its
+    /// own (spec §1.6).
+    #[tokio::test]
+    async fn a_resend_skips_preflight_and_asks_for_no_retries() {
+        let resp = r#"{"jsonrpc":"2.0","id":1,"result":"sig111"}"#;
+        let (url, bodies, _heads) =
+            spawn_capture_server(vec![resp.to_string(), resp.to_string()]).await;
+        let client = plain_client(url);
+        assert_eq!(client.send_transaction("AQID").await.unwrap(), "sig111");
+        assert_eq!(client.resend_transaction("AQID").await.unwrap(), "sig111");
+        let b = bodies.lock().unwrap();
+        let params: Vec<Value> = b
+            .iter()
+            .map(|body| {
+                let req: Value = serde_json::from_str(body).unwrap();
+                assert_eq!(req["method"], "sendTransaction");
+                req["params"].clone()
+            })
+            .collect();
+        assert_eq!(
+            params,
+            [
+                json!(["AQID", {"encoding": "base64", "skipPreflight": false, "preflightCommitment": "confirmed"}]),
+                json!(["AQID", {"encoding": "base64", "skipPreflight": true, "maxRetries": 0}]),
+            ]
+        );
+    }
+
+    /// `getLatestBlockhash` yields the blockhash, its last valid block
+    /// height and the reply's `context.slot`.
+    #[tokio::test]
+    async fn the_latest_blockhash_is_read_with_the_reply_s_slot() {
+        let resp = r#"{"jsonrpc":"2.0","id":1,"result":{"context":{"slot":361000500},"value":{"blockhash":"9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin","lastValidBlockHeight":340000150}}}"#;
+        let (url, _bodies, _heads) = spawn_capture_server(vec![resp.to_string()]).await;
+        assert_eq!(
+            plain_client(url).get_latest_blockhash().await.unwrap(),
+            (
+                "9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin".to_string(),
+                340_000_150,
+                361_000_500
+            )
         );
     }
 

@@ -281,7 +281,7 @@ async fn main() -> anyhow::Result<()> {
                 }
                 None => builder.new_spot_order_ix(&order_args)?,
             };
-            let (blockhash, lvbh) = rpc.get_latest_blockhash().await?;
+            let (blockhash, lvbh, _) = rpc.get_latest_blockhash().await?;
             let tx = builder.build_signed_tx(&[ix], &key, &blockhash, &luts)?;
             let local_key = format!("place-{}", tx.signature_base58());
             ledger
@@ -305,7 +305,7 @@ async fn main() -> anyhow::Result<()> {
             // with the process; the execution client keys its long-lived
             // ledger by ClientOrderId and keeps a terminal record until a
             // block-height read passes its last_valid_block_height.
-            match sender.submit_and_confirm(&tx, lvbh).await? {
+            match sender.submit_and_confirm(&tx, lvbh).await {
                 SubmitOutcome::Confirmed {
                     slot, logs, err, ..
                 } => {
@@ -361,10 +361,10 @@ async fn main() -> anyhow::Result<()> {
                 side,
                 order_id,
             })?;
-            let (blockhash, lvbh) = rpc.get_latest_blockhash().await?;
+            let (blockhash, lvbh, _) = rpc.get_latest_blockhash().await?;
             let tx = builder.build_signed_tx(&[ix], &key, &blockhash, &luts)?;
             println!("sig: {}", tx.signature_base58());
-            match sender.submit_and_confirm(&tx, lvbh).await? {
+            match sender.submit_and_confirm(&tx, lvbh).await {
                 SubmitOutcome::Confirmed {
                     slot, logs, err, ..
                 } => {

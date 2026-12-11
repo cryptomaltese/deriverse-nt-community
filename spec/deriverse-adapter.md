@@ -277,17 +277,29 @@ A transaction goes through, in order (reference:
    endpoint that serves transaction history: on any other, neither a
    `confirmed` transaction nor an expired one resolves. The §4 expiry-proof
    bound is that of a transaction no poll sees `confirmed`.
+   Resend: until `slot_A` is recorded, a poll whose latest answered status
+   read returned no status sends the transaction's signed bytes again,
+   `sendTransaction` (skip_preflight = true, maxRetries = 0), when
+   `REBROADCAST_INTERVAL_MS` or more have passed since its last send (step
+   6's or the latest resend's); after a step-6 reply that leaves it
+   `Pending` by `BlockhashNotFound`, the first such poll resends. One resend
+   of a transaction is unanswered at most; a poll waits for none, and no
+   resend's reply enters an outcome. The poll restarted at `connect`
+   (Invariant 17) holds no bytes and sends nothing.
 
-Send errors (`SubmitOutcome`), the HTTP status read first. A reply with
+Send errors (`SubmitOutcome`). A reply whose JSON-RPC `error` has `data.err`
+`"BlockhashNotFound"` leaves the transaction `Pending`, whatever its status.
+Of every other reply the HTTP status is read first. A reply with
 status 401, 403 or 429 is read as a refusal made before any node saw the
 transaction: `Rejected{reason}`, reason as below when its body carries a
 JSON-RPC `error`, else `HTTP <status>: <body excerpt>` (§2.1), and the send
 is not repeated. A reply with status ≥ 500 leaves the transaction `Pending`
 (Invariant 5), whatever its body holds. Of any other reply the body is read:
 a JSON-RPC `error` member (preflight or program error) is `Rejected{reason}`,
-reason = the error as endpoint text (§2.1); an undecodable body, and one with
-neither an `error` nor a signature, leave the transaction `Pending`, as no
-reply does. A `Rejected` carries `err` beside its reason: the reply's
+reason = the error as endpoint text (§2.1); an undecodable body, one with
+neither an `error` nor a signature, and one whose signature is not the
+transaction's, leave the transaction `Pending`, as no reply does. A
+`Rejected` carries `err` beside its reason: the reply's
 `error.data.err` as compact JSON, when the body holds one. NT events: §1.9.
 
 Each `TxRecord` pins the `last_valid_block_height` its transaction was signed
@@ -710,7 +722,8 @@ Account data (`decode_account_data`): `["<b64>", "base64"]` or
 `ACCOUNT_DATA_MAX` is `Err` in both; decompression stops at
 `ACCOUNT_DATA_MAX + 1` bytes of output.
 
-Rate limit: a read (every `SolanaRpc` method but `send_transaction`) answered
+Rate limit: a read (every `SolanaRpc` method but `send_transaction` and
+`resend_transaction`) answered
 HTTP 429 waits and is sent again, `RATE_LIMIT_ATTEMPTS` sends in all; the last
 429 is an error like any HTTP status ≥ 400. The wait is the reply's
 `Retry-After` in whole seconds, at most `RETRY_AFTER_MAX`, and
@@ -1098,6 +1111,7 @@ the adapter authenticates the venue, not the Strategy.
 | `INSTR_SNAPSHOT_LEN` | 2344 bytes (`INSTR_HEADER_LEN + 4·MARKET_DEPTH·16`) | derived |
 | `compute_unit_limit` default | 400_000 | adapter default |
 | `signature_poll_interval_ms` default | 500 ms | adapter default |
+| `REBROADCAST_INTERVAL_MS` | 2 000 ms | least wait from a transaction's last send to its resend (§1.6 step 7); agave's `DEFAULT_RETRY_RATE_MS` |
 | `ROOTING_MARGIN_SLOTS` | 512 slots | expiry proof slot gate (§1.6 step 7, Invariant 5) |
 | `RECONNECT_DELAY_MIN`, `RECONNECT_DELAY_MAX` | 250 ms, 10 s | websocket reconnect delay (§2.1) |
 | `CONNECT_TIMEOUT` | 10 s | one websocket connect: TCP, TLS and the upgrade (§2.1) |

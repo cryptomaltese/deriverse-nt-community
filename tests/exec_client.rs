@@ -100,8 +100,8 @@ use common::{
     order_account_addresses, program_data_lines, script_order_state, script_order_state_row_kept,
     sent_blockhash, sent_instructions, sent_new_spot_order, signing_key, spot_client_infos_bytes,
     test_client, test_client_hinted, test_client_with, token_state_bytes, trader_id, tx_signature,
-    venue_invocations, HintFeed, Method, ScriptedRpc, SendScript, Seq, BLOCKHASH_LVBH, SLOT_A,
-    TX_SLOT, USDC_TOKEN_ID, WSOL_TOKEN_ID,
+    venue_invocations, HintFeed, Method, ScriptedRpc, SendScript, Seq, BLOCKHASH_LVBH,
+    BLOCKHASH_SLOT, SLOT_A, TX_SLOT, USDC_TOKEN_ID, WSOL_TOKEN_ID,
 };
 
 /// The tasks of a connected client with nothing in flight: the account-state
@@ -303,10 +303,7 @@ async fn scripted_rpc_drives_tx_sender_to_confirmed_and_expired() {
     assert_ne!(tx1.signature_base58(), tx2.signature_base58());
 
     assert_eq!(
-        sender
-            .submit_and_confirm(&tx1, BLOCKHASH_LVBH)
-            .await
-            .unwrap(),
+        sender.submit_and_confirm(&tx1, BLOCKHASH_LVBH).await,
         SubmitOutcome::Confirmed {
             slot: 438_307_779,
             venue_instructions: venue_invocations(&logs),
@@ -317,10 +314,7 @@ async fn scripted_rpc_drives_tx_sender_to_confirmed_and_expired() {
     assert_eq!(rpc.calls(Method::GetEpochInfo), 0);
 
     assert_eq!(
-        sender
-            .submit_and_confirm(&tx2, BLOCKHASH_LVBH)
-            .await
-            .unwrap(),
+        sender.submit_and_confirm(&tx2, BLOCKHASH_LVBH).await,
         SubmitOutcome::Expired
     );
     assert_eq!(rpc.calls(Method::SendTransaction), 2);
@@ -364,7 +358,7 @@ async fn sent_tx_decodes_back_to_new_spot_order_data() {
     let resolved = resolve_instrument_lut(&rpc, &meta).await.unwrap();
     assert_eq!(resolved.addresses.len(), ix.accounts.len() - 1);
 
-    let (hash, lvbh) = rpc.get_latest_blockhash().await.unwrap();
+    let (hash, lvbh, _) = rpc.get_latest_blockhash().await.unwrap();
     assert_eq!(
         (hash.as_str(), lvbh),
         (blockhash().as_str(), BLOCKHASH_LVBH)
@@ -1782,8 +1776,11 @@ async fn half_raw_unit_rounds_up_and_is_sent() {
 
     // The line the live rungs record, logged before the send.
     let signature = tx_signature(&rpc.sent()[0]);
-    let line =
-        format!("deriverse tx: client_order_id=O-HALF signature={signature} lvbh={BLOCKHASH_LVBH}");
+    let line = format!(
+        "deriverse tx: client_order_id=O-HALF signature={signature} lvbh={BLOCKHASH_LVBH} \
+         blockhash={} context_slot={BLOCKHASH_SLOT}",
+        blockhash()
+    );
     assert!(
         captured_logs()
             .iter()
@@ -2099,6 +2096,58 @@ async fn definitive_send_reject_is_rejected_verbatim() {
     assert_eq!(rpc.calls(Method::GetSignatureStatus), 0);
 }
 
+/// A send refused at preflight because the simulating node did not hold the
+/// blockhash: agave's `-32002` reply, `data.err` `"BlockhashNotFound"`.
+fn blockhash_not_found() -> SendError {
+    definitive_reject(&serde_json::json!({
+        "code": -32002,
+        "message": "Transaction simulation failed: Blockhash not found",
+        "data": {"err": "BlockhashNotFound", "logs": []},
+    }))
+}
+
+/// Spec §1.6: a send refused at preflight with `BlockhashNotFound` leaves
+/// the transaction pending, never rejected; the same bytes go out again at
+/// the first poll, and the order lands. Both are logged at INFO.
+#[tokio::test(start_paused = true)]
+async fn a_send_refused_blockhash_not_found_is_pending_and_its_order_lands() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    rpc.push_send(Err(blockhash_not_found()));
+    let mut script = SendScript::confirmed(TX_SLOT, resting_logs(VID, 0, PX_RAW));
+    script.status = Seq::of([None, Some(confirmed_status(TX_SLOT, None))]);
+    rpc.set_send_scripts(vec![script]);
+    let (client, mut rx, cache) = connected(rpc.clone()).await;
+    capture_logs();
+    submit(&client, &cache, &gtc("O-BHNF", spot, OrderSide::Buy));
+    assert_eq!(
+        shape(&settled(&client, &mut rx).await),
+        [("Submitted", None), ("Accepted", vid(VID))]
+    );
+    let sent = rpc.sent();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(
+        rpc.resent(),
+        sent,
+        "the same bytes, once, at the first poll"
+    );
+    let signature = tx_signature(&sent[0]);
+    let info: Vec<String> = captured_logs()
+        .into_iter()
+        .filter(|(level, _)| *level == log::Level::Info)
+        .map(|(_, msg)| msg)
+        .collect();
+    for line in [
+        format!(
+            "deriverse tx: signature={signature} send refused at preflight: BlockhashNotFound; \
+             pending"
+        ),
+        format!("deriverse tx: resend 1 of signature={signature}, 0 ms after its first send"),
+    ] {
+        assert!(info.contains(&line), "{line} in {info:?}");
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn expired_tx_is_canceled_without_venue_id_and_pruned() {
     let spot = spot_id().await;
@@ -2129,6 +2178,66 @@ async fn expired_tx_is_canceled_without_venue_id_and_pruned() {
     assert_eq!(rpc.calls(Method::GetEpochInfo), 2);
     assert_eq!(rpc.calls(Method::GetSignatureStatusSearched), 2);
     assert_eq!(rpc.calls(Method::GetTransaction), 0);
+}
+
+/// Spec §1.6 step 7: a transaction no status read sees is sent again, the
+/// same bytes, at the first poll `REBROADCAST_INTERVAL_MS` after the last
+/// send, until the height proof records slot_A, and never after; its order
+/// is canceled by the proof as before. Each resend, slot_A and the proof
+/// are logged at INFO.
+#[tokio::test(start_paused = true)]
+async fn an_unseen_order_is_sent_again_until_slot_a_then_canceled_by_the_proof() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    // Polls 500 ms apart: the height is past lvbh at the 11th (5 s); the
+    // ledger read proves at the third read after it (6 s).
+    let mut script = SendScript::expires();
+    let mut epoch = vec![(SLOT_A, BLOCKHASH_LVBH); 10];
+    epoch.push((SLOT_A, BLOCKHASH_LVBH + 1));
+    script.epoch = Seq::of(epoch);
+    let short = (SLOT_A + ROOTING_MARGIN_SLOTS - 1, None);
+    script.searched = Seq::of([short.clone(), short, (SLOT_A + ROOTING_MARGIN_SLOTS, None)]);
+    rpc.set_send_scripts(vec![script]);
+    let (client, mut rx, cache) = connected(rpc.clone()).await;
+    capture_logs();
+    let order = ioc_buy("O-UNSEEN", spot, qty());
+    submit(&client, &cache, &order);
+    tokio::time::sleep(Duration::from_secs(10)).await;
+
+    assert_canceled_without_venue_id(&settled(&client, &mut rx).await, order.client_order_id());
+    let sent = rpc.sent();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(rpc.resent(), [sent[0].clone(), sent[0].clone()]);
+    let signature = tx_signature(&sent[0]);
+    let info: Vec<String> = captured_logs()
+        .into_iter()
+        .filter(|(level, _)| *level == log::Level::Info)
+        .map(|(_, msg)| msg)
+        .filter(|msg| msg.contains(&signature))
+        .collect();
+    // The first is the transaction's own line.
+    assert_eq!(
+        info[1..],
+        [
+            format!(
+                "deriverse tx: resend 1 of signature={signature}, 2000 ms after its first send"
+            ),
+            format!(
+                "deriverse tx: resend 2 of signature={signature}, 4000 ms after its first send"
+            ),
+            format!(
+                "deriverse tx: signature={signature} block height {} > lvbh={BLOCKHASH_LVBH}: \
+                 slot_A={SLOT_A}",
+                BLOCKHASH_LVBH + 1
+            ),
+            format!(
+                "deriverse tx: signature={signature} expired: a searched read at context.slot={} \
+                 (slot_A={SLOT_A}) holds no status",
+                SLOT_A + ROOTING_MARGIN_SLOTS
+            ),
+        ],
+        "{info:?}"
+    );
 }
 
 #[tokio::test]
@@ -2657,6 +2766,47 @@ async fn transport_failure_then_lands_resolves_from_confirmation() {
     assert_eq!(rpc.calls(Method::GetTransaction), 1);
 }
 
+/// Spec §1.6 step 7: a resend's reply enters no outcome. Refused at
+/// preflight as already processed, or failed in transport, the order lands
+/// on its status as if both had answered its signature.
+#[tokio::test(start_paused = true)]
+async fn a_resend_answered_with_an_error_never_rejects_its_order() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    rpc.push_resend(Err(definitive_reject(&serde_json::json!({
+        "code": -32002,
+        "message": "Transaction simulation failed: This transaction has already been processed",
+        "data": {"err": "AlreadyProcessed", "logs": []},
+    }))));
+    rpc.push_resend(Err(SendError::Transport("connection reset".to_string())));
+    // Unseen at the ten polls through 4.5 s (resends at 2 s and 4 s), then
+    // confirmed with fills.
+    let mut script = SendScript::confirmed(TX_SLOT, fixture_logs("tx_2m7vZAmp"));
+    let mut status = vec![None; 10];
+    status.push(Some(confirmed_status(TX_SLOT, None)));
+    script.status = Seq::of(status);
+    rpc.set_send_scripts(vec![script]);
+    let (client, mut rx, cache) = connected(rpc.clone()).await;
+    submit(
+        &client,
+        &cache,
+        &ioc_buy("O-RESENT", spot, Quantity::from("0.064514173")),
+    );
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    let v = vid(17_782_742);
+    assert_eq!(
+        shape(&settled(&client, &mut rx).await),
+        [
+            ("Submitted", None),
+            ("Accepted", v),
+            ("Filled", v),
+            ("Filled", v)
+        ]
+    );
+    assert_eq!(client.in_flight(), 0, "terminal");
+    assert_eq!(rpc.calls(Method::ResendTransaction), 2);
+}
+
 #[tokio::test(start_paused = true)]
 async fn ledger_holds_through_pending_and_prunes_on_terminal() {
     let spot = spot_id().await;
@@ -2688,6 +2838,26 @@ async fn ledger_holds_through_pending_and_prunes_on_terminal() {
         ]
     );
     assert_eq!(client.in_flight(), 0, "terminal");
+}
+
+/// A transaction seen at its first status read costs the endpoint no
+/// resend: one blockhash read, one send, one status read, one
+/// `getTransaction` (spec §1.6).
+#[tokio::test(start_paused = true)]
+async fn a_transaction_seen_at_its_first_status_read_is_sent_once() {
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let (_client, _rx, _cache) = with_resting_order(&rpc, vec![]).await;
+    assert_eq!(
+        [
+            Method::GetLatestBlockhash,
+            Method::SendTransaction,
+            Method::ResendTransaction,
+            Method::GetSignatureStatus,
+            Method::GetTransaction,
+        ]
+        .map(|m| rpc.calls(m)),
+        [1, 1, 0, 1, 1]
+    );
 }
 
 #[tokio::test]
@@ -3508,6 +3678,40 @@ async fn reconnect_repolls_an_aborted_entry_to_its_row() {
     );
 }
 
+/// Spec §1.6 step 7, Invariant 17: the poll restarted at `connect` holds no
+/// bytes and sends nothing, however long its transaction stays unseen.
+#[tokio::test(start_paused = true)]
+async fn reconnect_repolls_without_sending_again() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    // Unseen at the first read, and at the ten re-polls through 4.5 s.
+    let mut script = SendScript::confirmed(TX_SLOT, fixture_logs("tx_2m7vZAmp"));
+    let mut status = vec![None; 11];
+    status.push(Some(confirmed_status(TX_SLOT, None)));
+    script.status = Seq::of(status);
+    rpc.set_send_scripts(vec![script]);
+    let (mut client, mut rx, cache) = connected(rpc.clone()).await;
+    submit(
+        &client,
+        &cache,
+        &ioc_buy("O-QUIET", spot, Quantity::from("0.064514173")),
+    );
+    eventually(|| rpc.calls(Method::GetSignatureStatus) == 1).await;
+    client.disconnect().await.unwrap();
+    drain(&mut rx);
+    client.connect().await.expect("reconnect");
+    tokio::time::sleep(Duration::from_secs(6)).await;
+
+    let v = vid(17_782_742);
+    assert_eq!(
+        shape(&settled(&client, &mut rx).await),
+        [("Accepted", v), ("Filled", v), ("Filled", v)]
+    );
+    assert_eq!(rpc.status_calls(&tx_signature(&rpc.sent()[0])), 12);
+    assert_eq!(rpc.calls(Method::SendTransaction), 1);
+    assert_eq!(rpc.calls(Method::ResendTransaction), 0);
+}
+
 #[tokio::test(start_paused = true)]
 async fn reconnect_skips_anomaly_entries() {
     let spot = spot_id().await;
@@ -3852,6 +4056,33 @@ async fn any_other_error_rejects_a_cancel_with_its_reason() {
         assert_eq!(client.table().entries, the_resting_entry());
         assert_eq!(client.in_flight(), 0, "terminal");
     }
+}
+
+/// Spec §1.6: a cancel whose send is refused at preflight with
+/// `BlockhashNotFound` is pending, never rejected; sent again at the first
+/// poll, it lands and cancels the order.
+#[tokio::test(start_paused = true)]
+async fn a_cancel_refused_blockhash_not_found_is_pending_and_cancels_the_order() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let report = program_data_lines(&[bytemuck::bytes_of(&cancel_report(VID, QTY_RAW))]);
+    let mut landed = SendScript::confirmed(TX_SLOT + 1, report);
+    landed.status = Seq::of([None, Some(confirmed_status(TX_SLOT + 1, None))]);
+    let (client, mut rx, _cache) = with_resting_order(&rpc, vec![landed]).await;
+    rpc.push_send(Err(blockhash_not_found()));
+    client
+        .cancel_order(cancel(spot, "O-REST", vid(VID)))
+        .unwrap();
+
+    assert_eq!(
+        shape(&settled(&client, &mut rx).await),
+        [("Canceled", vid(VID))]
+    );
+    let sent = rpc.sent();
+    assert_eq!(sent.len(), 2);
+    assert_eq!(rpc.resent(), [sent[1].clone()]);
+    assert!(client.table().entries.is_empty());
+    assert_eq!(client.in_flight(), 0, "terminal");
 }
 
 /// Spec §1.9 Cancel: a cancel whose transaction expires is

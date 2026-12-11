@@ -11236,3 +11236,149 @@ async fn reconnect_warns_of_no_order_pending_a_cancel_of_the_ledger() {
         .count();
     assert_eq!(warned, 0);
 }
+
+// ── Client: a replace's reservation of its orders (spec §1.9 Replace) ──
+
+/// Spec §1.9 Replace, the reservation: a command that passes the deny rows
+/// reserves its members' entries in the step that checks them. A second
+/// modify of the same order, issued before the first replace's task has
+/// run (no await between the two), is denied `DERIVERSE_MODIFY_IN_FLIGHT`,
+/// and the other member of its batch `another member was denied`: one
+/// transaction is sent.
+#[tokio::test]
+async fn a_second_modify_before_the_first_replace_is_recorded_is_denied_in_flight() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let landed = replace_logs(700, QTY_RAW, 800, QTY_RAW, 76_000_000_000, 20);
+    let scripts = vec![SendScript::confirmed(TX_SLOT + 1, landed)];
+    let (client, mut rx, _cache) = with_two_resting_orders(&rpc, scripts).await;
+    let first = modify(spot, "O-BUY", None, None, Some("76.000000000"));
+    let buy = modify(spot, "O-BUY", None, None, Some("75.900000000"));
+    let sell = modify(spot, "O-SELL", None, None, Some("78.000000000"));
+    let causes = [Some(buy.command_id), Some(sell.command_id)];
+    client.modify_order(first).unwrap();
+    client
+        .batch_modify_orders(batch_modify(spot, vec![buy, sell]))
+        .unwrap();
+    let other = format!("{DERIVERSE_NO_MODIFY}: another member was denied");
+    assert_eq!(
+        modify_outcomes(&drained_orders(&mut rx)),
+        [
+            (
+                "ModifyDenied",
+                "O-BUY".to_string(),
+                vid(700),
+                DERIVERSE_MODIFY_IN_FLIGHT.to_string(),
+                causes[0]
+            ),
+            (
+                "ModifyDenied",
+                "O-SELL".to_string(),
+                vid(701),
+                other,
+                causes[1]
+            ),
+        ]
+    );
+    assert_eq!(
+        shape(&settled(&client, &mut rx).await),
+        [("Updated", vid(800))]
+    );
+    assert_eq!(rpc.sent().len(), 3, "one replace sent");
+}
+
+/// Spec §1.9 Replace, the reservation ends when the replace fails before
+/// its ledger entry: refused at the ledger (a transaction identical to one
+/// it holds) and at the blockhash read. The next modify of the order is
+/// sent each time, never denied in flight.
+#[tokio::test]
+async fn a_replace_that_fails_before_its_ledger_entry_releases_its_order() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let landed = replace_logs(VID, QTY_RAW, 800, QTY_RAW, 76_500_000_000, 20);
+    let scripts = vec![
+        SendScript::default(),
+        SendScript::confirmed(TX_SLOT + 1, landed),
+    ];
+    let (client, mut rx, _cache) = with_resting_order(&rpc, scripts).await;
+    let verbatim = "Transaction simulation failed: custom program error: 0x84";
+    rpc.push_send(Err(SendError::Definitive {
+        reason: verbatim.to_string(),
+        err: Some(instruction_error(2, 132)),
+    }));
+    let reason_of = |events: &[OrderEventAny]| {
+        let outcomes = modify_outcomes(events);
+        assert_eq!(outcomes.len(), 1, "{outcomes:?}");
+        outcomes[0].3.clone()
+    };
+    // Refused at preflight: a ledger entry, terminal.
+    client
+        .modify_order(modify(spot, "O-REST", None, None, Some("76.400000000")))
+        .unwrap();
+    assert_eq!(reason_of(&settled(&client, &mut rx).await), verbatim);
+    // The same transaction again: refused at the ledger, nothing sent.
+    client
+        .modify_order(modify(spot, "O-REST", None, None, Some("76.400000000")))
+        .unwrap();
+    let identical = reason_of(&settled(&client, &mut rx).await);
+    assert!(identical.contains("identical"), "{identical}");
+    // A blockhash error.
+    rpc.fail_blockhash();
+    client
+        .modify_order(modify(spot, "O-REST", None, None, Some("76.300000000")))
+        .unwrap();
+    let blockhash = reason_of(&settled(&client, &mut rx).await);
+    assert!(
+        blockhash.starts_with(&format!("{DERIVERSE_SUBMIT_ERROR}: ")),
+        "{blockhash}"
+    );
+    rpc.restore_blockhash();
+    client
+        .modify_order(modify(spot, "O-REST", None, None, Some("76.500000000")))
+        .unwrap();
+    assert_eq!(
+        shape(&settled(&client, &mut rx).await),
+        [("Updated", vid(800))]
+    );
+    assert_eq!(
+        rpc.sent().len(),
+        3,
+        "the order's, the refused one's, the last"
+    );
+}
+
+/// Spec §1.9 Replace, the reservation ends when the replace's task is
+/// dropped before its ledger entry: a disconnect right after the command
+/// aborts the task before it runs. After the next `connect` a modify of the
+/// order is sent.
+#[tokio::test]
+async fn a_replace_task_aborted_before_its_ledger_entry_releases_its_order() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let landed = replace_logs(VID, QTY_RAW, 800, QTY_RAW, 76_500_000_000, 20);
+    let scripts = vec![SendScript::confirmed(TX_SLOT + 1, landed)];
+    let (mut client, mut rx, _cache) = with_resting_order(&rpc, scripts).await;
+    let blockhashes = rpc.calls(Method::GetLatestBlockhash);
+    client
+        .modify_order(modify(spot, "O-REST", None, None, Some("76.400000000")))
+        .unwrap();
+    client.disconnect().await.unwrap();
+    // The runtime drops the aborted task's future when it next runs.
+    tokio::task::yield_now().await;
+    assert_eq!(
+        rpc.calls(Method::GetLatestBlockhash),
+        blockhashes,
+        "never ran"
+    );
+    assert!(drained_orders(&mut rx).is_empty());
+    assert_eq!(client.in_flight(), 0);
+
+    client.connect().await.expect("reconnect");
+    client
+        .modify_order(modify(spot, "O-REST", None, None, Some("76.500000000")))
+        .unwrap();
+    assert_eq!(
+        shape(&settled(&client, &mut rx).await),
+        [("Updated", vid(800))]
+    );
+}

@@ -445,6 +445,11 @@ impl ScriptedRpc {
         self.st().blockhash_fails = true;
     }
 
+    /// `get_latest_blockhash` answers again.
+    pub fn restore_blockhash(&self) {
+        self.st().blockhash_fails = false;
+    }
+
     /// `get_latest_blockhash` answers `(blockhash, last_valid_block_height)`
     /// from `answers`, one per read (the last repeats).
     pub fn set_blockhashes(&self, answers: Seq<(String, u64)>) {

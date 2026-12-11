@@ -543,9 +543,15 @@ another member was denied`; nothing is built or sent:
 | 2 | members' commands or entries on two instruments; more than `MAX_QUOTE_ORDERS` (drv-models: 12) members; two members naming one entry | batch | `DERIVERSE_NO_MODIFY: members on two instruments`, `…: more than 12 members`, `…: two members naming one entry` |
 | 3 | `trigger_price` | member | `DERIVERSE_NO_MODIFY: trigger price` |
 | 4 | no entry, or its order absent from the cache or closed | member | `DERIVERSE_NOT_RESTING` |
-| 5 | the order has an open replace (Table) | member | `DERIVERSE_MODIFY_IN_FLIGHT` |
+| 5 | the order has an open replace (Table), or its entry is reserved | member | `DERIVERSE_MODIFY_IN_FLIGHT` |
 | 6 | `new_qty ≤ 0` | member | `DERIVERSE_NO_MODIFY: quantity at or below the filled quantity` |
 | 7 | post-only and not post-only members | batch | `DERIVERSE_NO_MODIFY: one order type per replace` |
+
+A command the deny rows admit reserves its members' entries. The entry
+lookup, the deny rows and the reservation are one step over one state of
+the table, the ledger and the reserved entries. A reservation ends at the
+replace's ledger insert, whether the ledger takes the entry or refuses it,
+and when the replace's task ends before that insert.
 
 | Outcome | NT events, per member | Ledger |
 |---|---|---|

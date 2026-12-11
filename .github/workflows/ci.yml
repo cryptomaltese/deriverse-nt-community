@@ -1,7 +1,8 @@
-# CI for deriverse-nt.
+# CI for deriverse-nt and the workspace's other package, examples/quoter.
 #
 # The toolchain is the manifest's `rust-version`; the dependencies are the
 # committed `Cargo.lock`'s (`--locked`: a build that would change it fails).
+# Every cargo step covers the workspace (`--workspace`).
 #
 # Offline-safe: the live network probes are #[ignore]d, so `cargo test` needs
 # no credentials and no RPC access. (Dependency fetching is ordinary cargo
@@ -33,11 +34,11 @@ jobs:
       - name: Format
         run: cargo fmt --all -- --check
       - name: Lint
-        run: cargo clippy --all-targets --locked -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Build
-        run: cargo build --all-targets --locked
+        run: cargo build --workspace --all-targets --locked
       - name: Test
-        run: cargo test --locked
+        run: cargo test --workspace --locked
 
   # The locked dependencies against the RustSec advisory database. The
   # database changes without this repository changing: a failure here on a
@@ -56,5 +57,5 @@ jobs:
       - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa
         with:
           rust-version: ${{ steps.rust.outputs.version }}
-          arguments: --all-features --locked
+          arguments: --all-features --locked --workspace
           command: check advisories

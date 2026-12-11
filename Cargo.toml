@@ -100,3 +100,8 @@ path = "bin/setup.rs"
 [[bin]]
 name = "drv-spot-order"
 path = "bin/spot_order.rs"
+
+[workspace]
+# examples/quoter: its own package and dependencies; `cargo build` and `cargo
+# test` here select this package alone, `--workspace` both.
+members = ["examples/quoter"]

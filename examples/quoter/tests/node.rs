@@ -1,0 +1,883 @@
+//! The quoter inside a `LiveNode`, offline: the Deriverse execution client
+//! over the adapter's scripted RPC (`tests/common`, mounted from the root),
+//! the venue's quotes and the reference's ticks from scripted data clients
+//! registered as `DERIVERSE` and `HYPERLIQUID`, and the quoter with its
+//! default seams (`HyperliquidPerp`, `AdmitAll`).
+//!
+//! NautilusTrader's clock reads real time while the node's timers run on the
+//! (paused) tokio clock: the quoter's own time rules cannot be driven here.
+//! Each test's config therefore sets every wait and staleness bound far past
+//! the test, a zero action gap and warm-up, and an hour-long decision timer:
+//! the quoter decides on each venue quote the test pushes, and on nothing
+//! else. Expected prices come from the quoter's own `desired_orders`.
+
+// CHECK(build): `mod node;` inside tests/common/mod.rs resolves to
+// tests/common/node.rs when the module is mounted by a path attribute.
+#[path = "../../../tests/common/mod.rs"]
+mod common;
+
+use std::any::Any;
+use std::cell::RefCell;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::Context;
+use serde_json::Value;
+use solana_pubkey::Pubkey;
+
+use nautilus_common::cache::{Cache, CacheView};
+use nautilus_common::clients::DataClient;
+use nautilus_common::clock::Clock;
+use nautilus_common::enums::Environment;
+use nautilus_common::factories::{ClientConfig, DataClientFactory};
+use nautilus_common::live::runner::get_data_event_sender;
+use nautilus_common::messages::data::SubscribeQuotes;
+use nautilus_common::messages::DataEvent;
+use nautilus_common::msgbus::{self, TypedHandler};
+use nautilus_core::time::get_atomic_clock_realtime;
+use nautilus_core::UnixNanos;
+use nautilus_live::node::LiveNode;
+use nautilus_model::data::{Data, QuoteTick};
+use nautilus_model::enums::OrderSide;
+use nautilus_model::events::OrderEventAny;
+use nautilus_model::identifiers::{ClientId, InstrumentId, Venue as NtVenue};
+use nautilus_model::types::{Price, Quantity};
+
+use deriverse_nt::common::consts::{PROGRAM_ID, PROGRAM_VERSION};
+use deriverse_nt::config::DeriverseExecClientConfig;
+use deriverse_nt::data::instrument_from_meta;
+use deriverse_nt::rpc::SendError;
+use deriverse_nt::tx::accounts::{resolve_directory, VenueContext};
+use deriverse_nt::tx::keys::signer_pubkey;
+use drv_models::log::{log_type, SpotMassCancelReport, SpotPlaceMassCancelReport};
+use drv_models::new_types::client::ClientId as VenueClientId;
+use drv_models::new_types::instrument::InstrId;
+
+use deriverse_quoter::config::{self, nano, Config, MIN_QTY_SOL};
+use deriverse_quoter::gate::AdmitAll;
+use deriverse_quoter::harness::INSTRUMENT_ID;
+use deriverse_quoter::inventory::Band;
+use deriverse_quoter::price::{desired_orders, Desired, QuoteInput};
+use deriverse_quoter::quoter::{Outcome, Quoter, QuoterArgs};
+use deriverse_quoter::reference::{HyperliquidPerp, HYPERLIQUID_CLIENT, REFERENCE_INSTRUMENT};
+use deriverse_quoter::run::{strategy_core, QUOTER_ID};
+use deriverse_quoter::runlog::{RunLog, Writer};
+
+use common::{
+    account_id, program_data_lines, script_order_state_holding, signing_key, trader_id, HintFeed,
+    Resting, ScriptedRpc, SendScript,
+};
+
+use common::node::{
+    kinds, play, replace_lines, rest_logs, swap_logs, swap_logs_on, until, HintedFactory, Seen,
+    Venue,
+};
+
+/// A process holds one `LiveNode` at a time.
+static ONE_NODE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Each order's quantity, raw (0.05 SOL).
+const Q: i64 = 50_000_000;
+/// The wallet's SOL when the node starts, raw (1 SOL): the target.
+const SOL0: i64 = 1_000_000_000;
+/// The venue's touch, constant through every test: mid 76.75.
+const VENUE_BID: &str = "76.600000000";
+const VENUE_ASK: &str = "76.900000000";
+/// R before any move: the venue's mid, so the basis is 0 and F = R.
+const R0: f64 = 76.75;
+
+/// The quoter's config in these tests (module doc): the money keys, no skew,
+/// a basis that does not move, a one-step requote by replace; `pause_move_bps`
+/// as given.
+fn test_config(pause_move_bps: f64) -> Config {
+    let text = format!(
+        "quantity_sol = 0.05\ntarget_sol = 1.0\nband_sol = 0.5\n\
+         loss_total_usd = 100.0\nloss_hour_usd = 100.0\nrebalance_max_sol = 1.0\n\
+         duration_s = 86400\nskew_bps = 0.0\nbasis_half_life_s = 1e9\nwarmup_s = 0.0\n\
+         requote_steps = 1\nrequote_by = \"replace\"\nmin_action_gap_ms = 0\n\
+         pause_move_bps = {pause_move_bps:?}\npause_window_s = 2.0\npause_calm_s = 3600.0\n\
+         ref_stale_s = 3600.0\nvenue_stale_s = 3600.0\nanswer_wait_s = 3600.0\n\
+         tick_ms = 3600000\nexit_wait_s = 3600.0\nstart_wait_s = 3600.0\n\
+         max_fair_gap_bps = 1000.0\n"
+    );
+    config::parse(&text).expect("the test config parses")
+}
+
+// ── The scripted data clients ──
+
+/// `(client, instrument)` of each quote subscription the clients received.
+#[derive(Clone, Debug, Default)]
+struct Subscribed(Rc<RefCell<Vec<(String, String)>>>);
+
+/// A data client that only takes subscriptions; the test sends the quotes.
+struct ScriptedQuotes {
+    client_id: ClientId,
+    venue: NtVenue,
+    connected: bool,
+    subscribed: Subscribed,
+}
+
+#[async_trait::async_trait(?Send)]
+impl DataClient for ScriptedQuotes {
+    fn client_id(&self) -> ClientId {
+        self.client_id
+    }
+
+    fn venue(&self) -> Option<NtVenue> {
+        Some(self.venue)
+    }
+
+    fn start(&mut self) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    fn stop(&mut self) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    fn reset(&mut self) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    fn dispose(&mut self) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    fn is_connected(&self) -> bool {
+        self.connected
+    }
+
+    fn is_disconnected(&self) -> bool {
+        !self.connected
+    }
+
+    async fn connect(&mut self) -> anyhow::Result<()> {
+        self.connected = true;
+        Ok(())
+    }
+
+    async fn disconnect(&mut self) -> anyhow::Result<()> {
+        self.connected = false;
+        Ok(())
+    }
+
+    fn subscribe_quotes(&mut self, cmd: SubscribeQuotes) -> anyhow::Result<()> {
+        let client = self.client_id.to_string();
+        let mut seen = self.subscribed.0.borrow_mut();
+        seen.extend(cmd.instrument_ids.iter().map(|id| (client.clone(), id.to_string())));
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+struct QuotesConfig {
+    venue: &'static str,
+}
+
+impl ClientConfig for QuotesConfig {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+#[derive(Debug)]
+struct QuotesFactory {
+    subscribed: Subscribed,
+}
+
+impl DataClientFactory for QuotesFactory {
+    fn create(
+        &self,
+        name: &str,
+        config: &dyn ClientConfig,
+        _cache: CacheView,
+        _clock: Rc<RefCell<dyn Clock>>,
+    ) -> anyhow::Result<Box<dyn DataClient>> {
+        let venue = config
+            .as_any()
+            .downcast_ref::<QuotesConfig>()
+            .context("a QuotesConfig")?
+            .venue;
+        Ok(Box::new(ScriptedQuotes {
+            client_id: ClientId::from(name),
+            venue: NtVenue::from(venue),
+            connected: false,
+            subscribed: self.subscribed.clone(),
+        }))
+    }
+
+    fn name(&self) -> &str {
+        "SCRIPTED-QUOTES"
+    }
+
+    fn config_type(&self) -> &str {
+        "QuotesConfig"
+    }
+}
+
+/// Now on the clock NautilusTrader stamps with.
+fn realtime_ns() -> u64 {
+    get_atomic_clock_realtime().get_time_ns().as_u64()
+}
+
+/// Sends `quote` into the node, as a data client does.
+fn send_quote(quote: QuoteTick) {
+    // CHECK(build): `EventSender::send` returns a `Result`.
+    get_data_event_sender()
+        .send(DataEvent::Data(Data::Quote(quote)))
+        .expect("the node takes data");
+}
+
+/// The venue's quote of instrument 0 (the touch of `VENUE_BID`/`VENUE_ASK`):
+/// each one is a decision of the quoter.
+fn venue_quote() {
+    let now = UnixNanos::from(realtime_ns());
+    send_quote(QuoteTick::new(
+        InstrumentId::from(INSTRUMENT_ID),
+        Price::from(VENUE_BID),
+        Price::from(VENUE_ASK),
+        Quantity::from("1.000000000"),
+        Quantity::from("1.000000000"),
+        now,
+        now,
+    ));
+}
+
+/// The reference's tick: the SOL perpetual's book 0.001 wide around `mid`,
+/// of the venue's time `ts_event`, received now.
+fn reference_tick(mid: f64, ts_event: u64) {
+    let px = |p: f64| Price::from(format!("{p:.4}").as_str());
+    send_quote(QuoteTick::new(
+        InstrumentId::from(REFERENCE_INSTRUMENT),
+        px(mid - 0.0005),
+        px(mid + 0.0005),
+        Quantity::from("10.00"),
+        Quantity::from("10.00"),
+        UnixNanos::from(ts_event),
+        UnixNanos::from(realtime_ns()),
+    ));
+}
+
+/// Pushes a venue quote (one decision) every 100 ms of the node's clock
+/// until `cond` holds, 60 s at most; whether it did.
+async fn decide_until(mut cond: impl FnMut() -> bool) -> bool {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    while !cond() {
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        venue_quote();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    true
+}
+
+// ── The venue's logs ──
+
+/// The logs of our mass cancel on instrument 0 that takes `orders`, `Q`
+/// left of each: its head line at `seq_no`, one line per order after it.
+fn mass_cancel_logs(orders: &[i64], seq_no: i64) -> Vec<String> {
+    let head = SpotPlaceMassCancelReport {
+        tag: log_type::SPOT_PLACE_MASS_CANCEL,
+        client_id: VenueClientId(65),
+        instr_id: InstrId(0),
+        seq_no,
+        ..Default::default()
+    };
+    let lines: Vec<SpotMassCancelReport> = orders
+        .iter()
+        .zip(1_i64..)
+        .map(|(order_id, k)| SpotMassCancelReport {
+            tag: log_type::SPOT_MASS_CANCEL,
+            order_id: *order_id,
+            qty: Q,
+            seq_no: seq_no + k,
+            ..Default::default()
+        })
+        .collect();
+    let mut reports: Vec<&[u8]> = vec![bytemuck::bytes_of(&head)];
+    reports.extend(lines.iter().map(bytemuck::bytes_of));
+    program_data_lines(&reports)
+}
+
+/// What an order-state read finds from now on: `orders` resting, at `slot`
+/// and sequence head `head`, and `sol` (raw) of SOL in the wallet's row.
+fn rests(venue: &Venue, slot: u64, head: i64, orders: &[Resting], sol: i64) {
+    script_order_state_holding(&venue.rpc, &venue.primary, slot, head, orders, [sol, 0, 0, 0]);
+}
+
+// ── The node ──
+
+/// What a test reads its node by: the scripted venue, the order events, the
+/// quoter's outcome and run log, and its interrupt.
+struct Run {
+    venue: Venue,
+    seen: Seen,
+    outcome: Rc<RefCell<Outcome>>,
+    interrupt: Arc<AtomicBool>,
+    writer: Writer,
+    run_dir: PathBuf,
+    subscribed: Subscribed,
+    cfg: Config,
+}
+
+/// A node around the client over a scripted venue whose wallet holds 12.34
+/// USDC and `SOL0`, the two scripted data clients, and the quoter, its run
+/// log under the test target's temporary directory, in `test`.
+async fn stage(test: &str, cfg: Config, sends: Vec<SendScript>) -> (LiveNode, Run) {
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let dir = resolve_directory(
+        &ScriptedRpc::mainnet(),
+        &Pubkey::from_str(PROGRAM_ID).expect("program id"),
+        PROGRAM_VERSION,
+    )
+    .await
+    .expect("offline directory");
+    let ctx = VenueContext::new(dir, signer_pubkey(&signing_key()));
+    let venue = Venue {
+        rpc: rpc.clone(),
+        feed: HintFeed::default(),
+        primary: ctx.client_primary.to_string(),
+    };
+    rests(&venue, 900, 5_000, &[], SOL0);
+    rpc.set_send_scripts(sends);
+
+    // CHECK(build): the data engine routes the venue's subscription by the
+    // client's venue and the reference's by client id; a quote needs no
+    // instrument in the cache (nautilus-data `engine/dispatch.rs`).
+    let subscribed = Subscribed::default();
+    let quotes = |venue: &'static str| {
+        (
+            Box::new(QuotesFactory {
+                subscribed: subscribed.clone(),
+            }),
+            Box::new(QuotesConfig { venue }),
+        )
+    };
+    let (deriverse, deriverse_cfg) = quotes("DERIVERSE");
+    let (hyperliquid, hyperliquid_cfg) = quotes("HYPERLIQUID");
+    let factory = HintedFactory {
+        rpc,
+        feed: venue.feed.clone(),
+    };
+    let mut node = LiveNode::builder(trader_id(), Environment::Live)
+        .expect("builder")
+        .add_data_client(Some("DERIVERSE".to_owned()), deriverse, deriverse_cfg)
+        .expect("venue quotes")
+        .add_data_client(Some(HYPERLIQUID_CLIENT.to_owned()), hyperliquid, hyperliquid_cfg)
+        .expect("reference ticks")
+        .add_exec_client(
+            None,
+            Box::new(factory),
+            Box::new(DeriverseExecClientConfig::default()),
+        )
+        .expect("execution client")
+        .build()
+        .expect("node");
+    let (instrument_id, instrument) =
+        instrument_from_meta(&ctx.dir.instruments[&0], &ctx.dir, UnixNanos::default())
+            .expect("spot instrument");
+    assert_eq!(instrument_id, InstrumentId::from(INSTRUMENT_ID));
+    let cache: Rc<RefCell<Cache>> = node.kernel().cache();
+    cache
+        .borrow_mut()
+        .add_instrument(instrument)
+        .expect("cache instrument");
+
+    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join("quoter-node")
+        .join(test);
+    let _ = std::fs::remove_dir_all(&root);
+    let (log, writer) = RunLog::create(&root, realtime_ns()).expect("run log");
+    let run_dir = log.dir().to_path_buf();
+    let interrupt = Arc::new(AtomicBool::new(false));
+    let outcome = Rc::new(RefCell::new(Outcome::default()));
+    node.add_strategy(Quoter::new(
+        strategy_core(QUOTER_ID),
+        QuoterArgs {
+            dry_run: false,
+            cancel_resting: false,
+            cfg: cfg.clone(),
+            instrument_id,
+            account_id: account_id(),
+            reference: Box::new(HyperliquidPerp::sol()),
+            gate: Box::new(AdmitAll),
+            interrupt: interrupt.clone(),
+            outcome: outcome.clone(),
+            log,
+        },
+    ))
+    .expect("strategy");
+
+    let seen = Seen::default();
+    let log = seen.clone();
+    msgbus::subscribe_order_events(
+        "events.order.*".into(),
+        TypedHandler::from(move |e: &OrderEventAny| log.borrow_mut().push(e.clone())),
+        None,
+    );
+    let run = Run {
+        venue,
+        seen,
+        outcome,
+        interrupt,
+        writer,
+        run_dir,
+        subscribed,
+        cfg,
+    };
+    (node, run)
+}
+
+// ── What a test reads ──
+
+/// The quoter's orders on `side`, by client order id, in the order it
+/// created them.
+fn orders_on(seen: &Seen, side: OrderSide) -> Vec<String> {
+    let seen = seen.borrow();
+    seen.iter()
+        .filter_map(|e| match e {
+            OrderEventAny::Initialized(o) if o.order_side == side => {
+                Some(o.client_order_id.to_string())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// `kinds` without `PendingCancel`, which a mass cancel emits or not by
+/// the node's timing.
+fn shown(seen: &Seen, cid: &str) -> Vec<&'static str> {
+    let all = kinds(seen, cid);
+    all.into_iter().filter(|k| *k != "PendingCancel").collect()
+}
+
+/// The lines of one of the run's `.jsonl` files.
+fn lines(run_dir: &Path, file: &str) -> Vec<Value> {
+    let text = std::fs::read_to_string(run_dir.join(file)).expect("run file");
+    let parse = |l: &str| serde_json::from_str(l).expect("a JSON line");
+    text.lines().map(parse).collect()
+}
+
+/// The run's events of `kind`.
+fn events_of(run_dir: &Path, kind: &str) -> Vec<Value> {
+    let all = lines(run_dir, "events.jsonl");
+    all.into_iter().filter(|e| e["kind"] == kind).collect()
+}
+
+/// The desired orders at fair value `f`, inventory `inventory` (raw), the
+/// venue's touch and the quoter's own live prices `own`.
+fn desired(cfg: &Config, f: f64, inventory: i64, own: (Option<i64>, Option<i64>)) -> Desired {
+    let raw = |p: &str| (Price::from(p).as_f64() * 1e9).round() as i64;
+    desired_orders(&QuoteInput {
+        f,
+        inventory,
+        band: Band {
+            target: cfg.target,
+            half_width: cfg.band,
+        },
+        qty: cfg.quantity,
+        min_qty: nano(MIN_QTY_SOL),
+        size_increment: 1,
+        half_spread_bps: cfg.half_spread_bps,
+        skew_k_bps: cfg.skew_bps,
+        venue_bid: raw(VENUE_BID),
+        venue_ask: raw(VENUE_ASK),
+        own_bid: own.0,
+        own_ask: own.1,
+    })
+}
+
+/// The smallest move of R, in steps of 0.0005 up to 0.01, after which the
+/// desired order on `side` moves and the other does not, both clear of a
+/// step boundary; and the desired orders then.
+fn one_sided_move(
+    cfg: &Config,
+    inventory: i64,
+    own: (Option<i64>, Option<i64>),
+    side: OrderSide,
+) -> (f64, Desired) {
+    let before = desired(cfg, R0, inventory, own);
+    for k in 1..=20 {
+        let delta = f64::from(k) * 0.0005;
+        let after = desired(cfg, R0 + delta, inventory, own);
+        let stable = [-1e-7, 1e-7]
+            .iter()
+            .all(|e| desired(cfg, R0 + delta + e, inventory, own) == after);
+        let (bid_moved, ask_moved) = (after.bid != before.bid, after.ask != before.ask);
+        let wanted = match side {
+            OrderSide::Buy => bid_moved && !ask_moved,
+            _ => ask_moved && !bid_moved,
+        };
+        if stable && wanted {
+            return (delta, after);
+        }
+    }
+    panic!("no move of R up to 0.01 moves only the {side:?}");
+}
+
+/// After the node stopped: the node disposed, the run log flushed; the
+/// quoter's summary.
+fn ended(mut node: LiveNode, run: &mut Run) -> Value {
+    node.dispose();
+    drop(node);
+    assert!(run.writer.close(Duration::from_secs(10)), "the run log flushed");
+    let summary = run.outcome.borrow().summary.clone();
+    summary.expect("a summary")
+}
+
+/// The two first orders resting: R and the venue's touch, decisions until
+/// both are accepted, then the venue showing both. Their raw prices.
+async fn both_rest(run: &Run, ts0: u64) -> (i64, i64) {
+    let start = desired(&run.cfg, R0, SOL0, (None, None));
+    let (bid, ask) = (start.bid.expect("a bid").0, start.ask.expect("an ask").0);
+    // A tick sent before the strategy subscribed would reach no handler.
+    let subscribed = || {
+        let seen = run.subscribed.0.borrow();
+        seen.iter().any(|(client, _)| client == HYPERLIQUID_CLIENT)
+    };
+    assert!(until(subscribed).await, "the strategy subscribed the reference");
+    reference_tick(R0, ts0);
+    let accepted = |side| {
+        let ids = orders_on(&run.seen, side);
+        ids.first()
+            .is_some_and(|id| kinds(&run.seen, id).contains(&"Accepted"))
+    };
+    assert!(decide_until(|| accepted(OrderSide::Buy) && accepted(OrderSide::Sell)).await);
+    rests(&run.venue, 907, 5_004, &[(700, 0, Q, bid), (701, 1, Q, ask)], SOL0);
+    (bid, ask)
+}
+
+/// Interrupts the quoter, as Ctrl-C does, and decides until its exit ends.
+async fn interrupt_and_exit(run: &Run) {
+    run.interrupt.store(true, Relaxed);
+    assert!(decide_until(|| run.outcome.borrow().done).await, "the exit ended");
+}
+
+/// The sends of the two first orders, at the prices `desired` gives at R0.
+fn first_two(cfg: &Config) -> Vec<SendScript> {
+    let start = desired(cfg, R0, SOL0, (None, None));
+    let (bid, ask) = (start.bid.expect("a bid").0, start.ask.expect("an ask").0);
+    vec![
+        SendScript::confirmed(905, rest_logs(700, 0, Q, bid, 5_000)),
+        SendScript::confirmed(906, rest_logs(701, 1, Q, ask, 5_002)),
+    ]
+}
+
+// ── The tests ──
+
+/// Both sides rest, priced from R and the venue's touch; R moves 0.02 and
+/// one `modify_orders` moves both (one quote replace, `together`); Ctrl-C
+/// sends one mass cancel and the exit ends with nothing outstanding. The
+/// reference was subscribed on the Hyperliquid client, the venue's quotes
+/// on the Deriverse one.
+#[tokio::test(start_paused = true)]
+async fn both_sides_rest_one_modify_orders_moves_both_and_a_stop_is_one_mass_cancel() {
+    let _one_node = ONE_NODE.lock().await;
+    let cfg = test_config(1000.0);
+    let start = desired(&cfg, R0, SOL0, (None, None));
+    let (bid0, ask0) = (start.bid.expect("bid").0, start.ask.expect("ask").0);
+    let moved = desired(&cfg, R0 + 0.02, SOL0, (Some(bid0), Some(ask0)));
+    let (bid1, ask1) = (moved.bid.expect("bid").0, moved.ask.expect("ask").0);
+    assert!(bid1 != bid0 && ask1 != ask0, "0.02 moves both sides");
+    let mut sends = first_two(&cfg);
+    sends.push(SendScript::confirmed(
+        910,
+        replace_lines(
+            &[(700, 0, Q), (701, 1, Q)],
+            &[(800, 0, Q, bid1), (801, 1, Q, ask1)],
+            5_004,
+        ),
+    ));
+    sends.push(SendScript::confirmed(914, mass_cancel_logs(&[800, 801], 5_020)));
+    let (mut node, mut run) = stage("both-sides", cfg, sends).await;
+    let ts0 = realtime_ns();
+
+    let ran = play(&mut node, async {
+        both_rest(&run, ts0).await;
+        reference_tick(R0 + 0.02, ts0 + 500_000_000);
+        let updated = |side| {
+            let ids = orders_on(&run.seen, side);
+            ids.first()
+                .is_some_and(|id| kinds(&run.seen, id).contains(&"Updated"))
+        };
+        assert!(decide_until(|| updated(OrderSide::Buy) && updated(OrderSide::Sell)).await);
+        rests(&run.venue, 911, 5_010, &[(800, 0, Q, bid1), (801, 1, Q, ask1)], SOL0);
+        interrupt_and_exit(&run).await;
+        rests(&run.venue, 915, 5_023, &[], SOL0);
+    })
+    .await;
+    ran.expect("node run");
+    let summary = ended(node, &mut run);
+    let (seen, run_dir) = (&run.seen, &run.run_dir);
+
+    let moved_once = [
+        "Initialized",
+        "Submitted",
+        "Accepted",
+        "PendingUpdate",
+        "Updated",
+        "Canceled",
+    ];
+    for side in [OrderSide::Buy, OrderSide::Sell] {
+        let ids = orders_on(seen, side);
+        assert_eq!(ids.len(), 1, "{side:?}: {ids:?}");
+        assert_eq!(shown(seen, &ids[0]), moved_once, "{side:?}");
+    }
+    let modifies = events_of(run_dir, "modify");
+    assert_eq!(modifies.len(), 2);
+    assert!(modifies.iter().all(|m| m["together"] == true), "{modifies:?}");
+    assert_eq!(summary["reason"], "interrupted");
+    assert_eq!(summary["submits"], 2);
+    assert_eq!(summary["modifies"], 2);
+    assert_eq!(summary["modify_transactions"], 1);
+    assert_eq!(summary["mass_cancels"], 1);
+    assert_eq!(summary["transactions"], 4);
+    assert_eq!(summary["reference"], REFERENCE_INSTRUMENT);
+    assert_eq!(run.venue.rpc.sent().len(), 4);
+    let subscriptions = run.subscribed.0.borrow().clone();
+    assert!(subscriptions.contains(&("DERIVERSE".to_owned(), INSTRUMENT_ID.to_owned())));
+    assert!(subscriptions.contains(&(
+        HYPERLIQUID_CLIENT.to_owned(),
+        REFERENCE_INSTRUMENT.to_owned()
+    )));
+}
+
+/// The bid is filled whole by another trader's swap: one maker `OrderFilled`,
+/// and a new bid at its desired price. R then moves so that only the ask's
+/// desired price moves: one `modify_order` of the ask alone. The venue's
+/// account holds the start plus the fill; Ctrl-C's mass cancel takes both
+/// orders. The start plus the fills equals the strategy's inventory and the
+/// account's SOL, as the soak kit's watcher reconciles a run.
+#[tokio::test(start_paused = true)]
+async fn a_fill_a_one_sided_modify_and_the_account_reconciles_with_the_start_plus_the_fills() {
+    let _one_node = ONE_NODE.lock().await;
+    let cfg = test_config(1000.0);
+    let start = desired(&cfg, R0, SOL0, (None, None));
+    let (bid0, ask0) = (start.bid.expect("bid").0, start.ask.expect("ask").0);
+    let sol1 = SOL0 + Q;
+    let rebid = desired(&cfg, R0, sol1, (None, Some(ask0))).bid.expect("bid").0;
+    let (delta, moved) = one_sided_move(&cfg, sol1, (Some(rebid), Some(ask0)), OrderSide::Sell);
+    let ask1 = moved.ask.expect("ask").0;
+    let mut sends = first_two(&cfg);
+    sends.push(SendScript::confirmed(911, rest_logs(702, 0, Q, rebid, 5_008)));
+    sends.push(SendScript::confirmed(
+        915,
+        replace_lines(&[(701, 1, Q)], &[(801, 1, Q, ask1)], 5_010),
+    ));
+    sends.push(SendScript::confirmed(920, mass_cancel_logs(&[702, 801], 5_020)));
+    let (mut node, mut run) = stage("fill-and-modify", cfg, sends).await;
+    let ts0 = realtime_ns();
+
+    let ran = play(&mut node, async {
+        both_rest(&run, ts0).await;
+        let swap = swap_logs(700, bid0, Q, 5_004);
+        run.venue.lands("SWAP-BID", 908, &swap);
+        rests(&run.venue, 909, 5_007, &[(701, 1, Q, ask0)], SOL0);
+        run.venue.hints("SWAP-BID", 908, &swap);
+        let rebid_accepted = || {
+            let bids = orders_on(&run.seen, OrderSide::Buy);
+            bids.len() == 2 && kinds(&run.seen, &bids[1]).contains(&"Accepted")
+        };
+        assert!(decide_until(rebid_accepted).await, "a new bid after the fill");
+        rests(&run.venue, 912, 5_010, &[(702, 0, Q, rebid), (701, 1, Q, ask0)], SOL0);
+        reference_tick(R0 + delta, ts0 + 500_000_000);
+        let ask = orders_on(&run.seen, OrderSide::Sell)[0].clone();
+        assert!(decide_until(|| kinds(&run.seen, &ask).contains(&"Updated")).await);
+        rests(&run.venue, 916, 5_013, &[(702, 0, Q, rebid), (801, 1, Q, ask1)], sol1);
+        // The account-state read, every 30 s, finds the wallet's SOL after
+        // the fill.
+        tokio::time::sleep(Duration::from_secs(31)).await;
+        interrupt_and_exit(&run).await;
+        rests(&run.venue, 921, 5_023, &[], sol1);
+    })
+    .await;
+    ran.expect("node run");
+    let summary = ended(node, &mut run);
+    let (seen, run_dir) = (&run.seen, &run.run_dir);
+
+    let bids = orders_on(seen, OrderSide::Buy);
+    assert_eq!(bids.len(), 2, "{bids:?}");
+    assert_eq!(
+        shown(seen, &bids[0]),
+        ["Initialized", "Submitted", "Accepted", "Filled"]
+    );
+    let filled = events_of(run_dir, "filled");
+    assert_eq!(filled.len(), 1, "{filled:?}");
+    assert_eq!(filled[0]["liquidity_side"], "MAKER");
+    assert_eq!(filled[0]["reconciliation"], false);
+    let modifies = events_of(run_dir, "modify");
+    assert_eq!(modifies.len(), 1, "{modifies:?}");
+    assert_eq!(modifies[0]["side"], "ask");
+    assert_eq!(modifies[0]["together"], false);
+    assert_eq!(summary["submits"], 3);
+    assert_eq!(summary["modifies"], 1);
+    assert_eq!(summary["modify_transactions"], 1);
+    assert_eq!(summary["buy"]["fills"], 1);
+    assert_eq!(summary["mass_cancels"], 1);
+    assert_eq!(run.venue.rpc.sent().len(), 5);
+
+    // The reconcile: the start, plus the fills up to the last equity line,
+    // is the strategy's inventory there and the account's SOL.
+    let inv0 = events_of(run_dir, "trading")[0]["inventory0_sol"]
+        .as_f64()
+        .expect("inventory0_sol");
+    let equity = lines(run_dir, "equity.jsonl");
+    let last = equity.last().expect("an equity line");
+    let at = last["ts"].as_u64().expect("ts");
+    let fills: f64 = filled
+        .iter()
+        .filter(|f| f["ts"].as_u64().is_some_and(|t| t <= at))
+        .map(|f| {
+            let qty = f["last_qty"].as_f64().expect("last_qty");
+            if f["fill_side"] == "BUY" {
+                qty
+            } else {
+                -qty
+            }
+        })
+        .sum();
+    let inventory = last["inventory_sol"].as_f64().expect("inventory_sol");
+    let account = last["account_sol"].as_f64().expect("account_sol");
+    assert!((inv0 - 1.0).abs() < 1e-9, "{inv0}");
+    assert!((fills - 0.05).abs() < 1e-9, "{fills}");
+    assert!((inv0 + fills - inventory).abs() < 1e-9, "{inv0} + {fills} != {inventory}");
+    assert!((inventory - account).abs() < 1e-9, "{inventory} != {account}");
+}
+
+/// Another trader's swap fills the ask whole; before its notification, R
+/// moves so that only the ask's desired price moves, and the quoter modifies
+/// the ask: the venue refuses the replace at preflight (175, the order no
+/// longer rests), `OrderModifyRejected(DERIVERSE_NOT_RESTING)`. The fill's
+/// notification then closes the order, and the quoter rests a new ask.
+#[tokio::test(start_paused = true)]
+async fn a_modify_refused_because_the_order_was_just_filled_leaves_the_order_to_its_fill() {
+    let _one_node = ONE_NODE.lock().await;
+    let cfg = test_config(1000.0);
+    let start = desired(&cfg, R0, SOL0, (None, None));
+    let (bid0, ask0) = (start.bid.expect("bid").0, start.ask.expect("ask").0);
+    let (delta, _) = one_sided_move(&cfg, SOL0, (Some(bid0), Some(ask0)), OrderSide::Sell);
+    let sol1 = SOL0 - Q;
+    let reask = desired(&cfg, R0 + delta, sol1, (Some(bid0), None))
+        .ask
+        .expect("ask")
+        .0;
+    let mut sends = first_two(&cfg);
+    // The modify: refused at its send (`push_send` below), never confirmed.
+    sends.push(SendScript::default());
+    sends.push(SendScript::confirmed(912, rest_logs(702, 1, Q, reask, 5_008)));
+    sends.push(SendScript::confirmed(914, mass_cancel_logs(&[700, 702], 5_020)));
+    let (mut node, mut run) = stage("refused-modify", cfg, sends).await;
+    run.venue.rpc.push_send(Ok(()));
+    run.venue.rpc.push_send(Ok(()));
+    run.venue.rpc.push_send(Err(SendError::Definitive {
+        reason: "custom program error: 0xaf".to_owned(),
+        err: Some(serde_json::json!({"InstructionError": [2, {"Custom": 175}]})),
+    }));
+    let ts0 = realtime_ns();
+
+    let ran = play(&mut node, async {
+        both_rest(&run, ts0).await;
+        let ask = orders_on(&run.seen, OrderSide::Sell)[0].clone();
+        // The swap lands; the venue's reads keep the ask until its fill is
+        // applied.
+        let swap = swap_logs_on(1, 701, ask0, Q, 5_004);
+        run.venue.lands("SWAP-ASK", 908, &swap);
+        reference_tick(R0 + delta, ts0 + 500_000_000);
+        // One decision: one modify. Another before the fill would modify again.
+        venue_quote();
+        assert!(until(|| kinds(&run.seen, &ask).contains(&"ModifyRejected")).await);
+        rests(&run.venue, 909, 5_007, &[(700, 0, Q, bid0)], sol1);
+        run.venue.hints("SWAP-ASK", 908, &swap);
+        assert!(until(|| kinds(&run.seen, &ask).contains(&"Filled")).await);
+        let reask_accepted = || {
+            let asks = orders_on(&run.seen, OrderSide::Sell);
+            asks.len() == 2 && kinds(&run.seen, &asks[1]).contains(&"Accepted")
+        };
+        assert!(decide_until(reask_accepted).await, "a new ask after the fill");
+        rests(&run.venue, 913, 5_010, &[(700, 0, Q, bid0), (702, 1, Q, reask)], sol1);
+        interrupt_and_exit(&run).await;
+        rests(&run.venue, 915, 5_023, &[], sol1);
+    })
+    .await;
+    ran.expect("node run");
+    let summary = ended(node, &mut run);
+    let (seen, run_dir) = (&run.seen, &run.run_dir);
+
+    let asks = orders_on(seen, OrderSide::Sell);
+    assert_eq!(asks.len(), 2, "{asks:?}");
+    assert_eq!(
+        shown(seen, &asks[0]),
+        [
+            "Initialized",
+            "Submitted",
+            "Accepted",
+            "PendingUpdate",
+            "ModifyRejected",
+            "Filled"
+        ]
+    );
+    let refused = events_of(run_dir, "modify_rejected");
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    assert_eq!(refused[0]["reason"], "DERIVERSE_NOT_RESTING");
+    assert_eq!(summary["modify_rejects"], 1);
+    assert_eq!(summary["modify_timeouts"], 0);
+    assert_eq!(summary["modify_transactions"], 1);
+    assert_eq!(summary["sell"]["fills"], 1);
+    assert_eq!(run.venue.rpc.sent().len(), 5);
+}
+
+/// R moves 6 bps within the pause window (5 bps): the decision that sees it
+/// pauses quoting with one mass cancel, which takes both orders; while the
+/// pause holds, decisions send nothing; Ctrl-C ends the run, its mass cancel
+/// finding no order.
+#[tokio::test(start_paused = true)]
+async fn a_reference_move_pauses_quoting_with_one_mass_cancel() {
+    let _one_node = ONE_NODE.lock().await;
+    let cfg = test_config(5.0);
+    let mut sends = first_two(&cfg);
+    sends.push(SendScript::confirmed(910, mass_cancel_logs(&[700, 701], 5_020)));
+    let (mut node, mut run) = stage("pause", cfg, sends).await;
+    let ts0 = realtime_ns();
+
+    let ran = play(&mut node, async {
+        both_rest(&run, ts0).await;
+        reference_tick(R0 * 1.0006, ts0 + 500_000_000);
+        let canceled = |side| {
+            let ids = orders_on(&run.seen, side);
+            ids.first()
+                .is_some_and(|id| kinds(&run.seen, id).contains(&"Canceled"))
+        };
+        assert!(decide_until(|| canceled(OrderSide::Buy) && canceled(OrderSide::Sell)).await);
+        rests(&run.venue, 911, 5_023, &[], SOL0);
+        for _ in 0..5 {
+            venue_quote();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(run.venue.rpc.sent().len(), 3, "nothing sent while paused");
+        interrupt_and_exit(&run).await;
+    })
+    .await;
+    ran.expect("node run");
+    let summary = ended(node, &mut run);
+    let (seen, run_dir) = (&run.seen, &run.run_dir);
+
+    for side in [OrderSide::Buy, OrderSide::Sell] {
+        let ids = orders_on(seen, side);
+        assert_eq!(ids.len(), 1, "{side:?}: {ids:?}");
+        assert_eq!(
+            shown(seen, &ids[0]),
+            ["Initialized", "Submitted", "Accepted", "Canceled"],
+            "{side:?}"
+        );
+    }
+    assert_eq!(events_of(run_dir, "pause").len(), 1);
+    assert_eq!(summary["pauses"], 1);
+    assert_eq!(summary["mass_cancels"], 2);
+    assert_eq!(summary["submits"], 2);
+    assert_eq!(run.venue.rpc.sent().len(), 3);
+}

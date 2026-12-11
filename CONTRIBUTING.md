@@ -11,6 +11,14 @@ cargo build --locked
 cargo test --locked
 ```
 
+That builds and tests the adapter. The repository is a Cargo workspace whose
+other package, `examples/quoter`, depends on NautilusTrader's Hyperliquid
+client; `--workspace` covers both, as CI does:
+
+```sh
+cargo test --locked --workspace
+```
+
 Rust 1.100.0 or newer: the manifest's `rust-version` is the floor, and CI
 installs exactly that version. `Cargo.lock` is committed and CI builds with
 `--locked`, so a change that moves a dependency carries its lockfile change.
@@ -22,8 +30,8 @@ unless it is `#[ignore]`d with a reason string.
 ## How a pull request lands
 
 - CI must be green: the `build-test` job checks formatting (`cargo fmt --all --
-  --check`) and lint (`cargo clippy --all-targets --locked -- -D warnings`),
-  builds every target and runs the tests. The `advisories` job checks the locked dependencies against the
+  --check`) and lint (`cargo clippy --workspace --all-targets --locked -- -D
+  warnings`), builds every target of the workspace and runs its tests. The `advisories` job checks the locked dependencies against the
   RustSec database, which changes on its own: if it fails on a pull request
   that moves no dependency, that is for a maintainer to sort out.
 - On a first contribution, CI runs once a maintainer has approved the run.

@@ -12,6 +12,15 @@
 //!          [--offset-pct -30]   off-market limit (default)
 //!          [--marketable --ioc] crossing IOC
 //!   cancel --keypair <path> --instr 0 --side bid|ask --order-id <i64>
+//!   replace --keypair <path> --instr 0
+//!          --old <id> --side bid|ask --price <p> --qty <q>         quote 0
+//!          [--old2 <id> --side2 bid|ask --price2 <p> --qty2 <q>]   quote 1
+//!          [--post-only]        order type 3 (else 0)
+//!          [--allow-large]      a quote's qty x price above $6
+//!          [--marketable]       a quote less than REST_BELOW_BPS_MIN bps
+//!                               behind the touch of its own side
+//!          one SpotQuotesReplace (34) of one or two quotes; prints the
+//!          outcome, the compute units and the report lines it logged
 //!
 //! Endpoint flags (every subcommand): `--rpc-url <url>`, `--ws-url <url>`,
 //! `--api-key-file <path>` (the key travels as a header, never in a URL).
@@ -32,6 +41,7 @@ use std::sync::Arc;
 use solana_pubkey::Pubkey;
 
 use deriverse_nt::common::consts::{DF, USDC_MINT};
+use deriverse_nt::common::resting::REST_BELOW_BPS_MIN;
 use deriverse_nt::config::{CliArgs, DeriverseExecClientConfig, Takes};
 use deriverse_nt::decode::client::{
     client_spot_token_balance, decode_client_primary, qty_target_from_balance,
@@ -39,13 +49,16 @@ use deriverse_nt::decode::client::{
 use deriverse_nt::decode::instr::decode_instr_account;
 use deriverse_nt::decode::logs::{decode_program_data_line, venue_lines, DeriverseLogEvent};
 use deriverse_nt::rpc::SolanaRpc;
-use deriverse_nt::tx::accounts::{resolve_directory, resolve_instrument_lut, VenueContext};
+use deriverse_nt::tx::accounts::{
+    resolve_directory, resolve_instrument_lut, InstrMeta, VenueContext,
+};
 use deriverse_nt::tx::build::{
-    price_to_raw, snap_qty_to_step_raw, NewSpotOrderArgs, SpotOrderCancelArgs, TxBuilder,
+    price_to_raw, snap_qty_to_step_raw, NewSpotOrderArgs, QuoteArgs, SpotOrderCancelArgs, TxBuilder,
 };
 use deriverse_nt::tx::keys::{load_signing_key, signer_pubkey};
 use deriverse_nt::tx::send::{SubmitOutcome, TxLedger, TxRecord, TxSender};
 
+const SUBCOMMANDS: &[&str] = &["place", "cancel", "replace"];
 const VALUE_FLAGS: &[(&str, Takes)] = &[
     ("--keypair", Takes::Text),
     ("--instr", Takes::U32),
@@ -54,8 +67,135 @@ const VALUE_FLAGS: &[(&str, Takes)] = &[
     ("--qty", Takes::Number),
     ("--offset-pct", Takes::Number),
     ("--order-id", Takes::I64),
+    ("--old", Takes::I64),
+    ("--price", Takes::Number),
+    ("--old2", Takes::I64),
+    ("--side2", Takes::OneOf(&["bid", "ask"])),
+    ("--price2", Takes::Number),
+    ("--qty2", Takes::Number),
 ];
-const SWITCHES: &[&str] = &["--flatten", "--marketable", "--ioc", "--allow-large"];
+const SWITCHES: &[&str] = &[
+    "--flatten",
+    "--marketable",
+    "--ioc",
+    "--allow-large",
+    "--post-only",
+];
+
+/// `replace`'s quotes as the command line gives them, `(side, old_id,
+/// price, qty)`: quote 0 from `--side --old --price --qty`, then quote 1
+/// from `--side2 --old2 --price2 --qty2` when any of those is given.
+fn replace_flags(cli: &CliArgs) -> anyhow::Result<Vec<(u8, i64, f64, f64)>> {
+    let quote = |[side, old, price, qty]: [&str; 4]| -> anyhow::Result<(u8, i64, f64, f64)> {
+        let missing = |flag: &str| anyhow::anyhow!("missing required {flag} <value>");
+        Ok((
+            u8::from(cli.required(side)? == "ask"),
+            cli.i64(old).ok_or_else(|| missing(old))?,
+            cli.f64(price).ok_or_else(|| missing(price))?,
+            cli.f64(qty).ok_or_else(|| missing(qty))?,
+        ))
+    };
+    let second = ["--side2", "--old2", "--price2", "--qty2"];
+    let mut quotes = vec![quote(["--side", "--old", "--price", "--qty"])?];
+    if second.iter().any(|flag| cli.value(flag).is_some()) {
+        quotes.push(quote(second)?);
+    }
+    Ok(quotes)
+}
+
+/// Whether a quote at `price_raw` rests `REST_BELOW_BPS_MIN` bps or more
+/// behind `touch_raw`, the best price of its own side: a bid at or under
+/// `touch·(10 000 − min) / 10 000`, an ask at or over `touch·(10 000 + min)
+/// / 10 000`.
+fn rests_behind_touch(side: u8, price_raw: i64, touch_raw: i64) -> bool {
+    let price = i128::from(price_raw) * 10_000;
+    let (touch, min) = (i128::from(touch_raw), i128::from(REST_BELOW_BPS_MIN));
+    if side == 0 {
+        price <= touch * (10_000 - min)
+    } else {
+        price >= touch * (10_000 + min)
+    }
+}
+
+/// `<n> of <m>` of the venue program's first `Program <id> consumed <n> of
+/// <m> compute units` line.
+fn venue_compute_units<'a>(
+    lines: impl IntoIterator<Item = &'a str>,
+    program_id: &str,
+) -> Option<&'a str> {
+    let head = format!("Program {program_id} consumed ");
+    lines.into_iter().find_map(|line| {
+        line.trim_start()
+            .strip_prefix(head.as_str())?
+            .strip_suffix(" compute units")
+    })
+}
+
+/// Each tag-10, 11, 12, 13 and 15 report the venue program logged, in log
+/// order, with its fields.
+fn report_lines(logs: &[String], program_id: &str) -> Vec<String> {
+    venue_lines(logs, program_id)
+        .into_iter()
+        .filter_map(|line| match decode_program_data_line(line)? {
+            DeriverseLogEvent::SpotPlaceOrder(r) => Some(format!(
+                "10 SPOT_PLACE_ORDER side={} ioc={} order_type={} client_id={} order_id={} \
+                 qty={} price={} instr_id={} time={} seq_no={}",
+                r.side,
+                r.ioc,
+                r.order_type,
+                r.client_id.0,
+                r.order_id,
+                r.qty,
+                r.price,
+                r.instr_id.0,
+                r.time,
+                r.seq_no
+            )),
+            DeriverseLogEvent::SpotFillOrder(r) => Some(format!(
+                "11 SPOT_FILL_ORDER side={} client_id={} order_id={} qty={} crncy={} price={} \
+                 rebates={} seq_no={}",
+                r.side, r.client_id.0, r.order_id, r.qty, r.crncy, r.price, r.rebates, r.seq_no
+            )),
+            DeriverseLogEvent::SpotNewOrder(r) => Some(format!(
+                "12 SPOT_NEW_ORDER side={} qty={} crncy={} seq_no={}",
+                r.side, r.qty, r.crncy, r.seq_no
+            )),
+            DeriverseLogEvent::SpotOrderCancel(r) => Some(format!(
+                "13 SPOT_ORDER_CANCEL side={} client_id={} instr_id={} time={} order_id={} \
+                 qty={} crncy={} seq_no={}",
+                r.side, r.client_id.0, r.instr_id.0, r.time, r.order_id, r.qty, r.crncy, r.seq_no
+            )),
+            DeriverseLogEvent::SpotFees(r) => Some(format!(
+                "15 SPOT_FEES ref_client_id={} fees={} ref_payment={} seq_no={}",
+                r.ref_client_id.0, r.fees, r.ref_payment, r.seq_no
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The spot level-0 bid and ask `px` of the instrument, raw `DF` units, from
+/// one read of its account.
+async fn touch_raw<R: SolanaRpc + ?Sized>(
+    rpc: &R,
+    meta: &InstrMeta,
+    version: u32,
+) -> anyhow::Result<(i64, i64)> {
+    let (slot, bytes) = rpc
+        .get_account_info(&meta.account.to_string(), Some((0, 2344)))
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("instrument account missing"))?;
+    let snap = decode_instr_account(&bytes, slot, version)?;
+    let bid = snap
+        .spot_bids
+        .top()
+        .ok_or_else(|| anyhow::anyhow!("empty bid ladder"))?;
+    let ask = snap
+        .spot_asks
+        .top()
+        .ok_or_else(|| anyhow::anyhow!("empty ask ladder"))?;
+    Ok((bid.px, ask.px))
+}
 
 fn print_own_reports(logs: &[String], program_id: &str) -> (Option<i64>, bool, bool) {
     let mut order_id = None;
@@ -107,7 +247,7 @@ async fn main() -> anyhow::Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     let cli = CliArgs::parse(
         &std::env::args().collect::<Vec<_>>(),
-        &["place", "cancel"],
+        SUBCOMMANDS,
         VALUE_FLAGS,
         SWITCHES,
     )?;
@@ -176,20 +316,9 @@ async fn main() -> anyhow::Result<()> {
             let ioc = cli.switch("--ioc") || marketable;
             let offset_pct = cli.f64("--offset-pct").unwrap_or(-30.0);
             // Live TOB for pricing.
-            let (slot, bytes) = rpc
-                .get_account_info(&meta.account.to_string(), Some((0, 2344)))
-                .await?
-                .ok_or_else(|| anyhow::anyhow!("instrument account missing"))?;
-            let snap = decode_instr_account(&bytes, slot, cfg.effective_program_version())?;
-            let bid = snap
-                .spot_bids
-                .top()
-                .ok_or_else(|| anyhow::anyhow!("empty bid ladder"))?;
-            let ask = snap
-                .spot_asks
-                .top()
-                .ok_or_else(|| anyhow::anyhow!("empty ask ladder"))?;
-            let (bid_px, ask_px) = (bid.px as f64 / DF as f64, ask.px as f64 / DF as f64);
+            let (bid_raw, ask_raw) =
+                touch_raw(rpc.as_ref(), &meta, cfg.effective_program_version()).await?;
+            let (bid_px, ask_px) = (bid_raw as f64 / DF as f64, ask_raw as f64 / DF as f64);
             let price = if marketable {
                 // Cross by 1%: a bid lifts the ask, an ask hits the bid.
                 if side == 0 {
@@ -384,6 +513,95 @@ async fn main() -> anyhow::Result<()> {
                 SubmitOutcome::Rejected { reason, .. } => anyhow::bail!("REJECTED: {reason}"),
             }
         }
+        "replace" => {
+            let wanted = replace_flags(&cli)?;
+            let order_type = if cli.switch("--post-only") { 3 } else { 0 };
+            let (bid_raw, ask_raw) =
+                touch_raw(rpc.as_ref(), &meta, cfg.effective_program_version()).await?;
+            println!(
+                "book: bid={} ask={} | replacing instr={instr_id} order_type={order_type}",
+                bid_raw as f64 / DF as f64,
+                ask_raw as f64 / DF as f64
+            );
+            let step = 10f64.powi(-(meta.asset_decs.min(9) as i32));
+            let mut quotes = Vec::with_capacity(wanted.len());
+            for (i, &(side, old_id, price, qty)) in wanted.iter().enumerate() {
+                let side_name = if side == 0 { "bid" } else { "ask" };
+                // As `place --qty`: snapped to the size step in raw units.
+                let qty_raw = snap_qty_to_step_raw(qty, step, meta.asset_decs)?;
+                anyhow::ensure!(qty_raw > 0, "quote {i}: qty rounded to zero");
+                let q = qty_raw as f64 / 10f64.powi(meta.asset_decs as i32);
+                let est = q * price;
+                anyhow::ensure!(
+                    est <= 6.0 || cli.switch("--allow-large"),
+                    "budget cap: quote {i} qty x price ~= ${est:.2} > $6 (pass --allow-large \
+                     to override)"
+                );
+                let price_raw = price_to_raw(price);
+                let touch = if side == 0 { bid_raw } else { ask_raw };
+                anyhow::ensure!(
+                    cli.switch("--marketable") || rests_behind_touch(side, price_raw, touch),
+                    "quote {i}: {side_name} {price} is less than {REST_BELOW_BPS_MIN} bps \
+                     behind the best {side_name} {} (pass --marketable to send it)",
+                    touch as f64 / DF as f64
+                );
+                println!(
+                    "quote {i}: side={side_name} price={price} qty={q} old={old_id} (~${est:.2})"
+                );
+                quotes.push(QuoteArgs {
+                    side,
+                    price_raw,
+                    qty_raw,
+                    old_id,
+                });
+            }
+            let ix = builder.spot_quotes_replace_ix(instr_id, order_type, &quotes)?;
+            let (blockhash, lvbh, _) = rpc.get_latest_blockhash().await?;
+            let tx = builder.build_signed_tx(&[ix], &key, &blockhash, &luts)?;
+            println!("sig: {}", tx.signature_base58());
+            let program = cfg.effective_program_id();
+            match sender.submit_and_confirm(&tx, lvbh).await {
+                SubmitOutcome::Confirmed {
+                    slot, logs, err, ..
+                } => {
+                    println!(
+                        "TxOutcome::Confirmed at slot {slot} err={}",
+                        err.as_deref().unwrap_or("null")
+                    );
+                    if let Some(cu) = venue_compute_units(logs.iter().map(String::as_str), &program)
+                    {
+                        println!("compute units: {cu}");
+                    }
+                    for line in report_lines(&logs, &program) {
+                        println!("{line}");
+                    }
+                    if let Some(err) = err {
+                        for line in &logs {
+                            println!("  {line}");
+                        }
+                        anyhow::bail!(
+                            "replace landed at slot {slot} but the program FAILED: {err} — \
+                             nothing replaced (atomic tx)"
+                        );
+                    }
+                }
+                SubmitOutcome::Rejected { reason, err } => {
+                    println!(
+                        "TxOutcome::Rejected err={}",
+                        err.as_deref().unwrap_or("null")
+                    );
+                    if let Some(cu) = venue_compute_units(reason.lines(), &program) {
+                        println!("compute units: {cu}");
+                    }
+                    println!("reason: {reason}");
+                    anyhow::bail!("replace REJECTED — nothing landed");
+                }
+                SubmitOutcome::Expired => {
+                    println!("TxOutcome::Expired");
+                    anyhow::bail!("replace EXPIRED — nothing landed");
+                }
+            }
+        }
         other => unreachable!("{other}: not a subcommand CliArgs::parse admits"),
     }
     Ok(())
@@ -409,6 +627,170 @@ mod tests {
         assert_eq!(
             placing_line(&order, "bid", (76.7, 76.8)),
             "book: bid=76.7 ask=76.8 | placing instr=3 side=bid ioc=true price=76.5 qty=0.02 (~$1.53)"
+        );
+    }
+
+    fn replace_line(args: &[&str]) -> CliArgs {
+        let argv: Vec<String> = ["drv-spot-order", "replace", "--keypair", "k"]
+            .iter()
+            .chain(args)
+            .map(|a| (*a).to_string())
+            .collect();
+        CliArgs::parse(&argv, SUBCOMMANDS, VALUE_FLAGS, SWITCHES).expect("a line parse takes")
+    }
+
+    #[test]
+    fn replace_reads_quote_0_then_quote_1_and_all_or_none_of_quote_1() {
+        let one = [
+            "--side", "bid", "--old", "7", "--price", "50", "--qty", "0.02",
+        ];
+        assert_eq!(
+            replace_flags(&replace_line(&one)).unwrap(),
+            [(0, 7, 50.0, 0.02)]
+        );
+        let ask_first = [
+            "--side", "ask", "--old", "7", "--price", "60", "--qty", "0.02", "--side2", "bid",
+            "--old2", "8", "--price2", "50", "--qty2", "0.03",
+        ];
+        assert_eq!(
+            replace_flags(&replace_line(&ask_first)).unwrap(),
+            [(1, 7, 60.0, 0.02), (0, 8, 50.0, 0.03)]
+        );
+        let half = [&one[..], &["--old2", "8"]].concat();
+        let err = replace_flags(&replace_line(&half)).unwrap_err().to_string();
+        assert!(err.contains("--side2"), "{err}");
+        let no_old = ["--side", "bid", "--price", "50", "--qty", "0.02"];
+        let err = replace_flags(&replace_line(&no_old))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("--old"), "{err}");
+    }
+
+    /// Bid touch 100, ask touch 101: a bid rests at 98 or under, an ask at
+    /// 103.02 or over.
+    #[test]
+    fn a_quote_rests_rest_below_bps_min_or_more_behind_its_own_touch() {
+        assert_eq!(REST_BELOW_BPS_MIN, 200);
+        let (bid, ask) = (100_000_000_000, 101_000_000_000);
+        assert!(rests_behind_touch(0, 98_000_000_000, bid));
+        assert!(rests_behind_touch(0, 90_000_000_000, bid));
+        assert!(!rests_behind_touch(0, 98_000_000_001, bid));
+        assert!(!rests_behind_touch(0, 100_000_000_000, bid));
+        assert!(!rests_behind_touch(0, 102_000_000_000, bid));
+        assert!(rests_behind_touch(1, 103_020_000_000, ask));
+        assert!(rests_behind_touch(1, 110_000_000_000, ask));
+        assert!(!rests_behind_touch(1, 103_019_999_999, ask));
+        assert!(!rests_behind_touch(1, 101_000_000_000, ask));
+        assert!(!rests_behind_touch(1, 99_000_000_000, ask));
+    }
+
+    /// The logs of mainnet replace `2CzPDVyx…` (tests/fixtures/mainnet_tx).
+    fn mainnet_replace_logs() -> Vec<String> {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/mainnet_tx/2CzPDVyxTvWFqc4xP7DEryYTazqswYTV7jfqa2XuT2AdwGEh2Vo2bUrAUsSmJwaL4uib9jPxvDzRR8Zbh7ErufNc.json"
+        );
+        let reply: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(path).expect("fixture")).expect("json");
+        reply["result"]["meta"]["logMessages"]
+            .as_array()
+            .expect("logs")
+            .iter()
+            .map(|l| l.as_str().expect("line").to_string())
+            .collect()
+    }
+
+    #[test]
+    fn the_venue_program_s_compute_units_are_read_from_logs_and_from_a_reject_reason() {
+        let program = deriverse_nt::common::consts::PROGRAM_ID;
+        let logs = mainnet_replace_logs();
+        assert_eq!(
+            venue_compute_units(logs.iter().map(String::as_str), program),
+            Some("23660 of 49700")
+        );
+        // A reject reason: the node's message, then each simulation log line
+        // on a line of its own.
+        let reason = format!(
+            "Transaction simulation failed: Error processing Instruction 2: custom program \
+             error: 0xaf\n  Program {program} invoke [1]\n  Program {program} consumed 16238 \
+             of 399700 compute units\n  Program {program} failed: custom program error: 0xaf"
+        );
+        assert_eq!(
+            venue_compute_units(reason.lines(), program),
+            Some("16238 of 399700")
+        );
+        assert_eq!(venue_compute_units(["Program log: x"], program), None);
+    }
+
+    /// The mainnet replace: two take-off lines (13), then a place line (10)
+    /// and a rest line (12) per quote, in log order.
+    #[test]
+    fn a_replace_s_report_lines_are_printed_in_log_order_with_their_fields() {
+        let lines = report_lines(
+            &mainnet_replace_logs(),
+            deriverse_nt::common::consts::PROGRAM_ID,
+        );
+        let tags: Vec<&str> = lines
+            .iter()
+            .map(|l| l.split(' ').next().unwrap_or_default())
+            .collect();
+        assert_eq!(tags, ["13", "13", "10", "12", "10", "12"], "{lines:#?}");
+        assert!(lines[0].contains(" side=0 "), "{}", lines[0]);
+        assert!(lines[0].contains(" order_id=171173820 "), "{}", lines[0]);
+        assert!(lines[0].contains(" qty=100000000000 "), "{}", lines[0]);
+        assert!(lines[1].contains(" side=1 "), "{}", lines[1]);
+        assert!(lines[1].contains(" order_id=171173821 "), "{}", lines[1]);
+        assert!(lines[2].contains(" price=57140000000 "), "{}", lines[2]);
+        assert!(lines[4].contains(" price=58360000000 "), "{}", lines[4]);
+        assert!(lines[3].contains(" qty=100000000000 "), "{}", lines[3]);
+    }
+
+    /// Tags 11 and 15, built: each field printed.
+    #[test]
+    fn a_fill_line_and_a_fees_line_are_printed_with_their_fields() {
+        use base64::Engine as _;
+        use drv_models::log::{SpotFeesReport, SpotFillOrderReport};
+        use drv_models::new_types::client::ClientId;
+        let program = deriverse_nt::common::consts::PROGRAM_ID;
+        let data = |bytes: &[u8]| {
+            format!(
+                "Program data: {}",
+                base64::engine::general_purpose::STANDARD.encode(bytes)
+            )
+        };
+        let fill = SpotFillOrderReport {
+            tag: 11,
+            side: 1,
+            client_id: ClientId(15),
+            order_id: 42,
+            qty: 20_000_000,
+            crncy: 1_500_000,
+            price: 75_000_000_000,
+            rebates: -300,
+            seq_no: 9,
+            ..Default::default()
+        };
+        let fees = SpotFeesReport {
+            tag: 15,
+            ref_client_id: ClientId(3),
+            fees: 450,
+            ref_payment: 12,
+            seq_no: 10,
+            ..Default::default()
+        };
+        let logs = vec![
+            format!("Program {program} invoke [1]"),
+            data(bytemuck::bytes_of(&fill)),
+            data(bytemuck::bytes_of(&fees)),
+            format!("Program {program} success"),
+        ];
+        assert_eq!(
+            report_lines(&logs, program),
+            [
+                "11 SPOT_FILL_ORDER side=1 client_id=15 order_id=42 qty=20000000 crncy=1500000 \
+                 price=75000000000 rebates=-300 seq_no=9",
+                "15 SPOT_FEES ref_client_id=3 fees=450 ref_payment=12 seq_no=10",
+            ]
         );
     }
 }

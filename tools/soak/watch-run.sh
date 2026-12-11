@@ -45,6 +45,6 @@ PY
 E=$(ls -t "$R"/*-run.err 2>/dev/null | head -n 1)
 if [ -n "$E" ]; then
   O="${E%.err}.out"
-  echo "--- $O and $E: ERROR $(cat "$O" "$E" 2>/dev/null | grep -a -c ERROR), WARN $(cat "$O" "$E" 2>/dev/null | grep -a -c WARN)"
-  cat "$O" "$E" 2>/dev/null | grep -a 'ERROR\|WARN' | sed 's/\x1b\[[0-9;]*m//g; s/^[^ ]* //' | cut -c1-200 | sed 's/tx [1-9A-HJ-NP-Za-km-z]\{40,\}/tx <sig>/; s/slot [0-9]*/slot N/g' | sort | uniq -c | sort -rn | head -n 8
+  echo "--- $O and $E: ERROR $(cat "$O" "$E" 2>/dev/null | grep -a -c '\[ERROR\]'), WARN $(cat "$O" "$E" 2>/dev/null | grep -a -c '\[WARN\]')"
+  cat "$O" "$E" 2>/dev/null | grep -a '\[ERROR\]\|\[WARN\]' | sed 's/\x1b\[[0-9;]*m//g; s/^[^ ]* //' | cut -c1-200 | sed 's/tx [1-9A-HJ-NP-Za-km-z]\{40,\}/tx <sig>/; s/slot [0-9]*/slot N/g' | sort | uniq -c | sort -rn | head -n 8
 fi

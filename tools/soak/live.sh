@@ -15,13 +15,13 @@ R="${QUOTER_DIR:-$PWD}"
 cd "$R" || exit 1
 TS=$(date -u +%Y%m%dT%H%M%SZ); P="$R/$LABEL-$TS"
 echo "live start $TS label $LABEL binary $(sha256sum "$BIN" | cut -c1-12) config $(sha256sum "$CFG" | cut -c1-12)"
-step() { n=$1; t=$2; shift 2; timeout --foreground --preserve-status -s INT -k 150 "$t" "$BIN" "$@" > "$P-$n.out" 2> "$P-$n.err"; e=$?; echo "$n exit=$e at $(date -u +%T)Z: $(tail -n 3 "$P-$n.out" | tr '\n' ' ' | cut -c1-500)"; echo "  stdout and stderr: $(cat "$P-$n.out" "$P-$n.err" | grep -a -c 'ERROR') ERROR, $(cat "$P-$n.out" "$P-$n.err" | grep -a -c 'WARN') WARN"; return $e; }
+step() { n=$1; t=$2; shift 2; timeout --foreground --preserve-status -s INT -k 150 "$t" "$BIN" "$@" > "$P-$n.out" 2> "$P-$n.err"; e=$?; echo "$n exit=$e at $(date -u +%T)Z: $(tail -n 3 "$P-$n.out" | tr '\n' ' ' | cut -c1-500)"; echo "  stdout and stderr: $(cat "$P-$n.out" "$P-$n.err" | grep -a -c '\[ERROR\]') ERROR, $(cat "$P-$n.out" "$P-$n.err" | grep -a -c '\[WARN\]') WARN"; return $e; }
 step rebalance 400 rebalance --config "$CFG" --keypair "$K" || { echo "LIVE stop: rebalance did not end clean; nothing else was run"; exit 1; }
 step run "$TMO" run --config "$CFG" --keypair "$K"; run_exit=$?
 step cancel-all 400 cancel-all --keypair "$K"; ca_exit=$?
 D=$(ls -t "$R/runs" | head -n 1)
 echo "run dir: $R/runs/$D"
 echo "--- summary.json:"; cut -c1-3000 "$R/runs/$D/summary.json" 2>/dev/null
-echo "--- ERROR and WARN lines of the run (distinct, both streams):"; cat "$P-run.out" "$P-run.err" | grep -a 'ERROR\|WARN' | sed 's/\x1b\[[0-9;]*m//g; s/^[^ ]* //' | cut -c1-240 | sort | uniq -c | sort -rn | head -n 10
+echo "--- ERROR and WARN lines of the run (distinct, both streams):"; cat "$P-run.out" "$P-run.err" | grep -a '\[ERROR\]\|\[WARN\]' | sed 's/\x1b\[[0-9;]*m//g; s/^[^ ]* //' | cut -c1-240 | sort | uniq -c | sort -rn | head -n 10
 echo "LIVE done label=$LABEL run_exit=$run_exit cancel_all_exit=$ca_exit"
 [ "$run_exit" -eq 0 ] && [ "$ca_exit" -eq 0 ]

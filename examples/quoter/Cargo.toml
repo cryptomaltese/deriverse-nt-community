@@ -1,0 +1,55 @@
+# drv-quoter: a two-sided post-only quoter on the Deriverse adapter, inside a
+# NautilusTrader LiveNode, around a reference price from NautilusTrader's
+# Hyperliquid data client. Spec: README.md.
+#
+# A member of the repository's workspace: it builds against the root's
+# Cargo.lock. Its dependencies are its own; deriverse-nt's are unchanged.
+[package]
+name = "deriverse-quoter"
+version = "0.4.0"
+edition = "2021"
+rust-version = "1.100.0"
+publish = false
+description = "Two-sided post-only quoter on the Deriverse adapter for NautilusTrader (example)"
+license = "MIT"
+repository = "https://github.com/cryptomaltese/deriverse-nt-community"
+
+[lib]
+name = "deriverse_quoter"
+path = "src/lib.rs"
+
+[[bin]]
+name = "drv-quoter"
+path = "src/main.rs"
+
+[dependencies]
+deriverse-nt = { path = "../.." }
+nautilus-common = "0.69.0"
+nautilus-core = "0.69.0"
+nautilus-live = { version = "0.69.0", default-features = false, features = ["node"] }
+nautilus-model = "0.69.0"
+nautilus-trading = "0.69.0"
+# The reference: NautilusTrader's Hyperliquid data client. Default features
+# off: its default `high-precision` switches nautilus-model to 128-bit raw
+# values for the whole build (src/lib.rs refuses to compile that way). The
+# data client needs no feature.
+nautilus-hyperliquid = { version = "0.69.0", default-features = false }
+
+anyhow = "1"
+log = "0.4"
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "1"
+
+# tests/node.rs mounts the adapter's tests/common: its scripted RPC, byte
+# builders and node harness, and what they use. drv-models is the root's pin.
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
+async-trait = "0.1"
+base64 = "0.22"
+bs58 = "0.5"
+bytemuck = { version = "1", features = ["derive"] }
+drv-models = { git = "https://github.com/deriverse/drv-smart-contract-common", rev = "97982ab99f4a31c7327d1502dc4b59f2443cd404", package = "drv-models" }
+ed25519-dalek = "3.0.0"
+solana-pubkey = { version = "3.0.0", features = ["curve25519", "std"] }

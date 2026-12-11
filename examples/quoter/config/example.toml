@@ -1,0 +1,38 @@
+# drv-quoter config: every key, each with one line on what it is. The keys under "Required"
+# bound money and have no default: a config without any of them is refused. The others are at
+# the quoter's defaults, except answer_wait_s. Endpoints are command-line flags (--rpc-url,
+# --ws-url, --api-key-file), not keys here.
+#
+# These values are a dust setup: one 0.02 SOL order a side (the venue's minimum), about 0.06 SOL
+# and a few USDC on the venue account.
+
+# Required
+quantity_sol = 0.02        # size of each order, SOL; at least the venue minimum 0.02
+target_sol = 0.06          # the SOL holding the strategy steers to
+band_sol = 0.04            # half-width of the inventory band around the target, SOL; target - band >= 0
+loss_total_usd = 0.5       # stop when profit and loss since start falls below minus this
+loss_hour_usd = 0.5        # stop when profit and loss over the trailing hour falls below minus this
+rebalance_max_sol = 0.08   # rebalance refuses a move larger than this, SOL
+duration_s = 900           # the run ends after this many seconds
+
+# Defaults
+half_spread_bps = 2.5      # h: each quote's distance from fair value, bps
+skew_bps = 1.5             # k: how far inventory at the band's edge moves both quotes, bps
+basis_half_life_s = 300    # half-life of the average of (venue mid - reference), s
+warmup_s = 60              # nothing is quoted until that average has had observations this long, s
+requote_steps = 2          # a resting order is replaced when this many price steps from the desired price
+requote_by = "replace"     # how: replace (one modify of the order; both sides' in one transaction) or cancel (cancel, then submit once the cancel is answered)
+min_action_gap_ms = 2000   # least time between two actions (submit, cancel, modify) on one side, ms
+pause_move_bps = 5.0       # a reference move larger than this within the window pauses quoting, bps
+pause_window_s = 2.0       # the window of that move, s
+pause_calm_s = 10.0        # quoting resumes after the reference move, or the fair-value gap, has stayed within its bound this long, s
+ref_stale_s = 5.0          # a reference older than this suspends quoting until it is fresh again, s
+venue_stale_s = 30.0       # a venue quote older than this is no observation for the average, and suspends quoting until a fresh one, s
+max_rejects_in_row = 5     # stop after more than this many OrderRejected or OrderDenied in a row
+max_cancel_refused_in_row = 5  # stop after more than this many refused cancels in a row of one order the node holds open, or refused modifies in a row of one order
+answer_wait_s = 420        # stop (no_answer) when a side has waited longer than this for the answer to its submit, its cancel or its modify, s (default 120)
+tick_ms = 500              # decision timer, ms
+exit_wait_s = 60.0         # how long an exit waits for its mass cancel to be answered, s
+start_wait_s = 120.0       # how long the start waits for the instrument, the account's balances (run), a fresh venue quote and a fresh reference, s
+max_basis_bps = 100.0      # at the end of warm-up, a basis |venue mid - reference| / reference above this ends the run (bad_reference), bps
+max_fair_gap_bps = 15.0    # while |fair value - venue mid| / venue mid is above this, quoting pauses, bps

@@ -16,7 +16,7 @@
   than 200 bps behind the best price of its own side needs `--marketable`. It prints the
   signature, the outcome with its error, the venue program's compute units and each place, fill,
   rest, cancel and fee line of the transaction in log order, and exits non-zero when the
-  transaction did not land or failed.
+  transaction did not land or failed, or landed with none of those lines read in its logs.
 
 ## 0.3.0 (2026-12-11)
 

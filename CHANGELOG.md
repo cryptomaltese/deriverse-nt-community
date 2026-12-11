@@ -16,8 +16,9 @@
   fill and markout of a run. Commands `dry-run`, `run`, `rebalance` and `cancel-all`. Two library
   seams, `Reference` (where the reference price comes from) and `QuoteGate` (consulted before
   quotes are placed; it can withhold a side), go to `run_cli`. Its README is its spec. Its tests
-  include five that run it in a `LiveNode` over the adapter's scripted RPC. `dry-run` and `run`
-  refuse to start while `HYPERLIQUID_PK` is set: the quoter takes no Hyperliquid key.
+  include five that run it in a `LiveNode` over the adapter's scripted RPC. `drv-quoter dry-run`
+  and `run` end in error at the node's build while `HYPERLIQUID_PK` is set: the binary takes no
+  Hyperliquid key.
 - **`tools/soak`: the scripts and the page of a mainnet soak of the quoter with dust**: a dry
   run, a live run (`rebalance`, `run`, `cancel-all`), a watcher that reconciles the start plus
   the fills with the venue account, and a digest of the modifies, fills, fees and profit and loss
@@ -63,8 +64,8 @@
   `--workspace`, checks the adapter alone (`cargo check -p deriverse-nt --all-targets`), and
   checks the advisories of the whole workspace's dependencies. The adapter's dependencies are
   unchanged. A new `deny.toml` ignores one advisory of the quoter's dependencies, RUSTSEC-2026-0387
-  (`crypto-bigint` 0.5, locked through the Hyperliquid client's signing stack; the quoter adds the
-  data client alone, without a key).
+  (`crypto-bigint` 0.5, locked through the Hyperliquid client's signing stack; `drv-quoter` adds
+  the data client alone, without a key).
 - **The `LiveNode` test harness moved from `tests/node_resting.rs` to `tests/common/node.rs`**, so
   that the quoter's tests mount the same one; `swap_logs_on` fills an order on either side.
 - **`execution::Role` gains `Replace(Vec<OrderKey>)` and is no longer `Copy`;

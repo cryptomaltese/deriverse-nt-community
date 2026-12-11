@@ -411,15 +411,18 @@ cargo build --release --locked -p deriverse-quoter
 default `high-precision` would switch `nautilus-model` to 128-bit values for
 the whole build, and `src/lib.rs` refuses to compile so. The Hyperliquid data
 client reads a private key from `HYPERLIQUID_PK` when that variable is set and
-builds a signer from it. The quoter takes no Hyperliquid key: `dry-run` and
-`run` end in error, before the node is built, while the variable is set.
+builds a signer from it. `drv-quoter` takes no Hyperliquid key: `dry-run` and
+`run`, the two commands that add that client, end in error at the node's
+build while the variable is set (`rebalance` and `cancel-all` add no
+Hyperliquid client and run with it set).
 
 The Hyperliquid client's signing stack locks `crypto-bigint` 0.5
 (RUSTSEC-2026-0387: timing variability in arithmetic meant to be
 constant-time, on secret integers; no fixed version satisfies its dependent).
-The quoter gives that code no secret: it adds the data client alone, without a
-key. The repository's `deny.toml` ignores the advisory, with that reason. A
-program that adds the Hyperliquid execution client signs with that stack.
+`drv-quoter` gives that code no secret: its default `Reference` adds the data
+client alone, without a key. The repository's `deny.toml` ignores the advisory,
+with that reason. A program that hands `run_cli` another `Reference`, or adds
+the Hyperliquid execution client, decides what that stack signs.
 
 ## Scope
 

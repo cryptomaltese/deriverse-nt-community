@@ -32,8 +32,8 @@ directory lands in `runs/` there, each step's output beside it as
    ```
 
    The binary is `target/release/drv-quoter`. Unset `HYPERLIQUID_PK`: the quoter
-   takes no Hyperliquid key, and `dry-run` and `run` refuse to start while it is
-   set.
+   takes no Hyperliquid key, `dry-run` and `run` end in error while it is set,
+   and `live.sh` runs nothing.
 3. Copy [`examples/quoter/config/example.toml`](../../examples/quoter/config/example.toml)
    and read its comments. Its required keys bound money: `quantity_sol` (each
    order), `target_sol` and `band_sol` (the SOL the strategy holds between

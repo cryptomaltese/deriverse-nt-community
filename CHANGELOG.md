@@ -122,6 +122,24 @@
   the read lacks goes with the error. A read that agrees with the table, and a re-base, unmark
   the instrument. A read that only holds an order the table does not, or a lower `remaining`,
   is acted on at once, as before.
+- **An order-state read of two moments could count a fill twice, or make an entry again of an
+  order that had left (0.2.0, 0.2.1, 0.2.2); not observed on mainnet.** The re-base compares a
+  read with the table as of the read's sequence head, as if every account of the reply were of
+  that head's moment. When the order accounts were newer than the header by a fill the client
+  had already applied (its line at or past that head), the re-base lowered the entry by that
+  fill a second time: the order's status report stated the fill twice, and the node booked the
+  second as a fill it inferred, with no trade id. When the header was newer than the order
+  accounts, and the client had applied the cancel or the fill that took an order off below that
+  head, the re-base made the order an entry again and sent its `ACCEPTED` report: a node that
+  holds the order closed ignores it, and the entry went at a later read with an error. The
+  re-base now leaves an entry whose `remaining` in the read is what the entry's first fills past
+  the head, in sequence order, left of it, and makes no entry of an order that a movement of
+  the table still kept for the settle names: the movements of every report the client applied,
+  less those below the head of a read it settled since. A fill whose line no feeder reads, below
+  the read's head and equal in quantity to such first fills, now moves the entry at a later
+  read, and reaches the node in no event when a fill the client reads empties the order first.
+  A read whose order accounts still hold an order after a read past its leaving was settled
+  still makes it an entry again.
 
 ### Changed
 

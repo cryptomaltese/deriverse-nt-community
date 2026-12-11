@@ -6,7 +6,6 @@
 //! the reference price comes from) and [`QuoteGate`] (consulted before
 //! quotes are placed). A binary hands both to [`run_cli`] in [`Seams`].
 
-// CHECK(build): clippy's assertions_on_constants on a const-context assert.
 // Built at NautilusTrader's standard precision: a build that unifies
 // `nautilus-model/high-precision` in (the Hyperliquid crate's default
 // feature) fails here.
@@ -16,8 +15,7 @@ const _: () = assert!(
     "nautilus-model must build at standard precision"
 );
 
-// CHECK(build): every module is public (the tests and a private binary read
-// them); clippy's lints on public items (new_without_default and kin) apply.
+// Every module is public: the tests and a binary of another crate read them.
 pub mod cli;
 pub mod config;
 pub mod exit;

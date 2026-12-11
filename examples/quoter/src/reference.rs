@@ -173,7 +173,10 @@ mod tests {
             ("-1.00", "61.96"),
             ("61.97", "61.96"),
         ] {
-            assert_eq!(reference_of(&tick(REFERENCE_INSTRUMENT, bid, ask, 1, 2), id), None);
+            assert_eq!(
+                reference_of(&tick(REFERENCE_INSTRUMENT, bid, ask, 1, 2), id),
+                None
+            );
         }
         // A locked book (bid = ask) is a reference.
         assert!(reference_of(&tick(REFERENCE_INSTRUMENT, "61.95", "61.95", 1, 2), id).is_some());

@@ -374,6 +374,15 @@ impl Quoter {
         Some(r.mid() + self.basis.value()?)
     }
 
+    /// F now; when defined, it is the last defined F from here on.
+    fn fair_seen(&mut self, now: u64) -> Option<f64> {
+        let f_now = self.fair(now);
+        if f_now.is_some() {
+            self.last_f = f_now;
+        }
+        f_now
+    }
+
     /// Runs `f`; an error or a panic in it stops the run with that reason.
     fn guarded(&mut self, what: &str, f: impl FnOnce(&mut Self) -> anyhow::Result<()>) {
         let ran = catch_unwind(AssertUnwindSafe(|| f(self)));
@@ -476,25 +485,27 @@ impl Quoter {
 
     fn decide(&mut self) -> anyhow::Result<()> {
         let now = self.now();
-        let f_now = self.fair(now);
-        if f_now.is_some() {
-            self.last_f = f_now;
-        }
-        if let (false, Some(r)) = (self.live(), self.reference()) {
-            self.tuning.reference(r.recv_ns);
-        }
-        // Exiting: the exit's step first, so that nothing below can hold it.
+        // Exiting: the exit's step, which nothing may hold. A reference that
+        // cannot be read leaves F undefined at this decision.
         if let Phase::Exiting {
             deadline_ns,
             covered,
             sent,
         } = self.phase.clone()
         {
+            let f_now = caught(|| self.fair_seen(now)).unwrap_or_else(|panic| {
+                log::error!("drv-quoter: the reference could not be read while exiting: {panic}");
+                None
+            });
             self.exiting(now, deadline_ns, &covered, sent)?;
             if matches!(self.phase, Phase::Exiting { .. }) {
                 self.bookkeeping(now, f_now);
             }
             return Ok(());
+        }
+        let f_now = self.fair_seen(now);
+        if let (false, Some(r)) = (self.live(), self.reference()) {
+            self.tuning.reference(r.recv_ns);
         }
         self.bookkeeping(now, f_now);
         if self.interrupt.load(Relaxed) && !matches!(self.phase, Phase::ExitFailed | Phase::Done) {

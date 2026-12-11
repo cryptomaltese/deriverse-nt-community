@@ -1114,7 +1114,8 @@ async fn a_cancel_the_node_times_out_leaves_the_side_cancelling_until_the_cancel
     assert_eq!(run.venue.rpc.sent().len(), 5);
 }
 
-/// The default reference until its second tick, where `on_quote` panics.
+/// The default reference until its second tick: `on_quote` panics there, and
+/// `latest` at every read after it.
 struct BreaksOnSecondTick {
     inner: HyperliquidPerp,
     ticks: u32,
@@ -1132,6 +1133,7 @@ impl Reference for BreaksOnSecondTick {
     }
 
     fn latest(&self) -> Option<RefQuote> {
+        assert!(self.ticks < 2, "the reference is broken");
         self.inner.latest()
     }
 
@@ -1140,9 +1142,11 @@ impl Reference for BreaksOnSecondTick {
     }
 }
 
-/// Both sides rest; the reference's `on_quote` then panics on a tick. The
-/// run stops with reason `panic`, its exit sends one mass cancel that takes
-/// both orders, and it ends with nothing outstanding.
+/// Both sides rest; the reference's `on_quote` then panics on a tick, and
+/// its `latest` at every decision after. The run stops with reason `panic`,
+/// its exit sends one mass cancel that takes both orders, and it ends with
+/// nothing outstanding: a reference that cannot be read does not hold the
+/// exit.
 #[tokio::test(start_paused = true)]
 async fn a_panic_in_the_reference_stops_the_run_with_one_mass_cancel() {
     let _one_node = ONE_NODE.lock().await;

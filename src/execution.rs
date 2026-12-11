@@ -79,7 +79,7 @@
 //! `Expired` proof (block height > that entry's `last_valid_block_height`).
 //! The ledger keeps the highest of them and refuses a transaction whose
 //! `last_valid_block_height` is below it, as expired: a signature it held is
-//! never sent again.
+//! never admitted again (its own poll's resends apart, spec §1.6 step 7).
 //!
 //! The table moves only by an applied report, by a `connect` that finds
 //! it empty and by a re-base; `stop`, `disconnect` and `dispose` keep it. A
@@ -315,7 +315,7 @@ use crate::tx::build::{
     FIRST_VENUE_IX,
 };
 use crate::tx::keys::{load_signing_key, signer_pubkey};
-use crate::tx::send::{SubmitOutcome, TxLedger, TxRecord, TxSender};
+use crate::tx::send::{check_blockhash_read, SubmitOutcome, TxLedger, TxRecord, TxSender};
 
 /// `mantissa · 10^-decs` in `currency`, checked: the composition NT's
 /// `Price`/`Quantity::from_mantissa_exponent_checked` make (`nautilus-model`
@@ -2290,8 +2290,10 @@ impl Runner {
     /// (a submit as `client_order_id=…`; `context_slot` the blockhash read's),
     /// then send and confirm it (spec §1.6): its
     /// signature and its outcome. `own`: a submit's order. `Err`: the spec
-    /// §1.9 pre-send reason of a blockhash or build error, or of a signature
-    /// another entry holds; nothing was sent and `op` has no entry. A send
+    /// §1.9 pre-send reason of a blockhash or build error (a reply that is no
+    /// blockhash read, [`check_blockhash_read`], included), of a signature
+    /// another entry holds, or of a `last_valid_block_height` below the
+    /// ledger's block height; nothing was sent and `op` has no entry. A send
     /// whose outcome is unknown is polled (spec §1.9 transport-failure row).
     async fn send(
         &self,
@@ -2307,6 +2309,7 @@ impl Runner {
                 .get(&instr_id)
                 .with_context(|| format!("instrument {instr_id} is not in the venue directory"))?;
             let (hash, lvbh, hash_slot) = t.rpc.get_latest_blockhash().await?;
+            check_blockhash_read(lvbh, hash_slot)?;
             let lut = std::slice::from_ref(lut);
             let tx = self.builder().build_signed_tx(&[ix], &t.key, &hash, lut)?;
             anyhow::Ok((tx, hash, lvbh, hash_slot))

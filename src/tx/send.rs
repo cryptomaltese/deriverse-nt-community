@@ -166,6 +166,19 @@ impl<K: std::fmt::Display> std::fmt::Display for Refusal<K> {
 /// `last_valid_block_height` is the answering bank's block height plus this.
 const MAX_PROCESSING_AGE: u64 = 150;
 
+/// `Err` unless a `getLatestBlockhash` reply of `last_valid_block_height`
+/// and `context_slot` is a blockhash read (spec §1.6 step 3): its
+/// `last_valid_block_height` is at most `context_slot + MAX_PROCESSING_AGE`,
+/// a block height being never above its slot.
+pub fn check_blockhash_read(last_valid_block_height: u64, context_slot: u64) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        last_valid_block_height <= context_slot.saturating_add(MAX_PROCESSING_AGE),
+        "getLatestBlockhash: last valid block height {last_valid_block_height} is above context \
+         slot {context_slot} + {MAX_PROCESSING_AGE}"
+    );
+    Ok(())
+}
+
 impl<K: Eq + Hash + Clone> TxLedger<K> {
     #[must_use]
     pub fn new() -> Self {
@@ -328,7 +341,9 @@ impl<R: SolanaRpc + ?Sized> TxSender<R> {
     /// while the poll sees no status (spec §1.6). Error taxonomy:
     /// - a definitive RPC error response → `Rejected` (reason the
     ///   endpoint's text), but one whose `err` is `"BlockhashNotFound"`:
-    ///   nothing was forwarded, and the poll resends at its first iteration;
+    ///   nothing was forwarded, and the poll resends at its first iteration,
+    ///   unless that iteration's height read records slot_A (the blockhash
+    ///   was expired): then nothing is resent and the proof decides;
     /// - a transport-level send failure, or a reply naming another
     ///   signature → the tx may have reached the leader: enter the
     ///   Pending/expiry path, never a terminal event at send time.
@@ -1366,24 +1381,30 @@ mod tests {
         assert_eq!(rpc.resend_ms(), [0, 2_000]);
     }
 
-    /// A resend's reply enters no outcome: refused at preflight (already
-    /// processed) or failed in transport, the transaction still confirms.
+    /// A resend's reply enters no outcome. A resend skips preflight, so the
+    /// errors it can get are those before it: a gateway's refusal, a node
+    /// whose processed bank lacks the lookup table (agave's `-32602 invalid
+    /// transaction`), a transport failure. The transaction still confirms.
     #[tokio::test(start_paused = true)]
     async fn a_resend_answered_with_an_error_changes_nothing() {
-        let rpc = ResendRpc::new(vec![(0, None), (5_000, status("confirmed"))]);
+        let rpc = ResendRpc::new(vec![(0, None), (7_000, status("confirmed"))]);
         rpc.resend_replies.lock().unwrap().extend([
             Err(SendError::Definitive {
-                reason: "Transaction simulation failed: This transaction has already been \
-                         processed"
+                reason: "HTTP 429: rate limit exceeded".to_string(),
+                err: None,
+            }),
+            Err(SendError::Definitive {
+                reason: "invalid transaction: Transaction loads an address table account that \
+                         doesn't exist"
                     .to_string(),
-                err: Some(serde_json::json!("AlreadyProcessed")),
+                err: None,
             }),
             Err(SendError::Transport("connection reset".to_string())),
         ]);
         let (rpc, outcome, at) = submit_polled(rpc).await;
         assert!(is_confirmed(&outcome), "{outcome:?}");
-        assert_eq!(at, 5_000);
-        assert_eq!(rpc.resend_ms(), [2_000, 4_000]);
+        assert_eq!(at, 7_000);
+        assert_eq!(rpc.resend_ms(), [2_000, 4_000, 6_000]);
     }
 
     /// A send answered with another signature, or lost in transport, may
@@ -1714,6 +1735,22 @@ mod tests {
         let pruned = ledger.prune_terminal(&"local-1".to_string()).unwrap();
         assert_eq!(pruned.venue_order_id, Some(424_242));
         assert!(ledger.is_empty());
+    }
+
+    /// A `getLatestBlockhash` reply is a blockhash read up to `context.slot`
+    /// + MAX_PROCESSING_AGE, and not one above.
+    #[test]
+    fn a_blockhash_read_s_lvbh_is_at_most_its_slot_plus_the_processing_age() {
+        let slot = 360_000_000;
+        check_blockhash_read(slot + MAX_PROCESSING_AGE, slot).expect("at the limit");
+        check_blockhash_read(340_000_150, slot).expect("a mainnet-shaped read");
+        let err = check_blockhash_read(slot + MAX_PROCESSING_AGE + 1, slot).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "getLatestBlockhash: last valid block height 360000151 is above context slot \
+             360000000 + 150"
+        );
+        check_blockhash_read(u64::MAX, u64::MAX).expect("no overflow");
     }
 
     fn record(signature: &str, lvbh: u64) -> TxRecord {

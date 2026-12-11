@@ -38,19 +38,28 @@
   `maxRetries: 0`, at the first poll 2 s (`tx::send::REBROADCAST_INTERVAL_MS`) or more after its
   last send; a status seen and then gone resumes the resends. One resend of a transaction is in
   flight at most, no poll waits for one, and a resend's reply decides nothing. A send answered
-  with `error.data.err` `"BlockhashNotFound"` leaves the transaction pending, resent at the
-  first poll: it lands, or its expiry is proven. Every other error reply to a send is rejected
-  as before. Cancels and mass cancels are resent alike; the poll restarted at `connect` resends
+  with `error.data.err` `"BlockhashNotFound"` leaves the transaction pending: while the
+  client's height read has not passed its last valid block height, it is resent at the first
+  poll, and it lands or its expiry is proven; once that read has passed it (the blockhash was
+  expired), nothing is resent, and the expiry proof cancels the order. Every other error reply
+  to a send is rejected as before. A resend is not simulated: a transaction the endpoint would
+  have refused at preflight, whose first send was answered `BlockhashNotFound` or was lost in
+  transport, can land and fail on chain; its fee is paid, and the order takes the event of a
+  transaction that landed with that error (`OrderRejected(DERIVERSE_PROGRAM_ERROR: …)`),
+  without the simulation's log lines. Cancels and mass cancels are resent alike; the poll restarted at `connect` resends
   nothing, and a transaction seen at its first status read costs no extra call. The `deriverse
   tx:` line also carries the blockhash and the `context.slot` of the read that gave it, and the
   client logs at `info` each resend, the height proof's `slot_A`, the expiry proof's
   `context.slot`, and a `BlockhashNotFound` taken as pending. For code that builds on this
   crate's types: `SolanaRpc` has `resend_transaction`, `get_latest_blockhash` yields the reply's
   `context.slot` third, and `TxSender::submit_and_confirm` returns `SubmitOutcome`, a send
-  answered with another signature being polled inside it. A signature is now sent at most once:
-  the ledger keeps the highest block height it has read and refuses, before any send, a
-  transaction whose last valid block height is below it, with
-  `DERIVERSE_SUBMIT_ERROR: blockhash expired: …`. Before, an endpoint that served an expired
+  answered with another signature being polled inside it. The ledger now admits a signature at
+  most once in its life (the signature's own poll resends it): it keeps the highest block
+  height it has read and refuses, before any send, a transaction whose last valid block height
+  is below it, with `DERIVERSE_SUBMIT_ERROR: blockhash expired: …`. A `getLatestBlockhash`
+  reply with no `context.slot`, or whose `lastValidBlockHeight` is above its `context.slot` +
+  150, is a failed read (`DERIVERSE_SUBMIT_ERROR: getLatestBlockhash: …`, nothing sent), and
+  raises no height (`tx::send::check_blockhash_read`). Before, an endpoint that served an expired
   blockhash again could have an order sign the bytes of an earlier order that had landed, and
   a send reply that left the outcome unknown had the new order polled to that earlier landing
   (`TxLedger::insert_before_send` returns `tx::send::Refusal`).

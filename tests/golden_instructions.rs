@@ -8,7 +8,8 @@ use solana_pubkey::Pubkey;
 use deriverse_nt::common::symbol::ticker_for_mint;
 use deriverse_nt::tx::accounts::{InstrMeta, VenueContext, VenueDirectory, VenueToken};
 use deriverse_nt::tx::build::{
-    price_to_raw, qty_to_raw, DepositArgs, NewSpotOrderArgs, SpotOrderCancelArgs, TxBuilder,
+    price_to_raw, qty_to_raw, DepositArgs, NewSpotOrderArgs, QuoteArgs, SpotOrderCancelArgs,
+    TxBuilder,
 };
 
 fn goldens() -> serde_json::Value {
@@ -173,6 +174,226 @@ fn spot_mass_cancel_matches_kit() {
     let ctx = fixture_ctx(&g);
     let ix = builder(&ctx).spot_mass_cancel_ix(0).unwrap();
     assert_ix_matches(&ix, &g["instructions"]["spot_mass_cancel"]);
+}
+
+/// A quote of the fixture's instrument 0 (asset 9 decimals), in display units.
+fn quote(side: u8, price: f64, qty: f64, old_id: i64) -> QuoteArgs {
+    QuoteArgs {
+        side,
+        price_raw: price_to_raw(price),
+        qty_raw: qty_to_raw(qty, 9),
+        old_id,
+    }
+}
+
+/// The mask a replace's data carries at bytes 4–5.
+fn mask_of(data: &[u8]) -> u16 {
+    u16::from_le_bytes([data[4], data[5]])
+}
+
+#[test]
+fn spot_quotes_replace_matches_kit() {
+    let g = goldens();
+    let ctx = fixture_ctx(&g);
+    let golden = &g["instructions"]["spot_quotes_replace"];
+    let a = &golden["args"];
+    // The kit's defaults are the adapter's: bump unset (0), bail set.
+    assert!(a["bump"].is_null());
+    assert_eq!(a["bailOnOrderNotFound"], true);
+    let quotes: Vec<QuoteArgs> = a["orders"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| {
+            quote(
+                o["side"].as_u64().unwrap() as u8,
+                o["newPrice"].as_f64().unwrap(),
+                o["newQty"].as_f64().unwrap(),
+                o["oldId"].as_i64().unwrap(),
+            )
+        })
+        .collect();
+    let ix = builder(&ctx)
+        .spot_quotes_replace_ix(
+            a["instrId"].as_u64().unwrap() as u32,
+            a["orderType"].as_u64().unwrap() as u8,
+            &quotes,
+        )
+        .unwrap();
+    assert_ix_matches(&ix, golden);
+}
+
+/// The data read back through drv-models' own types: the head
+/// (`SpotQuotesReplaceData`), the mask's count and sides (`QuoteMask`), one
+/// `QuoteOrder` per quote, for one quote and for two.
+#[test]
+fn spot_quotes_replace_bytes_read_back_through_the_drv_models_layout() {
+    use drv_models::instruction_data::SpotQuotesReplaceData;
+    use drv_models::state::types::quote_status::QuoteOrder;
+    use drv_models::state::types::OrderSide;
+    let g = goldens();
+    let mut ctx = fixture_ctx(&g);
+    // A second instrument, so that `instr_id` is not 0 on the wire.
+    let mut seven = ctx.dir.instruments[&0].clone();
+    seven.instr_id = 7;
+    ctx.dir.instruments.insert(7, seven);
+    for quotes in [
+        vec![quote(1, 152.25, 0.033, 987_654_321_012_345)],
+        vec![
+            quote(0, 57.14, 100.0, 171_173_820),
+            quote(1, 58.36, 0.02, 171_173_821),
+        ],
+    ] {
+        let ix = builder(&ctx).spot_quotes_replace_ix(7, 3, &quotes).unwrap();
+        assert_eq!(ix.data.len(), 16 + 24 * quotes.len());
+        let head: SpotQuotesReplaceData = bytemuck::pod_read_unaligned(&ix.data[..16]);
+        assert_eq!(
+            (
+                head.tag,
+                head.bump,
+                head.order_type,
+                head.bail_on_order_not_found,
+                head.padding_u16,
+                head.instr_id.0,
+                head.padding_u32
+            ),
+            (34, 0, 3, 1, 0, 7, 0)
+        );
+        assert_eq!(usize::from(head.mask.amount()), quotes.len());
+        for (i, q) in quotes.iter().enumerate() {
+            let side = if q.side == 1 {
+                OrderSide::Ask
+            } else {
+                OrderSide::Bid
+            };
+            assert_eq!(head.mask.quote_side(i), side, "quote {i}");
+            let order: QuoteOrder =
+                bytemuck::pod_read_unaligned(&ix.data[16 + 24 * i..16 + 24 * (i + 1)]);
+            assert_eq!(
+                (order.new_price, order.new_qty.value, order.old_id),
+                (q.price_raw, q.qty_raw, q.old_id),
+                "quote {i}"
+            );
+        }
+    }
+}
+
+/// Mainnet transaction `2CzPDVyx…` (stored whole under
+/// `fixtures/mainnet_tx/`): a replace of a bid 57.14 × 100 for order
+/// 171173820 and an ask 58.36 × 100 for order 171173821, order type 0, on
+/// instrument 0. Its data equals ours in every byte but `bump` (byte 1).
+#[test]
+fn spot_quotes_replace_equals_a_mainnet_replace_but_its_bump() {
+    let signature =
+        "2CzPDVyxTvWFqc4xP7DEryYTazqswYTV7jfqa2XuT2AdwGEh2Vo2bUrAUsSmJwaL4uib9jPxvDzRR8Zbh7ErufNc";
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/mainnet_tx");
+    let reply: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(format!("{dir}/{signature}.json")).expect("fixture"),
+    )
+    .expect("reply json");
+    assert!(reply["result"]["meta"]["err"].is_null());
+    let message = &reply["result"]["transaction"]["message"];
+    let keys = message["accountKeys"].as_array().unwrap();
+    let venue: Vec<_> = message["instructions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|ix| {
+            keys[ix["programIdIndex"].as_u64().unwrap() as usize]
+                == deriverse_nt::common::consts::PROGRAM_ID
+        })
+        .collect();
+    assert_eq!(venue.len(), 1);
+    let sent = bs58::decode(venue[0]["data"].as_str().unwrap())
+        .into_vec()
+        .unwrap();
+
+    let g = goldens();
+    let ctx = fixture_ctx(&g);
+    let quotes = [
+        quote(0, 57.14, 100.0, 171_173_820),
+        quote(1, 58.36, 100.0, 171_173_821),
+    ];
+    let ix = builder(&ctx).spot_quotes_replace_ix(0, 0, &quotes).unwrap();
+    assert_eq!(ix.data.len(), sent.len());
+    assert_eq!((ix.data[1], sent[1]), (0, 19), "bump: ours, the sender's");
+    let but_bump = |d: &[u8]| [&d[..1], &d[2..]].concat();
+    assert_eq!(
+        hex::encode(but_bump(&ix.data)),
+        hex::encode(but_bump(&sent))
+    );
+    assert_eq!(
+        ix.accounts.len(),
+        venue[0]["accounts"].as_array().unwrap().len()
+    );
+}
+
+/// Quote `i`'s side is bit `4 + i` (1 = ask), above the count in bits 0–3.
+#[test]
+fn spot_quotes_replace_mask_carries_each_side_above_the_count() {
+    let g = goldens();
+    let ctx = fixture_ctx(&g);
+    for (sides, mask) in [
+        (&[1u8][..], 0x0011u16),
+        (&[1, 0], 0x0012),
+        (&[0, 1], 0x0022),
+        (&[1, 1], 0x0032),
+        (&[0, 0], 0x0002),
+    ] {
+        let quotes: Vec<QuoteArgs> = sides.iter().map(|s| quote(*s, 150.0, 0.02, 1)).collect();
+        let ix = builder(&ctx).spot_quotes_replace_ix(0, 0, &quotes).unwrap();
+        assert_eq!(mask_of(&ix.data), mask, "{sides:?}");
+    }
+}
+
+/// 1 to 12 quotes, each of side 0 or 1; anything else is `Err` (drv-models'
+/// `QuoteMask::new` panics past 12).
+#[test]
+fn spot_quotes_replace_takes_1_to_12_quotes_of_side_0_or_1() {
+    let g = goldens();
+    let ctx = fixture_ctx(&g);
+    let b = builder(&ctx);
+    let alternating = |n: i64| -> Vec<QuoteArgs> {
+        (0..n)
+            .map(|i| quote((i % 2) as u8, 150.0, 0.02, i + 1))
+            .collect()
+    };
+    let twelve = b.spot_quotes_replace_ix(0, 0, &alternating(12)).unwrap();
+    assert_eq!(twelve.data.len(), 16 + 24 * 12);
+    assert_eq!(mask_of(&twelve.data), 12 | (0b1010_1010_1010 << 4));
+    assert!(b.spot_quotes_replace_ix(0, 0, &[]).is_err());
+    assert!(b.spot_quotes_replace_ix(0, 0, &alternating(13)).is_err());
+    assert!(b
+        .spot_quotes_replace_ix(0, 0, &[quote(2, 150.0, 0.02, 1)])
+        .is_err());
+}
+
+#[test]
+fn spot_quotes_replace_accounts_are_new_spot_order_s() {
+    let g = goldens();
+    let ctx = fixture_ctx(&g);
+    let b = builder(&ctx);
+    let replace = b
+        .spot_quotes_replace_ix(0, 0, &[quote(0, 150.0, 0.02, 1)])
+        .unwrap();
+    let order = b
+        .new_spot_order_ix_raw(
+            &NewSpotOrderArgs {
+                instr_id: 0,
+                side: 0,
+                ioc: 0,
+                order_type: 0,
+                price: 150.0,
+                qty: 0.02,
+                edge_price: 0.0,
+            },
+            price_to_raw(150.0),
+            qty_to_raw(0.02, 9),
+        )
+        .unwrap();
+    assert_eq!(replace.program_id, order.program_id);
+    assert_eq!(replace.accounts.len(), 14);
+    assert_eq!(replace.accounts, order.accounts);
 }
 
 #[test]

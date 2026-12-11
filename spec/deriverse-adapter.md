@@ -92,7 +92,8 @@ instructions.ts, context-builders.ts, account-helpers.ts}` (builders
 `buildPerpChangeLeverageInstruction`, `buildPerpDepositInstruction`,
 `buildPerpBuySeatInstruction`, `buildPerpSellSeatInstruction`,
 `buildNewSpotOrderInstruction`, `buildSpotOrderCancelInstruction`,
-`buildSpotMassCancelInstruction`, `buildDepositInstruction` — the last in `instructions.ts`, with account
+`buildSpotMassCancelInstruction`, `buildSpotQuotesReplaceInstruction`,
+`buildDepositInstruction` — the last in `instructions.ts`, with account
 metas conditional on account existence / community / referral branches).
 `PerpWithdraw` has no kit builder; its encoding truth is the
 `PerpWithdrawData` struct alone (`instruction_data.rs:305`).
@@ -109,6 +110,7 @@ order `{tag, version}`.
 | NewSpotOrder | 12 | 14 | `NewSpotOrderData { tag, ioc, order_type, side, instr_id, price, amount, edge_price }` |
 | SpotOrderCancel | 13 | 10 | `SpotOrderCancelData { tag, side, instr_id, order_id }` |
 | SpotMassCancel | 15 | 13 | `SpotMassCancelData { tag, instr_id }`: every order of the client on the instrument, both sides |
+| SpotQuotesReplace | 34 | 14 | `SpotQuotesReplaceData { tag, bump, order_type, bail_on_order_not_found, mask: QuoteMask, padding_u16, instr_id, padding_u32 }` + 1–12 `QuoteOrder { new_price, new_qty, old_id }`, in quote order; `mask = n \| Σᵢ sideᵢ << (4 + i)`, `n` the number of quotes, `sideᵢ` quote `i`'s side (1 = ask); sent with `bump = 0`, `bail_on_order_not_found = 1` and `NewSpotOrder`'s accounts |
 | Deposit | 7 | 9 | `DepositData { tag, competition_id, deposit_all, padding_u8, token_id, amount, lut_slot, ref_id, custom_id }` |
 | NewPerpOrder | 19 | 21 | `NewPerpOrderData { tag, ioc, leverage, order_type, side, instr_id, price, amount, edge_price }` |
 | PerpOrderCancel | 30 | 20 | `PerpOrderCancelData { tag, side, instr_id, order_id }` |
@@ -816,6 +818,11 @@ pub fn client_orders(info: &SpotClientInfo, client_id: u32, bid_orders: &[u8], a
 pub struct TxBuilder { … }        // §1.6 steps 1–5, pure up to signing
 pub struct TxSender { … }         // steps 6–7
 pub fn qty_to_raw(qty: f64, decs: u32) -> i64;   // display qty -> raw wire units, rounds; Invariant 13
+pub struct QuoteArgs { pub side: u8, pub price_raw: i64, pub qty_raw: i64, pub old_id: i64 }
+impl TxBuilder {
+    pub fn spot_quotes_replace_ix(&self, instr_id: u32, order_type: u8,
+                                  quotes: &[QuoteArgs]) -> anyhow::Result<Instruction>;
+}
 pub enum TxOutcome {
     Confirmed { slot: u64, logs: Vec<String>, err: Option<String>,
                 venue_instructions: Option<u32> },                // §1.6, §2.1
@@ -826,6 +833,11 @@ pub enum TxOutcome {
 `build_signed_tx(...) -> VersionedTransaction`, with `memo_tag` unset, is
 byte-identical to `@deriverse/kit`'s for identical `(keypair, blockhash,
 order)`.
+
+`spot_quotes_replace_ix` is §1.4's `SpotQuotesReplace` of `instr_id`: one
+`QuoteOrder` per quote, in order, `new_price = price_raw`, `new_qty =
+qty_raw`, `old_id` as given. `Err` for no quote, more than 12, a `side` other
+than 0 (bid) or 1 (ask), or an `instr_id` outside the directory.
 
 ### 2.4 Clients and factories
 
@@ -967,6 +979,26 @@ argument; a flag is named, one the bin does not take included. A check a bin
 makes after it may name a value it has parsed. Each bin writes
 `endpoints: <endpoints()>` to stderr before any request, and `drv-exec-live`
 writes `endpoints()` in its `run` line.
+
+`drv-spot-order replace --keypair <path> [--instr <id>] --old <id> --side
+bid|ask --price <p> --qty <q> [--old2 <id> --side2 bid|ask --price2 <p>
+--qty2 <q>] [--post-only] [--allow-large] [--marketable]` sends one
+`SpotQuotesReplace` (§1.4) through `spot_quotes_replace_ix`: quote 0 from
+`--old --side --price --qty`, then quote 1 when any of `--old2 --side2
+--price2 --qty2` is given, all four of them then required; `order_type = 3`
+with `--post-only`, else 0; a price is `price_to_raw(p)`, a quantity
+`snap_qty_to_step_raw(q, 10^−min(decs, 9), decs)`, `decs` the asset token's
+decimals, and `> 0`. Before send, a quote is refused when its quantity ×
+price exceeds 6 USD without `--allow-large`, or, without `--marketable`, when
+its price is less than 200 bps (`common::resting::REST_BELOW_BPS_MIN`) behind
+the level-0 price of its own side in one read of the instrument account: a
+bid above `bid·(10 000 − 200) / 10 000`, an ask below `ask·(10 000 + 200) /
+10 000`. It keeps no ledger entry. It prints the signature, then the outcome: `Confirmed`
+with its slot and `err`, the venue program's `consumed <n> of <m> compute
+units` and each tag-10, 11, 12, 13 and 15 report of the transaction's venue
+lines with its fields, in log order; `Rejected` with its `err`, the compute
+units in the reason's simulation logs and the reason; `Expired`. It exits
+non-zero on `Rejected`, on `Expired` and on a `Confirmed` with `err`.
 
 Dedicated hot wallet: the trading signer is the account owner. The ed25519
 keypair loads from `keypair_path` (secrets dir). Wallet isolation is Invariant 12. Trust boundary: every Strategy the
@@ -1214,6 +1246,6 @@ Out:
   is emitted).
 - RB-tree book reconstruction; candles; LP/launchpad/swap/Kamino surfaces;
   liquidation (`PerpForcedClose`) as an action; seat resale strategy.
-- `modify_order` (§2.4); the venue's `SpotQuotesReplace` instructions (34,
-  88).
+- `modify_order` (§2.4); the venue's `SpotQuotesReplace` instruction in the
+  execution client; its second form (88).
 - Wiring into a consuming strategy; the reduce-only conflict: §6.

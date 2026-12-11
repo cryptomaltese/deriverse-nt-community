@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **`TxBuilder::spot_quotes_replace_ix`: the venue's quote replace (instruction 34) of 1 to 12
+  quotes of one instrument, in one instruction.** Each `QuoteArgs` gives a quote's side, its price
+  and quantity in raw units, written as given, and the venue order id of the order it replaces;
+  quote 0 comes first. The builder sends `bump` 0, `bail_on_order_not_found` 1 and the accounts
+  of `NewSpotOrder`, and is `Err` for no quote, more than 12, or a side other than 0 or 1. The
+  execution client does not use it yet: `modify_order` is still denied, with nothing sent.
+- **`drv-spot-order replace`: one quote replace of one or two resting orders.** `--old <id>
+  --side bid|ask --price <p> --qty <q>` give quote 0, `--old2 --side2 --price2 --qty2` quote 1,
+  and `--post-only` sends order type 3. A quote above 6 USD needs `--allow-large`, and one less
+  than 200 bps behind the best price of its own side needs `--marketable`. It prints the
+  signature, the outcome with its error, the venue program's compute units and each place, fill,
+  rest, cancel and fee line of the transaction in log order, and exits non-zero when the
+  transaction did not land or failed.
+
 ## 0.3.0 (2026-12-11)
 
 Six fixes for resting orders and the transactions that carry them, and one for the account

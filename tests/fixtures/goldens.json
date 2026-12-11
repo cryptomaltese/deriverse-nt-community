@@ -447,6 +447,101 @@
         }
       ]
     },
+    "spot_quotes_replace": {
+      "args": {
+        "instrId": 0,
+        "orderType": 3,
+        "bailOnOrderNotFound": true,
+        "orders": [
+          {
+            "side": 1,
+            "newPrice": 153.5,
+            "newQty": 0.033,
+            "oldId": 987654321012345
+          },
+          {
+            "side": 0,
+            "newPrice": 151.25,
+            "newQty": 0.02,
+            "oldId": 987654321012346
+          }
+        ]
+      },
+      "program": "DRVSpZ2YUYYKgZP8XtLhAGtT1zYSCKzeHfb4DgRnrgqD",
+      "data_hex": "22000301120000000000000000000000001f50bd23000000408af7010000000079fef6304482030080d8333723000000002d3101000000007afef63044820300",
+      "accounts": [
+        {
+          "address": "GmaDrppBC7P5ARKV8g3djiwP89vz1jLK23V2GBjuAEGB",
+          "signer": true,
+          "writable": false
+        },
+        {
+          "address": "C2cdMyJbyBnqNc5AS4iziLGWcnhgekRNjivKvi1skXGb",
+          "signer": false,
+          "writable": false
+        },
+        {
+          "address": "6LhdUPpVxP4RYAvsfVxU5jLrDk4HDVgGFsh8YcbUttkp",
+          "signer": false,
+          "writable": true
+        },
+        {
+          "address": "6x4xBuYZVf6kuYTdyZPELeVZJq4RyECYeTH6UPi461a9",
+          "signer": false,
+          "writable": true
+        },
+        {
+          "address": "24CTLLCka7XY5qTChUCRaZ2NvbY6L2sa4fmNkDH3bMgk",
+          "signer": false,
+          "writable": true
+        },
+        {
+          "address": "2xBJxQpYadbwAvtrBoerXgGxozdqKFHELcNiPwFBuZJj",
+          "signer": false,
+          "writable": true
+        },
+        {
+          "address": "EMejqHuR7YLVzZAj4r39woQ7u5txVVtpXu4QozT98z9M",
+          "signer": false,
+          "writable": true
+        },
+        {
+          "address": "GbrrExFecBPcJGrAS7yh7EUT8wZcBpfoxxjYaXueNRX1",
+          "signer": false,
+          "writable": true
+        },
+        {
+          "address": "zJFzMUaFgzBRBUgYq4UA9HQtEi7QoDvT3QRW9vW1EDk",
+          "signer": false,
+          "writable": true
+        },
+        {
+          "address": "7CpnJEMpMpiHNJNe56WspKt7XXTdXuwN6nzY4iLJ7mdN",
+          "signer": false,
+          "writable": true
+        },
+        {
+          "address": "2RJD1KnDRGEkvuFfAGrJ7PD28LRE9LRDjZznDywagzmr",
+          "signer": false,
+          "writable": true
+        },
+        {
+          "address": "E1JSaJ4QES8qJ7cemR7J6b8qi97wvZkULkTy38GD8kSp",
+          "signer": false,
+          "writable": true
+        },
+        {
+          "address": "CZL49schRiUQu7DzVqvV787d1dSHC2E7eGr5hCEePCfw",
+          "signer": false,
+          "writable": false
+        },
+        {
+          "address": "11111111111111111111111111111111",
+          "signer": false,
+          "writable": false
+        }
+      ]
+    },
     "deposit_exists": {
       "args": {
         "tokenId": 2,

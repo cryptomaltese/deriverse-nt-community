@@ -115,6 +115,17 @@ async function main() {
   const cancelIx = await spot.buildSpotOrderCancelInstruction(ctx, cancelArgs, instr);
   const massCancelArgs = { instrId: 0 };
   const massCancelIx = await spot.buildSpotMassCancelInstruction(ctx, massCancelArgs, instr);
+  // Quote replace (34): an ask first, then a bid; bump default, bail true.
+  const quotesReplaceArgs = {
+    instrId: 0,
+    orderType: 3,
+    bailOnOrderNotFound: true,
+    orders: [
+      { side: 1, newPrice: 153.5, newQty: 0.033, oldId: 987654321012345 },
+      { side: 0, newPrice: 151.25, newQty: 0.02, oldId: 987654321012346 },
+    ],
+  };
+  const quotesReplaceIx = await spot.buildSpotQuotesReplaceInstruction(ctx, quotesReplaceArgs, instr);
   const rpcGetSlot = async () => BigInt(LUT_SLOT + 1); // builder does slot-1
   const depExistsArgs = { tokenId: 2, amount: 10, customId: 0 };
   const depExistsIx = await instrs.buildDepositInstruction(ctx, depExistsArgs, true, rpcGetSlot);
@@ -204,6 +215,7 @@ async function main() {
       new_spot_order_mixed: { args: newSpotMixedArgs, ...dumpIx(newSpotMixedIx) },
       spot_order_cancel: { args: cancelArgs, ...dumpIx(cancelIx) },
       spot_mass_cancel: { args: massCancelArgs, ...dumpIx(massCancelIx) },
+      spot_quotes_replace: { args: quotesReplaceArgs, ...dumpIx(quotesReplaceIx) },
       deposit_exists: { args: depExistsArgs, ...dumpIx(depExistsIx) },
       deposit_first: { args: depExistsArgs, ...dumpIx(depFirstIx) },
       new_perp_order: { data_hex: hex(newPerpIx.data) },

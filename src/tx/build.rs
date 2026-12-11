@@ -14,12 +14,13 @@ use solana_pubkey::Pubkey;
 
 use drv_models::instruction_data::{
     DepositData, NewPerpOrderData, NewSpotOrderData, PerpMassCancelData, PerpOrderCancelData,
-    SpotMassCancelData, SpotOrderCancelData,
+    SpotMassCancelData, SpotOrderCancelData, SpotQuotesReplaceData,
 };
 use drv_models::new_types::instrument::InstrId;
 // At the pinned tag v0.2.84 AccountType lives under
 // the `account_type` submodule (types.rs:77/:118); CappedI64 is top-level.
 use drv_models::state::types::account_type::AccountType;
+use drv_models::state::types::quote_status::{QuoteMask, QuoteOrder, MAX_QUOTE_ORDERS};
 use drv_models::state::types::CappedI64;
 
 use crate::common::consts::{
@@ -132,6 +133,17 @@ pub struct NewSpotOrderArgs {
     pub price: f64,
     pub qty: f64,
     pub edge_price: f64,
+}
+
+/// One quote of a `SpotQuotesReplace`: `side` 0 = bid, 1 = ask; `price_raw`
+/// and `qty_raw` are written verbatim as the new order's price and
+/// quantity; `old_id` is the venue order id of the order it replaces.
+#[derive(Clone, Debug)]
+pub struct QuoteArgs {
+    pub side: u8,
+    pub price_raw: i64,
+    pub qty_raw: i64,
+    pub old_id: i64,
 }
 
 #[derive(Clone, Debug)]
@@ -256,8 +268,6 @@ impl TxBuilder<'_> {
         price_raw: i64,
         qty_raw: i64,
     ) -> anyhow::Result<Instruction> {
-        let m = self.instr(a.instr_id)?;
-        let d = &self.ctx.dir;
         let data = NewSpotOrderData {
             tag: 12,
             ioc: a.ioc,
@@ -268,13 +278,26 @@ impl TxBuilder<'_> {
             amount: CappedI64 { value: qty_raw },
             edge_price: price_to_raw(a.edge_price),
         };
+        Ok(Instruction {
+            program_id: self.ctx.dir.program_id,
+            accounts: self.spot_order_metas(a.instr_id)?,
+            data: bytemuck::bytes_of(&data).to_vec(),
+        })
+    }
+
+    /// The 14 accounts of `NewSpotOrder` (12) and of `SpotQuotesReplace`
+    /// (34): kit `buildSpotQuotesReplaceInstruction` builds 34's list as
+    /// 12's (no referral).
+    fn spot_order_metas(&self, instr_id: u32) -> anyhow::Result<Vec<AccountMeta>> {
+        let m = self.instr(instr_id)?;
+        let d = &self.ctx.dir;
         let mut accounts = vec![
             AccountMeta::ro_signer(self.ctx.signer),
             AccountMeta::ro(d.root_account),
             AccountMeta::w(self.ctx.client_primary),
             AccountMeta::w(self.ctx.client_community),
         ];
-        accounts.extend(self.spot_ctx_metas(a.instr_id)?);
+        accounts.extend(self.spot_ctx_metas(instr_id)?);
         // Community: writable only for the DRVS instrument (asset id 0).
         let community = if m.asset_token_id == 0 {
             AccountMeta::w(d.community_account)
@@ -283,10 +306,53 @@ impl TxBuilder<'_> {
         };
         accounts.push(community);
         accounts.push(AccountMeta::ro(Pubkey::from_str(SYSTEM_PROGRAM)?));
+        Ok(accounts)
+    }
+
+    /// kit spot-instructions.ts::buildSpotQuotesReplaceInstruction (no
+    /// referral): `SpotQuotesReplaceData` with `bump` 0 and
+    /// `bail_on_order_not_found` 1, then one `QuoteOrder` per quote, in
+    /// order. The mask holds the count in bits 0–3 and quote `i`'s side in
+    /// bit `4 + i` (1 = ask).
+    pub fn spot_quotes_replace_ix(
+        &self,
+        instr_id: u32,
+        order_type: u8,
+        quotes: &[QuoteArgs],
+    ) -> anyhow::Result<Instruction> {
+        anyhow::ensure!(
+            (1..=MAX_QUOTE_ORDERS).contains(&quotes.len()),
+            "a quote replace of {} quotes: it takes 1 to {MAX_QUOTE_ORDERS}",
+            quotes.len()
+        );
+        let mut mask = quotes.len() as u16;
+        for (i, q) in quotes.iter().enumerate() {
+            // A side past 1 would set the next quote's bit.
+            anyhow::ensure!(q.side <= 1, "quote {i}: side {} is not 0 or 1", q.side);
+            mask |= u16::from(q.side) << (4 + i);
+        }
+        let head = SpotQuotesReplaceData {
+            tag: 34,
+            bump: 0,
+            order_type,
+            bail_on_order_not_found: 1,
+            mask: QuoteMask(mask),
+            padding_u16: 0,
+            instr_id: InstrId(instr_id),
+            padding_u32: 0,
+        };
+        let mut data = bytemuck::bytes_of(&head).to_vec();
+        for q in quotes {
+            data.extend_from_slice(bytemuck::bytes_of(&QuoteOrder {
+                new_price: q.price_raw,
+                new_qty: CappedI64 { value: q.qty_raw },
+                old_id: q.old_id,
+            }));
+        }
         Ok(Instruction {
-            program_id: d.program_id,
-            accounts,
-            data: bytemuck::bytes_of(&data).to_vec(),
+            program_id: self.ctx.dir.program_id,
+            accounts: self.spot_order_metas(instr_id)?,
+            data,
         })
     }
 

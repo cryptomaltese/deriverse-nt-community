@@ -8486,7 +8486,7 @@ async fn a_cancel_that_left_less_than_the_table_held_is_reported_at_its_last_han
 /// The same by a mass cancel (tag 17), for an entry with a known order and
 /// for one with none: each line that left less than the table held sends
 /// its entry's `CANCELED` report with what the line left.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_mass_cancel_reports_each_entry_its_line_left_less_of() {
     let spot = spot_id().await;
     let rpc = Arc::new(ScriptedRpc::mainnet());
@@ -8581,7 +8581,7 @@ async fn a_mass_cancel_with_a_line_that_left_less_than_the_table_held_waits_whol
 /// the revoke's line left less than the table then held, so the report,
 /// `CANCELED` with all but those 10 units filled, takes the
 /// `OrderCanceled`'s place, and the node books the first fill from it.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_revoke_that_left_less_than_the_table_held_reports_the_fill_no_feeder_applied() {
     let rpc = Arc::new(ScriptedRpc::mainnet());
     let (client, mut rx, _cache, feed) = hinted_with_an_order_on_chain(&rpc).await;
@@ -8662,6 +8662,130 @@ async fn a_revoke_that_left_less_than_the_table_held_waits_for_the_earlier_fill_
     assert_eq!(rpc.transaction_calls(), ["SECOND", "FIRST"]);
 }
 
+/// The take-off wait of a hinted transaction that a settle's scan applies
+/// meanwhile. FIRST (slot 905) and SECOND (906) are the swaps above; no
+/// notification names FIRST. The read at 5 s (slot 910, sequence head
+/// 5 008) holds no order. SECOND, notified at 9.6 s, waits. The pass at
+/// 10 s settles the read: the scan applies FIRST, then SECOND (two maker
+/// `OrderFilled`s, then `OrderCanceled`); the read agrees, and the applied
+/// signatures at or below slot 910 are dropped, SECOND's with them.
+/// SECOND's next hand-over, at 10.1 s, is the hint's again: its lines name
+/// no entry now, so it is left for the scan; or, with the submit of
+/// `O-LATE` open on the instrument, kept for that submit's outcome, after
+/// which (10.6 s) it is handed over again and left. No event comes of it
+/// either way, and SECOND is read twice, by its hint and by the scan.
+#[tokio::test(start_paused = true)]
+async fn a_waiting_hinted_transaction_the_scan_applies_first_is_kept_or_left_and_gives_nothing() {
+    let spot = spot_id().await;
+    let primary = primary_address().await;
+    for open_submit in [false, true] {
+        let rpc = Arc::new(ScriptedRpc::mainnet());
+        let (client, mut rx, cache, feed) = hinted_with_an_order_on_chain(&rpc).await;
+        let connected = tokio::time::Instant::now();
+        let first = swap_logs(700, 0, 10_000_000, 56, 5_000, false);
+        landed(&rpc, "FIRST", 905, first);
+        let second = swap_logs_leaving(700, 0, 49_999_990, 56, 5_004, Some(10));
+        landed(&rpc, "SECOND", 906, second.clone());
+        page(&rpc, &[("SECOND", 906), ("FIRST", 905)]);
+        script_order_state_row_kept(&rpc, &primary, 910, 5_008, &[]);
+        tokio::time::sleep_until(connected + A_LITTLE).await;
+        if open_submit {
+            // Sent at 0.1 s; its status reads as unknown until 10.6 s.
+            let mut late = SendScript::confirmed(912, resting_logs(800, 0, PX_RAW));
+            let mut status = vec![None; 21];
+            status.push(Some(confirmed_status(912, None)));
+            late.status = Seq::of(status);
+            rpc.set_send_scripts(vec![late]);
+            submit(&client, &cache, &gtc("O-LATE", spot, OrderSide::Buy));
+            eventually(|| rpc.sent().len() == 1).await;
+            assert_eq!(shape(&drained_orders(&mut rx)), [("Submitted", None)]);
+        }
+        let hinted_second = |what: &str| {
+            captured_logs()
+                .into_iter()
+                .filter(|(level, msg)| {
+                    *level == log::Level::Info
+                        && msg.contains("hinted tx SECOND")
+                        && msg.contains(what)
+                })
+                .count()
+        };
+
+        // 9.6 s: SECOND is notified, read, and waits.
+        tokio::time::sleep_until(connected + 2 * PASS - 4 * A_LITTLE).await;
+        capture_logs();
+        assert!(feed.notify("SECOND", 906, second));
+        eventually(|| reads_of(&rpc, "SECOND") == 1).await;
+        let (reports, orders) = drained_reports(&mut rx);
+        assert!(
+            reports.is_empty() && orders.is_empty(),
+            "open submit {open_submit}: {reports:?} {orders:?}"
+        );
+
+        // 10 s: the settle's scan applies FIRST, then SECOND.
+        tokio::time::sleep_until(connected + 2 * PASS + A_LITTLE / 2).await;
+        let (reports, orders) = drained_reports(&mut rx);
+        assert!(reports.is_empty(), "open submit {open_submit}: {reports:?}");
+        assert_eq!(
+            shape(&orders),
+            [
+                ("Filled", vid(700)),
+                ("Filled", vid(700)),
+                ("Canceled", vid(700))
+            ],
+            "open submit {open_submit}"
+        );
+        assert_eq!(
+            fills_shown(&orders),
+            [
+                maker_usdc("0-5001-M", "0.010000000", PX, "-0.00005600 USDC"),
+                maker_usdc("0-5005-M", "0.049999990", PX, "-0.00005600 USDC"),
+            ],
+            "open submit {open_submit}"
+        );
+        let table = client.table();
+        assert!(table.entries.is_empty(), "open submit {open_submit}");
+        assert_eq!(table.base[&0], (910, 5_008));
+
+        // 10.1 s: SECOND's next hand-over names no entry.
+        tokio::time::sleep_until(connected + 2 * PASS + 2 * A_LITTLE).await;
+        let (reports, orders) = drained_reports(&mut rx);
+        assert!(
+            reports.is_empty() && orders.is_empty(),
+            "open submit {open_submit}: {reports:?} {orders:?}"
+        );
+        let kept = hinted_second("kept for the submit's outcome");
+        let left = hinted_second("left unapplied, for the scan");
+        assert_eq!(
+            (kept, left),
+            (usize::from(open_submit), usize::from(!open_submit))
+        );
+        let waits = take_off_waits();
+        assert_eq!(waits.len(), 2, "open submit {open_submit}: {waits:?}");
+        assert!(waits[1].contains("not applied by it"), "{}", waits[1]);
+
+        if open_submit {
+            // 10.6 s: O-LATE's outcome; SECOND is handed over again, and left.
+            tokio::time::sleep_until(connected + 2 * PASS + 7 * A_LITTLE).await;
+            let (reports, orders) = drained_reports(&mut rx);
+            assert!(reports.is_empty(), "{reports:?}");
+            assert_eq!(shape(&orders), [("Accepted", vid(800))]);
+            assert_eq!(hinted_second("left unapplied, for the scan"), 1);
+            assert_eq!(
+                client.table().entries.keys().collect::<Vec<_>>(),
+                [&(0, 800)]
+            );
+        }
+        assert_eq!(reads_of(&rpc, "SECOND"), 2, "open submit {open_submit}");
+        assert_eq!(reads_of(&rpc, "FIRST"), 1, "open submit {open_submit}");
+        assert_eq!(
+            client.task_count(),
+            HINTED_TASKS,
+            "open submit {open_submit}"
+        );
+    }
+}
+
 /// Spec §1.9 Fill record: every status report the client sends carries the
 /// `FillReport` of each `OrderFilled` the client emitted under the report's
 /// venue order id, oldest first (`ExecutionReport::OrderWithFills`); the
@@ -8671,7 +8795,7 @@ async fn a_revoke_that_left_less_than_the_table_held_waits_for_the_earlier_fill_
 /// A mass cancel's lines each leave less than the table holds, so each
 /// order's `CANCELED` report takes its `OrderCanceled`'s place: 700's
 /// carries its two fills, 701's its one, 702's none.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_status_report_carries_the_fills_recorded_under_its_venue_order_id() {
     let spot = spot_id().await;
     let rpc = Arc::new(ScriptedRpc::mainnet());
@@ -8894,88 +9018,129 @@ async fn a_read_settled_while_a_cancel_waits_has_its_scan_apply_the_fill_to_the_
 /// The take-off wait, with a read past the cancel settled inside it: the
 /// scan applies the waiting transaction first. The cancel, sent at 0.1 s,
 /// landed at slot 907; its status reads as unknown until 9.6 s, and its line
-/// leaves 0.05 where the table holds 0.06: it waits. The read at 5 s (slot
-/// 910, sequence head 5 005) holds no order. The pass at 10 s settles it:
-/// the scan of (900, 910] applies the fill, the order's maker
-/// `OrderFilled`, then the cancel's own transaction as the ledger's cancel:
-/// `OrderCanceled`. The cancel's next hand-over, at 10.1 s, finds it
-/// applied and applies nothing: one `OrderCanceled`, no
-/// `OrderCancelRejected`, no status report, no error.
+/// (`seq_no` 5 004) leaves 0.05 where the table holds 0.06: it waits. The
+/// read at 5 s (slot 910, sequence head 5 005) holds no order. The pass at
+/// 10 s settles it: the scan of (900, 910] applies the fill, the order's
+/// maker `OrderFilled`, then the cancel's own transaction as the ledger's
+/// cancel: `OrderCanceled`, and its ledger entry is terminal. The cancel's
+/// next hand-over, at 10.1 s, adds nothing, by one of two paths:
+///
+/// - the read agrees: `base = (910, 5 005)`, and the applied signatures at
+///   or below slot 910 are dropped, the cancel's with them. The hand-over
+///   applies the transaction again, as no entry of the ledger now: its
+///   tag-13 line is below the base head and is not read. No event; the end
+///   of the wait is logged as an apply with no event;
+/// - `torn`: the table also holds bid 701, which the read lacks. The read
+///   is dropped (the instrument was not marked), `base` stays, and nothing
+///   is dropped from the applied signatures: the hand-over finds the
+///   cancel's applied and does nothing; the end of the wait is logged as
+///   not applied by it.
+///
+/// Either way one `OrderCanceled`, no `OrderCancelRejected`, no status
+/// report, no error, and the cancel's transaction is read twice.
 #[tokio::test(start_paused = true)]
 async fn a_waiting_cancel_whose_transaction_the_scan_applies_first_is_applied_once() {
     let spot = spot_id().await;
     let primary = primary_address().await;
-    let rpc = Arc::new(ScriptedRpc::mainnet());
-    let (client, mut rx, _cache) = with_a_cached_order_on_chain(&rpc).await;
-    let connected = tokio::time::Instant::now();
-    landed(
-        &rpc,
-        "FILL",
-        905,
-        swap_logs(700, 0, 10_000_000, 56, 5_000, false),
-    );
-    script_order_state_row_kept(&rpc, &primary, 910, 5_005, &[]);
-    let mut late = cancel_leaving(907, 50_000_000, 5_004);
-    let mut status = vec![None; 19];
-    status.push(Some(confirmed_status(907, None)));
-    late.status = Seq::of(status);
-    rpc.set_send_scripts(vec![late]);
-    tokio::time::sleep_until(connected + A_LITTLE).await;
-    capture_logs();
-    client
-        .cancel_order(cancel(spot, "O-REST", vid(700)))
-        .unwrap();
-    eventually(|| rpc.sent().len() == 1).await;
-    let signature = tx_signature(&rpc.sent()[0]);
-    page(&rpc, &[(&signature, 907), ("FILL", 905)]);
+    for torn in [false, true] {
+        let rpc = Arc::new(ScriptedRpc::mainnet());
+        let mut resting = vec![(700, 0, 60_000_000, PX_RAW)];
+        if torn {
+            resting.push((701, 0, 60_000_000, PX_RAW));
+        }
+        script_order_state(&rpc, &primary, 900, 5_000, &resting);
+        let (mut client, mut rx, cache) = test_client(rpc.clone());
+        cache_open(&cache, &gtc("O-REST", spot, OrderSide::Buy), 700);
+        client.connect().await.expect("connect");
+        drain(&mut rx);
+        let connected = tokio::time::Instant::now();
+        landed(
+            &rpc,
+            "FILL",
+            905,
+            swap_logs(700, 0, 10_000_000, 56, 5_000, false),
+        );
+        script_order_state_row_kept(&rpc, &primary, 910, 5_005, &[]);
+        let mut late = cancel_leaving(907, 50_000_000, 5_004);
+        let mut status = vec![None; 19];
+        status.push(Some(confirmed_status(907, None)));
+        late.status = Seq::of(status);
+        rpc.set_send_scripts(vec![late]);
+        tokio::time::sleep_until(connected + A_LITTLE).await;
+        capture_logs();
+        client
+            .cancel_order(cancel(spot, "O-REST", vid(700)))
+            .unwrap();
+        eventually(|| rpc.sent().len() == 1).await;
+        let signature = tx_signature(&rpc.sent()[0]);
+        page(&rpc, &[(&signature, 907), ("FILL", 905)]);
 
-    // 9.6 s: the cancel is confirmed, and waits.
-    tokio::time::sleep_until(connected + 2 * PASS - 3 * A_LITTLE).await;
-    assert_eq!(reads_of(&rpc, &signature), 1);
-    let (reports, orders) = drained_reports(&mut rx);
-    assert!(
-        reports.is_empty() && orders.is_empty(),
-        "{reports:?} {orders:?}"
-    );
+        // 9.6 s: the cancel is confirmed, and waits.
+        tokio::time::sleep_until(connected + 2 * PASS - 3 * A_LITTLE).await;
+        assert_eq!(reads_of(&rpc, &signature), 1, "torn {torn}");
+        let (reports, orders) = drained_reports(&mut rx);
+        assert!(
+            reports.is_empty() && orders.is_empty(),
+            "torn {torn}: {reports:?} {orders:?}"
+        );
 
-    // 10 s: the settle's scan applies the fill, then the cancel.
-    tokio::time::sleep_until(connected + 2 * PASS + A_LITTLE / 2).await;
-    let (reports, orders) = drained_reports(&mut rx);
-    assert!(reports.is_empty(), "{reports:?}");
-    assert_eq!(
-        shape(&orders),
-        [("Filled", vid(700)), ("Canceled", vid(700))]
-    );
-    assert_eq!(
-        fills_shown(&orders),
-        [maker_usdc(
-            "0-5001-M",
-            "0.010000000",
-            PX,
-            "-0.00005600 USDC"
-        )]
-    );
-    assert_eq!(
-        reads_of(&rpc, &signature),
-        2,
-        "its poll's read, and the scan's"
-    );
-    assert_eq!(client.in_flight(), 0, "terminal");
+        // 10 s: the settle's scan applies the fill, then the cancel.
+        tokio::time::sleep_until(connected + 2 * PASS + A_LITTLE / 2).await;
+        let (reports, orders) = drained_reports(&mut rx);
+        assert!(reports.is_empty(), "torn {torn}: {reports:?}");
+        assert_eq!(
+            shape(&orders),
+            [("Filled", vid(700)), ("Canceled", vid(700))],
+            "torn {torn}"
+        );
+        assert_eq!(
+            fills_shown(&orders),
+            [maker_usdc(
+                "0-5001-M",
+                "0.010000000",
+                PX,
+                "-0.00005600 USDC"
+            )],
+            "torn {torn}"
+        );
+        assert_eq!(client.in_flight(), 0, "torn {torn}: terminal");
+        let table = client.table();
+        if torn {
+            assert_eq!(drops_holding("0-701").len(), 1, "the read is dropped");
+            assert_eq!(table.base[&0], (900, 5_000));
+            assert_eq!(table.entries.keys().collect::<Vec<_>>(), [&(0, 701)]);
+        } else {
+            assert_eq!(table.base[&0], (910, 5_005));
+            assert!(table.entries.is_empty());
+        }
 
-    // 10.1 s: the cancel's next hand-over applies nothing.
-    tokio::time::sleep_until(connected + 2 * PASS + 3 * A_LITTLE).await;
-    let (reports, orders) = drained_reports(&mut rx);
-    assert!(
-        reports.is_empty() && orders.is_empty(),
-        "{reports:?} {orders:?}"
-    );
-    assert_eq!(client.task_count(), IDLE_TASKS);
-    let table = client.table();
-    assert!(table.entries.is_empty());
-    assert_eq!(table.base[&0], (910, 5_005));
-    assert_eq!(errors_naming_sent(&rpc, 0), Vec::<String>::new());
-    let waits = take_off_waits();
-    assert_eq!(waits.len(), 2, "held once, then ended: {waits:?}");
+        // 10.1 s: the cancel's next hand-over adds nothing.
+        tokio::time::sleep_until(connected + 2 * PASS + 3 * A_LITTLE).await;
+        let (reports, orders) = drained_reports(&mut rx);
+        assert!(
+            reports.is_empty() && orders.is_empty(),
+            "torn {torn}: {reports:?} {orders:?}"
+        );
+        assert_eq!(client.task_count(), IDLE_TASKS, "torn {torn}");
+        assert_eq!(
+            reads_of(&rpc, &signature),
+            2,
+            "torn {torn}: its poll's read, and the scan's"
+        );
+        assert_eq!(errors_naming_sent(&rpc, 0), Vec::<String>::new());
+        let waits = take_off_waits();
+        assert_eq!(
+            waits.len(),
+            2,
+            "torn {torn}: held once, then ended: {waits:?}"
+        );
+        let ended = if torn {
+            "not applied by it: applied before"
+        } else {
+            "applied with no event"
+        };
+        assert!(waits[1].contains(ended), "torn {torn}: {}", waits[1]);
+    }
 }
 
 /// Spec §1.9 Apply, the fifth row: a line that left more than the table

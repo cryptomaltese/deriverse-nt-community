@@ -748,7 +748,9 @@ real funds, so fund it with what you are willing to have exposed.
 
 Other exec-config fields: `priority_fee_microlamports` and
 `compute_unit_limit` (Solana fee/compute budget),
-`signature_poll_interval_ms` (how often a sent transaction's status is polled),
+`signature_poll_interval_ms` (how often a sent transaction's status is polled,
+a notified transaction is read again, and a cancel that left less than the
+client held is checked again),
 `order_state_interval_secs` (how often the wallet's resting orders are read
 from the instrument's order accounts, 5 by default and 1 at the least: it sets
 both the HTTP calls a resting order costs, one `getMultipleAccounts` per

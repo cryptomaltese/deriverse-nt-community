@@ -28,7 +28,9 @@
 //!
 //! Every event of one outcome, and every spec §1.8 `AccountState`, carries
 //! one `ts_event`: the wall-clock time at which the response resolving it
-//! arrived (for a pre-send failure, the failure's time).
+//! arrived (for a pre-send failure, the failure's time; for a transaction
+//! applied at a later hand-over of a take-off wait, below, that
+//! hand-over's time).
 //!
 //! | Outcome | NT events | Ledger (Inv 11) |
 //! |---|---|---|
@@ -120,11 +122,11 @@
 //!   Apply after the take-off wait (below), unless such a line of the reply
 //!   names no entry: the transaction then stays unapplied, kept when the
 //!   instrument of each such line has an open submit, else left for the
-//!   scan. After each submit's outcome every
-//!   kept transaction is handed over again the same way; at most
-//!   [`HINT_KEPT_MAX`] are kept, the oldest giving way, and `stop`,
-//!   `disconnect` and `dispose` empty them. The notification's own lines
-//!   yield nothing.
+//!   scan. After each submit's outcome every kept transaction is handed
+//!   over again, and applied at once when each such line names an entry,
+//!   with no take-off wait; at most [`HINT_KEPT_MAX`] are kept, the oldest
+//!   giving way, and `stop`, `disconnect` and `dispose` empty them. The
+//!   notification's own lines yield nothing.
 //! - Read: at `connect`, after its account-state read, then every
 //!   `order_state_interval_secs`, one [`read_order_state`] of each
 //!   directory instrument that has an entry, or a `SpotOrders` row in the
@@ -201,11 +203,11 @@
 //! client id [`apply`] reads lines by.
 //!
 //! A read is emitted (`reported = true`) iff its slot is ≥ the last emitted
-//! read's slot and ≥ the highest slot of a transaction whose spec §1.9
-//! events are emitted. Reads run at connect, after each own `Confirmed`
-//! outcome's spec §1.9 events, after a transaction the hint or the scan
-//! handed over that gave an event, on `query_account`, and every
-//! `ACCOUNT_STATE_INTERVAL_SECS` (spec §1.8, §4).
+//! read's slot and ≥ the highest slot of an own `Confirmed` outcome or of a
+//! transaction whose spec §1.9 events are emitted. Reads run at connect,
+//! after each own `Confirmed` outcome's spec §1.9 events, after a
+//! transaction the hint or the scan handed over that gave an event, on
+//! `query_account`, and every `ACCOUNT_STATE_INTERVAL_SECS` (spec §1.8, §4).
 //!
 //! # Tasks (spec Invariant 17)
 //!
@@ -1301,7 +1303,8 @@ pub const ACCOUNT_STATE_ROUNDS: u32 = 3;
 /// Entries of one scan: one `getSignaturesForAddress` page (spec §1.9 Scan,
 /// §4).
 pub const HISTORY_SCAN_MAX: usize = 1_000;
-/// `getTransaction` reads of a hinted signature (spec §1.9 Hint, §4).
+/// `getTransaction` reads of a hinted signature (spec §1.9 Hint, §4); and
+/// hand-overs of a transaction in a take-off wait (spec §1.9 Apply).
 pub const HINT_ATTEMPTS: u32 = 3;
 /// Transactions the hint keeps for a submit's outcome (spec §1.9 Hint, §4).
 pub const HINT_KEPT_MAX: usize = 64;
@@ -2040,8 +2043,9 @@ struct AccountReader {
 
 impl AccountReader {
     /// A spec §1.8 read, emitted (`reported = true`) iff its slot is ≥ the
-    /// last emitted read's and ≥ the highest emitted `Confirmed.slot`. Every
-    /// read that finds the ClientPrimary account records its `id` as `c`.
+    /// last emitted read's and ≥ the highest slot noted by
+    /// `Runner::note_slot`. Every read that finds the ClientPrimary account
+    /// records its `id` as `c`.
     async fn read_and_emit(&self) -> anyhow::Result<()> {
         let t = &self.transport;
         let Some(state) = read_spot_state(&*t.rpc, &t.ctx, self.clock).await? else {
@@ -2339,9 +2343,12 @@ impl Runner {
     }
 
     /// `true` for a `Confirmed` outcome, whose slot raises
-    /// `max_confirmed_slot` before its events (a read emits under the gate
-    /// lock, so none below the slot follows them): the caller runs one spec
-    /// §1.8 read after them.
+    /// `max_confirmed_slot` when the outcome arrives, before its events (a
+    /// read emits under the gate lock, so none below the slot follows
+    /// them): the caller runs one spec §1.8 read after them. A cancel's
+    /// events can follow up to a take-off wait later ([`Self::hand_over`]);
+    /// a read at that slot or later that completes meanwhile is emitted
+    /// before them, one below it is not.
     fn note_confirmed(&self, outcome: &SubmitOutcome) -> bool {
         let SubmitOutcome::Confirmed { slot, .. } = outcome else {
             return false;
@@ -2350,7 +2357,8 @@ impl Runner {
         true
     }
 
-    /// `slot` is that of a transaction whose spec §1.9 events are emitted.
+    /// `slot` is that of an own `Confirmed` outcome, or of a transaction
+    /// whose spec §1.9 events are emitted.
     fn note_slot(&self, slot: u64) {
         let mut gate = self.reader.gate.lock().expect("emit gate lock");
         gate.max_confirmed_slot = gate.max_confirmed_slot.max(slot);
@@ -2524,20 +2532,22 @@ impl Runner {
                 }
                 ControlFlow::Break(applied) => {
                     if n > 1 {
-                        let short = applied.as_ref().map(|a| {
-                            a.effects
-                                .iter()
-                                .any(|e| matches!(e, Effect::EntryCanceledShort(..)))
-                        });
-                        let how = match short {
-                            Some(true) => {
-                                "applied as it is: a take-off still leaves less than the table \
-                                 holds"
-                            }
-                            Some(false) => "applied: no take-off leaves less than the table holds",
+                        let how = match &applied {
                             None => {
                                 "not applied by it: applied before, or kept or left by the hint"
                             }
+                            Some(a) if a.effects.is_empty() => {
+                                "applied with no event: nothing in it was left to apply"
+                            }
+                            Some(a)
+                                if a.effects
+                                    .iter()
+                                    .any(|e| matches!(e, Effect::EntryCanceledShort(..))) =>
+                            {
+                                "applied as it is: a take-off still leaves less than the table \
+                                 holds"
+                            }
+                            Some(_) => "applied: no take-off leaves less than the table holds",
                         };
                         log::info!(
                             "deriverse: tx {signature} at slot {slot}, hand-over {n} of \

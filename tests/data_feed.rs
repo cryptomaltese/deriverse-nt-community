@@ -13,6 +13,9 @@
 //!   reads contradict it, whatever agreed between them, until it notifies
 //!   or a new session begins. A read with no quote to compare against, and
 //!   one that fails, are no contradiction.
+//! - An interval read whose top prices the last quote did not have is a
+//!   divergence when its slot is newer than the last applied, and a stale
+//!   drop when it is not.
 //! - A top of book Nautilus cannot represent is no quote and one ERROR
 //!   line; the task that read it reads on.
 //! - The execution client subscribes to the venue program's logs on a
@@ -806,6 +809,72 @@ async fn a_read_that_agrees_says_nothing_about_the_socket() {
     // One pass of the watchdog at the least.
     tokio::time::sleep(Duration::from_millis(2_500)).await;
     assert!(freshness.is_degraded(&spot()));
+}
+
+/// An interval read at a slot newer than the last applied, whose top prices
+/// the last quote did not have, is one divergence: its top is the quote,
+/// and the reads after it agree.
+#[tokio::test]
+async fn a_read_newer_than_the_last_quote_with_another_top_is_a_divergence() {
+    let server = PubsubServer::serving().await;
+    let (_client, mut rx, rpc, freshness) = watched(&server).await;
+    let divergences = freshness.reconcile_divergence_count();
+    let stale = freshness.drops_stale_count();
+
+    venue_shows(&rpc, FIRST_SLOT + 1, BOOK_TWO);
+    while next_quote(&mut rx).await.bid_price.as_f64() != BOOK_TWO.0 as f64 / 1e9 {}
+    let reads = instrument_reads(&rpc);
+    within_passes("a whole pass after the quote", || {
+        instrument_reads(&rpc) >= reads + 2
+    })
+    .await;
+
+    assert_eq!(freshness.reconcile_divergence_count(), divergences + 1);
+    assert_eq!(freshness.drops_stale_count(), stale);
+    assert_eq!(freshness.last_slot(&spot()), Some(FIRST_SLOT + 1));
+    assert_eq!(freshness.last_tob(&spot()), Some(BOOK_TWO));
+}
+
+/// An interval read at a slot not newer than the last applied is dropped,
+/// whatever its top: the socket's quote stands. One whose top prices the
+/// last quote did not have was counted as a divergence, and as a stale
+/// drop.
+#[tokio::test]
+async fn a_read_older_than_the_last_quote_is_a_stale_drop_not_a_divergence() {
+    let server = PubsubServer::serving().await;
+    let (_client, mut rx, rpc, freshness) = watched(&server).await;
+    assert_quote_arrives(&server, &mut rx, FIRST_SLOT + 10, BOOK_TWO).await;
+    assert_eq!(freshness.last_slot(&spot()), Some(FIRST_SLOT + 10));
+
+    // REST is behind the socket, with another top.
+    venue_shows(&rpc, FIRST_SLOT + 5, BOOK_ONE);
+    let divergences = freshness.reconcile_divergence_count();
+    let stale = freshness.drops_stale_count();
+    let reads = instrument_reads(&rpc);
+    within_passes("a whole pass after the change", || {
+        instrument_reads(&rpc) >= reads + 2
+    })
+    .await;
+
+    assert_eq!(
+        freshness.reconcile_divergence_count(),
+        divergences,
+        "a read behind the socket is counted as a divergence"
+    );
+    assert!(freshness.drops_stale_count() > stale);
+    assert_eq!(freshness.last_slot(&spot()), Some(FIRST_SLOT + 10));
+    assert_eq!(freshness.last_tob(&spot()), Some(BOOK_TWO));
+    assert!(!freshness.is_unserved(&spot()));
+    let book_one = (BOOK_ONE.0 as f64 / 1e9, BOOK_ONE.1 as f64 / 1e9);
+    while let Ok(event) = rx.try_recv() {
+        if let DataEvent::Data(Data::Quote(quote)) = event {
+            assert_ne!(
+                (quote.bid_price.as_f64(), quote.ask_price.as_f64()),
+                book_one,
+                "a read behind the socket is emitted"
+            );
+        }
+    }
 }
 
 /// A subscription whose first read failed has no quote when the interval's

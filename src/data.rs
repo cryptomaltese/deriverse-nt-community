@@ -13,8 +13,10 @@
 //! 3. WS is a latency hint, never truth. A subscription's first quote is a
 //!    REST read (`get_account_info`, dataSlice (0, 2344)) made as its
 //!    drain starts; a REST reconcile reads every subscription each
-//!    `reconcile_interval_secs`, and on divergence the REST read WINS (its
-//!    quote is emitted) and the divergence is counted.
+//!    `reconcile_interval_secs`. A read whose top prices differ from the
+//!    last quote's at a slot newer than `last_slot` is a divergence: counted,
+//!    and emitted as the quote when its top is one. At a slot not newer it
+//!    is dropped (Invariant 1).
 
 use std::collections::HashMap;
 use std::str::FromStr;
@@ -277,6 +279,8 @@ impl FeedFreshness {
     pub fn reconcile_agreement_count(&self) -> u64 {
         self.inner.reconcile_agreements.load(Ordering::Relaxed)
     }
+    /// Interval reads at a slot newer than `last_slot` whose top prices
+    /// differ from the last quote's (Invariant 3).
     #[must_use]
     pub fn reconcile_divergence_count(&self) -> u64 {
         self.inner.reconcile_divergences.load(Ordering::Relaxed)
@@ -677,7 +681,11 @@ impl DeriverseDataClient {
     }
 
     /// REST reconcile (§3 Invariant 3): every reconcile_interval_secs fetch
-    /// the snapshot region; REST wins on divergence and the event is counted.
+    /// the snapshot region. A read whose top prices differ from the last
+    /// quote's is a divergence when its slot is newer than `last_slot`:
+    /// counted, logged, and emitted as the quote when its top is one. One
+    /// whose slot is not newer is dropped and logged, and counted as a stale
+    /// drop only.
     /// The first pass is one interval after `connect`, where each
     /// subscription held is read as its drain starts.
     fn spawn_reconcile(&self) {
@@ -721,22 +729,39 @@ impl DeriverseDataClient {
                                     freshness.count_reconcile_agreement();
                                 }
                                 last => {
-                                    // REST wins: count + emit the REST-derived quote.
                                     // With no quote yet there is nothing it
                                     // diverges from: it is emitted as the first.
-                                    let diverges = last.is_some();
-                                    if diverges {
-                                        freshness.count_reconcile_divergence();
-                                        log::warn!(
-                                            "deriverse reconcile divergence for {id}: REST wins (slot {})",
-                                            snap.slot
-                                        );
-                                    }
-                                    if freshness.try_advance(id, snap.slot) {
-                                        if diverges {
+                                    let slot = snap.slot;
+                                    let (bid, ask) = rest_tob;
+                                    let shown = |s: Option<u64>| {
+                                        s.map_or_else(|| "none".to_owned(), |s| s.to_string())
+                                    };
+                                    // At most the `last_slot` the test below
+                                    // compares with: within a session it only
+                                    // grows.
+                                    let before = freshness.last_slot(&id);
+                                    if freshness.try_advance(id, slot) {
+                                        if let Some((last_bid, last_ask)) = last {
+                                            freshness.count_reconcile_divergence();
                                             freshness.contradict(id);
+                                            let before = shown(before);
+                                            log::warn!(
+                                                "deriverse reconcile divergence for {id}: read at slot {slot}, \
+                                                 newer than last_slot {before}; top bid/ask {bid}/{ask}, \
+                                                 last quote {last_bid}/{last_ask} (raw)"
+                                            );
                                         }
                                         emit_read(&snap, id, &meta, &freshness, &instruments, &sender, clock);
+                                    } else if let Some((last_bid, last_ask)) = last {
+                                        // Dropped, and counted as a stale drop
+                                        // by `try_advance`. Read after the
+                                        // drop, `last_slot` is `slot` or newer.
+                                        let after = shown(freshness.last_slot(&id));
+                                        log::warn!(
+                                            "deriverse reconcile read of {id} dropped: slot {slot} \
+                                             not newer than last_slot {after}; top bid/ask {bid}/{ask}, \
+                                             last quote {last_bid}/{last_ask} (raw)"
+                                        );
                                     }
                                 }
                             }

@@ -963,11 +963,16 @@ the adapter authenticates the venue, not the Strategy.
    - Interval read: every subscription each `reconcile_interval_secs`, from
      one interval after `connect`. A two-sided REST top of book whose
      level-0 bid/ask `px` pair equals the last emitted quote's agrees (sizes
-     are not compared): counted, nothing emitted. With another pair it
-     diverges: counted, and emitted as the quote iff its slot is newer than
-     `last_slot` and its top is a quote (§1.3). With no quote emitted yet in
-     this session (`connect` forgets the last quote's prices; `last_slot`
-     stays) it does neither, and is emitted under the same rule. A one-sided
+     are not compared): counted, nothing emitted. With another pair at a
+     slot newer than `last_slot` it diverges: counted, logged at `warn` with
+     its slot, `last_slot` as it stood before the test and both pairs, and
+     emitted as the quote iff its top is a quote (§1.3). With another pair
+     at a slot not newer it is
+     dropped as a notification is (Invariant 1): logged at `warn` with its
+     slot, `last_slot` as it stands after the drop and both pairs, and not
+     counted as a divergence. With no quote emitted yet in this session
+     (`connect` forgets the last quote's prices; `last_slot` stays) it
+     does neither, and is emitted under the same rule. A one-sided
      REST book is skipped. An agreeing read and a one-sided one leave
      `last_slot` as it is; any other sets it when its slot is newer, whether
      or not it emits a quote (§1.3).

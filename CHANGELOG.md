@@ -78,6 +78,20 @@
 - **`getTransaction` counts the venue program's instructions**, top-level and inner, each
   program read through the message's account keys and `meta.loadedAddresses`; none when the
   reply holds no inner instructions.
+- **A reconcile check is a divergence only at a slot newer than the last the feed applied.**
+  The data client's check of each instrument every `reconcile_interval_secs` compares the top
+  prices it reads with the last quote's. A check that found other prices was counted in
+  `FeedFreshness::reconcile_divergence_count` and logged `deriverse reconcile divergence for
+  <id>: REST wins (slot N)` before its slot was tested: at a slot not newer than the last the
+  feed applied it emitted nothing and was counted again in `drops_stale_count`, and the line
+  said REST won. `reconcile_divergence_count` (printed by `drv-probe soak` as "reconcile
+  divergences") now counts only checks at a newer slot; a check at a slot not newer is counted
+  in `drops_stale_count` alone. Each logs one `WARN` line with the check's slot `N`, the feed's
+  last applied slot `M`, and the raw top bid/ask prices of the check and of the last quote:
+  `deriverse reconcile divergence for <id>: read at slot N, newer than last_slot M; top bid/ask
+  ..., last quote ... (raw)` and `deriverse reconcile read of <id> dropped: slot N not newer
+  than last_slot M; top bid/ask ..., last quote ... (raw)`. `M` is read just before the slot
+  test in the first line and just after the drop in the second.
 - **For code that builds on this crate's types:** `rpc::TransactionRead` has a fourth member,
   `venue_instructions: Option<u32>`; `TxOutcome::Confirmed`, `SubmitOutcome::Confirmed` carry
   it; `execution::apply` takes it after the logs. `decode::logs::venue_lines` and

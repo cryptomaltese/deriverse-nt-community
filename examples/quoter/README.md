@@ -333,7 +333,11 @@ printed.
   client)` pairs the strategy subscribes at its start), `on_quote(quote)` (every
   quote of another instrument than the strategy's), `latest()` (the latest
   `RefQuote { bid, ask, recv_ns, ts_ns }`), `name()` (in the start line and the
-  summary). The strategy reads R only through `latest()`, at decisions.
+  summary). The strategy reads R only through `latest()`. A
+  panic in `on_quote` or `latest()` stops the run (Invariant 9); what the run
+  records after it can be incomplete: a fill received while `latest()`
+  panics has its `filled` line in `events.jsonl` and no entry in the
+  summary's inventory and pnl, and the end's equity line is not written.
   Default: `HyperliquidPerp`, which adds `HyperliquidDataClientFactory` with
   `HyperliquidDataClientConfig::default()` (mainnet, no key) under the
   default reference's client id and subscribes its instrument on it

@@ -232,6 +232,9 @@ A hostile or faulty endpoint can:
 - **blind the feed.** A far-future slot, named in an account notification or
   in a snapshot read, makes every later quote and snapshot of that instrument
   look stale, and the health flag does not see it.
+- **stop the sends.** A far-future `lastValidBlockHeight` in one blockhash read
+  makes every later blockhash read as expired: each transaction is refused
+  before its send, for the life of the execution client.
 
 It cannot:
 
@@ -242,8 +245,8 @@ It cannot:
 - **add an instruction.** The instructions are built locally: two for the
   compute budget and one for the venue, and one memo that names this software
   when you set `memo_tag`.
-- **make one submit sign twice.** One `submit_order` is one signature and one
-  send.
+- **make one submit sign twice.** One `submit_order` is one signature; a
+  resend carries the same signed bytes.
 - **break a log line or drive your terminal with a control character.** Every
   control character (Unicode category Cc, the C1 range included) in text the
   endpoint sends is escaped before that text reaches an error, a reject

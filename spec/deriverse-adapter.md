@@ -303,7 +303,8 @@ transaction's, leave the transaction `Pending`, as no reply does. A
 `error.data.err` as compact JSON, when the body holds one. NT events: §1.9.
 
 Each `TxRecord` pins the `last_valid_block_height` its transaction was signed
-against. In-flight states:
+against; one below the ledger's block height is not sent (Invariant 11).
+In-flight states:
 `Pending` (sent; may land until expiry is proven), `Confirmed(slot, logs,
 err, venue_instructions)` (landed; `err` = the on-chain transaction error, verbatim, when the
 program failed), `Expired` (the only cancel-by-timeout).
@@ -456,7 +457,7 @@ nothing after it, at the next `connect` neither: its order stays in flight.
 
 | Outcome | NT events | Ledger (Inv 11) |
 |---|---|---|
-| pre-send failure: MARKET with no two-sided book or a bound past `i64`; a LIMIT price that is no multiple of `1/DF` or is past `i64` in raw units, a MARKET book read that fails (an error reply, no account, a failed decode), a blockhash or build error, a signature equal to another entry's (Inv 11) | `OrderRejected(DERIVERSE_NO_QUOTE)` for the first; `OrderRejected(DERIVERSE_SUBMIT_ERROR: <e>)` for the others; nothing sent | none |
+| pre-send failure: MARKET with no two-sided book or a bound past `i64`; a LIMIT price that is no multiple of `1/DF` or is past `i64` in raw units, a MARKET book read that fails (an error reply, no account, a failed decode), a blockhash or build error, a signature equal to another entry's or a `last_valid_block_height` below the ledger's block height (Inv 11) | `OrderRejected(DERIVERSE_NO_QUOTE)` for the first; `OrderRejected(DERIVERSE_SUBMIT_ERROR: <e>)` for the others; nothing sent | none |
 | `Rejected` or `Confirmed` whose `err` equals `{"InstructionError":[2,{"Custom":210}]}`: `NoTradeIOC` (§1.4) from the spot instruction, at index 2 of its transaction | `OrderCanceled` (no venue order id) | terminal |
 | any other `Rejected{reason}` (§1.6) | `OrderRejected(reason)` | terminal |
 | `Expired` (§1.6 step 7) | `OrderCanceled` (no venue order id) | pruned |
@@ -474,7 +475,7 @@ order_id }` and goes through §1.6; every `OrderCancelRejected` and
 | Outcome | NT events | Ledger |
 |---|---|---|
 | client not connected | `OrderCancelDenied(DERIVERSE_SUBMIT_ERROR: not connected)` (Invariant 6); nothing built or sent | none |
-| pre-send failure: a blockhash or build error, a signature equal to another entry's | `OrderCancelRejected(DERIVERSE_SUBMIT_ERROR: <e>)`; nothing sent | none |
+| pre-send failure: a blockhash or build error, a signature equal to another entry's or a `last_valid_block_height` below the ledger's block height (Inv 11) | `OrderCancelRejected(DERIVERSE_SUBMIT_ERROR: <e>)`; nothing sent | none |
 | `Confirmed{err: None}` | the transaction is applied (below), after its take-off wait: a tag-13 line that names the order is its cancel (Apply, the fifth row and the exception); with no such line in a whole transaction, `OrderCancelRejected(DERIVERSE_PROGRAM_ERROR: no cancel report)`; in one not whole, or with null logs: nothing, error logged | terminal; retained when not whole or null |
 | `Rejected` or `Confirmed` whose `err` equals `{"InstructionError":[2,{"Custom":175}]}` or the same with 212 (§1.4) | `OrderCancelRejected(DERIVERSE_NOT_RESTING)`; the entry stays (Invariant 20): the settling read decides (below) | terminal |
 | any other `Rejected{reason}` | `OrderCancelRejected(reason)` | terminal |
@@ -1044,9 +1045,14 @@ the adapter authenticates the venue, not the Strategy.
     or one mass cancel, is inserted before send (`drv-spot-order cancel`
     keeps none); an order has one submit entry at most. On a §1.9 row marked terminal it stays, terminal and
     never re-polled, until a block-height read shows the height past its
-    `last_valid_block_height`; on a row marked pruned it goes; every other
+    `last_valid_block_height`; on a row marked pruned it goes, after the
+    ledger is shown a block height past its `last_valid_block_height`; every other
     outcome, `Pending` included, retains it. A transaction whose signature
-    equals another entry's, terminal or not, is never sent.
+    equals another entry's, terminal or not, is never sent. The ledger's
+    block height is the highest it was shown: each block-height read, and at
+    an insert the entry's `last_valid_block_height − MAX_PROCESSING_AGE`; a
+    transaction whose `last_valid_block_height` is below it is never
+    inserted nor sent.
 12. The configured wallet holds only venue capital + fee-level SOL.
 13. A new order's wire quantity is `qty_to_raw(order.quantity(),
     asset_token_decs_count)` (its refusal at `≤ 0`: §1.4 DENIED row).

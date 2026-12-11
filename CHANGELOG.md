@@ -4,6 +4,23 @@
 
 ### Added
 
+- **`examples/quoter`: a two-sided post-only quoter on `WSOL-USDC.DERIVERSE`, as a second package
+  of a Cargo workspace (`deriverse-quoter`, binary `drv-quoter`).** It runs in one `LiveNode` with
+  the Deriverse data and execution clients and NautilusTrader's Hyperliquid data client, whose
+  `SOL-USD-PERP` quotes are its reference price (`nautilus-hyperliquid` 0.69.0, default features
+  off: `nautilus-model` stays at standard precision, and the package refuses to compile
+  otherwise). It quotes around fair value with an inventory skew and band, requotes a resting
+  order by `modify_order` / `modify_orders` (`requote_by = "replace"`, the default) or by cancel,
+  pauses on a reference move, a fair-value gap or a stale feed, stops on loss limits, rejects,
+  refused cancels or a missing answer, and exits with a mass cancel; it logs every order event,
+  fill and markout of a run. Commands `dry-run`, `run`, `rebalance` and `cancel-all`. Two library
+  seams, `Reference` (where the reference price comes from) and `QuoteGate` (consulted before
+  quotes are placed; it can withhold a side), go to `run_cli`. Its README is its spec. Its tests
+  include four that run it in a `LiveNode` over the adapter's scripted RPC.
+- **`tools/soak`: the scripts and the page of a mainnet soak of the quoter with dust**: a dry
+  run, a live run (`rebalance`, `run`, `cancel-all`), a watcher that reconciles the start plus
+  the fills with the venue account, and a digest of the modifies, fills, fees and profit and loss
+  in bps of volume.
 - **`modify_order` and `modify_orders` replace resting orders with the venue's quote replace:
   one transaction for up to 12 resting orders of one instrument, all or none.** The execution
   client overrides `batch_modify_orders`: one `SpotQuotesReplace` per command, one quote per
@@ -40,6 +57,12 @@
 
 ### Changed
 
+- **The repository is a Cargo workspace**, `examples/quoter` its second member. `cargo build` and
+  `cargo test` at the root select the adapter alone, as before; CI builds, lints and tests
+  `--workspace`, and checks the advisories of the whole workspace's dependencies. The adapter's
+  dependencies are unchanged.
+- **The `LiveNode` test harness moved from `tests/node_resting.rs` to `tests/common/node.rs`**, so
+  that the quoter's tests mount the same one; `swap_logs_on` fills an order on either side.
 - **`execution::Role` gains `Replace(Vec<OrderKey>)` and is no longer `Copy`;
   `execution::Effect` gains `Replaced { old, new, side, quantity, price }` and
   `TakenOffShort(OrderKey, Entry)`.** Code that matches either enum exhaustively, or copies a

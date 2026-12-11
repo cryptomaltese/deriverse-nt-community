@@ -676,8 +676,8 @@ cut logs, all of them routes; in
 inside the venue's invocation after its reports, and none had a venue report
 after it.
 
-A strategy that quotes both sides ran inside a node on 2026-12-09 and
-2026-12-10 (it is not part of this repository): post-only bids and asks of
+A strategy that quotes both sides, the one [`examples/quoter`](#quoter-example)
+is built from, ran inside a node on 2026-12-09 and 2026-12-10: post-only bids and asks of
 0.02 WSOL, replaced as the price moved, with single cancels and mass
 cancels. On 0.2.2 the run ended after three fills. The third, of an ask,
 stood in a route whose logs were cut 81 lines after it, and the client read
@@ -1032,6 +1032,51 @@ strategy.
 The node handles `connect` / `disconnect` / `start` / `stop` / `reset` for you
 as part of its lifecycle; you do not call them yourself.
 
+## Quoter example
+
+[`examples/quoter`](examples/quoter/README.md) is a two-sided post-only quoter
+on `WSOL-USDC.DERIVERSE`, built on this crate: a second package of this
+repository's Cargo workspace (`deriverse-quoter`, binary `drv-quoter`). It runs
+in one `LiveNode` with the Deriverse data and execution clients and
+NautilusTrader's own Hyperliquid data client, whose `SOL-USD-PERP` quotes are
+its reference price; fair value is that reference plus an average of the
+Deriverse mid's distance from it. It quotes a bid and an ask around fair value,
+skewed by its SOL holding inside a band, and requotes a resting order with
+`modify_order` / `modify_orders` (the venue's quote replace; `requote_by =
+"cancel"` cancels and resubmits instead). It pauses on a fast reference move,
+on a fair value far from the venue's mid and on a stale feed, stops on its loss
+limits, and exits with a mass cancel. It logs every order event, fill and
+markout of a run. Its README is its spec.
+
+```sh
+cargo build --release --locked -p deriverse-quoter
+target/release/drv-quoter dry-run --config examples/quoter/config/example.toml
+```
+
+`dry-run` sends nothing; `run --keypair <path>` trades, with the dust sizes of
+the example config. Depending on `deriverse-nt` does not bring the Hyperliquid
+client in: it is the quoter's dependency alone, with its default
+`high-precision` feature off.
+
+Two seams take other inputs without a change to the quoter: a `Reference`
+(where the reference price comes from) and a `QuoteGate` (consulted before
+quotes are placed; it can withhold a side, never move one). A binary of your
+own depends on the library `deriverse_quoter` and calls its `run_cli` with
+them.
+
+[`tools/soak`](tools/soak/README.md) runs the quoter on mainnet with dust and
+reads the result: whether every fill reached the node once, as maker, and
+whether the fills add up to the venue account's balance.
+
+Measured on mainnet, in basis points of the volume traded:
+
+- the run these figures come from: TODO(figures)
+- profit and loss, total: TODO(figures)
+- spread at fill: TODO(figures)
+- markout: TODO(figures)
+- commission and rebates: TODO(figures)
+- network fees: TODO(figures)
+
 ## Operator tools
 
 Five binaries and one example ship with the crate. The first two are read-only
@@ -1071,7 +1116,15 @@ cargo test --locked
 ```
 
 Rust 1.100.0 minimum. `Cargo.lock` is committed: `--locked` builds the
-dependency versions CI tests. The test suite is hermetic and needs no network or
+dependency versions CI tests. The repository is a Cargo workspace: those two
+commands build and test this crate; `--workspace` adds `examples/quoter`, which
+builds NautilusTrader's Hyperliquid client, as CI does:
+
+```sh
+cargo test --locked --workspace
+```
+
+The test suite is hermetic and needs no network or
 credentials — the two live probes are `#[ignore]`d and run only on request:
 
 ```sh

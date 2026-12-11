@@ -2,7 +2,7 @@
 # Quiet watcher of a live run started in the background by live.sh: exits when
 # the run's launcher log shows its last line, when the launcher process is
 # gone, or after <max_s> seconds (a checkpoint), whichever is first; then
-# prints the launcher log's tail, the run's event counts, its last equity
+# prints the launcher log's step lines, the run's event counts, its last equity
 # line, the reconcile (the start plus the fills against the strategy's
 # inventory and the venue account's SOL) and the distinct WARN/ERROR lines of
 # the run's stdout and stderr (a NautilusTrader node writes ERROR to stderr,
@@ -22,7 +22,7 @@ while :; do
   sleep 20
 done
 echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) WATCHRUN: $why"
-echo "--- launcher log:"; cut -c1-600 "$LOG" | tail -n 12
+echo "--- launcher log (its start, each step's exit, its last line):"; grep -a '^live start \|^[a-z-]* exit=\|^LIVE \|^run dir: ' "$LOG" | cut -c1-600
 D=$(ls -t "$R/runs" | head -n 1); echo "--- run dir $D"
 python3 -I - "$R/runs/$D" <<'PY'
 import json,sys,collections

@@ -52,7 +52,7 @@ for p in part[:15]:
     print("  ", p)
 print("   total:", len(part), "of which partly filled:", sum(1 for p in part if p[1] != "DIFF"))
 
-reasons = collections.Counter((e["kind"], re.sub(r"[0-9A-Za-z]{30,}", "<sig>", str(e.get("reason"))[:110])) for e in ev if e["kind"] in ("modify_rejected", "modify_denied", "modify_timeout", "cancel_rejected", "rejected", "denied"))
+reasons = collections.Counter((e["kind"], re.sub(r"[0-9A-Za-z]{30,}", "<sig>", str(e.get("reason"))[:110])) for e in ev if e["kind"] in ("modify_rejected", "modify_denied", "modify_timeout", "cancel_rejected", "cancel_denied", "cancel_timeout", "rejected", "denied"))
 for (kind, r), n in reasons.most_common(12):
     print(f"  {n:4d} {kind}: {r}")
 
@@ -63,8 +63,9 @@ print("fills:", len(fills), "from a status report:", sum(1 for f in fills if f.g
 
 s = json.load(open(run + "/summary.json"))
 vol = s["buy"]["notional_usd"] + s["sell"]["notional_usd"]
-fee = s.get("network_fees_usd", 0.0)
-print("summary:", {x: s.get(x) for x in ("reason", "requote_by", "submits", "cancels", "cancels_refused", "requotes", "modifies", "modify_transactions", "modify_rejects", "modify_timeouts", "mass_cancels", "pauses", "transactions", "rejected", "denied")})
+# A run that never traded has no fees, no pnl and no trading_ns (null).
+fee = s.get("network_fees_usd") or 0.0
+print("summary:", {x: s.get(x) for x in ("reason", "requote_by", "submits", "cancels", "cancels_refused", "cancel_timeouts", "requotes", "modifies", "modify_transactions", "modify_rejects", "modify_timeouts", "mass_cancels", "pauses", "transactions", "rejected", "denied")})
 print(f"volume {vol:.2f} USD, network fees {fee:.4f} USD = {1e4 * fee / vol if vol else 0:.2f} bps of volume; pnl {s['pnl_usd']}")
 pnl = s.get("pnl_usd")
 if pnl and vol:
@@ -72,7 +73,7 @@ if pnl and vol:
     print(f"pnl in bps of volume: total {bps(pnl['total']):.2f} = spread at fill {bps(pnl['spread_at_fill']):.2f}"
           f" + markout {bps(pnl['markout']):.2f} + commission {bps(pnl['fees']['commission']):.2f}"
           f" + network {bps(pnl['fees']['network']):.2f}; maker rebates {bps(s.get('maker_rebates_usd') or 0.0):.2f}")
-hours = (s["ended_ns"] - s.get("trading_ns", s["started_ns"])) / 3.6e12
+hours = (s["ended_ns"] - (s.get("trading_ns") or s["started_ns"])) / 3.6e12
 if hours > 0:
     print(f"per hour: {s.get('transactions', 0) / hours:.0f} transactions, {len(fills) / hours:.0f} fills, {vol / hours:.0f} USD")
 

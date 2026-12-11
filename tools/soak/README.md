@@ -67,14 +67,14 @@ nohup tools/soak/live.sh target/release/drv-quoter my.toml /path/to/hot.json soa
 tools/soak/watch-run.sh soak-launch.log $! 3600
 ```
 
-`live.sh` first moves the venue account's SOL to `target_sol` with one MARKET
-order (`rebalance`; nothing under 0.02 SOL, refused above `rebalance_max_sol`),
-then runs the quoter, then sends one mass cancel (`cancel-all`) and lists what
-still rests. The run refuses to start, sending nothing, when the wallet already
-has an order resting on the instrument (`--cancel-resting` cancels them first).
+`live.sh` first moves the venue account's SOL to `target_sol` (`rebalance`),
+then runs the quoter (`run`), then `cancel-all`, and lists what still rests.
+The quoter's README states what each command sends and when `run` refuses to
+start (`--cancel-resting` cancels the wallet's resting orders first).
 
-To stop a run: Ctrl-C (or SIGTERM) once makes the quoter exit with a mass
-cancel; a second one stops the node at once. `drv-quoter cancel-all --keypair
+To stop a run: Ctrl-C (or SIGTERM) once stops the quoter, with a mass cancel
+once it trades (its README's Start check and Exit); a second one stops the
+node at once. `drv-quoter cancel-all --keypair
 <path>` cancels every order the wallet rests on the instrument.
 
 ## Reading the result

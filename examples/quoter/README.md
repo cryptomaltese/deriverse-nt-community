@@ -4,8 +4,8 @@
 inside a NautilusTrader `LiveNode` on this repository's Deriverse adapter
 (`deriverse-nt`, the workspace's root package; Nautilus crates `0.69.0`), around
 a reference price from NautilusTrader's own Hyperliquid data client in the same
-node. It logs every order event, fill and markout of a run, for judging the
-adapter's execution afterwards. It is a starting point for a strategy on the
+node. It logs the order events, fills and markouts of a run (Run directory),
+for judging the adapter's execution afterwards. It is a starting point for a strategy on the
 adapter and the harness of a soak test ([`tools/soak`](../../tools/soak/README.md)).
 The sections Model to Scope are its spec; Build and the figures measured on
 mainnet follow it.
@@ -30,9 +30,10 @@ its age = now − its arrival at the strategy. m_v = (b_v + a_v) / 2.
 
 **Basis and fair value.**
 
-- Observation x = m_v − R, taken iff R is fresh, age(venue) ≤ `venue_stale_s`,
-  b_v < a_v, and neither b_v nor a_v equals the price of one of the strategy's
-  live orders (pending, resting, modifying or cancelling).
+- Observation x = m_v − R, taken at the decisions of warming and trading, iff
+  R is fresh, age(venue) ≤ `venue_stale_s`, b_v < a_v, b_v is not the price of
+  the strategy's live bid and a_v not that of its live ask (live: pending,
+  resting, modifying or cancelling).
 - B: the first x sets B; each later x at Δt after the previous one:
   B ← B + (1 − 2^(−Δt / `basis_half_life_s`)) · (x − B).
 - Warm: B set and now − (time of its first x) ≥ `warmup_s`.
@@ -40,7 +41,7 @@ its age = now − its arrival at the strategy. m_v = (b_v + a_v) / 2.
 
 **Inventory.** I = I₀ + Σ σ·q over the strategy's fills (σ = +1 buy, −1 sell),
 I₀ = the base currency's total balance of account `DERIVERSE-001` when the
-basis warms. In `dry-run`, I = T.
+basis warms. In `dry-run`, I₀ = T and nothing fills: I = T.
 
 **Band.** T = `target_sol`, W = `band_sol`; upper edge T + W, lower edge T − W.
 
@@ -66,8 +67,8 @@ no order.
 **Gate.** At each decision that prices quotes, the run's `QuoteGate` (Seams)
 sees the proposal: now, F, R, the venue's touch, I, and each side's desired
 price and size, or none. It admits each side or withholds it; a withheld side
-has no desired order at that decision. A `gate` event is written when its
-answer changes. The default admits both sides.
+has no desired order at that decision. A `gate` event is written at its
+first answer and when its answer changes. The default admits both sides.
 
 **Orders.** Every order of `run` is LIMIT, GTC, post-only, of its side's size
 at its side's desired price. One order per side at a time.
@@ -97,7 +98,8 @@ and its refused modifies in a row (a submit, an `OrderAccepted`, an
 **Requote mode** `requote_by`: `replace` (default) or `cancel`.
 
 **Action per side**, at each decision, gap = `min_action_gap_ms`, last = the
-side's last submit, cancel or modify:
+latest of the side's submit, cancel and modify, the mass cancel that took it
+and the arrival of a modify's refusal (Side state):
 
 | State | Desired | Action |
 |---|---|---|
@@ -108,22 +110,22 @@ side's last submit, cancel or modify:
 | pending, cancelling, modifying | any | hold |
 
 The modifies of one decision go out as one call: `modify_order` for one side,
-`modify_orders` for both (one transaction).
+`modify_orders` for both.
 
-While paused or stale, the desired price of each side is none: an order that
-rests is cancelled when now − last ≥ gap.
+While paused or stale, the desired price of each side is none.
 
 **Pause.** Each decision that finds a fresh R with a new receive time adds a
-sample (time = its ts) and evaluates the breach there, over the samples
-within `pause_window_s` before that ts, itself included: (max − min)/min · 10⁴
-> `pause_move_bps`. A breach while not paused starts a pause: one mass cancel.
+sample (time = its ts), drops the oldest-arrived samples while their ts is
+more than `pause_window_s` before the new one's, and evaluates the breach
+there over the samples kept: (max − min)/min · 10⁴ > `pause_move_bps`. A breach while not paused starts a pause: one mass cancel.
 The pause ends when now − the last breaching sample's ts ≥ `pause_calm_s`.
 While paused: no submit.
 
 **Fair-value gap.** g = |F − m_v| / m_v · 10⁴, at each decision while trading
 with F defined and age(venue) ≤ `venue_stale_s`. g > `max_fair_gap_bps` while
-no gap pause holds starts one: one mass cancel. It ends when now − the last
-such g ≥ `pause_calm_s`. While it holds: no submit.
+no gap pause holds starts one: one mass cancel. It ends at the first decision
+that finds no such g and now − the last such g ≥ `pause_calm_s`. While it
+holds: no submit.
 
 **Stale.** R not fresh, or age(venue) > `venue_stale_s` (or no venue quote):
 one mass cancel when it becomes so; while it stays so, no submit; quoting
@@ -152,7 +154,7 @@ markout − commission − network, spread = Σ σ·q·(F_fill − p), markout =
 
 **Stops**, checked in this order at each decision while trading, each ending
 the run with its reason: Ctrl-C or SIGTERM (`interrupted`, also in every other
-phase); pnl < −`loss_total_usd` (`loss_total`); pnl − pnl(now − 1 h) <
+phase before a stop; a run that has stopped keeps its reason); pnl < −`loss_total_usd` (`loss_total`); pnl − pnl(now − 1 h) <
 −`loss_hour_usd`, pnl(t) the sample at or just before t, pnl being sampled
 at the decisions of trading, at most once a second, and 0 at its start
 (`loss_hour`); more than `max_rejects_in_row` `OrderRejected` + `OrderDenied`
@@ -163,7 +165,9 @@ since its cancel or the mass cancel that took it, or modifying for more than
 `answer_wait_s` since its modify (`no_answer`, the detail naming the side and
 its order); now − start ≥ `duration_s` (`duration`, also while warming).
 Also `open_orders_at_start`, `not_ready`, `bad_reference` (the start check),
-`node_stopped`, `panic`, `error` (a strategy callback's panic or error).
+`node_stopped`, `panic`, `error` (a strategy callback's panic or error; what
+that callback had not yet recorded, a fill included, is in none of the run's
+figures).
 
 **Start check.** Within `start_wait_s` of the start: the instrument in the
 node's cache, the account's base and quote balances (`run`), a venue quote of
@@ -312,15 +316,19 @@ exits 2. The last stdout line of every other `dry-run` and `run` is
 `QUOTER <reason> pnl_usd=<x> fills=<n>`, followed by ` log_dropped=<n>` when
 n > 0 and by ` summary=unwritten` when `summary.json` could not be written;
 exit 0 iff the reason is `duration` or `interrupted`, nothing is outstanding
-at the end, the node stopped clean and the summary was written.
+at the end, the node stopped clean and the summary was written. A run that
+ends before its run directory or its node exists prints
+`QUOTER error pnl_usd=0 fills=0` and writes no summary.
 
 **Config:** one TOML file, every key in [`config/example.toml`](config/example.toml),
 which is a dust setup. Required, no default: `quantity_sol` (≥ the venue minimum order),
 `target_sol`, `band_sol` (> 0, ≤ `target_sol`), `loss_total_usd`,
 `loss_hour_usd`, `rebalance_max_sol`, `duration_s` (each > 0). `exit_wait_s`
 is at most 86 400 s, `tick_ms` and `min_action_gap_ms` at most 86 400 000 ms.
-An unknown key, a missing required key or a value out of range refuses the
-file. A file that is not TOML of these keys is refused by its path, the line
+Every number is finite; `requote_steps` and `tick_ms` are at least 1;
+`skew_bps`, `warmup_s` and `pause_calm_s` are ≥ 0; every other key in
+seconds, bps or USD is > 0. An unknown key, a missing required key or a value
+out of range refuses the file. A file that is not TOML of these keys is refused by its path, the line
 and column where it fails and toml's message; no line of the file is
 printed.
 
@@ -330,14 +338,11 @@ printed.
 
 - `trait Reference`: `add_clients(builder)` (the data clients it needs in the
   node; `dry-run` and `run` only), `quote_subscriptions()` (`(instrument,
-  client)` pairs the strategy subscribes at its start), `on_quote(quote)` (every
-  quote of another instrument than the strategy's), `latest()` (the latest
+  client)` pairs the strategy subscribes at its start), `on_quote(quote)`
+  (Reference, above), `latest()` (the latest
   `RefQuote { bid, ask, recv_ns, ts_ns }`), `name()` (in the start line and the
-  summary). The strategy reads R only through `latest()`. A
-  panic in `on_quote` or `latest()` stops the run (Invariant 9); what the run
-  records after it can be incomplete: a fill received while `latest()`
-  panics has its `filled` line in `events.jsonl` and no entry in the
-  summary's inventory and pnl, and the end's equity line is not written.
+  summary). The strategy reads R only through `latest()`. A panic in
+  `on_quote` or `latest()` stops the run (Stops, Invariant 9).
   Default: `HyperliquidPerp`, which adds `HyperliquidDataClientFactory` with
   `HyperliquidDataClientConfig::default()` (mainnet, no key) under the
   default reference's client id and subscribes its instrument on it
@@ -348,8 +353,7 @@ printed.
 ## Invariants
 
 1. Nothing is sent before the start check passes but the mass cancels of
-   `--cancel-resting`; `run` without `--cancel-resting` sends nothing when
-   the node holds an order on the instrument.
+   `--cancel-resting`.
 2. A bid of `run` is below the touch's ask and an ask above its bid, the
    strategy's own live orders included.
 3. No bid when I ≥ T + W, no ask when I ≤ T − W; a filled order moves I at
@@ -357,17 +361,16 @@ printed.
    races the replace (the root README, "Replacing quotes") lets I pass the
    edge by at most that fill, under one order's quantity.
 4. One action (submit, cancel or modify) per side per `min_action_gap_ms`
-   except the submit that completes a requote; no cancel or modify of a side
-   while its modify is unanswered; a two-sided modify never asks a bid at or
-   above its ask.
-5. No order is sent while paused (either pause), while R or the venue quote
-   is stale, before warm-up or after a stop.
+   except the submit that completes a requote; a two-sided modify never asks
+   a bid at or above its ask.
+5. No order is sent before the basis warms or after a stop.
 6. Every stop of `run` after the start check has passed sends a mass cancel,
    or says in its detail that none could be sent (Exit).
 7. `manage_stop` is off: no stop path sends a market order.
-8. No code of this crate reads, prints or logs a keypair's content. Its path
-   goes to the adapter's config and loader, and into the removal commands
-   printed and written to `summary.json`.
+8. No code of this crate prints or logs a keypair's content, and none reads
+   the file `--keypair` names: its path goes to the adapter's config and
+   loader, and into the removal commands printed and written to
+   `summary.json`.
 9. A panic or error in a strategy callback, a `Reference`'s `on_quote`
    included, ends in the exit of rule 6.
 

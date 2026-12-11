@@ -1308,7 +1308,8 @@ fn remove_command_on(keypair: &str, venue_order_id: &str, side: &str) -> Option<
 
 /// What `rest-replace` prints before its steps line: each order's status at
 /// the node and, on a failed run that sent its orders, the last venue order
-/// id of each with the command that removes it.
+/// id of each with the command that removes it, and where to read the
+/// wallet's resting orders when a replace the node did not see moved one.
 fn replace_run_lines(run: &Run, keypair: &str, failed: bool) -> Vec<String> {
     let mut lines: Vec<String> = run
         .pair
@@ -1332,6 +1333,11 @@ fn replace_run_lines(run: &Run, keypair: &str, failed: bool) -> Vec<String> {
             },
         );
     }
+    lines.push(
+        "these are the last ids the node saw: a replace it did not see moves an order to a new \
+         id, and `drv-exec-live gate0` reads what the wallet has resting"
+            .to_owned(),
+    );
     lines
 }
 
@@ -2395,6 +2401,8 @@ mod tests {
                  cancel --keypair /w/key.json --instr 0 --side bid --order-id 800",
                 "venue order 0-801 (ask); if it still rests, it is removed with: drv-spot-order \
                  cancel --keypair /w/key.json --instr 0 --side ask --order-id 801",
+                "these are the last ids the node saw: a replace it did not see moves an order to \
+                 a new id, and `drv-exec-live gate0` reads what the wallet has resting",
             ]
         );
         assert_eq!(replace_run_lines(&failed, "/w/key.json", false).len(), 2);

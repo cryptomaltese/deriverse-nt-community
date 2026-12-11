@@ -31,7 +31,9 @@ directory lands in `runs/` there, each step's output beside it as
    cargo build --release --locked -p deriverse-quoter
    ```
 
-   The binary is `target/release/drv-quoter`. Leave `HYPERLIQUID_PK` unset.
+   The binary is `target/release/drv-quoter`. Unset `HYPERLIQUID_PK`: the quoter
+   takes no Hyperliquid key, and `dry-run` and `run` refuse to start while it is
+   set.
 3. Copy [`examples/quoter/config/example.toml`](../../examples/quoter/config/example.toml)
    and read its comments. Its required keys bound money: `quantity_sol` (each
    order), `target_sol` and `band_sol` (the SOL the strategy holds between

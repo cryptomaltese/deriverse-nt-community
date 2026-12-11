@@ -390,8 +390,13 @@ with both sides; when it does not, the first quote is the socket's. The read
 is made when the instrument is subscribed, or at `connect` for one subscribed
 while the client was disconnected, and once more at every later `connect`.
 After that a quote comes from the socket, which notifies on a change only, or from a snapshot
-check that found a top price the last quote did not have. The checks compare
-top prices, not sizes, and never with a quote from before the last `connect`.
+check that found a top price the last quote did not have at a slot newer than the last the
+feed applied: that check is a divergence (`FeedFreshness::reconcile_divergence_count`). A check
+that found another top price at a slot not newer is dropped, as a stale socket notification is
+(`FeedFreshness::drops_stale_count`), and is no divergence. Both log a `WARN` line with the
+check's slot, the feed's last applied slot (read just before the slot test for a divergence,
+just after it for a dropped check), and the top bid and ask of the check and of the last quote. The checks compare top prices, not sizes, and never with a quote from before the
+last `connect`.
 
 The feed logs an instrument `DEGRADED` (at `ERROR`, and `recovered` at `WARN`)
 in two cases:
@@ -417,10 +422,11 @@ What the flag does not see:
   every read, and is not flagged.
 - A top of book Nautilus cannot represent (a size below zero, a price or a
   size past its range) logs an `ERROR` where the quote would be emitted, and
-  no quote. A check that meets one at prices the last quote did not have
-  counts it as a move the socket did not show, and as one read that
-  contradicts the socket. Two of them with no notification between log the
-  instrument `DEGRADED`, with the text of a socket that is not serving it.
+  no quote. A check that meets one at prices the last quote did not have, at
+  a slot newer than the last the feed applied, counts it as a move the socket
+  did not show, and as one read that contradicts the socket. Two of them with
+  no notification between log the instrument `DEGRADED`, with the text of a
+  socket that is not serving it.
 
 Two limits of the feed itself:
 

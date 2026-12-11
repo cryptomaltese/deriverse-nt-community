@@ -723,7 +723,7 @@ poll of each ledger entry; the hint; the scan.
     at `connect` (Read), and one `OrderStatusReport` of it is sent.
 
 Bound: a fill of an entry in a transaction at slot `f` is an `OrderFilled`,
-the report in its place (Table), or inside a re-base's report or a
+the report in its place (Table, Apply), or inside a re-base's report or a
 replace's take-off report (Apply, at `C_i`), by the settling of the first
 read at a slot ≥ `f`, or of the read after it when Settle drops that one:
 `3 · order_state_interval_secs` after the endpoint serves `f` at
@@ -732,13 +732,16 @@ of a member of a replace open at that settling, its `C_i` read, by the
 replace's apply. Outside it: a fill whose line the client does not read (at
 or after a cut, §1.5; below its instrument's `base.head`, Apply; in a
 transaction the scan skips, or that a page it does not scan lists) of an
-entry that rests no more at those reads and that no `C_i` the client reads
-names, which is in no event (Re-base, the second bullet); and fills whose
-lines the client does not read, of an entry a re-base leaves by its first
-bullet's condition (their sum equal to that of the entry's first fills in
-the journal past the read's head), which are in a later re-base's report or
-a replace's take-off report, or in no event when the entry rests no more at
-the reads after it and no `C_i` the client reads names it. With the hint,
+entry that rests no more at those reads and that no line the client applies
+takes off (Apply: the fifth row, a replace's `C_i`), which is in no event
+(Re-base, the second bullet) or, a cancel of the ledger applied after that
+re-base naming the order, in its report of the cached order (below); and
+fills whose lines the client does not read, of an entry a re-base leaves by
+its first bullet's condition (their sum equal to that of the entry's first
+fills in the journal past the read's head), which are in a later re-base's
+report or the report of a line that takes the entry off, or, the entry
+resting no more at the reads after it and no such line applied, as the fill
+above. With the hint,
 a `getTransaction` of it that returns the transaction,
 and every order the client's lines of it name an entry when it is read, it
 is one notification and up to

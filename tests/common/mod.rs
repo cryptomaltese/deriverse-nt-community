@@ -25,6 +25,8 @@
 //! transaction `set_transaction` scripted under it, else `None`.
 //! `get_signatures_for_address` serves the page `set_signatures` scripted.
 //!
+//! `node` is the harness of the tests that run the client inside a `LiveNode`.
+//!
 //! Confirm path: each `send_transaction` takes the next send result (empty
 //! script ⇒ `Ok`, the tx's own signature) and records the sent base64. Send
 //! `k` gets its own copy of confirm script `k` (the last one for later
@@ -36,6 +38,8 @@
 //! resend result (empty ⇒ `Ok`); it moves no script.
 
 #![allow(dead_code)] // each test crate mounting this module uses a subset
+
+pub mod node;
 
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};

@@ -64,7 +64,9 @@ use deriverse_quoter::harness::INSTRUMENT_ID;
 use deriverse_quoter::inventory::Band;
 use deriverse_quoter::price::{desired_orders, Desired, QuoteInput};
 use deriverse_quoter::quoter::{Outcome, Quoter, QuoterArgs};
-use deriverse_quoter::reference::{HyperliquidPerp, HYPERLIQUID_CLIENT, REFERENCE_INSTRUMENT};
+use deriverse_quoter::reference::{
+    HyperliquidPerp, RefQuote, Reference, HYPERLIQUID_CLIENT, REFERENCE_INSTRUMENT,
+};
 use deriverse_quoter::run::{strategy_core, QUOTER_ID};
 use deriverse_quoter::runlog::{RunLog, Writer};
 
@@ -370,6 +372,18 @@ async fn stage_with(
     sends: Vec<SendScript>,
     exec_engine: LiveExecutionEngineConfig,
 ) -> (LiveNode, Run) {
+    let reference = Box::new(HyperliquidPerp::sol());
+    stage_ref(test, cfg, sends, exec_engine, reference).await
+}
+
+/// [`stage_with`] with the quoter reading R from `reference`.
+async fn stage_ref(
+    test: &str,
+    cfg: Config,
+    sends: Vec<SendScript>,
+    exec_engine: LiveExecutionEngineConfig,
+    reference: Box<dyn Reference>,
+) -> (LiveNode, Run) {
     let rpc = Arc::new(ScriptedRpc::mainnet());
     let dir = resolve_directory(
         &ScriptedRpc::mainnet(),
@@ -455,7 +469,7 @@ async fn stage_with(
             cfg: cfg.clone(),
             instrument_id,
             account_id: account_id(),
-            reference: Box::new(HyperliquidPerp::sol()),
+            reference,
             gate: Box::new(AdmitAll),
             interrupt: interrupt.clone(),
             outcome: outcome.clone(),
@@ -1098,4 +1112,79 @@ async fn a_cancel_the_node_times_out_leaves_the_side_cancelling_until_the_cancel
     assert_eq!(summary["cancels"], 1);
     assert_eq!(summary["submits"], 3);
     assert_eq!(run.venue.rpc.sent().len(), 5);
+}
+
+/// The default reference until its second tick, where `on_quote` panics.
+struct BreaksOnSecondTick {
+    inner: HyperliquidPerp,
+    ticks: u32,
+}
+
+impl Reference for BreaksOnSecondTick {
+    fn quote_subscriptions(&self) -> Vec<(InstrumentId, Option<ClientId>)> {
+        self.inner.quote_subscriptions()
+    }
+
+    fn on_quote(&mut self, quote: &QuoteTick) {
+        self.ticks += 1;
+        assert!(self.ticks < 2, "the reference broke");
+        self.inner.on_quote(quote);
+    }
+
+    fn latest(&self) -> Option<RefQuote> {
+        self.inner.latest()
+    }
+
+    fn name(&self) -> String {
+        self.inner.name()
+    }
+}
+
+/// Both sides rest; the reference's `on_quote` then panics on a tick. The
+/// run stops with reason `panic`, its exit sends one mass cancel that takes
+/// both orders, and it ends with nothing outstanding.
+#[tokio::test(start_paused = true)]
+async fn a_panic_in_the_reference_stops_the_run_with_one_mass_cancel() {
+    let _one_node = ONE_NODE.lock().await;
+    let cfg = test_config(1000.0);
+    let mut sends = first_two(&cfg);
+    sends.push(SendScript::confirmed(
+        910,
+        mass_cancel_logs(&[700, 701], 5_020),
+    ));
+    let reference = Box::new(BreaksOnSecondTick {
+        inner: HyperliquidPerp::sol(),
+        ticks: 0,
+    });
+    let engine = LiveExecutionEngineConfig::default();
+    let (mut node, mut run) = stage_ref("reference-panic", cfg, sends, engine, reference).await;
+    let ts0 = realtime_ns();
+
+    let ran = play(&mut node, async {
+        both_rest(&run, ts0).await;
+        reference_tick(R0, ts0 + 500_000_000);
+        assert!(
+            decide_until(|| run.outcome.borrow().done).await,
+            "the exit ended"
+        );
+        rests(&run.venue, 911, 5_023, &[], SOL0);
+    })
+    .await;
+    ran.expect("node run");
+    let summary = ended(node, &mut run);
+    let seen = &run.seen;
+
+    for side in [OrderSide::Buy, OrderSide::Sell] {
+        let ids = orders_on(seen, side);
+        assert_eq!(ids.len(), 1, "{side:?}: {ids:?}");
+        assert_eq!(
+            shown(seen, &ids[0]),
+            ["Initialized", "Submitted", "Accepted", "Canceled"],
+            "{side:?}"
+        );
+    }
+    assert_eq!(summary["reason"], "panic");
+    assert_eq!(summary["mass_cancels"], 1);
+    assert_eq!(summary["submits"], 2);
+    assert_eq!(run.venue.rpc.sent().len(), 3);
 }

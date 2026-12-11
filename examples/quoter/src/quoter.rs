@@ -1880,7 +1880,10 @@ impl DataActor for Quoter {
         // Another instrument's quote is the reference's to read; it makes no
         // decision.
         if quote.instrument_id != self.instrument_id {
-            self.reference.on_quote(quote);
+            self.guarded("on_quote (reference)", |s| {
+                s.reference.on_quote(quote);
+                Ok(())
+            });
             return Ok(());
         }
         let now = self.now();

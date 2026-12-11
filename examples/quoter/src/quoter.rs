@@ -43,7 +43,7 @@ use crate::price::{desired_orders, from_raw, to_raw, QuoteInput};
 use crate::reference::{RefQuote, Reference};
 use crate::requote::{plan, Action, Replace};
 use crate::runlog::RunLog;
-use crate::side::{modify_timed_out, most_refused_in_row, SideState};
+use crate::side::{inflight_timed_out, most_refused_in_row, SideState};
 use crate::start::{basis_bps, basis_sane, start_step, Ready, StartStep};
 use crate::stops::{stop_reason, Limits, PnlHistory, State, StopReason};
 use crate::tuning::Tuning;
@@ -238,6 +238,8 @@ struct Counters {
     modify_timeouts: u64,
     cancels: u64,
     cancels_refused: u64,
+    /// `OrderCancelRejected` with the node's in-flight time-out.
+    cancel_timeouts: u64,
     mass_cancels: u64,
     pauses: u64,
     fair_gap_pauses: u64,
@@ -1370,6 +1372,7 @@ impl Quoter {
             "modify_timeouts": c.modify_timeouts,
             "cancels": c.cancels,
             "cancels_refused": c.cancels_refused,
+            "cancel_timeouts": c.cancel_timeouts,
             "mass_cancels": c.mass_cancels,
             "pauses": c.pauses,
             "fair_gap_pauses": c.fair_gap_pauses,
@@ -1541,7 +1544,21 @@ impl Quoter {
         }
     }
 
+    /// `OrderCancelRejected` (`kind` "cancel_rejected") or
+    /// `OrderCancelDenied` ("cancel_denied"). The node's in-flight time-out
+    /// answers nothing: the side stays cancelling, its wait counted from the
+    /// cancel. Any other: a refusal (`SideState::cancel_refused`).
     fn on_cancel_refused(&mut self, kind: &str, id: &ClientOrderId, reason: &str, ts: UnixNanos) {
+        if inflight_timed_out(kind == "cancel_rejected", reason) {
+            let line = self.order_line(
+                "cancel_timeout",
+                id,
+                json!({"reason": reason, "ts_event": ts.as_u64()}),
+            );
+            self.event(line);
+            self.counters.cancel_timeouts += 1;
+            return;
+        }
         let line = self.order_line(kind, id, json!({"reason": reason, "ts_event": ts.as_u64()}));
         self.event(line);
         self.counters.cancels_refused += 1;
@@ -1565,7 +1582,7 @@ impl Quoter {
     /// denial sent nothing, so its call's transaction is taken back with the
     /// denial of the call's last order out.
     fn on_modify_refused(&mut self, kind: &str, id: &ClientOrderId, reason: &str, ts: UnixNanos) {
-        if modify_timed_out(kind == "modify_rejected", reason) {
+        if inflight_timed_out(kind == "modify_rejected", reason) {
             let line = self.order_line(
                 "modify_timeout",
                 id,

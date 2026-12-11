@@ -10,6 +10,11 @@ use crate::requote::RequoteBy;
 pub const NANO_PER_SOL: f64 = 1e9;
 /// The venue's minimum order on WSOL-USDC, SOL (venue error 130 under it).
 pub const MIN_QTY_SOL: f64 = 0.02;
+/// The most `exit_wait_s` takes, s: a day. It, `tick_ms` and
+/// `min_action_gap_ms` reach a `Duration` or nanosecond arithmetic.
+pub const MAX_WAIT_S: f64 = 86_400.0;
+/// The most `tick_ms` and `min_action_gap_ms` take, ms: a day.
+pub const MAX_WAIT_MS: u64 = 86_400_000;
 
 /// The config as read: every key optional, so a missing required one is
 /// named rather than a parse error.
@@ -109,10 +114,23 @@ pub fn nano(sol: f64) -> i64 {
     (sol * NANO_PER_SOL).round() as i64
 }
 
+/// toml's refusal of `text` as its position and its message: never a line
+/// of `text` (a file given by mistake, a keypair, is not echoed).
+fn syntax_error(text: &str, e: &toml::de::Error) -> anyhow::Error {
+    let Some(at) = e.span().map(|span| span.start) else {
+        return anyhow::anyhow!("TOML: {}", e.message());
+    };
+    let before = text.get(..at).unwrap_or(text);
+    let line = before.matches('\n').count() + 1;
+    let column = before.rsplit('\n').next().map_or(0, |l| l.chars().count()) + 1;
+    anyhow::anyhow!("TOML at line {line}, column {column}: {}", e.message())
+}
+
 /// The config in `text`. `Err` names every required key that is missing,
-/// or the first value out of its range.
+/// or the first value out of its range; a text that is no TOML of this
+/// config, by its position and toml's message.
 pub fn parse(text: &str) -> anyhow::Result<Config> {
-    let raw: Raw = toml::from_str(text).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let raw: Raw = toml::from_str(text).map_err(|e| syntax_error(text, &e))?;
     let required = [
         ("quantity_sol", raw.quantity_sol),
         ("target_sol", raw.target_sol),
@@ -241,6 +259,17 @@ pub fn parse(text: &str) -> anyhow::Result<Config> {
     );
     anyhow::ensure!(c.requote_steps >= 1, "requote_steps must be at least 1");
     anyhow::ensure!(c.tick_ms >= 1, "tick_ms must be at least 1");
+    anyhow::ensure!(
+        c.exit_wait_s <= MAX_WAIT_S,
+        "exit_wait_s = {}: at most {MAX_WAIT_S} s",
+        c.exit_wait_s
+    );
+    for (key, ms) in [
+        ("tick_ms", c.tick_ms),
+        ("min_action_gap_ms", c.min_action_gap_ms),
+    ] {
+        anyhow::ensure!(ms <= MAX_WAIT_MS, "{key} = {ms}: at most {MAX_WAIT_MS} ms");
+    }
     Ok(c)
 }
 
@@ -365,6 +394,47 @@ mod tests {
         let msg = format!("{:#}", parse(&one_missing).expect_err("refused"));
         assert!(msg.contains("loss_hour_usd"), "{msg}");
         assert!(!msg.contains("loss_total_usd"), "{msg}");
+    }
+
+    #[test]
+    fn a_file_that_is_no_config_is_refused_by_its_path_and_position_and_none_of_its_text() {
+        // A made-up keypair file: one line, a JSON array of 64 numbers.
+        let numbers: Vec<String> = (0..64)
+            .map(|i| {
+                if i == 61 {
+                    "199".to_owned()
+                } else {
+                    (i + 3).to_string()
+                }
+            })
+            .collect();
+        let text = format!("[{}]\n", numbers.join(","));
+        let path = std::env::temp_dir().join(format!(
+            "drv-quoter-config-test-{}.json",
+            std::process::id()
+        ));
+        std::fs::write(&path, &text).expect("the test file");
+        let refused = load(&path);
+        let _ = std::fs::remove_file(&path);
+        let msg = format!("{:#}", refused.expect_err("no config"));
+        assert!(msg.contains(&path.display().to_string()), "{msg}");
+        assert!(msg.contains("line 1"), "{msg}");
+        // Nothing of the line past its first two characters: not its start,
+        // not the distinctive number late in it.
+        assert!(!msg.contains(&text[2..22]), "{msg}");
+        assert!(!msg.contains("63,199,65"), "{msg}");
+    }
+
+    #[test]
+    fn a_duration_past_a_day_is_refused() {
+        let with = |extra: &str| parse(&format!("{MONEY}{extra}\n"));
+        assert!(with("exit_wait_s = 86400.0").is_ok());
+        assert!(with("exit_wait_s = 86400.5").is_err());
+        assert!(with("exit_wait_s = 1e300").is_err());
+        assert!(with("tick_ms = 86400000").is_ok());
+        assert!(with("tick_ms = 86400001").is_err());
+        assert!(with("min_action_gap_ms = 86400000").is_ok());
+        assert!(with("min_action_gap_ms = 86400001").is_err());
     }
 
     #[test]

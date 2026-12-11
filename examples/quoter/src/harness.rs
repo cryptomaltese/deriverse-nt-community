@@ -4,6 +4,7 @@
 //! this process's own signal handling, and reading the orders outstanding on
 //! the instrument when it stops.
 
+use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::Duration;
@@ -86,22 +87,19 @@ pub async fn drive(
                 () = tokio::time::sleep(Duration::from_millis(250)) => false,
             };
             if signalled {
-                if first.is_some() {
-                    eprintln!("drv-quoter: second signal: stopping the node now");
+                let now = tokio::time::Instant::now();
+                let mut err = std::io::stderr();
+                if on_signal(&mut first, now, interrupt, &mut err) == Signalled::Stop {
                     break;
                 }
-                eprintln!(
-                    "drv-quoter: signal: the strategy exits (mass cancel); a second one stops the \
-                     node at once"
-                );
-                interrupt.store(true, Relaxed);
-                first = Some(tokio::time::Instant::now());
             }
             if is_done() {
                 break;
             }
             if first.is_some_and(|t| t.elapsed() >= grace) {
-                eprintln!("drv-quoter: the strategy did not end within {grace:?} of the signal");
+                say_err(&format!(
+                    "drv-quoter: the strategy did not end within {grace:?} of the signal"
+                ));
                 break;
             }
         }
@@ -113,6 +111,54 @@ pub async fn drive(
         ran = &mut running => ran,
         () = watchdog => running.await,
     }
+}
+
+/// What a SIGINT or SIGTERM does to the run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Signalled {
+    /// The first: the strategy exits, with its mass cancel.
+    Exit,
+    /// A later one: the node stops at once.
+    Stop,
+}
+
+/// One signal at `now`: the first sets `interrupt` and `first`, a later one
+/// stops the node; then it says so on `out`. The flag and `first` are set
+/// before anything is written, and a write that fails (a closed pipe) is
+/// ignored: the signal is acted on whatever becomes of its message.
+pub fn on_signal<T: Copy>(
+    first: &mut Option<T>,
+    now: T,
+    interrupt: &AtomicBool,
+    out: &mut dyn Write,
+) -> Signalled {
+    if first.is_some() {
+        say(out, "drv-quoter: second signal: stopping the node now");
+        return Signalled::Stop;
+    }
+    interrupt.store(true, Relaxed);
+    *first = Some(now);
+    say(
+        out,
+        "drv-quoter: signal: the strategy exits (mass cancel); a second one stops the node at \
+         once",
+    );
+    Signalled::Exit
+}
+
+/// Writes `line` to `out`; a write that fails (a closed pipe) is ignored.
+pub fn say(out: &mut dyn Write, line: &str) {
+    let _ = writeln!(out, "{line}");
+}
+
+/// [`say`] on stdout.
+pub fn say_out(line: &str) {
+    say(&mut std::io::stdout().lock(), line);
+}
+
+/// [`say`] on stderr.
+pub fn say_err(line: &str) {
+    say(&mut std::io::stderr().lock(), line);
 }
 
 /// An order outstanding on the instrument at the end (`outstanding_in`).
@@ -239,6 +285,76 @@ mod tests {
     use nautilus_model::types::Quantity;
 
     const OURS: &str = "QUOTER-001";
+
+    /// A writer that notes, at each write, whether the interrupt was set,
+    /// and fails each write when `fails` (a closed pipe).
+    struct Probe<'a> {
+        interrupt: &'a AtomicBool,
+        set_at_write: Vec<bool>,
+        fails: bool,
+    }
+
+    impl Write for Probe<'_> {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.set_at_write.push(self.interrupt.load(Relaxed));
+            if self.fails {
+                return Err(std::io::ErrorKind::BrokenPipe.into());
+            }
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn the_first_signal_sets_the_interrupt_before_it_says_so_and_a_second_stops() {
+        let interrupt = AtomicBool::new(false);
+        let mut first = None;
+        let mut out = Probe {
+            interrupt: &interrupt,
+            set_at_write: Vec::new(),
+            fails: false,
+        };
+        assert_eq!(
+            on_signal(&mut first, 7_u64, &interrupt, &mut out),
+            Signalled::Exit
+        );
+        assert!(interrupt.load(Relaxed));
+        assert_eq!(first, Some(7));
+        assert!(!out.set_at_write.is_empty());
+        assert!(
+            out.set_at_write.iter().all(|set| *set),
+            "{:?}",
+            out.set_at_write
+        );
+        assert_eq!(
+            on_signal(&mut first, 9, &interrupt, &mut out),
+            Signalled::Stop
+        );
+        assert_eq!(first, Some(7));
+    }
+
+    #[test]
+    fn a_signal_whose_message_cannot_be_written_still_sets_the_interrupt() {
+        let interrupt = AtomicBool::new(false);
+        let mut first = None;
+        let mut out = Probe {
+            interrupt: &interrupt,
+            set_at_write: Vec::new(),
+            fails: true,
+        };
+        assert_eq!(
+            on_signal(&mut first, 7_u64, &interrupt, &mut out),
+            Signalled::Exit
+        );
+        assert!(interrupt.load(Relaxed));
+        assert_eq!(
+            on_signal(&mut first, 8, &interrupt, &mut out),
+            Signalled::Stop
+        );
+    }
     const OTHER: &str = "EXTERNAL";
 
     fn keys(strategy: &str, id: &str) -> (TraderId, StrategyId, InstrumentId, ClientOrderId) {

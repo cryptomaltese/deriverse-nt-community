@@ -426,10 +426,15 @@ an event come from the logs, never the NT order.
 **Table.** The client holds its resting orders, `(instr_id, order_id) →
 { side, price, quantity, remaining }` in raw units, and per instrument `base
 = (slot, head)`: the last settled order-state read (§1.8), else the one
-Apply's first row gives, and whether it is marked (Settle). An order-state
+Apply's first row gives, whether it is marked (Settle), and its journal:
+each movement of its entries by an applied report, in the order applied,
+as the report's `seq_no`, the order, and what the report did to its entry
+(made it, took `qty` off its `remaining`, or took it off). A read settled
+(Settle, Re-base) drops the movements of `seq_no <` its head; a `connect`
+that takes a read as the table drops all of them. An order-state
 pass (Read) that finds an instrument with no entry, no `SpotOrders` row in
 the ClientPrimary the client last read and no open submit (Apply) drops its
-`base` and its unsettled read, and unmarks it. For an instrument with no `base` the scan applies nothing
+`base`, its unsettled read and its journal, and unmarks it. For an instrument with no `base` the scan applies nothing
 and no line is below its head. An entry's
 order, whose `ClientOrderId` its events carry, is the first of: the order
 of the submit whose `P` carried the entry's `order_id`, whichever made the
@@ -606,14 +611,17 @@ poll of each ledger entry; the hint; the scan.
 - Re-base on `R` against the table as of `head`, then `base = (s, head)`;
   an entry a report of `seq_no ≥ head` made or removed stays as that report
   left it:
-  - an entry whose `remaining` as of `head` differs from `R`'s: `remaining`
+  - an entry whose `remaining` as of `head` differs from `R`'s, `R`'s not
+    being that `remaining` less the first k ≥ 1 of the entry's fills in the
+    journal at `seq_no ≥ head`, in `seq_no` order: `remaining`
     moves by the difference, and one `OrderStatusReport` of the entry
     (below) is sent: the node books a lower `remaining` as one fill at the
     order's price, with no commission; a difference that would leave
     `remaining ≤ 0`: one `error`, the entry stays as it is;
   - an entry `R` does not hold: it goes, with no event and one `error` that
     names it (the node's order: open, §7);
-  - an order of `R` the table as of `head` does not hold, once its
+  - an order of `R` the table as of `head` does not hold and no movement of
+    the journal names, once its
     instrument has no open submit (Apply): it becomes an entry, `quantity` as
     at `connect` (Read), and one `OrderStatusReport` of it is sent.
 
@@ -625,7 +633,12 @@ serves `f` at `commitment`, plus the scan's reads, each bounded by §2.1.
 Outside it: a fill whose line the client does not read (at or after a cut,
 §1.5; below its instrument's `base.head`, Apply; in a transaction the scan
 skips, or that a page it does not scan lists) of an entry that rests no
-more at those reads, which is in no event (Re-base, the second bullet). With the hint, a `getTransaction` of it that returns the transaction,
+more at those reads, which is in no event (Re-base, the second bullet);
+and fills whose lines the client does not read, of an entry a re-base
+leaves by its first bullet's condition (their sum equal to that of the
+entry's first fills in the journal past the read's head), which are in a
+later re-base's report, or in no event when the entry rests no more at the
+reads after it. With the hint, a `getTransaction` of it that returns the transaction,
 and every order the client's lines of it name an entry when it is read, it
 is one notification and up to
 `HINT_ATTEMPTS` `getTransaction` reads, `signature_poll_interval_ms` apart,

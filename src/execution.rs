@@ -157,9 +157,14 @@
 //!   null`, a slot in the window and a signature not yet applied is read
 //!   and applied, oldest first. No `base`: no scan.
 //! - Re-base ([`rebase`]): `remaining` moves by the difference and the
-//!   entry's `OrderStatusReport` is sent; an entry the read lacks goes, one
-//!   `error`; an order the table lacks becomes an entry and is reported,
-//!   once its instrument has no open submit.
+//!   entry's `OrderStatusReport` is sent, unless the read's is the one as
+//!   of its head less the entry's first fills of the journal past that
+//!   head, in `seq_no` order; an entry the read lacks goes, one `error`; an
+//!   order the table lacks and no movement of the journal names becomes an
+//!   entry and is reported, once its instrument has no open submit. The
+//!   journal: the table's movements by applied reports; settling a read
+//!   drops its instrument's below its head, and a pass that drops the
+//!   `base`, or a `connect` that takes a read as the table, all of them.
 //!
 //! A line that takes an entry off (tag 13, 14, 17) says what it left of the
 //! order. Less than the table holds: a fill no feeder has applied came
@@ -554,12 +559,14 @@ pub struct Rebased {
 /// report of `seq_no ≥ head` made or removed stays as that report left it.
 ///
 /// - An entry whose `remaining` as of `head` differs from the read's: its
-///   `remaining` moves by the difference.
+///   `remaining` moves by the difference, unless the read's is the one as
+///   of `head` less its first k ≥ 1 fills of `seq_no ≥ head` in `seq_no`
+///   order ([`left_by_fills_past`]).
 /// - An entry the read does not hold goes.
-/// - An order of the read that the table as of `head` does not hold becomes
-///   an entry, `quantity = quantity_of(key, remaining)`, unless
-///   `open_submit`: a submit on the instrument is still to be applied, and
-///   may be the one that placed it.
+/// - An order of the read that the table as of `head` does not hold, and
+///   that no movement of the journal names, becomes an entry, `quantity =
+///   quantity_of(key, remaining)`, unless `open_submit`: a submit on the
+///   instrument is still to be applied, and may be the one that placed it.
 ///
 /// The journal keeps the movements of `seq_no ≥ head`, which the next
 /// settle may undo.
@@ -578,6 +585,9 @@ pub fn rebase(
         let key = (instr_id, o.order_id);
         match held.get(&key) {
             Some(was) if was.remaining != o.remaining => {
+                if left_by_fills_past(journal, key, read.head, was.remaining, o.remaining) {
+                    continue;
+                }
                 let by = o.remaining - was.remaining;
                 match table.entries.get_mut(&key) {
                     Some(entry) if entry.remaining + by > 0 => {
@@ -609,8 +619,8 @@ pub fn rebase(
             }
             Some(_) => {}
             None => {
-                let untouched = !table.entries.contains_key(&key)
-                    && !journal.iter().any(|m| past(m) && m.key == key);
+                let untouched =
+                    !table.entries.contains_key(&key) && !journal.iter().any(|m| m.key == key);
                 if untouched && open_submit {
                     out.left_out.push(key);
                 } else if untouched {
@@ -634,6 +644,26 @@ pub fn rebase(
     }
     settle_to(table, journal, instr_id, read);
     out
+}
+
+/// `read` is what `was`, the `remaining` of `key` as of `head`, less the
+/// first k ≥ 1 of its fills applied at `seq_no ≥ head`, in `seq_no` order,
+/// leaves (spec §1.9 Re-base, the first bullet).
+fn left_by_fills_past(journal: &[Move], key: OrderKey, head: i64, was: i64, read: i64) -> bool {
+    let mut fills: Vec<(i64, i64)> = journal
+        .iter()
+        .filter(|m| m.key == key && m.seq_no >= head)
+        .filter_map(|m| match m.moved {
+            Moved::Fill(qty) => Some((m.seq_no, qty)),
+            Moved::Made | Moved::Gone(_) => None,
+        })
+        .collect();
+    fills.sort_unstable();
+    let mut left = was;
+    fills.iter().any(|(_, qty)| {
+        left -= qty;
+        left == read
+    })
 }
 
 /// The entries a re-base on `read` takes off (spec §1.9 Re-base, the
@@ -6067,6 +6097,55 @@ mod tests {
             remaining(&as_of(&t, &journal, 0, 11)),
             [(690, 300), (691, 800)]
         );
+    }
+
+    /// Spec §1.9 Re-base, the first bullet: an entry the read holds with its
+    /// `remaining` as of the head less its first fills applied past the
+    /// head, in `seq_no` order, does not move. Two more fills of 700 are
+    /// applied, 200 at 51, then 300 at 45: past head 21 its fills are 1 000
+    /// (21), 300 (45) and 200 (51). A read of any moment between them (2 000,
+    /// 1 700, 1 500) moves nothing; one of 1 800, the first two in the order
+    /// applied, moves `remaining` by the difference.
+    #[test]
+    fn a_re_base_moves_no_entry_the_read_holds_as_its_first_fills_past_the_head_left_it() {
+        let (mut t, mut journal) = moved_table();
+        for (taker, qty, seq_no) in [(903, 200, 51), (904, 300, 45)] {
+            let lines = [
+                place_by(13, 1, taker, qty, seq_no - 1),
+                fill_of_ours(0, 700, qty, 0, seq_no),
+            ];
+            journal.extend(other(&mut t, &logs(&lines)).moves);
+        }
+        assert_eq!(remaining(&t.entries), [(700, 1_500)]);
+        let at = |left| read(77, 21, &[(700, 0, left), (690, 1, 500), (691, 0, 800)]);
+        for left in [2_000, 1_700, 1_500] {
+            let (mut t, mut journal) = (t.clone(), journal.clone());
+            let out = rebase(&mut t, &mut journal, 0, &at(left), false, |_, q| q);
+            assert_eq!(out, Rebased::default(), "{left}");
+            assert_eq!(remaining(&t.entries), [(700, 1_500)], "{left}");
+        }
+        let out = rebase(&mut t, &mut journal, 0, &at(1_800), false, |_, q| q);
+        assert_eq!(out.reported, [(0, 700)]);
+        assert_eq!(remaining(&t.entries), [(700, 300)]);
+    }
+
+    /// Spec §1.9 Re-base, the third bullet: an order of the read that the
+    /// table as of the head does not hold, and that a movement of the
+    /// journal names, becomes no entry. A read at head 42 whose order
+    /// accounts still hold 690, which a fill emptied at 31, and 691, which
+    /// our cancel took off at 41. The settle drops those movements from the
+    /// journal: a later read that holds such an order makes it an entry.
+    #[test]
+    fn a_re_base_makes_no_entry_of_an_order_a_movement_of_the_journal_names() {
+        let (mut t, mut journal) = moved_table();
+        let r = read(77, 42, &[(700, 0, 2_000), (690, 1, 500), (691, 0, 800)]);
+        let out = rebase(&mut t, &mut journal, 0, &r, false, |_, q| q);
+        assert_eq!(out, Rebased::default());
+        assert_eq!(remaining(&t.entries), [(700, 2_000)]);
+        assert!(journal.is_empty(), "settled at head 42");
+        let r = read(78, 42, &[(700, 0, 2_000), (691, 0, 800)]);
+        let out = rebase(&mut t, &mut journal, 0, &r, false, |_, q| q);
+        assert_eq!(out.made, [(0, 691)]);
     }
 
     /// A read and a table that cannot both be right: `remaining` would fall

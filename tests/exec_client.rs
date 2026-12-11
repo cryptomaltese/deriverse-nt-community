@@ -6027,6 +6027,263 @@ async fn a_read_whose_header_is_past_an_order_its_order_accounts_lack_is_dropped
     assert_eq!(errors_holding("0-700"), Vec::<String>::new());
 }
 
+/// A connected client with the hint and `base = (900, 5 000)`, whose bid
+/// `O-A` (venue order 700, 0.1 at `PX`) rests whole, its `N` at 5 001.
+/// `then`: the confirm scripts of the sends after its submit.
+async fn with_a_bid_resting(
+    rpc: &Arc<ScriptedRpc>,
+    then: Vec<SendScript>,
+) -> (
+    DeriverseExecutionClient,
+    UnboundedReceiver<ExecutionEvent>,
+    HintFeed,
+) {
+    let spot = spot_id().await;
+    script_order_state_row_kept(rpc, &primary_address().await, 900, 5_000, &[]);
+    let mut sends = vec![SendScript::confirmed(905, resting_at(700, QTY_RAW, 5_000))];
+    sends.extend(then);
+    rpc.set_send_scripts(sends);
+    let (mut client, mut rx, cache, feed) = test_client_hinted(rpc.clone());
+    client.connect().await.expect("connect");
+    drain(&mut rx);
+    submit(&client, &cache, &gtc("O-A", spot, OrderSide::Buy));
+    eventually(|| client.table().entries.contains_key(&(0, 700))).await;
+    assert_eq!(
+        shape(&drained_orders(&mut rx)),
+        [("Submitted", None), ("Accepted", vid(700))]
+    );
+    assert_eq!(client.table().base[&0], (900, 5_000));
+    (client, rx, feed)
+}
+
+/// Another party's swap of `signature`, landed at `slot`, fills `qty` of
+/// bid 700 (its line at `seq_no + 1`); its notification is read and the
+/// swap applied.
+async fn hinted_fill(rpc: &ScriptedRpc, feed: &HintFeed, swap: (&str, u64, i64, i64)) {
+    let (signature, slot, qty, seq_no) = swap;
+    let logs = swap_logs(700, 0, qty, 56, seq_no, false);
+    landed(rpc, signature, slot, logs.clone());
+    assert!(feed.notify(signature, slot, logs));
+    tokio::time::sleep(A_LITTLE).await;
+}
+
+/// Spec §1.9 Re-base, the first bullet: one reply that is not of one
+/// moment, its order accounts newer than its instrument header. Bid 700
+/// rests whole; another party's fill of 0.04 of it, hinted, is its maker
+/// `OrderFilled` (line 5 003). The next replies' header is not past that
+/// line (head 5 003) and their order accounts hold what the fill left. The
+/// table as of that head holds 0.1 and the read 0.06, the entry as the fill
+/// past the head left it: the re-base moves nothing and sends no report, and
+/// `base` is the read. A reply of one moment past the line agrees.
+#[tokio::test(start_paused = true)]
+async fn a_read_whose_order_accounts_hold_a_fill_past_its_head_moves_no_entry() {
+    let primary = primary_address().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let (client, mut rx, feed) = with_a_bid_resting(&rpc, Vec::new()).await;
+    hinted_fill(&rpc, &feed, ("SWAP", 907, 40_000_000, 5_002)).await;
+    assert_eq!(
+        fills_shown(&drained_orders(&mut rx)),
+        [maker_usdc(
+            "0-5003-M",
+            "0.040000000",
+            PX,
+            "-0.00005600 USDC"
+        )]
+    );
+    script_order_state(&rpc, &primary, 908, 5_003, &[(700, 0, 60_000_000, PX_RAW)]);
+    // 5 s: the read. 10 s: it is settled, and the next one taken alike.
+    tokio::time::sleep(2 * PASS).await;
+
+    let (reports, events) = drained_reports(&mut rx);
+    assert!(
+        reports.is_empty() && events.is_empty(),
+        "{reports:?} {events:?}"
+    );
+    let table = client.table();
+    assert_eq!(
+        table.entries[&(0, 700)],
+        entry(0, PX_RAW, QTY_RAW, 60_000_000)
+    );
+    assert_eq!(table.base[&0], (908, 5_003));
+
+    script_order_state(&rpc, &primary, 912, 5_005, &[(700, 0, 60_000_000, PX_RAW)]);
+    tokio::time::sleep(2 * PASS).await;
+    let (reports, events) = drained_reports(&mut rx);
+    assert!(
+        reports.is_empty() && events.is_empty(),
+        "{reports:?} {events:?}"
+    );
+    let table = client.table();
+    assert_eq!(table.entries[&(0, 700)].remaining, 60_000_000);
+    assert_eq!(table.base[&0], (912, 5_005));
+}
+
+/// Spec §1.9 Re-base, the first bullet: two fills of bid 700 past the
+/// head, 0.03 (line 5 003) and 0.02 (line 5 006), each hinted and applied,
+/// in `seq_no` order and the later first. The reply's header is not past
+/// the first line (head 5 003) and its order accounts hold 0.07, what the
+/// first left: the moment between the two. The entry is as the first fill
+/// past the head left it, in `seq_no` order: nothing moves and no report
+/// is sent, whichever fill was applied first.
+#[tokio::test(start_paused = true)]
+async fn a_read_whose_order_accounts_hold_the_first_of_two_fills_past_its_head_moves_no_entry() {
+    let primary = primary_address().await;
+    for later_first in [false, true] {
+        let rpc = Arc::new(ScriptedRpc::mainnet());
+        let (client, mut rx, feed) = with_a_bid_resting(&rpc, Vec::new()).await;
+        let mut swaps = [
+            ("SWAP-1", 907, 30_000_000, 5_002),
+            ("SWAP-2", 908, 20_000_000, 5_005),
+        ];
+        if later_first {
+            swaps.reverse();
+        }
+        for swap in swaps {
+            hinted_fill(&rpc, &feed, swap).await;
+        }
+        assert_eq!(drained_orders(&mut rx).len(), 2, "two maker fills");
+        assert_eq!(client.table().entries[&(0, 700)].remaining, 50_000_000);
+        script_order_state(&rpc, &primary, 910, 5_003, &[(700, 0, 70_000_000, PX_RAW)]);
+        tokio::time::sleep(2 * PASS).await;
+
+        let (reports, events) = drained_reports(&mut rx);
+        assert!(
+            reports.is_empty() && events.is_empty(),
+            "later first {later_first}: {reports:?} {events:?}"
+        );
+        let table = client.table();
+        assert_eq!(
+            table.entries[&(0, 700)].remaining,
+            50_000_000,
+            "later first {later_first}"
+        );
+        assert_eq!(table.base[&0], (910, 5_003));
+    }
+}
+
+/// Spec §1.9 Re-base, the first bullet, and Bound: what that bullet's
+/// condition costs. Another party's fill of 0.04 of bid 700 (line 5 003)
+/// that no feeder reads (no notification; the signature page does not list
+/// it), then another of 0.04 (line 5 006), hinted and applied. The reads of
+/// one moment between the two (head 5 005, 0.06) hold the entry as the fill
+/// past their head left it: the re-base moves nothing. The read past both
+/// lines (head 5 008, 0.02) moves `remaining` by the unread fill, and one
+/// report states it: filled 0.08. When a third fill (0.02, line 5 009),
+/// hinted, empties the order first, the reads after it hold no order: the
+/// first is dropped, the second's re-base takes the entry off with one
+/// error and no event, and the unread fill reaches the node in no event.
+#[tokio::test(start_paused = true)]
+async fn an_unread_fill_below_the_head_equal_to_a_fill_past_it_moves_its_entry_a_read_later() {
+    let primary = primary_address().await;
+    for emptied in [false, true] {
+        let rpc = Arc::new(ScriptedRpc::mainnet());
+        let (client, mut rx, feed) = with_a_bid_resting(&rpc, Vec::new()).await;
+        capture_logs();
+        hinted_fill(&rpc, &feed, ("SWAP-2", 909, 40_000_000, 5_005)).await;
+        assert_eq!(shape(&drained_orders(&mut rx)), [("Filled", vid(700))]);
+        script_order_state(&rpc, &primary, 908, 5_005, &[(700, 0, 60_000_000, PX_RAW)]);
+        tokio::time::sleep(2 * PASS).await;
+
+        let (reports, events) = drained_reports(&mut rx);
+        assert!(
+            reports.is_empty() && events.is_empty(),
+            "emptied {emptied}: {reports:?} {events:?}"
+        );
+        assert_eq!(client.table().entries[&(0, 700)].remaining, 60_000_000);
+
+        if !emptied {
+            script_order_state(&rpc, &primary, 912, 5_008, &[(700, 0, 20_000_000, PX_RAW)]);
+            tokio::time::sleep(2 * PASS).await;
+            let (reports, events) = drained_reports(&mut rx);
+            assert!(events.is_empty(), "{events:?}");
+            let shown: Vec<_> = reports.iter().map(report_shown).collect();
+            assert_eq!(
+                shown,
+                [(
+                    "0-700".to_string(),
+                    Some("O-A".to_string()),
+                    OrderStatus::PartiallyFilled,
+                    "0.100000000".to_string(),
+                    "0.080000000".to_string()
+                )]
+            );
+            let table = client.table();
+            assert_eq!(table.entries[&(0, 700)].remaining, 20_000_000);
+            assert_eq!(table.base[&0], (912, 5_008));
+            continue;
+        }
+        hinted_fill(&rpc, &feed, ("SWAP-3", 911, 20_000_000, 5_008)).await;
+        script_order_state_row_kept(&rpc, &primary, 912, 5_010, &[]);
+        tokio::time::sleep(3 * PASS).await;
+        let (reports, events) = drained_reports(&mut rx);
+        assert!(reports.is_empty(), "{reports:?}");
+        assert_eq!(
+            fills_shown(&events),
+            [maker_usdc(
+                "0-5009-M",
+                "0.020000000",
+                PX,
+                "-0.00005600 USDC"
+            )]
+        );
+        assert!(client.table().entries.is_empty());
+        assert_eq!(drops_holding("0-700").len(), 1);
+        assert_eq!(errors_holding("rests no more").len(), 1);
+    }
+}
+
+/// Spec §1.9 Re-base, the third bullet: one reply that is not of one
+/// moment, its instrument header newer than its order accounts. Bid 700
+/// rests whole, and its cancel takes it off (line 5 002): `OrderCanceled`.
+/// The next reply's header is past that line (head 5 004) and its order
+/// accounts still hold the order whole. The table as of that head holds no
+/// entry, and a movement of the journal names the order: the re-base makes
+/// no entry of it and sends no report. The read after it, which does not
+/// hold the order, agrees: no read is dropped and no error is logged.
+#[tokio::test(start_paused = true)]
+async fn an_order_canceled_below_the_head_is_not_adopted_by_a_read_still_holding_it() {
+    let spot = spot_id().await;
+    let primary = primary_address().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let line = SpotOrderCancelReport {
+        seq_no: 5_002,
+        ..cancel_report(700, QTY_RAW)
+    };
+    let cancel_tx = SendScript::confirmed(906, program_data_lines(&[bytemuck::bytes_of(&line)]));
+    let (client, mut rx, _feed) = with_a_bid_resting(&rpc, vec![cancel_tx]).await;
+    capture_logs();
+    script_order_state(&rpc, &primary, 910, 5_004, &[(700, 0, QTY_RAW, PX_RAW)]);
+    client.cancel_order(cancel(spot, "O-A", vid(700))).unwrap();
+    eventually(|| client.table().entries.is_empty()).await;
+    assert_eq!(shape(&drained_orders(&mut rx)), [("Canceled", vid(700))]);
+    // 5 s: the read. 10 s: it is settled, and a read without the order taken.
+    tokio::time::sleep(PASS + A_LITTLE).await;
+    script_order_state_row_kept(&rpc, &primary, 914, 5_004, &[]);
+    tokio::time::sleep(PASS).await;
+
+    let (reports, events) = drained_reports(&mut rx);
+    assert!(
+        reports.is_empty() && events.is_empty(),
+        "{reports:?} {events:?}"
+    );
+    let table = client.table();
+    assert!(table.entries.is_empty(), "{:?}", table.entries);
+    assert_eq!(table.base[&0], (910, 5_004));
+
+    // 15 s: the read without the order agrees.
+    tokio::time::sleep(PASS).await;
+    let (reports, events) = drained_reports(&mut rx);
+    assert!(
+        reports.is_empty() && events.is_empty(),
+        "{reports:?} {events:?}"
+    );
+    let table = client.table();
+    assert!(table.entries.is_empty());
+    assert_eq!(table.base[&0], (914, 5_004));
+    assert_eq!(drops_holding("0-700"), Vec::<String>::new());
+    assert_eq!(errors_holding("0-700"), Vec::<String>::new());
+}
+
 /// Spec §1.9 Settle, Scan, Apply: a reply one slot ahead of its
 /// `context.slot`. Another party's swap fills all of our resting bid at
 /// slot 906, and no hint is applied. The read answered at `context.slot`

@@ -161,7 +161,7 @@ pub trait SolanaRpc: Send + Sync {
         data_slice: Option<(u64, u64)>,
     ) -> anyhow::Result<Vec<(String, Vec<u8>)>>;
     /// `(blockhash_base58, last_valid_block_height, context_slot)`, the
-    /// last the reply's `context.slot` (0 when the reply has none).
+    /// last the reply's `context.slot`; a reply without one is an `Err`.
     async fn get_latest_blockhash(&self) -> anyhow::Result<(String, u64, u64)>;
     async fn get_block_height(&self) -> anyhow::Result<u64>;
     /// `getEpochInfo` → `(absolute_slot, block_height)` — one atomic

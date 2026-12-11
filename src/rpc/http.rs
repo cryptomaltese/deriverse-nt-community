@@ -268,7 +268,9 @@ impl DeriverseRpcClient {
         let status = resp.status.as_u16();
         if matches!(status, 401 | 403 | 429) {
             // Refused at the door (credential, rate limit): no node saw the
-            // transaction. A reject now, never a retry and never Pending.
+            // transaction. Definitive, never retried here; the sender reads
+            // it as a reject unless its `data.err` is `BlockhashNotFound`
+            // (spec §1.6).
             let rpc_error = serde_json::from_slice::<Value>(&resp.body)
                 .ok()
                 .and_then(|v| v.get("error").cloned());
@@ -431,7 +433,9 @@ impl SolanaRpc for DeriverseRpcClient {
             v["lastValidBlockHeight"]
                 .as_u64()
                 .ok_or_else(|| anyhow::anyhow!("no lastValidBlockHeight"))?,
-            result["context"]["slot"].as_u64().unwrap_or_default(),
+            result["context"]["slot"]
+                .as_u64()
+                .ok_or_else(|| anyhow::anyhow!("getLatestBlockhash: no context.slot"))?,
         ))
     }
 
@@ -1573,6 +1577,19 @@ mod tests {
                 361_000_500
             )
         );
+    }
+
+    /// A node always answers `getLatestBlockhash` with its `context.slot`;
+    /// a reply without one is a failed read.
+    #[tokio::test]
+    async fn a_latest_blockhash_reply_without_its_slot_is_a_failed_read() {
+        let resp = r#"{"jsonrpc":"2.0","id":1,"result":{"value":{"blockhash":"9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin","lastValidBlockHeight":340000150}}}"#;
+        let (url, _bodies, _heads) = spawn_capture_server(vec![resp.to_string()]).await;
+        let err = plain_client(url)
+            .get_latest_blockhash()
+            .await
+            .expect_err("no context.slot");
+        assert_eq!(err.to_string(), "getLatestBlockhash: no context.slot");
     }
 
     /// Pin getEpochInfo's tuple ORDER off the

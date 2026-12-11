@@ -232,9 +232,20 @@ A hostile or faulty endpoint can:
 - **blind the feed.** A far-future slot, named in an account notification or
   in a snapshot read, makes every later quote and snapshot of that instrument
   look stale, and the health flag does not see it.
-- **stop the sends.** A far-future `lastValidBlockHeight` in one blockhash read
-  makes every later blockhash read as expired: each transaction is refused
-  before its send, for the life of the execution client.
+- **stop the sends.** A `lastValidBlockHeight` above the chain's in one
+  blockhash read makes every later blockhash read as expired: each transaction
+  is refused before its send, for the life of the execution client. A reply
+  whose `lastValidBlockHeight` is above its own `context.slot` + 150 is
+  refused as no blockhash read; a block height runs millions below its slot
+  on mainnet, so a reply wrong in that one field by less than that gap, or
+  wrong in both fields, still stops the sends.
+- **book an earlier process's transaction to a new order.** The record of the
+  signatures sent lives in the process, and a new process holds none of an
+  earlier one's. When the endpoint serves the new process a blockhash it served
+  the earlier one, an order with the same parameters signs the earlier
+  transaction's bytes; a status read of that signature can find the earlier
+  transaction, whose logs are then read as the new order's: its acceptance
+  and its fills.
 
 It cannot:
 
@@ -504,7 +515,15 @@ client sends it again, the same signed bytes, with `skipPreflight: true` and
 `maxRetries: 0`, 2 s or more after its last send, until it reads the block
 height past the transaction's `last_valid_block_height`; the reply to such a
 resend decides nothing. A send refused at preflight with `Blockhash not
-found` is no reject: the transaction is resent at the next poll.
+found` is no reject: while that height read has not passed the transaction's
+`last_valid_block_height`, the transaction is resent at the next poll; once it
+has (the blockhash was expired), nothing is resent, and the expiry proof
+cancels the order. A resend is not simulated: a transaction the endpoint would
+have refused at preflight, whose first send was answered `Blockhash not found`
+or was lost in transport, can land and fail on chain. Its fee is paid, and the
+order takes the event of a transaction that landed with that error
+(`OrderRejected(DERIVERSE_PROGRAM_ERROR: …)`), without the simulation's log
+lines.
 
 ```rust
 let data_config = DeriverseDataClientConfig {

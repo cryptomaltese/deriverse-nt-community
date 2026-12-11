@@ -1923,6 +1923,48 @@ async fn blockhash_failure_is_submit_error_no_ledger_entry() {
     assert_eq!(rpc.calls(Method::SendTransaction), 0);
 }
 
+/// Spec §1.6 step 3: a `getLatestBlockhash` reply whose
+/// `last_valid_block_height` is above its `context.slot` + 150 is a failed
+/// read: nothing inserted, nothing sent, and the ledger's block height not
+/// raised, so the next order, on a sane reply, is sent.
+#[tokio::test]
+async fn a_blockhash_reply_above_its_slot_is_a_failed_read_and_the_next_order_is_sent() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let poisoned = BLOCKHASH_SLOT + 151;
+    rpc.set_blockhashes(Seq::of([
+        (blockhash(), poisoned),
+        (blockhash(), BLOCKHASH_LVBH),
+    ]));
+    rpc.set_send_scripts(vec![SendScript::confirmed(
+        TX_SLOT,
+        program_data_lines(&[bytemuck::bytes_of(&place_report(100_000_000))]),
+    )]);
+    let (client, mut rx, cache) = connected(rpc.clone()).await;
+    let first = ioc_buy("O-POISON", spot, qty());
+    submit(&client, &cache, &first);
+    assert_eq!(
+        rejected_reason(&settled(&client, &mut rx).await, first.client_order_id()),
+        format!(
+            "{DERIVERSE_SUBMIT_ERROR}: getLatestBlockhash: last valid block height {poisoned} is \
+             above context slot {BLOCKHASH_SLOT} + 150"
+        )
+    );
+    assert_eq!(rpc.calls(Method::SendTransaction), 0);
+    assert_eq!(client.in_flight(), 0);
+
+    submit(&client, &cache, &ioc_buy("O-SANE", spot, qty()));
+    assert_eq!(
+        shape(&settled(&client, &mut rx).await),
+        [
+            ("Submitted", None),
+            ("Accepted", vid(VID)),
+            ("Canceled", vid(VID))
+        ]
+    );
+    assert_eq!(rpc.calls(Method::SendTransaction), 1);
+}
+
 #[tokio::test(start_paused = true)]
 async fn identical_in_flight_order_is_submit_error_nothing_sent() {
     let spot = spot_id().await;
@@ -2066,7 +2108,7 @@ async fn an_identical_order_is_refused_unsent_once_an_expiry_proof_passed_its_lv
     assert_eq!(rpc.sent().len(), 2, "nothing sent for O-AGAIN");
 }
 
-/// Spec Invariant 11: a signature is sent at most once. `O-DONE` lands; the
+/// Spec Invariant 11: the ledger admits a signature at most once. `O-DONE` lands; the
 /// blockhash read for `O-NEXT` shows a block height past `O-DONE`'s
 /// `last_valid_block_height`, which prunes its terminal entry; then the
 /// endpoint serves `O-DONE`'s blockhash again, and `O-AGAIN`, the same order,
@@ -2840,17 +2882,18 @@ async fn transport_failure_then_lands_resolves_from_confirmation() {
     assert_eq!(rpc.calls(Method::GetTransaction), 1);
 }
 
-/// Spec §1.6 step 7: a resend's reply enters no outcome. Refused at
-/// preflight as already processed, or failed in transport, the order lands
-/// on its status as if both had answered its signature.
+/// Spec §1.6 step 7: a resend's reply enters no outcome. A resend skips
+/// preflight; refused by a node whose processed bank lacks the lookup table
+/// (agave's `-32602 invalid transaction`), or failed in transport, the order
+/// lands on its status as if both had answered its signature.
 #[tokio::test(start_paused = true)]
 async fn a_resend_answered_with_an_error_never_rejects_its_order() {
     let spot = spot_id().await;
     let rpc = Arc::new(ScriptedRpc::mainnet());
     rpc.push_resend(Err(definitive_reject(&serde_json::json!({
-        "code": -32002,
-        "message": "Transaction simulation failed: This transaction has already been processed",
-        "data": {"err": "AlreadyProcessed", "logs": []},
+        "code": -32602,
+        "message": "invalid transaction: Transaction loads an address table account that \
+                    doesn't exist",
     }))));
     rpc.push_resend(Err(SendError::Transport("connection reset".to_string())));
     // Unseen at the ten polls through 4.5 s (resends at 2 s and 4 s), then

@@ -251,7 +251,9 @@ A transaction goes through, in order (reference:
    instrument's `lut_address` table.
 3. Set fee payer = the hot wallet; set lifetime from a
    `getLatestBlockhash { blockhash, last_valid_block_height }` read for this
-   transaction.
+   transaction. A reply with no `context.slot`, or whose
+   `last_valid_block_height` is above `context.slot + MAX_PROCESSING_AGE`,
+   is a failed read.
 4. Prepend `ComputeBudget` instructions: `compute_unit_limit`,
    `compute_unit_price` (priority fee) from config.
 5. ed25519-sign with the hot-wallet keypair.

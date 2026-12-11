@@ -12,6 +12,10 @@ use nautilus_model::identifiers::{ClientId, InstrumentId};
 pub const REFERENCE_INSTRUMENT: &str = "SOL-USD-PERP.HYPERLIQUID";
 /// The Hyperliquid data client's id in the node: its factory's name.
 pub const HYPERLIQUID_CLIENT: &str = "HYPERLIQUID";
+/// The environment variable NautilusTrader's Hyperliquid data client reads a
+/// mainnet private key from when it is set. [`HyperliquidPerp`] refuses to
+/// add its client while it is.
+pub const HYPERLIQUID_KEY_VAR: &str = "HYPERLIQUID_PK";
 
 /// One reference sample: best bid and ask, USD; the time the sample was
 /// received and the source's own time of it, both UNIX ns.
@@ -102,8 +106,21 @@ impl HyperliquidPerp {
     }
 }
 
+/// Refuses a Hyperliquid private key in the environment (`set`): the data
+/// client would build a signer from it, and the quoter signs nothing on
+/// Hyperliquid.
+fn refuse_key(set: bool) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !set,
+        "{HYPERLIQUID_KEY_VAR} is set: unset it. drv-quoter reads Hyperliquid's public quotes \
+         and takes no Hyperliquid key"
+    );
+    Ok(())
+}
+
 impl Reference for HyperliquidPerp {
     fn add_clients(&self, builder: LiveNodeBuilder) -> anyhow::Result<LiveNodeBuilder> {
+        refuse_key(std::env::var_os(HYPERLIQUID_KEY_VAR).is_some())?;
         builder.add_data_client(
             None,
             Box::new(HyperliquidDataClientFactory::new()),
@@ -215,5 +232,12 @@ mod tests {
                 Some(ClientId::from(HYPERLIQUID_CLIENT))
             )]
         );
+    }
+
+    #[test]
+    fn a_hyperliquid_key_in_the_environment_is_refused_by_its_variable_s_name() {
+        assert!(refuse_key(false).is_ok());
+        let msg = format!("{:#}", refuse_key(true).expect_err("refused"));
+        assert!(msg.contains("HYPERLIQUID_PK"), "{msg}");
     }
 }

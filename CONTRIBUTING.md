@@ -36,7 +36,8 @@ unless it is `#[ignore]`d with a reason string.
   quoter cannot supply a feature the adapter's manifest lacks) and runs the
   tests. The `advisories` job checks the locked dependencies against the
   RustSec database, which changes on its own: if it fails on a pull request
-  that moves no dependency, that is for a maintainer to sort out.
+  that moves no dependency, that is for a maintainer to sort out. `deny.toml`
+  lists the advisories the job ignores, each with its reason.
 - On a first contribution, CI runs once a maintainer has approved the run.
 - A pull request is merged by rebase or by squash, never with a merge commit,
   so your commits keep you as their author.

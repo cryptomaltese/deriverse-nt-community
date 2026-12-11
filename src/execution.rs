@@ -8098,6 +8098,108 @@ mod tests {
         assert!(t.entries.is_empty());
     }
 
+    /// Mainnet run 11 (`3aTchbLJ…`): two bids replaced together, both
+    /// through the best ask. Each quote's fill lines and its one fee line
+    /// fall inside its own group: the first member one fill with its fee
+    /// (104 raw), the second two fills, its fee (104 raw) on the last.
+    /// Neither rests: no entry.
+    #[test]
+    fn each_crossing_quote_of_mainnet_run_11_takes_its_own_fills_and_fee() {
+        let reply = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/mainnet_tx/3aTchbLJubpTNWtpwJ2oH5Lku7yZ7mryENTdSuAy8cYJWuXg1tbbjPwNe9ek9bF5xT9Jpn81tmQR32tL5ZD4KDpp.json"
+        ));
+        let mut t = OrderTable {
+            entries: [
+                (171_438_716, 0, 20_000_000, 54_375_000_000),
+                (171_438_984, 0, 20_000_000, 53_785_000_000),
+            ]
+            .into_iter()
+            .map(whole_entry)
+            .collect(),
+            ..Default::default()
+        };
+        let out = replace_on(&mut t, &[171_438_716, 171_438_984], &reply_logs(reply));
+        assert_eq!(
+            shown(&out),
+            [
+                "Replaced 0-171438716 0-171438987 20000000 57600000000",
+                "Filled 0-171438987 0-521227048 0.020000000 57.223800000 0.00010400 USDC",
+                "Replaced 0-171438984 0-171438988 20000000 57610000000",
+                "Filled 0-171438988 0-521227051 0.010075902 57.225000000 0.00000000 USDC",
+                "Filled 0-171438988 0-521227052 0.009924098 57.224747276 0.00010400 USDC",
+            ]
+        );
+        assert_eq!((out.anomaly, out.errors), (None, vec![]));
+        assert!(t.entries.is_empty());
+    }
+
+    /// A replace applied after a settle moved `base.head` past its lines
+    /// (the read held the new order, which was left out, and not the old,
+    /// which the deferral kept): its take-off line, below the head, still
+    /// takes the old entry off, its new order becomes the entry, and the
+    /// next read agrees: nothing is reported, and nothing twice.
+    #[test]
+    fn a_replace_applied_after_a_settle_past_its_lines_moves_the_table_once() {
+        let mut t = table(&[(700, 0, 3_000)]);
+        let mut journal = Vec::new();
+        let r = read(77, 26, &[(800, 0, 3_000)]);
+        let out = rebase(&mut t, &mut journal, 0, &r, true, &[(0, 700)], |_, q| q);
+        assert_eq!(out.left_out, [(0, 800)]);
+        assert_eq!((order_ids(&t), t.base[&0]), (vec![700], (77, 26)));
+
+        let lines = logs(&[
+            take_off(700, 0, 3_000, 20),
+            quote(800, 0, 3_000, PRICE, 21),
+            rests(0, 3_000, 22),
+        ]);
+        let applied = replace_on(&mut t, &[700], &lines);
+        assert_eq!(shown(&applied), ["Replaced 0-700 0-800 3000 77500000000"]);
+        assert_eq!((applied.anomaly, applied.errors), (None, vec![]));
+        assert_eq!(order_ids(&t), [800]);
+        journal.extend(applied.moves);
+        let next = read(78, 26, &[(800, 0, 3_000)]);
+        assert!(agrees(&as_of(&t, &journal, 0, next.head), 0, &next));
+        let out = rebase(&mut t, &mut journal, 0, &next, false, &[], |_, q| q);
+        assert_eq!(out, Rebased::default());
+    }
+
+    /// The deferral keeps an entry the read lacks. An old order of an open
+    /// replace that the read holds, for less than the table does, is moved
+    /// by the first bullet like any entry: reported, `remaining` the read's.
+    #[test]
+    fn a_re_base_moves_a_deferred_entry_the_read_holds_for_less() {
+        let mut t = table(&[(700, 0, 3_000)]);
+        let mut journal = Vec::new();
+        let r = read(77, 26, &[(700, 0, 2_000)]);
+        let out = rebase(&mut t, &mut journal, 0, &r, true, &[(0, 700)], |_, q| q);
+        assert_eq!((out.reported, out.gone), (vec![(0, 700)], vec![]));
+        assert_eq!(remaining(&t.entries), [(700, 2_000)]);
+        assert_eq!(t.entries[&(0, 700)].quantity, 3_000);
+    }
+
+    /// A replace's take-off line is read whatever its `client_id` and its
+    /// `seq_no`: here another client's id, below `base.head`.
+    #[test]
+    fn a_take_off_line_is_read_whatever_its_client_id_and_seq_no() {
+        let mut t = table(&[(700, 0, 3_000)]);
+        t.base.insert(0, (50, 100));
+        let other = line(&SpotOrderCancelReport {
+            tag: log_type::SPOT_ORDER_CANCEL,
+            client_id: ClientId(13),
+            instr_id: InstrId(0),
+            order_id: 700,
+            qty: 3_000,
+            seq_no: 20,
+            ..Default::default()
+        });
+        let lines = logs(&[other, quote(800, 0, 3_000, PRICE, 21), rests(0, 3_000, 22)]);
+        let out = replace_on(&mut t, &[700], &lines);
+        assert_eq!(shown(&out), ["Replaced 0-700 0-800 3000 77500000000"]);
+        assert_eq!((out.anomaly, out.errors), (None, vec![]));
+        assert_eq!(order_ids(&t), [800]);
+    }
+
     // ── spot_balances ──────────────────────────────────────────────────
 
     fn row(a: &str, b: &str, c: &str, d: &str) -> (String, String, String, String) {

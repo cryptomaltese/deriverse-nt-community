@@ -851,8 +851,10 @@ What to know before quoting with it:
 - **Only a resting order can be modified.** A modify before the order's
   `OrderAccepted`, or of an order the client does not hold resting, is
   denied with `DERIVERSE_NOT_RESTING`; a trigger price and a quantity at or
-  below what the order has filled are denied too. Every denial is local,
-  sends nothing, and denies the whole batch.
+  below what the order has filled are denied too, and so is an order whose
+  instrument the venue directory read at `connect` does not hold
+  (`DERIVERSE_NO_MODIFY: instrument outside the directory`). Every denial
+  is local, sends nothing, and denies the whole batch.
 - **The node times a modify out after about 25 s** (its in-flight check, at
   its defaults) with `OrderModifyRejected` naming `INFLIGHT_TIMEOUT`, and
   returns the order to its status. The replace can still land after that,

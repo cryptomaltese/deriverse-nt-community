@@ -10458,7 +10458,7 @@ async fn a_quantity_modify_sends_the_quantity_less_what_the_order_filled() {
 async fn every_deny_row_refuses_the_whole_replace_with_no_rpc() {
     let spot = spot_id().await;
     let rpc = Arc::new(ScriptedRpc::mainnet());
-    let (client, mut rx, cache) = with_two_resting_orders(&rpc, vec![]).await;
+    let (mut client, mut rx, cache) = with_two_resting_orders(&rpc, vec![]).await;
     // Cached open, no entry; the command names no venue order id.
     cache_open(&cache, &gtc("O-OFF", spot, OrderSide::Buy), 799);
     let calls = rpc.total_calls();
@@ -10532,6 +10532,47 @@ async fn every_deny_row_refuses_the_whole_replace_with_no_rpc() {
     }
     assert_eq!(rpc.total_calls(), calls, "no RPC");
     assert_eq!((client.in_flight(), client.task_count()), (0, IDLE_TASKS));
+
+    // The entry's instrument outside the directory: the table keeps its
+    // entries across a reconnect whose directory no longer holds
+    // instrument 0 (it holds instrument 1 alone).
+    client.disconnect().await.unwrap();
+    only_instrument_1(&rpc).await;
+    client.connect().await.expect("reconnect");
+    let calls = rpc.total_calls();
+    let outside = buy();
+    let cause = Some(outside.command_id);
+    client.modify_order(outside).unwrap();
+    assert_eq!(
+        modify_outcomes(&drained_orders(&mut rx)),
+        [(
+            "ModifyDenied",
+            "O-BUY".to_string(),
+            vid(700),
+            no("instrument outside the directory"),
+            cause
+        )]
+    );
+    assert_eq!(rpc.total_calls(), calls, "no RPC");
+}
+
+/// The venue directory holds instrument 1 alone: instrument 0's account,
+/// renumbered 1, over a third token; instrument 0 is no longer listed.
+async fn only_instrument_1(rpc: &ScriptedRpc) {
+    second_spot_instrument(rpc, 9).await;
+    let mut instr1 = instr_snapshot_with_tob(1, 2);
+    for (at, value) in [
+        (offset_of!(InstrAccountHeader, instr_id), 1u32),
+        (offset_of!(InstrAccountHeader, asset_token_id), 3),
+    ] {
+        instr1[at..at + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    let instr1_account = Pubkey::new_from_array([41u8; 32]).to_string();
+    rpc.set_program_accounts(DrvAccountType::Instr as u32, vec![(instr1_account, instr1)]);
+    let dir = resolve_directory(rpc, &program_id(), PROGRAM_VERSION)
+        .await
+        .expect("directory");
+    assert_eq!(dir.instruments.keys().collect::<Vec<_>>(), [&1]);
 }
 
 /// Spec §1.9 Replace, the deny rows: not connected; an entry whose order

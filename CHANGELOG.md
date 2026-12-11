@@ -14,8 +14,9 @@
   `OrderModifyRejected` per order (`DERIVERSE_NOT_RESTING` for venue errors 175 and 212, the
   endpoint's reason at preflight, `DERIVERSE_PROGRAM_ERROR`, `DERIVERSE_EXPIRED`). A modify the
   quote replace cannot carry is denied locally, with nothing sent: members on two instruments,
-  more than 12, two naming one order, a trigger price, an order not resting, a quantity at or
-  below what the order filled, post-only and plain orders together, and an order whose replace
+  more than 12, two naming one order, a trigger price, an order not resting, an order whose
+  instrument is outside the venue directory, a quantity at or below what the order filled,
+  post-only and plain orders together, and an order whose replace
   is still in flight (`execution::DERIVERSE_MODIFY_IN_FLIGHT`, new). A fill of the old order
   that came before the replace reaches the node as the order's `OrderFilled`, or as a fill the
   node infers from the old order's status report sent just before `OrderUpdated`. A replace

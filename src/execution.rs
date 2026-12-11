@@ -82,9 +82,11 @@
 //! synchronous, nothing built or sent, one `OrderModifyDenied` per member
 //! under its own command: not connected; members on two instruments, more
 //! than 12, two naming one entry; a trigger price; no entry, or its order
-//! absent from the cache or closed (`DERIVERSE_NOT_RESTING`); a member of an
+//! absent from the cache or closed (`DERIVERSE_NOT_RESTING`); an entry
+//! whose instrument is outside the directory; a member of an
 //! open replace or of a reservation ([`DERIVERSE_MODIFY_IN_FLIGHT`]); a new quantity at or below
-//! the filled one; post-only and plain members together. A member a
+//! the filled one; post-only and plain members together, read only when no
+//! member is denied before it. A member a
 //! per-member row denies denies the batch, the others `DERIVERSE_NO_MODIFY:
 //! another member was denied`. A member's `OrderModifyDenied`,
 //! `OrderModifyRejected` and `OrderUpdated` carry its `ModifyOrder`'s id as
@@ -2375,9 +2377,10 @@ impl Resting {
     }
 
     /// The quantity of an order a read finds resting for `remaining` and
-    /// that no applied report placed in the table: its submit's `P.qty`,
-    /// else the cached order's of its venue order id at the last cache
-    /// read, each when at least `remaining`; else `remaining`.
+    /// that no applied report placed in the table: its submit's `P.qty` or
+    /// its replace's `carried + P.qty`, else the cached order's of its venue
+    /// order id at the last cache read, each when at least `remaining`; else
+    /// `remaining`.
     fn quantity_of(&self, key: &OrderKey, remaining: i64) -> i64 {
         quantity_of(&self.placed, &self.cached, key, remaining)
     }
@@ -5100,19 +5103,20 @@ impl DeriverseExecutionClient {
         let mut quotes = Vec::new();
         let mut post_only = HashSet::new();
         for ((m, key), (_, open)) in modifies.iter().zip(keys).zip(cached) {
-            let rests = key.and_then(|key| {
-                let entry = *resting.table.entries.get(&key)?;
-                Some((key, entry, transport.ctxs.get(&key.0)?.asset_decs))
-            });
-            let reason = match (rests, open) {
+            let rests = key.and_then(|key| Some((key, *resting.table.entries.get(&key)?)));
+            // The asset decimals of the entry's instrument, when the
+            // directory holds it.
+            let decs = rests.and_then(|(key, _)| Some(transport.ctxs.get(&key.0)?.asset_decs));
+            let reason = match (rests, decs, open) {
                 _ if m.trigger_price.is_some() => Some(no("trigger price")),
-                (Some((key, ..)), Some(_))
+                (Some(_), None, Some(_)) => Some(no("instrument outside the directory")),
+                (Some((key, _)), Some(_), Some(_))
                     if in_flight.contains(&m.client_order_id)
                         || resting.reserved.contains(&key) =>
                 {
                     Some(DERIVERSE_MODIFY_IN_FLIGHT.to_owned())
                 }
-                (Some((key, entry, decs)), Some(is_post_only)) => {
+                (Some((key, entry)), Some(decs), Some(is_post_only)) => {
                     let filled = entry.quantity - entry.remaining;
                     let qty = m
                         .quantity

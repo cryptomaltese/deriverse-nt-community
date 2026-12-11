@@ -1113,7 +1113,8 @@ the adapter authenticates the venue, not the Strategy.
     is disallowed.
 15. No local price-band, price-step, notional-floor, or minimum-size check
     exists in the execution client or `drv-spot-order` beyond Invariant 13's wire-encoding
-    guard and Invariant 14's balance-derivation guard; the venue's 130 /
+    guard, Invariant 14's balance-derivation guard and `replace`'s distance from the
+    level-0 price (§2.6); the venue's 130 /
     131 / 132 rejections (§1.4) and the NT RiskEngine own that policy.
 16. `generate_order_status_report(s)` is `Err` while the client is not
     connected, never an empty answer.

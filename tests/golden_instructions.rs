@@ -1,5 +1,5 @@
 //! Golden instruction encodings vs @deriverse/kit.
-//! Fixture: tests/fixtures/goldens.json (kit 1.0.74, offline generation).
+//! Fixture: tests/fixtures/goldens.json (kit 1.0.77, offline generation).
 
 use std::str::FromStr;
 

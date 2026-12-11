@@ -41,7 +41,8 @@ use nautilus_model::enums::{
     TriggerType,
 };
 use nautilus_model::events::{
-    AccountState, OrderAccepted, OrderCanceled, OrderEventAny, OrderPendingUpdate, OrderSubmitted,
+    AccountState, OrderAccepted, OrderCanceled, OrderEventAny, OrderPendingCancel,
+    OrderPendingUpdate, OrderSubmitted,
 };
 use nautilus_model::identifiers::{
     ClientId as NtClientId, ClientOrderId, InstrumentId, OrderListId, StrategyId, Symbol,
@@ -11135,22 +11136,24 @@ async fn a_mass_cancel_landing_after_a_replace_cancels_the_new_order_and_rejects
 
 /// Spec Invariant 17: a replace's retained ledger entry is re-polled at the
 /// next `connect`, holding no order of the cache, and resolves by its rows.
-/// The order the cache holds pending its update is named by that entry: no
-/// warning of an order in flight with no ledger entry.
+/// The order the cache holds pending its update, found on chain at
+/// `connect` (no submit entry names it), is named by that entry: no warning
+/// of an order in flight with no ledger entry.
 #[tokio::test(start_paused = true)]
 async fn reconnect_repolls_a_retained_replace_and_warns_of_no_member() {
     let spot = spot_id().await;
     let rpc = Arc::new(ScriptedRpc::mainnet());
+    let (mut client, mut rx, cache) = with_a_cached_order_on_chain(&rpc).await;
     let mut script = SendScript::confirmed(
-        TX_SLOT + 1,
-        replace_logs(VID, QTY_RAW, 800, QTY_RAW, 76_500_000_000, 20),
+        905,
+        replace_logs(700, 60_000_000, 800, 60_000_000, 76_500_000_000, 5_001),
     );
-    script.status = Seq::of([None, Some(confirmed_status(TX_SLOT + 1, None))]);
-    let (mut client, mut rx, cache) = with_resting_order(&rpc, vec![script]).await;
+    script.status = Seq::of([None, Some(confirmed_status(905, None))]);
+    rpc.set_send_scripts(vec![script]);
     client
-        .modify_order(modify(spot, "O-REST", None, None, Some("76.500000000")))
+        .modify_order(modify(spot, "O-REST", vid(700), None, Some("76.500000000")))
         .unwrap();
-    eventually(|| rpc.sent().len() == 2 && rpc.status_calls(&tx_signature(&rpc.sent()[1])) == 1)
+    eventually(|| rpc.sent().len() == 1 && rpc.status_calls(&tx_signature(&rpc.sent()[0])) == 1)
         .await;
     client.disconnect().await.unwrap();
     assert_eq!(client.in_flight(), 1, "retained across the teardown");
@@ -11166,7 +11169,7 @@ async fn reconnect_repolls_a_retained_replace_and_warns_of_no_member() {
             UnixNanos::default(),
             UnixNanos::default(),
             false,
-            vid(VID),
+            vid(700),
         )))
         .expect("pending update");
     capture_logs();
@@ -11177,8 +11180,55 @@ async fn reconnect_repolls_a_retained_replace_and_warns_of_no_member() {
     );
     assert_eq!(
         rpc.calls(Method::SendTransaction),
-        2,
+        1,
         "re-polled, never re-sent"
+    );
+    let warned = captured_logs()
+        .into_iter()
+        .filter(|(_, msg)| msg.contains("[log:in-flight-no-ledger-entry]"))
+        .count();
+    assert_eq!(warned, 0);
+}
+
+/// Spec Invariant 17, the warning of an order in flight with no ledger
+/// entry: an order found on chain at `connect` (no submit entry names it)
+/// that the cache holds pending its cancel, whose cancel's entry is
+/// retained and re-polled at the next `connect`, is named by that entry: no
+/// warning.
+#[tokio::test(start_paused = true)]
+async fn reconnect_warns_of_no_order_pending_a_cancel_of_the_ledger() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let (mut client, mut rx, cache) = with_a_cached_order_on_chain(&rpc).await;
+    let mut script = cancel_script();
+    script.status = Seq::of([None, Some(confirmed_status(TX_SLOT, None))]);
+    rpc.set_send_scripts(vec![script]);
+    client
+        .cancel_order(cancel(spot, "O-REST", vid(700)))
+        .unwrap();
+    eventually(|| rpc.sent().len() == 1 && rpc.status_calls(&tx_signature(&rpc.sent()[0])) == 1)
+        .await;
+    client.disconnect().await.unwrap();
+    cache
+        .borrow_mut()
+        .update_order(&OrderEventAny::PendingCancel(OrderPendingCancel::new(
+            trader_id(),
+            strategy_id(),
+            spot,
+            ClientOrderId::from("O-REST"),
+            Some(account_id()),
+            UUID4::new(),
+            UnixNanos::default(),
+            UnixNanos::default(),
+            false,
+            vid(700),
+        )))
+        .expect("pending cancel");
+    capture_logs();
+    client.connect().await.expect("reconnect");
+    assert_eq!(
+        shape(&settled(&client, &mut rx).await),
+        [("Canceled", vid(700))]
     );
     let warned = captured_logs()
         .into_iter()

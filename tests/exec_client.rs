@@ -5806,7 +5806,7 @@ async fn a_fill_that_no_hint_named_is_found_by_the_scan_one_interval_later() {
     assert_eq!(rpc.calls(Method::GetSignaturesForAddress), 1);
     assert_eq!(rpc.transaction_calls(), ["SWAP", "OTHER"]);
     let applied =
-        ["deriverse: scan applied tx SWAP at slot 905: 1 event(s) of ours [log:scan-apply]"];
+        ["deriverse: scan applied tx SWAP at slot 905 to orders of ours: 1 effect(s) [log:scan-apply]"];
     assert_eq!(scan_applies(), applied);
 
     // Settled: later passes read, agree, and scan nothing.

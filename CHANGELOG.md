@@ -139,7 +139,9 @@
   the read's head and equal in quantity to such first fills, now moves the entry at a later
   read, and reaches the node in no event when a fill the client reads empties the order first.
   A read whose order accounts still hold an order after a read past its leaving was settled
-  still makes it an entry again.
+  still makes it an entry again. A read that differs from the table by such fills and by
+  something else besides (a fill the client has not applied) is acted on as before, the
+  applied fill counted twice.
 
 ### Changed
 
@@ -155,9 +157,13 @@
 - **`getTransaction` counts the venue program's instructions**, top-level and inner, each
   program read through the message's account keys and `meta.loadedAddresses`; none when the
   reply holds no inner instructions.
-- **A transaction the scan applies that gives an event is logged at `info`**, `deriverse: scan
-  applied tx <signature> at slot <slot>: <n> event(s) of ours [log:scan-apply]`; one that gives
-  none, such as another trader's transaction with no line of ours, logs nothing.
+- **A transaction the scan applies to an order of the client's is logged at `info`**,
+  `deriverse: scan applied tx <signature> at slot <slot> to orders of ours: <n> effect(s)
+  [log:scan-apply]`. An effect is an event of the order, the status report sent in an event's
+  place, or a line of the client's own cancel that names no order it holds. A transaction with
+  none, such as another trader's with no line of ours, logs nothing; nor does a cancel of the
+  client's own whose lines name none of its targets, where each target's `OrderCancelRejected`
+  is the record.
 - **A reconcile check is a divergence only at a slot newer than the last the feed applied.**
   The data client's check of each instrument every `reconcile_interval_secs` compares the top
   prices it reads with the last quote's. A check that found other prices was counted in

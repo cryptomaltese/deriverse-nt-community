@@ -161,7 +161,8 @@ Because Deriverse has no gateway, this adapter speaks Solana directly:
 | Market-data client (`data.rs`, `factories.rs`) | **Live-proven on Solana mainnet**, wired into Nautilus |
 | Order execution **through Nautilus**, spot IOC orders | **Live-proven on Solana mainnet**. See [Execution](#execution) below |
 | Resting orders (GTC LIMIT, post-only), their cancel and mass cancel | **Run on Solana mainnet, through the client and inside a node.** The order is sent and rests, a cancel is a transaction, a fill by another trader's order is reported to the node, the order status reports state the client's table of resting orders, and a client that connects reads the orders the wallet has resting. See [Execution](#execution) below for what ran and what did not |
-| Modify, reduce-only | **Not implemented** — denied locally, nothing sent |
+| Replace of resting orders (`modify_order`, `modify_orders`) | **Built and tested offline; the client's path has not run on mainnet yet.** One transaction, the venue's quote replace, for up to 12 resting orders of one instrument, all or none. The instruction itself ran on mainnet on 2026-12-11 through `drv-spot-order replace`: one and two quotes, an ask before a bid, post-only, a quantity up and down, a bid locking the whole balance, and its refusals (175 at preflight, 132). See [Replacing quotes](#replacing-quotes) below |
+| Reduce-only | **Not implemented** — denied locally, nothing sent |
 | Dropping a quote subscription (`unsubscribe_quotes`) | **Not implemented** — a subscription stays fed, and is fed again after every reconnect, until the client is reset |
 | Perpetual futures | Fixture-proven, waiting on the venue's perp launch |
 | Python bindings | Not started |
@@ -573,9 +574,9 @@ order with time in force IOC or GTC, submitted through `submit_order(...)` in
 a strategy, reaches the venue as an IOC. The `ExecutionClient` registers a
 Nautilus **Cash** account — no margin or leverage accounting on the Nautilus
 side, matching spot. A LIMIT order with any other time in force but GTC,
-post-only on an order that does not rest, reduce-only and `modify_order` are
-not implemented — a strategy that tries one gets a local `OrderDenied` or
-`OrderModifyDenied`, with nothing sent to the venue. The same wallet is also
+post-only on an order that does not rest and reduce-only are not implemented
+— a strategy that tries one gets a local `OrderDenied`, with nothing sent to
+the venue. The same wallet is also
 used directly by the `drv-spot-order` binary and this crate's own transaction
 layer, with no Nautilus node involved.
 
@@ -799,6 +800,61 @@ cancelled one order from a strategy inside a node. Release 0.2.2 repeated them t
 commit `5ebd214`, and rested two orders from a strategy, one cancelled by a mass cancel.
 Release 0.3.0 repeated them on 2026-12-11 at commit `6a9ca04`, the same way.
 
+#### Replacing quotes
+
+`modify_order` and `modify_orders` replace resting orders with the venue's
+quote replace: one transaction per command, for up to 12 orders of one
+instrument, that lands or fails whole. A two-sided requote is one call:
+
+```rust
+self.modify_orders(
+    vec![
+        (bid_id, None, Some(new_bid_price), None),
+        (ask_id, None, Some(new_ask_price), None),
+    ],
+    None,
+    None,
+)?;
+```
+
+Each order keeps its client order id and moves to a new venue order id: one
+`OrderUpdated` per order, under that order's own modify command, at the
+price the venue placed the new order at. The node keeps the old venue order
+id as an alias of the order. A replace that fails is one
+`OrderModifyRejected` per order, and every order keeps its old price and
+id: `DERIVERSE_NOT_RESTING` when one of the orders no longer rests (the
+whole batch fails, so the strategy re-issues the survivors), the venue's
+reason when it refuses the transaction (132: the balance does not cover the
+new orders), `DERIVERSE_EXPIRED` when it never lands.
+
+What to know before quoting with it:
+
+- **Every replace is a new venue order**, at an unchanged price and for a
+  smaller quantity too: the order joins the back of the queue each time.
+- **A fill that races the replace grows the order.** The new order is sized
+  when the replace is sent; a fill of the old order that lands first is not
+  netted out by the venue, and the order's quantity becomes the quantity you
+  asked for plus that fill. The fill reaches the node either way: as the
+  order's `OrderFilled`, or as a fill the node infers from the order's status
+  report, just before the `OrderUpdated`.
+- **One order type per batch.** Post-only orders and plain orders cannot be
+  replaced in one `modify_orders`: the batch is denied
+  (`DERIVERSE_NO_MODIFY: one order type per replace`).
+- **One replace in flight per order.** A modify of an order whose replace is
+  not resolved yet is denied with `DERIVERSE_MODIFY_IN_FLIGHT`: wait for its
+  `OrderUpdated` or `OrderModifyRejected`, about one confirmation, before
+  the next price.
+- **Only a resting order can be modified.** A modify before the order's
+  `OrderAccepted`, or of an order the client does not hold resting, is
+  denied with `DERIVERSE_NOT_RESTING`; a trigger price and a quantity at or
+  below what the order has filled are denied too. Every denial is local,
+  sends nothing, and denies the whole batch.
+- **The node times a modify out after about 25 s** (its in-flight check, at
+  its defaults) with `OrderModifyRejected` naming `INFLIGHT_TIMEOUT`, and
+  returns the order to its status. The replace can still land after that,
+  until its blockhash expires, and its `OrderUpdated` then still moves the
+  order. Treat that rejection as "not known yet", not as "failed".
+
 #### 4. Set up your wallet
 
 Deriverse is non-custodial, so "your account" is a Solana keypair you control
@@ -972,9 +1028,9 @@ and safe to run against mainnet at any time:
 | `drv-probe soak --minutes N` | Runs the real data client for N minutes and verifies quote monotonicity and reconciliation |
 | `drv-capture` | Saves an instrument account snapshot into `tests/fixtures/` |
 | `drv-setup` | Wallet onboarding — `keygen`, `check`, `init-deposit` (**sends transactions**) |
-| `drv-spot-order` | Attended spot order `place` / `cancel` / `replace`, bypassing Nautilus; each takes `--side bid\|ask`, since the venue's cancel names the side. `replace` sends the venue's quote replace (instruction 34) of one resting order, `--old <id> --side --price --qty`, or of two with `--old2 --side2 --price2 --qty2`; `--post-only` sends order type 3. It prints the outcome, the compute units and the transaction's report lines. The `ExecutionClient` does not send this instruction (**sends transactions**) |
+| `drv-spot-order` | Attended spot order `place` / `cancel` / `replace`, bypassing Nautilus; each takes `--side bid\|ask`, since the venue's cancel names the side. `replace` sends the venue's quote replace (instruction 34) of one resting order, `--old <id> --side --price --qty`, or of two with `--old2 --side2 --price2 --qty2`; `--post-only` sends order type 3. It prints the outcome, the compute units and the transaction's report lines. The `ExecutionClient` sends the same instruction for `modify_order` and `modify_orders` (**sends transactions**) |
 | `drv-exec-live` | Attended harness that submits a spot IOC order through the `ExecutionClient` itself — the worked reference for driving it outside a strategy. Its `rest-cancel` and `rest-touch` commands rest an order and cancel it, and `sell-back --qty q` (0.02 to 0.08) sells as taker what a run bought (**sends transactions**) |
-| `drv-node` (example) | One `LiveNode` at its default config with both clients and a strategy that sends one order on the first quote — the worked reference for running the adapter in a node. Its `rest-cancel` and `rest-touch` commands rest the order from the strategy and cancel it, as `drv-exec-live`'s do through the client; `rest-touch --qty q` rests 0.02 to 0.06, and `rest-mass-cancel` cancels the order with one mass cancel (**sends transactions**) |
+| `drv-node` (example) | One `LiveNode` at its default config with both clients and a strategy that sends one order (two for `rest-replace`) on the first quote — the worked reference for running the adapter in a node. Its `rest-cancel` and `rest-touch` commands rest the order from the strategy and cancel it, as `drv-exec-live`'s do through the client; `rest-touch --qty q` rests 0.02 to 0.06, and `rest-mass-cancel` cancels the order with one mass cancel. `rest-replace` rests a bid and an ask, replaces both with one `modify_orders`, then the ask alone with `modify_order`, and cancels them, printing each event (**sends transactions**) |
 
 ```sh
 cargo run --bin drv-probe -- version
@@ -983,6 +1039,7 @@ cargo run --example drv-node -- post-only --keypair <path>
 cargo run --example drv-node -- rest-cancel --keypair <path> [--below-bps <b>]
 cargo run --example drv-node -- rest-mass-cancel --keypair <path> [--below-bps <b>]
 cargo run --example drv-node -- rest-touch --keypair <path> [--wait-secs <s>] [--qty <q>]
+cargo run --example drv-node -- rest-replace --keypair <path> [--below-bps <b>]
 ```
 
 `rest-mass-cancel`'s mass cancel takes every order the wallet has resting on

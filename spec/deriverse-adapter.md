@@ -142,6 +142,10 @@ its own preflight simulation (Invariant 15):
 | `order_type = 3` at a price that would trade | not refused: placed whole at another price, the one its tag-10 line carries (the rule that picks it is open: §7) |
 | `SpotOrderCancel` of an order that does not rest on that side | `NodeWasNotFound` (175, `errors.rs:314`) |
 | `SpotOrderCancel` or `SpotMassCancel` by a client with no `SpotOrders` row for the instrument (§1.8) | 212 (`errors.rs:380`) |
+| `SpotQuotesReplace` with `bail_on_order_not_found = 1`, a quote's `old_id` not resting on its side | `NodeWasNotFound` (175); the instruction fails whole |
+| `SpotQuotesReplace` whose new orders the client's free balance does not cover, each old order's funds freed first | `InsufficientFunds` (132); the instruction fails whole |
+| `SpotQuotesReplace`, each quote | its old order goes; a new order, of a new `order_id`, is placed as a `NewSpotOrder` with `ioc = 0` and the instruction's `order_type`; its tag-10 line carries `order_type = 0` whatever the instruction's |
+| `SpotQuotesReplace`, its lines | one tag-13 line per quote, in quote order; then per quote its tag-10 line, the tag-11 and tag-15 lines of what it trades, and a tag-12 line when some of it rests: the quotes of side 0 first, then those of side 1, each side in quote order |
 
 Quantities are `CappedI64`; scaling splits per instruction:
 order `amount`/`qty` fields scale by `10^asset_token_decs_count` (kit
@@ -180,6 +184,18 @@ submit, `b = market_slippage_bps`: buy `⌈ask·(10 000 + b) / 10 000⌉`, sell
 §1.9 pre-send row. A LIMIT's wire `price` is the order's `Price` in raw `DF`
 units, by integer arithmetic.
 
+NT modify mapping (spot). A `ModifyOrder` is one quote of the entry `E` it
+names (§1.9 Table, the entry lookup); a `BatchModifyOrders` is one quote per
+member, in member order. The instruction's `order_type` is 3 when every
+member's cached order is post-only, else 0; its `instr_id` the members'.
+
+| Quote field | Value |
+|---|---|
+| side | `E.side` |
+| `new_price` | the command's `price` in raw `DF` units, by integer arithmetic; else `E.price` |
+| `new_qty` | `qty_to_raw(quantity, asset_token_decs_count) − (E.quantity − E.remaining)`; else `E.remaining` |
+| `old_id` | `E`'s `order_id` |
+
 ### 1.5 Transaction logs (the fill path)
 
 A log line with prefix `Program data: ` that the venue program emitted
@@ -206,7 +222,7 @@ Tags the adapter decodes (`log.rs` tag module):
 | 10 `SPOT_PLACE_ORDER` | `SpotPlaceOrderReport { tag, ioc, side, order_type, client_id, order_id, qty, price, instr_id, time, seq_no }` | `P`, §1.9 |
 | 11 `SPOT_FILL_ORDER` | `SpotFillOrderReport { tag, side, client_id, order_id, qty, crncy, price, rebates, seq_no }`; `side`, `client_id`, `order_id` are the matched resting order's; a spot-pool line has `client_id = 0`, `order_id = 0`, `rebates = 0` and a price off the step | `F`, §1.9 |
 | 12 `SPOT_NEW_ORDER` | `SpotNewOrderReport { tag, side, qty, crncy, seq_no }`: a remainder rests; no `order_id` | `N`, §1.9 |
-| 13 `SPOT_ORDER_CANCEL` | `SpotOrderCancelReport { tag, side, client_id, instr_id, time, order_id, qty, crncy, seq_no }` | `C`, §1.9; `drv-spot-order cancel`: the cancel's proof |
+| 13 `SPOT_ORDER_CANCEL` | `SpotOrderCancelReport { tag, side, client_id, instr_id, time, order_id, qty, crncy, seq_no }` | `C`, §1.9: a cancel's and a replace's take-off; `drv-spot-order cancel`: the cancel's proof |
 | 14 `SPOT_ORDER_REVOKE` | `SpotOrderRevokeReport { tag, side, client_id, order_id, qty, crncy, seq_no }`: the program took a resting order off the book inside another order's matching | `C`, §1.9 |
 | 15 `SPOT_FEES` | `SpotFeesReport { tag, ref_client_id, fees, ref_payment, seq_no }`, `fees` in crncy raw | commission, §1.9 |
 | 16 `SPOT_PLACE_MASS_CANCEL` | `SpotPlaceMassCancelReport { tag, client_id, instr_id, time, seq_no }` | heads a mass cancel's tag-17 lines |
@@ -427,22 +443,29 @@ of a take-off wait (Apply), that hand-over's time. Prices and quantities of
 an event come from the logs, never the NT order.
 
 **Table.** The client holds its resting orders, `(instr_id, order_id) →
-{ side, price, quantity, remaining }` in raw units, and per instrument `base
+{ side, price, quantity, remaining }` in raw units, `quantity` being its
+order's whole quantity across its venue orders (`P.qty` of the submit that
+made it, `carried + P.qty` of the replace that did, Apply), and per instrument `base
 = (slot, head)`: the last settled order-state read (§1.8), else the one
 Apply's first row gives, whether it is marked (Settle), and its journal:
 each movement of its entries by an applied report, in the order applied,
 as the report's `seq_no`, the order, and what the report did to its entry
 (made it, took `qty` off its `remaining`, or took it off). A read settled
 (Settle, Re-base) drops the movements of `seq_no <` its head; a `connect`
-that takes a read as the table drops all of them. An order-state
-pass (Read) that finds an instrument with no entry, no `SpotOrders` row in
-the ClientPrimary the client last read and no open submit (Apply) drops its
-`base`, its unsettled read and its journal, and unmarks it. For an instrument with no `base` the scan applies nothing
+that takes a read as the table drops all of them. An open placement of an
+instrument is a submit or a replace entry of the ledger on it that a poll
+can still resolve: neither terminal, nor retained on the anomaly row, nor
+left unpolled at `connect` (Invariant 17); an open replace of an order, an
+open placement that is a replace with the order among its members. An
+order-state pass (Read) that finds an instrument with no entry, no
+`SpotOrders` row in the ClientPrimary the client last read and no open
+placement drops its `base`, its unsettled read and its journal, and
+unmarks it. For an instrument with no `base` the scan applies nothing
 and no line is below its head. An entry's
 order, whose `ClientOrderId` its events carry, is the first of: the order
-of the submit whose `P` carried the entry's `order_id`, whichever made the
-entry, Apply's first row or a re-base for a submit retained on the anomaly
-row; the order the node registered under the entry's `VenueOrderId`
+of the submit, or of the replace member, whose `P` carried the entry's
+`order_id`, whichever made the entry, Apply or a re-base for a placement
+retained on the anomaly row; the order the node registered under the entry's `VenueOrderId`
 (`register_external_order`, §2.4); the cache's order under that
 `VenueOrderId` at the client's last read of the cache. The cache is read on
 the node's thread only, at `connect` and in each command and report method
@@ -454,7 +477,10 @@ the entry's `OrderStatusReport` (below) is sent, as the line leaves the
 entry. The node books its fill as it does a re-base's (a node that holds
 no order under that `VenueOrderId`: §2.4 `register_external_order`; one that
 filters unclaimed external orders: §7). Any other event for an entry with no
-order is not emitted, one `error`.
+order is not emitted, one `error`. The entry a command names (the entry
+lookup): the one its venue order id names; else the one the venue order id
+of the cached order of its client order id names; else the one whose order
+is its client order id; else none.
 
 **Submit.** Each submit transaction carries exactly one `NewSpotOrder`. A
 `SubmitOrder` whose order is absent from the cache or closed is logged and
@@ -475,9 +501,9 @@ nothing after it, at the next `connect` neither: its order stays in flight.
 | `Confirmed{err: None}` | the transaction is applied (below) | terminal; retained on the anomaly row |
 | transport failure (§1.6) | none until a row above | retained |
 
-**Cancel.** `cancel_order` reads the command's `venue_order_id`, else the
-cached order's. None, or one that names no entry:
-`OrderCancelDenied(DERIVERSE_NOT_RESTING)`, nothing sent. Else the entry's
+**Cancel.** `cancel_order` reads the entry the command names (Table). None:
+`OrderCancelDenied(DERIVERSE_NOT_RESTING)`, with the command's venue order
+id, else the cached order's, nothing sent. Else the entry's
 cancel, whose transaction carries `SpotOrderCancel { side, instr_id,
 order_id }` and goes through §1.6; every `OrderCancelRejected` and
 `OrderCancelDenied` carries `causation_id` = the command's id:
@@ -486,7 +512,7 @@ order_id }` and goes through §1.6; every `OrderCancelRejected` and
 |---|---|---|
 | client not connected | `OrderCancelDenied(DERIVERSE_SUBMIT_ERROR: not connected)` (Invariant 6); nothing built or sent | none |
 | pre-send failure: a blockhash or build error, a signature equal to another entry's or a `last_valid_block_height` below the ledger's block height (Inv 11) | `OrderCancelRejected(DERIVERSE_SUBMIT_ERROR: <e>)`; nothing sent | none |
-| `Confirmed{err: None}` | the transaction is applied (below), after its take-off wait: a tag-13 line that names the order is its cancel (Apply, the fifth row and the exception); with no such line in a whole transaction, `OrderCancelRejected(DERIVERSE_PROGRAM_ERROR: no cancel report)`; in one not whole, or with null logs: nothing, error logged | terminal; retained when not whole or null |
+| `Confirmed{err: None}` | the transaction is applied (below), after its take-off wait: a tag-13 line that names the order is its cancel (Apply, the fifth row and the exception); with no such line in a whole transaction, `OrderCancelRejected(DERIVERSE_PROGRAM_ERROR: no cancel report)`, but for a target that a replace of the ledger names as a member's old order while that replace is not terminal or its transaction is applied; in one not whole, or with null logs: nothing, error logged | terminal; retained when not whole or null |
 | `Rejected` or `Confirmed` whose `err` equals `{"InstructionError":[2,{"Custom":175}]}` or the same with 212 (§1.4) | `OrderCancelRejected(DERIVERSE_NOT_RESTING)`; the entry stays (Invariant 20): the settling read decides (below) | terminal |
 | any other `Rejected{reason}` | `OrderCancelRejected(reason)` | terminal |
 | any other `Confirmed{err: Some(e)}` | `OrderCancelRejected(DERIVERSE_PROGRAM_ERROR: <e>)` | terminal |
@@ -499,6 +525,42 @@ side when it names one. No such entry: nothing. With a side: one
 carries `SpotMassCancel { instr_id }` and whose rows are the cancel's, read
 per targeted entry: each entry in the order's place, a tag-17 line in the
 tag-13 line's. `batch_cancel_orders`: one `cancel_order` per member.
+
+**Replace.** `modify_order` and `batch_modify_orders` are one replace per
+command: one transaction carrying one `SpotQuotesReplace` (§1.4, the NT
+modify mapping), through §1.6. Its ledger entry holds the command's id, the
+instrument, and per member, in quote order, its `ModifyOrder`'s id, its
+order and its entry's key. Every `OrderModifyDenied` and
+`OrderModifyRejected` of a member carries `causation_id` = its
+`ModifyOrder`'s id and `venue_order_id` = its entry's, else the command's.
+The deny rows are read in this order; the first a member meets is its
+reason; a member row denies every other member with `DERIVERSE_NO_MODIFY:
+another member was denied`; nothing is built or sent:
+
+| # | Condition | Of | Reason |
+|---|---|---|---|
+| 1 | client not connected | batch | `DERIVERSE_SUBMIT_ERROR: not connected` |
+| 2 | members' commands or entries on two instruments; more than `MAX_QUOTE_ORDERS` (drv-models: 12) members; two members naming one entry | batch | `DERIVERSE_NO_MODIFY: members on two instruments`, `…: more than 12 members`, `…: two members naming one entry` |
+| 3 | `trigger_price` | member | `DERIVERSE_NO_MODIFY: trigger price` |
+| 4 | no entry, or its order absent from the cache or closed | member | `DERIVERSE_NOT_RESTING` |
+| 5 | the order has an open replace (Table) | member | `DERIVERSE_MODIFY_IN_FLIGHT` |
+| 6 | `new_qty ≤ 0` | member | `DERIVERSE_NO_MODIFY: quantity at or below the filled quantity` |
+| 7 | post-only and not post-only members | batch | `DERIVERSE_NO_MODIFY: one order type per replace` |
+
+| Outcome | NT events, per member | Ledger |
+|---|---|---|
+| pre-send failure: a price that is no multiple of `1/DF` or is past `i64` in raw units, a blockhash or build error, a signature equal to another entry's or a `last_valid_block_height` below the ledger's block height (Inv 11) | `OrderModifyRejected(DERIVERSE_SUBMIT_ERROR: <e>)`; nothing sent | none |
+| task aborted by the session's end (Invariant 17) before its ledger entry | none | none |
+| `Confirmed{err: None}` | the transaction is applied (below), after its take-off wait | terminal; retained on the anomaly row |
+| `Rejected` or `Confirmed` whose `err` equals `{"InstructionError":[2,{"Custom":175}]}` or the same with 212 | `OrderModifyRejected(DERIVERSE_NOT_RESTING)` | terminal |
+| any other `Rejected{reason}` | `OrderModifyRejected(reason)` | terminal |
+| any other `Confirmed{err: Some(e)}` | `OrderModifyRejected(DERIVERSE_PROGRAM_ERROR: <e>)` | terminal |
+| `Expired` | `OrderModifyRejected(DERIVERSE_EXPIRED)` | pruned |
+| transport failure | none until a row above | retained |
+
+A node's in-flight check rejects a modify it holds unacknowledged,
+`OrderModifyRejected(INFLIGHT_TIMEOUT)`, restoring the order's status
+(Invariant 5); the replace's outcome after it applies all the same.
 
 **Apply.** Every event of a landed transaction comes from applying it: its
 signature, slot, `err`, log lines and venue instructions as `getTransaction`
@@ -522,7 +584,8 @@ line), `fees` = Σ tag-15 `fees`.
 
 One line may meet the first row and the fourth (an own order matched
 against an own entry). A transaction's events come in this order: the
-submit's `OrderAccepted`; each line's in log order, a line's taker
+submit's `OrderAccepted`; each line's in log order (a replace member's at its
+`C_i`, `P_i`, `F_i` and `N_i`), a line's taker
 `OrderFilled` before its maker one; then the submit's `OrderUpdated` or
 `OrderCanceled`, or the cancel's `OrderCancelRejected` of each target no
 line names. The fourth and fifth rows do not read a line with
@@ -537,9 +600,7 @@ CANCELED, the node booking the fills it has not; a `qty` outside `[0,` that
 order's quantity`]`, or an order of another instrument than the line's: one
 `error` and `OrderCanceled`. A line
 that names neither gives no event and one `error`, unless its
-instrument has an open submit, a submit entry of the ledger that a poll can
-still resolve: neither terminal, nor retained on the anomaly row, nor left
-unpolled at `connect` (Invariant 17). Its `(instr_id, order_id)` is then a
+instrument has an open placement (Table). Its `(instr_id, order_id)` is then a
 held order, one `warn`. A
 submit whose `P` names a held order takes it out, on the anomaly row too; on
 the first row with `N`, `OrderCanceled` then follows its `OrderFilled`s in
@@ -549,12 +610,31 @@ N.qty`, the order's `OrderStatusReport`, CANCELED, in that
 table as of a head (Settle) that row's order is an entry `{P.side, P.price,
 P.qty, N.qty}` from `N.seq_no` to the held line's `seq_no`; the anomaly
 row's is none. Every apply
-ends by dropping the held orders of each instrument with no open submit.
+ends by dropping the held orders of each instrument with no open placement.
 
-Take-off wait: a transaction that the poll of a cancel or a mass cancel of
-the ledger, or the hint (Fill path), hands over, and whose apply to the
-table at that hand-over gives a fifth-row line naming an entry with `0 ≤
-qty <` its `remaining`, is not applied; it is handed over again
+In a replace of the ledger whose members' entries are `o_1…o_n`, in quote
+order, among its lines: `C_i` = the tag-13 line naming `o_i`; the tag-10
+lines, in log order, are the members' sorted by side (a member's side: its
+`C_i`'s, else its entry's), side 0 first, each side in quote order: `P_i`;
+`P_i`'s group runs to the next tag-10 line, `F_i` = its tag-11 lines, `N_i`
+= a tag-12 line among them, `fees_i` = Σ its tag-15 `fees`; `carried_i` =
+`o_i`'s `quantity − C_i.qty`, without `C_i` its `quantity − remaining`.
+
+| Lines | Effect |
+|---|---|
+| replace, whole: each `C_i` names an entry; `n` tag-10 lines; each `P_i` with `ioc = 0` on its member's side; each `F_i` convertible by the mapping below; `N_i` iff `P_i.qty − Σ F_i.qty > 0`, with `N_i.qty` equal to it; each `fees_i` convertible | at `C_i`, the entry `o_i` goes: with `0 ≤ C_i.qty <` its `remaining`, its `OrderStatusReport` (below) with `remaining = C_i.qty`; with `C_i.qty` above it, one `error`. At `P_i`, the member's `OrderUpdated`. Per `F_i`, the member's taker `OrderFilled`. At `N_i`, the entry `{P_i.side, P_i.price, carried_i + P_i.qty, N_i.qty}`, its `base` as the first row's; for a held order, the submit's held arm in its place, of quantity `carried_i + P_i.qty` |
+| replace, any other logs: none (no line is read), not whole, a `C_i` missing or naming no entry, a tag-10 count other than `n`, `P_i.ioc ≠ 0`, a group not on its member's side (no member's), an `N` the first row does not admit or one missing, an `F` or a `fees_i` the mapping cannot convert | each `C_i` read as above; each member with its `P_i`, its `OrderUpdated` and one `OrderFilled` per `F_i` the mapping converts; no entry; error logged; ledger retained |
+
+A replace's `C_i` lines are read whatever their `seq_no` and `client_id`,
+by these rows and not the fifth. A member's `OrderUpdated`:
+`venue_order_id = "{instr_id}-{P_i.order_id}"`, `quantity = carried_i +
+P_i.qty`, `price = P_i.price`, `causation_id` = its `ModifyOrder`'s id,
+`reconciliation = false`.
+
+Take-off wait: a transaction that the poll of a cancel, a mass cancel or a
+replace of the ledger, or the hint (Fill path), hands over, and whose apply
+to the table at that hand-over gives a fifth-row line or a replace's `C_i`
+naming an entry with `0 ≤ qty <` its `remaining`, is not applied; it is handed over again
 `signature_poll_interval_ms` later, up to `HINT_ATTEMPTS` hand-overs in all,
 the last applying it as it is. The scan, the hint's hand-over of a kept
 transaction and a submit's poll apply at their hand-over.
@@ -570,9 +650,9 @@ poll of each ledger entry; the hint; the scan.
   null. A transaction the hint hands over is applied (Apply, the take-off
   wait) when each such line of it names an entry. Else it stays unapplied: kept, with its slot, log lines
   and venue instructions, when each such line that names no entry has an
-  instrument (§1.5) with an open submit (Apply); else left for the scan.
-  After each submit's outcome (Submit) the hint hands over each kept
-  transaction again. A kept transaction leaves the kept ones when it is
+  instrument (§1.5) with an open placement (Table); else left for the scan.
+  After each submit's and each replace's outcome (Submit, Replace) the hint
+  hands over each kept transaction again. A kept transaction leaves the kept ones when it is
   applied or left for the scan. They are `HINT_KEPT_MAX` at most: one more
   takes the place of the oldest, which is left for the scan. `stop`,
   `disconnect` and `dispose` empty them.
@@ -581,7 +661,7 @@ poll of each ledger entry; the hint; the scan.
   instrument that has an entry, or a `SpotOrders` row in the ClientPrimary
   the client last read. A `connect`
   with an empty table takes the read as the table, the orders of an
-  instrument with an open submit (Apply) left out: per order of `R`,
+  instrument with an open placement (Table) left out: per order of `R`,
   `quantity` = the `P.qty` of the submit that placed it, else the quantity
   of the cache's order under its `VenueOrderId` at the last cache read
   (Table), when that is ≥ `remaining`; else `remaining`; `base = (s, head)`,
@@ -607,7 +687,8 @@ poll of each ledger entry; the hint; the scan.
   `HISTORY_SCAN_MAX` entries whose oldest is at a slot > `base.slot` is not
   scanned: nothing is applied. Else each entry with `err = null`, a slot in
   the window and a signature not yet applied: `getTransaction`, then Apply,
-  oldest first, a signature of the ledger as its entry's (Submit, Cancel);
+  oldest first, a signature of the ledger as its entry's (Submit, Cancel,
+  Replace);
   one applied with an effect on an order of the client's (an event of Apply,
   the report sent in its place, or a cancel line of the ledger that names no
   entry) is logged at `info` with its signature and
@@ -624,10 +705,11 @@ poll of each ledger entry; the hint; the scan.
     order's price, with no commission; a difference that would leave
     `remaining ≤ 0`: one `error`, the entry stays as it is;
   - an entry `R` does not hold: it goes, with no event and one `error` that
-    names it (the node's order: open, §7);
+    names it (the node's order: open, §7), but an entry that is the old
+    order of a member of an open replace (Table) stays as it is;
   - an order of `R` the table as of `head` does not hold and no movement of
     the journal names, once its
-    instrument has no open submit (Apply): it becomes an entry, `quantity` as
+    instrument has no open placement (Table): it becomes an entry, `quantity` as
     at `connect` (Read), and one `OrderStatusReport` of it is sent.
 
 Bound: a fill of an entry in a transaction at slot `f` is an `OrderFilled`,
@@ -648,11 +730,11 @@ and every order the client's lines of it name an entry when it is read, it
 is one notification and up to
 `HINT_ATTEMPTS` `getTransaction` reads, `signature_poll_interval_ms` apart,
 after that slot, and `(HINT_ATTEMPTS − 1) · signature_poll_interval_ms` more
-in a take-off wait (Apply); kept instead (Hint), it is the first submit outcome after
-which every such order is an entry, while it stays kept.
+in a take-off wait (Apply); kept instead (Hint), it is the first submit or replace
+outcome after which every such order is an entry, while it stays kept.
 
 ```
-OrderFilled, taker, per F of a submit:
+OrderFilled, taker, per F of a submit or of a replace member's group:
                     venue_order_id = P's           side = P.side = 1 − F.side
                     trade_id = "{instr_id}-{F.seq_no}"
                     last_qty = F.qty / 10^asset_decs  last_px = F.price / DF
@@ -672,7 +754,9 @@ OrderStatusReport of an entry:
                              in place of a line's event (Table, Apply): FILLED at
                              remaining = 0; CANCELED for a cancel line, with
                              filled_qty = quantity − the line's qty at
-                             0 ≤ qty < remaining, else quantity − remaining
+                             0 ≤ qty < remaining, else quantity − remaining;
+                             of a replace's C_i that left less (Apply):
+                             PARTIALLY_FILLED, filled_qty = quantity − C_i.qty
 OrderStatusReport of a held order (Apply):
                     as an entry's, with side, price, quantity = P's, CANCELED,
                     filled_qty = P.qty − the held line's qty
@@ -869,12 +953,12 @@ The data client's `FeedFreshness` handle holds, per instrument, `last_slot`
 |---|---|
 | `submit_order` | §1.4 mapping, §1.9 events |
 | `submit_order_list` | §1.4: the `UNSUPPORTED_ORDER_LIST` row, per order |
-| `modify_order` | `OrderModifyDenied(DERIVERSE_NO_MODIFY)`, `venue_order_id` = the command's, else the cached order's, `causation_id` = the command's id |
+| `modify_order`, `batch_modify_orders` | §1.9 Replace |
 | `cancel_order`, `batch_cancel_orders`, `cancel_all_orders` | §1.9 Cancel |
 | `register_external_order` | records the order the node registered under a `VenueOrderId` that names an entry (§1.9 Table); no event. The node calls it once it has created an external order: at its startup reconciliation (NT `live/src/node/mod.rs:1056–1075`) and for a report at run time (NT `execution/src/engine/mod.rs:1472–1525`) |
 | `query_order` | no event; a `Pending` transaction's poll resolves its order (§1.6 step 7, which states the bound and what it needs of the endpoint) |
 | `query_account` | a §1.8 read |
-| `generate_order_status_reports` | one §1.9 `OrderStatusReport` per entry of the command's instrument (none for an instrument outside the directory), else per entry (`Err` when an entry's instrument is outside the directory); `generate_order_status_report`: the entry's that the command's venue order id names, else the cached order's of its client order id, else `Ok(None)` |
+| `generate_order_status_reports` | one §1.9 `OrderStatusReport` per entry of the command's instrument (none for an instrument outside the directory), else per entry (`Err` when an entry's instrument is outside the directory); `generate_order_status_report`: the one of the entry the command names (§1.9 Table, the entry lookup), else `Ok(None)` |
 | `generate_fill_reports` | the fill record (§1.9), filtered per the command |
 | `generate_position_status_reports` | `Ok(vec![])` |
 | `generate_mass_status` | the trait's default (`clients/execution.rs:458–468`): the three report sets above; an `Err` propagates under the default's context |
@@ -892,12 +976,11 @@ Methods left at their `nautilus-common` 0.69.0 default
 | `allows_reconciliation_overfill` | `false` |
 | `requires_authoritative_fills` | `false` |
 | `settles_contract_expirations` | `false` |
-| `batch_modify_orders` | one `modify_order` per member |
 | `generate_order_status_report_task`, `generate_order_status_reports_task`, `generate_fill_reports_task`, `generate_position_status_reports_task` | `None` |
 | `DataClient::subscribe_book_depth`, `unsubscribe_book_depth` | logged, `Ok(())` |
 | `DataClient::request_*` but `request_instrument(s)`, `request_option_chain_reference_price` included | `Err` |
 
-Modify, `query_order` and the report methods make no RPC call and build no
+`query_order` and the report methods make no RPC call and build no
 transaction.
 
 Factories: `DeriverseDataClientFactory` / `DeriverseExecutionClientFactory`
@@ -1068,7 +1151,9 @@ the adapter authenticates the venue, not the Strategy.
 5. A sent transaction is `Pending` until `Confirmed` or expiry is proven
    per §1.6 step 7; no code path treats "not yet visible" as "not landed",
    and a node closes no unacknowledged order of this client
-   (`retain_unresolved_submissions`, §2.4). The proof's soundness and its
+   (`retain_unresolved_submissions`, §2.4). A modify the node times out is
+   restored to its status (§1.9 Replace); the replace's outcome, later,
+   still applies. The proof's soundness and its
    residual assumption: [`expiry-proof.md`](expiry-proof.md).
 6. Every §1.4 DENIED row is synchronous, builds no transaction and emits no
    `OrderSubmitted`;
@@ -1080,7 +1165,7 @@ the adapter authenticates the venue, not the Strategy.
    synchronously, with no RPC call, is an `OrderCancelDenied` or
    `OrderModifyDenied`
    (`DERIVERSE_NOT_RESTING`, `DERIVERSE_SUBMIT_ERROR: not connected`,
-   `DERIVERSE_NO_MODIFY`).
+   `DERIVERSE_NO_MODIFY: <detail>`, `DERIVERSE_MODIFY_IN_FLIGHT`).
 7. Decode is offset-exact against the pinned `drv-models` commit; account
    discriminator (tag + version) is verified before any field read;
    mismatch fails loud, never a partial parse.
@@ -1097,9 +1182,10 @@ the adapter authenticates the venue, not the Strategy.
     included, at `trace` (`drv-probe` caps the handshake's log at `debug`).
     The HTTP client sends the header to `rpc_url`'s origin only: a redirect
     to another origin ends the request.
-11. A session-local ledger entry, the `TxRecord` of one submit, one cancel
-    or one mass cancel, is inserted before send (`drv-spot-order cancel`
-    keeps none); an order has one submit entry at most. On a §1.9 row marked terminal it stays, terminal and
+11. A session-local ledger entry, the `TxRecord` of one submit, one cancel,
+    one mass cancel or one replace, is inserted before send (`drv-spot-order
+    cancel` and `drv-spot-order replace` keep none); an order has one submit
+    entry at most, and is a member of one open replace at most. On a §1.9 row marked terminal it stays, terminal and
     never re-polled, until the ledger's block height is past its
     `last_valid_block_height`; on a row marked pruned it goes, after the
     ledger is shown its `last_valid_block_height + 1`; every other
@@ -1113,7 +1199,8 @@ the adapter authenticates the venue, not the Strategy.
     transaction and ends at its own `slot_A`.
 12. The configured wallet holds only venue capital + fee-level SOL.
 13. A new order's wire quantity is `qty_to_raw(order.quantity(),
-    asset_token_decs_count)` (its refusal at `≤ 0`: §1.4 DENIED row).
+    asset_token_decs_count)` (its refusal at `≤ 0`: §1.4 DENIED row); a
+    replace quote's is §1.4's `new_qty` (its refusal at `≤ 0`: §1.9 Replace).
 14. A quantity sized from a held balance derives exclusively via
     `qty_target_from_balance` (§1.8); float-space rounding or an epsilon floor
     is disallowed.
@@ -1133,7 +1220,9 @@ the adapter authenticates the venue, not the Strategy.
     but three kinds, which stay as they are: one that a §1.9 retained row
     left on a `Confirmed` transaction; a submit entry whose order is not in
     the cache and a submit entry whose instrument is not a spot instrument
-    of the new directory, each logged at `error`.
+    of the new directory, each logged at `error`. It then logs one `warn`
+    per order the cache holds in flight that no ledger entry names: as its
+    submit, as a cancel's target, or as a replace's member.
 18. The data client's `stop`, `disconnect`, `reset` and `dispose` end its
     session: every task it spawned stops at its next wait, and its socket, or
     its connect in progress, closes. Every wait of a session task polls the
@@ -1147,8 +1236,9 @@ the adapter authenticates the venue, not the Strategy.
     comes from one applied report, once (§1.9 Apply). An `OrderStatusReport`
     states the table, never the chain ahead of it: the node infers a fill
     only from a re-base's report, from a report sent in place of a line's
-    event (§1.9 Table, Apply), whose `OrderFilled` is never emitted, and
-    from the reports of its startup reconciliation.
+    event (§1.9 Table, Apply), whose `OrderFilled` is never emitted, from a
+    replace's take-off report (§1.9 Apply), and from the reports of its
+    startup reconciliation.
 20. The table moves only by an applied report, by a `connect` with an empty
     table and by a re-base (§1.9); the held orders (§1.9 Apply) only by an
     apply. `stop`, `disconnect` and `dispose` keep both; a later `connect`
@@ -1212,7 +1302,7 @@ The repository's tests: `tests/` and the unit tests under `src/`, run with
 | Rule | Owner | This adapter | Change there |
 |---|---|---|---|
 | `FundingRateUpdate.rate` unit, per producer | the consuming strategy's rate conversion (outside this repository) | `rate` = the signed per-1H decimal fraction, `interval = None` | a `"DERIVERSE"` case in its ×1e4 group |
-| reject-reason contract | the consuming strategy's reject classification (outside this repository) | an `OrderDenied` reason is an `OrderDeniedReason` code; an `OrderRejected` reason opens with one of Invariant 6's three constants, or is a send error's reason (§1.6); an `OrderCancelRejected` reason is `DERIVERSE_NOT_RESTING`, `DERIVERSE_EXPIRED`, opens with `DERIVERSE_SUBMIT_ERROR` or `DERIVERSE_PROGRAM_ERROR`, or is a send error's reason | a test there: each of the three constants classifies as terminal |
+| reject-reason contract | the consuming strategy's reject classification (outside this repository) | an `OrderDenied` reason is an `OrderDeniedReason` code; an `OrderRejected` reason opens with one of Invariant 6's three constants, or is a send error's reason (§1.6); an `OrderCancelRejected` or `OrderModifyRejected` reason is `DERIVERSE_NOT_RESTING`, `DERIVERSE_EXPIRED`, opens with `DERIVERSE_SUBMIT_ERROR` or `DERIVERSE_PROGRAM_ERROR`, or is a send error's reason; an `OrderModifyDenied` reason opens with `DERIVERSE_NO_MODIFY`, or is `DERIVERSE_NOT_RESTING`, `DERIVERSE_MODIFY_IN_FLIGHT` or `DERIVERSE_SUBMIT_ERROR: not connected` | a test there: each of the three constants classifies as terminal; `DERIVERSE_MODIFY_IN_FLIGHT` as retry after the outcome |
 | reduce-only closes | the consuming system's execution contract (outside this repository) | `reduce_only = true` ⇒ `OrderDenied(UNSUPPORTED_REDUCE_ONLY)` (§1.4) | none (§7) |
 
 ## 7. Scope
@@ -1222,7 +1312,8 @@ In:
 - The transports, the decoders and the transaction pipeline (§2.1 to §2.3).
 - The data client: quotes of spot instruments.
 - The spot execution client: IOC orders and resting LIMIT orders, post-only
-  included, their cancel and mass cancel (§1.4, §1.9), with its
+  included, their cancel and mass cancel, and their replace (`modify_order`,
+  `batch_modify_orders` as `SpotQuotesReplace`) (§1.4, §1.9), with its
   account-state and order-state reads.
 - The operator binaries: `drv-probe`, `drv-capture`, `drv-setup`,
   `drv-spot-order`, `drv-exec-live`.
@@ -1238,7 +1329,9 @@ Out:
   reference (mid vs EMA) and its perp applicability; the price a spot
   `MakerOnly` order is placed at when its own would trade; when the program
   revokes a resting order (tag 14); whether the program matches an order
-  against a resting order of the same client.
+  against a resting order of the same client; the use of `SpotQuotesReplace`'s
+  `bump`; its behaviour with `bail_on_order_not_found = 0`; the order of its
+  place groups beyond two quotes of mixed sides.
 - Adapter questions carried open, each with the node's outcome
   (`tests/node_resting.rs`):
   - what closes the node's order of an entry a re-base removes with no event
@@ -1253,6 +1346,7 @@ Out:
   is emitted).
 - RB-tree book reconstruction; candles; LP/launchpad/swap/Kamino surfaces;
   liquidation (`PerpForcedClose`) as an action; seat resale strategy.
-- `modify_order` (§2.4); the venue's `SpotQuotesReplace` instruction in the
-  execution client; its second form (88).
+- In a replace: `old_id = 0`; `bail_on_order_not_found = 0`; the second form
+  (88); a replace not of the ledger, which is read as cancels and new
+  orders. `submit_order_list` as one placement; a perp replace (42).
 - Wiring into a consuming strategy; the reduce-only conflict: §6.

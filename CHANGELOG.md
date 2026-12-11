@@ -4,12 +4,31 @@
 
 ### Added
 
+- **`modify_order` and `modify_orders` replace resting orders with the venue's quote replace:
+  one transaction for up to 12 resting orders of one instrument, all or none.** The execution
+  client overrides `batch_modify_orders`: one `SpotQuotesReplace` per command, one quote per
+  member in member order, at the command's price (else the order's) and for the command's
+  quantity less what the order filled (else what is left of it), as post-only when the orders
+  are. Each order keeps its client order id and moves to its new venue order id by one
+  `OrderUpdated` under its own modify command; a replace that fails is one
+  `OrderModifyRejected` per order (`DERIVERSE_NOT_RESTING` for venue errors 175 and 212, the
+  endpoint's reason at preflight, `DERIVERSE_PROGRAM_ERROR`, `DERIVERSE_EXPIRED`). A modify the
+  quote replace cannot carry is denied locally, with nothing sent: members on two instruments,
+  more than 12, two naming one order, a trigger price, an order not resting, a quantity at or
+  below what the order filled, post-only and plain orders together, and an order whose replace
+  is still in flight (`execution::DERIVERSE_MODIFY_IN_FLIGHT`, new). A fill of the old order
+  that came before the replace reaches the node as the order's `OrderFilled`, or as a fill the
+  node infers from the old order's status report sent just before `OrderUpdated`. A replace
+  retained across a reconnect is polled again. The README's "Replacing quotes" says what a
+  strategy quoting with it should know.
+- **`drv-node rest-replace`.** A strategy rests a bid and an ask, replaces both with one
+  `modify_orders`, then the ask alone with `modify_order`, cancels the bid with `cancel_order`
+  and the ask with `cancel_all_orders`, and prints each event.
 - **`TxBuilder::spot_quotes_replace_ix`: the venue's quote replace (instruction 34) of 1 to 12
   quotes of one instrument, in one instruction.** Each `QuoteArgs` gives a quote's side, its price
   and quantity in raw units, written as given, and the venue order id of the order it replaces;
   quote 0 comes first. The builder sends `bump` 0, `bail_on_order_not_found` 1 and the accounts
-  of `NewSpotOrder`, and is `Err` for no quote, more than 12, or a side other than 0 or 1. The
-  execution client does not use it yet: `modify_order` is still denied, with nothing sent.
+  of `NewSpotOrder`, and is `Err` for no quote, more than 12, or a side other than 0 or 1.
 - **`drv-spot-order replace`: one quote replace of one or two resting orders.** `--old <id>
   --side bid|ask --price <p> --qty <q>` give quote 0, `--old2 --side2 --price2 --qty2` quote 1,
   and `--post-only` sends order type 3. A quote above 6 USD needs `--allow-large`, and one less
@@ -17,6 +36,33 @@
   signature, the outcome with its error, the venue program's compute units and each place, fill,
   rest, cancel and fee line of the transaction in log order, and exits non-zero when the
   transaction did not land or failed, or landed with none of those lines read in its logs.
+
+### Changed
+
+- **`execution::Role` gains `Replace(Vec<OrderKey>)` and is no longer `Copy`;
+  `execution::Effect` gains `Replaced { old, new, side, quantity, price }` and
+  `TakenOffShort(OrderKey, Entry)`.** Code that matches either enum exhaustively, or copies a
+  `Role`, needs a change. `execution::rebase` takes the entries it keeps for open replaces
+  (`deferred`), and its `open_submit` flag is `open_placement`. `TxLedger::records` lists every
+  record, terminal or not.
+- **`DERIVERSE_NO_MODIFY` carries a detail** (`DERIVERSE_NO_MODIFY: <detail>`), and is the reason
+  of a modify the quote replace cannot carry, no longer of every modify.
+- **An order's status reports state its whole quantity across a replace**: what its earlier
+  venue orders filled plus its current one's quantity.
+- **`cancel_order` and `generate_order_status_report` find an order by its client order id**
+  when its venue order id, and the cached order's, name no resting order: a cancel built before
+  a replace moved the order cancels the new one.
+- **A submit or a replace in flight on an instrument (an open placement) holds back what used to
+  wait on an open submit**: orders a read finds that the table lacks, held orders, kept hinted
+  transactions. A read made after a replace landed and before it is applied keeps the old order
+  instead of dropping it with an error; a mass cancel that lands after a replace of one of its
+  targets is not rejected for want of a report.
+
+### Fixed
+
+- **The reconnect warning of an order in flight with no ledger entry fired for every order
+  pending a cancel.** It read submit entries only; it now accepts an order a cancel of the ledger
+  targets, and one a replace of the ledger is for.
 
 ## 0.3.0 (2026-12-11)
 

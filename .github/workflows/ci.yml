@@ -37,6 +37,10 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Build
         run: cargo build --workspace --all-targets --locked
+      # The adapter alone: a feature only the quoter's dependencies enable
+      # cannot hide one missing from the adapter's manifest.
+      - name: Check the adapter alone
+        run: cargo check -p deriverse-nt --all-targets --locked
       - name: Test
         run: cargo test --workspace --locked
 

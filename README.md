@@ -400,7 +400,8 @@ Every field is optional and defaults to Deriverse mainnet:
 | `staleness_threshold_slots` | — | A slot heartbeat silent for this many slots, at 600 ms each, flags every subscription's feed degraded. 0 is refused |
 
 An instrument's first quote is a snapshot read when that read finds a book
-with both sides; when it does not, the first quote is the socket's. The read
+with both sides and no notification of a newer slot came before its reply;
+else the first quote is the socket's. The read
 is made when the instrument is subscribed, or at `connect` for one subscribed
 while the client was disconnected, and once more at every later `connect`.
 After that a quote comes from the socket, which notifies on a change only, or from a snapshot

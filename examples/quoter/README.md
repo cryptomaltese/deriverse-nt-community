@@ -25,15 +25,19 @@ and drops any other, keeping the sample it has: recv = the tick's `ts_init`
 quote the strategy receives of another instrument than its own goes to the
 reference and makes no decision.
 
-**Venue.** The touch (b_v, a_v) of the last `QuoteTick` of the instrument, and
-its age = now − its arrival at the strategy. m_v = (b_v + a_v) / 2.
+**Venue.** The touch (b_v, a_v) of the last `QuoteTick` of the instrument, the
+sizes (n_b, n_a) at it, and its age = now − its arrival at the strategy. m_v =
+(b_v + a_v) / 2.
 
 **Basis and fair value.**
 
 - Observation x = m_v − R, taken at the decisions of warming and trading, iff
-  R is fresh, age(venue) ≤ `venue_stale_s`, b_v < a_v, b_v is not the price of
-  the strategy's live bid and a_v not that of its live ask (live: pending,
-  resting, modifying or cancelling).
+  R is fresh, age(venue) ≤ `venue_stale_s`, b_v < a_v, and no side of the
+  touch is the strategy's alone. The bid side is when b_v is the price of the
+  strategy's live bid and n_b ≤ that order's leaves quantity in the node's
+  cache (any n_b when the cache does not hold the order); the ask side
+  likewise with a_v, n_a and the live ask (live: pending, resting, modifying
+  or cancelling).
 - B: the first x sets B; each later x at Δt after the previous one:
   B ← B + (1 − 2^(−Δt / `basis_half_life_s`)) · (x − B).
 - Warm: B set and now − (time of its first x) ≥ `warmup_s`.

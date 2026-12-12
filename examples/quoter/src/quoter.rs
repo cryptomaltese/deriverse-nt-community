@@ -194,11 +194,14 @@ impl ModifyCalls {
     }
 }
 
-/// The venue's touch from the last quote, raw, and when it came.
+/// The venue's touch from the last quote, raw, the size at each side of it,
+/// nano-SOL, and when it came.
 #[derive(Clone, Copy, Debug)]
 struct VenueTop {
     bid: i64,
     ask: i64,
+    bid_size: i64,
+    ask_size: i64,
     recv_ns: u64,
 }
 
@@ -477,6 +480,18 @@ impl Quoter {
         self.sides.iter().position(|s| s.order.as_ref() == Some(id))
     }
 
+    /// The side's live order: its live price, raw, and the node's leaves
+    /// quantity of it, nano-SOL (`i64::MAX` when the cache holds no such
+    /// order: any level at its price is taken as the order's alone).
+    fn own_order(&self, side: usize) -> Option<(i64, i64)> {
+        let price = self.sides[side].live_price()?;
+        let left = self.sides[side]
+            .order
+            .and_then(|id| self.cache().order(&id))
+            .map_or(i64::MAX, |o| nano(o.leaves_qty().as_f64()));
+        Some((price, left))
+    }
+
     fn event(&mut self, line: Value) {
         self.log.event(&line);
     }
@@ -682,9 +697,11 @@ impl Quoter {
                 r_age_s: r.age_s(now),
                 venue_bid: v.bid,
                 venue_ask: v.ask,
+                venue_bid_size: v.bid_size,
+                venue_ask_size: v.ask_size,
                 venue_age_s: v.age_s(now),
-                own_bid: self.sides[BID].live_price(),
-                own_ask: self.sides[ASK].live_price(),
+                own_bid: self.own_order(BID),
+                own_ask: self.own_order(ASK),
             };
             if let Some(x) =
                 basis_observation(&observed, self.cfg.ref_stale_s, self.cfg.venue_stale_s)
@@ -1901,6 +1918,8 @@ impl DataActor for Quoter {
         let top = VenueTop {
             bid: to_raw(quote.bid_price.as_f64()),
             ask: to_raw(quote.ask_price.as_f64()),
+            bid_size: nano(quote.bid_size.as_f64()),
+            ask_size: nano(quote.ask_size.as_f64()),
             recv_ns: now,
         };
         if !self.live() {

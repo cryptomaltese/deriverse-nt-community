@@ -870,6 +870,12 @@ What to know before quoting with it:
 - **A `modify_orders` whose new bid is at or above its new ask is refused
   whole by the venue** (error 323, at preflight): every order gets
   `OrderModifyRejected` with the venue's reason, and nothing is sent.
+- **A mass cancel acts on the client's table.** After a replace the client
+  could not read whole, the new order is no entry until the next order-state
+  read (`order_state_interval_secs`): a `cancel_all_orders` in between sends
+  nothing for it and logs a warning
+  ([#66](https://github.com/cryptomaltese/deriverse-nt-community/issues/66)).
+  No replace of the mainnet runs was read that way.
 
 #### 4. Set up your wallet
 

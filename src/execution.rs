@@ -5460,7 +5460,7 @@ impl ExecutionClient for DeriverseExecutionClient {
     fn cancel_all_orders(&self, cmd: CancelAllOrders) -> anyhow::Result<()> {
         self.read_cache(None, &[]);
         let side = cmd.order_side.map(venue_side);
-        let targets: Vec<Target> = {
+        let (targets, untabled): (Vec<Target>, usize) = {
             let resting = self.resting.lock().expect("resting lock");
             // The command's instrument, as the table keys it; while not
             // connected, an entry is of it by its order's instrument.
@@ -5470,7 +5470,7 @@ impl ExecutionClient for DeriverseExecutionClient {
                 .and_then(|t| t.instruments.get(&cmd.instrument_id))
                 .map(|meta| meta.instr_id);
             let entries = resting.table.entries.iter();
-            entries
+            let targets: Vec<Target> = entries
                 .map(|(key, entry)| Target {
                     key: *key,
                     side: entry.side,
@@ -5482,14 +5482,37 @@ impl ExecutionClient for DeriverseExecutionClient {
                     (None, None) => false,
                 })
                 .filter(|t| side.is_none_or(|side| side == t.side))
-                .collect()
+                .collect();
+            // The orders the node holds open there that the table lacks.
+            let untabled = resting
+                .cached
+                .iter()
+                .filter(|(key, o)| o.open && !resting.table.entries.contains_key(*key))
+                .filter(|(key, o)| match instr_id {
+                    Some(instr_id) => key.0 == instr_id,
+                    None => o.order.instrument_id == cmd.instrument_id,
+                })
+                .filter(|(_, o)| side.is_none_or(|side| side == venue_side(o.side)))
+                .count();
+            (targets, untabled)
         };
         let Some(instr_id) = targets.first().map(|t| t.key.0) else {
-            log::info!(
-                "deriverse: cancel_all_orders {} {:?}: no resting order",
-                cmd.instrument_id,
-                cmd.order_side
-            );
+            if untabled == 0 {
+                log::info!(
+                    "deriverse: cancel_all_orders {} {:?}: no resting order",
+                    cmd.instrument_id,
+                    cmd.order_side
+                );
+            } else {
+                log::warn!(
+                    "deriverse: cancel_all_orders {} {:?}: no resting order in the client's \
+                     table, and the node holds {untabled} open order(s) there that the table \
+                     lacks (closed a moment ago, or not read yet): nothing is sent for them \
+                     [log:mass-cancel-untabled]",
+                    cmd.instrument_id,
+                    cmd.order_side
+                );
+            }
             return Ok(());
         };
         let command_id = cmd.command_id;

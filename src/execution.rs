@@ -1208,7 +1208,7 @@ fn quotes(
             }
             let carried = match (line, entry) {
                 (Some(r), Some(e)) => e.quantity.saturating_sub(r.qty),
-                (None, Some(e)) => e.quantity - e.remaining,
+                (None, Some(e)) => e.quantity.saturating_sub(e.remaining),
                 (_, None) => 0,
             };
             Quote {
@@ -5117,10 +5117,10 @@ impl DeriverseExecutionClient {
                     Some(DERIVERSE_MODIFY_IN_FLIGHT.to_owned())
                 }
                 (Some((key, entry)), Some(decs), Some(is_post_only)) => {
-                    let filled = entry.quantity - entry.remaining;
-                    let qty = m
-                        .quantity
-                        .map_or(entry.remaining, |q| qty_to_raw(q.as_f64(), decs) - filled);
+                    let filled = entry.quantity.saturating_sub(entry.remaining);
+                    let qty = m.quantity.map_or(entry.remaining, |q| {
+                        qty_to_raw(q.as_f64(), decs).saturating_sub(filled)
+                    });
                     if qty <= 0 {
                         Some(no("quantity at or below the filled quantity"))
                     } else {
@@ -7767,6 +7767,18 @@ mod tests {
             ];
             assert_eq!(out.moves, moves, "left {left}");
         }
+    }
+
+    /// An entry whose `remaining` an endpoint's account made absurd does not
+    /// overflow the quantity a replace carries when no take-off line names
+    /// it: the arithmetic saturates, under the client's lock.
+    #[test]
+    fn an_absurd_remaining_does_not_overflow_what_a_replace_carries() {
+        let mut t = table(&[(700, 0, 3_000)]);
+        t.entries.get_mut(&(0, 700)).expect("entry").remaining = i64::MIN;
+        let lines = logs(&[quote(800, 0, 3_000, PRICE, 22), rests(0, 3_000, 23)]);
+        let out = replace_on(&mut t, &[700], &lines);
+        assert!(out.anomaly.is_some(), "a replace with no take-off line");
     }
 
     /// A quote that crosses: the tag-11 lines of its group are its taker

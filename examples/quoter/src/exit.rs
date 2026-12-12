@@ -81,9 +81,21 @@ pub fn removal_command(keypair: &str, venue_order_id: &str, side: Side) -> Optio
         Side::Buy => "bid",
         Side::Sell => "ask",
     };
+    let keypair = shell_word(keypair);
     Some(format!(
         "drv-spot-order cancel --keypair {keypair} --instr {instr} --side {side} --order-id {order_id}"
     ))
+}
+
+/// `s` as one word of a POSIX shell: as it is when every character is one a
+/// shell leaves alone, else in single quotes.
+fn shell_word(s: &str) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "/._-+=:@%,".contains(c);
+    if !s.is_empty() && s.chars().all(plain) {
+        s.to_owned()
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
 }
 
 #[cfg(test)]
@@ -189,6 +201,14 @@ mod tests {
         assert_eq!(
             removal_command("/w/key.json", "0-701", Side::Sell).as_deref(),
             Some("drv-spot-order cancel --keypair /w/key.json --instr 0 --side ask --order-id 701")
+        );
+        // A path a shell would split or expand is one quoted word.
+        assert_eq!(
+            removal_command("/w/my keys/k'$(id).json", "0-700", Side::Buy).as_deref(),
+            Some(
+                "drv-spot-order cancel --keypair '/w/my keys/k'\\''$(id).json' --instr 0 --side bid \
+                 --order-id 700"
+            )
         );
         assert_eq!(removal_command("/w/key.json", "700", Side::Buy), None);
         assert_eq!(removal_command("/w/key.json", "0-x", Side::Buy), None);

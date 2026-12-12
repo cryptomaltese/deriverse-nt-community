@@ -36,8 +36,14 @@ impl RefQuote {
     /// Age at `now_ns`, s, from the older of the two times.
     #[must_use]
     pub fn age_s(&self, now_ns: u64) -> f64 {
-        let at = self.recv_ns.min(self.ts_ns);
-        now_ns.saturating_sub(at) as f64 / 1e9
+        now_ns.saturating_sub(self.at_ns()) as f64 / 1e9
+    }
+
+    /// The sample's time: the earlier of its receive time and its source's
+    /// time, so that a source's clock ahead of ours counts for nothing.
+    #[must_use]
+    pub fn at_ns(&self) -> u64 {
+        self.recv_ns.min(self.ts_ns)
     }
 }
 

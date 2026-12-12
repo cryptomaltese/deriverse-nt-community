@@ -1023,6 +1023,38 @@ async fn a_reference_move_pauses_quoting_with_one_mass_cancel() {
     assert_eq!(run.venue.rpc.sent().len(), 3);
 }
 
+/// R moves by more than `pause_move_bps` in a tick whose own time is an hour
+/// ahead of the clock: the pause's window counts the tick at its receive
+/// time, beside the one before it, and the move pauses quoting.
+#[tokio::test(start_paused = true)]
+async fn a_reference_move_stamped_ahead_of_the_clock_still_pauses() {
+    let _one_node = ONE_NODE.lock().await;
+    let cfg = test_config(5.0);
+    let mut sends = first_two(&cfg);
+    sends.push(SendScript::confirmed(
+        910,
+        mass_cancel_logs(&[700, 701], 5_020),
+    ));
+    let (mut node, mut run) = stage("pause-ahead", cfg, sends).await;
+    let ts0 = realtime_ns();
+
+    let ran = play(&mut node, async {
+        both_rest(&run, ts0).await;
+        reference_tick(R0 * 1.0006, ts0 + 3_600_000_000_000);
+        let paused = || !events_of(&run.run_dir, "pause").is_empty();
+        let _ = decide_until(paused).await;
+        rests(&run.venue, 911, 5_023, &[], SOL0);
+        interrupt_and_exit(&run).await;
+    })
+    .await;
+    ran.expect("node run");
+    let summary = ended(node, &mut run);
+
+    assert_eq!(events_of(&run.run_dir, "pause").len(), 1);
+    assert_eq!(summary["pauses"], 1);
+    assert_eq!(summary["modifies"], 0);
+}
+
 /// By cancel, R moves the ask; its cancel does not confirm before the node's
 /// in-flight check gives up (here shortened): `OrderCancelRejected` naming
 /// `INFLIGHT_TIMEOUT`. That is no refusal: the side stays cancelling, a

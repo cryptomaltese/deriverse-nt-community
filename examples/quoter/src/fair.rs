@@ -54,22 +54,30 @@ pub struct Observed {
     /// R, USD, and its age, s.
     pub r_mid: f64,
     pub r_age_s: f64,
-    /// The venue's touch, raw, and the age of its last quote, s.
+    /// The venue's touch, raw, the size at each side of it, nano-SOL, and the
+    /// age of its last quote, s.
     pub venue_bid: i64,
     pub venue_ask: i64,
+    pub venue_bid_size: i64,
+    pub venue_ask_size: i64,
     pub venue_age_s: f64,
-    /// The strategy's own live orders, raw: a touch at one of them is its
-    /// own quote.
-    pub own_bid: Option<i64>,
-    pub own_ask: Option<i64>,
+    /// The strategy's own live orders: (price, raw; remaining quantity,
+    /// nano-SOL).
+    pub own_bid: Option<(i64, i64)>,
+    pub own_ask: Option<(i64, i64)>,
 }
 
 /// venue mid − R, when R is fresh (age ≤ `ref_stale_s`), the venue's quote
 /// is fresh (age ≤ `venue_stale_s`) and two-sided (bid under ask), and
-/// neither side of the touch is the strategy's own order.
+/// neither side of the touch holds only the strategy's own order: at its
+/// price with a size no more than its remaining quantity.
 #[must_use]
 pub fn basis_observation(o: &Observed, ref_stale_s: f64, venue_stale_s: f64) -> Option<f64> {
-    let own_touch = o.own_bid == Some(o.venue_bid) || o.own_ask == Some(o.venue_ask);
+    let only_own = |own: Option<(i64, i64)>, price: i64, size: i64| {
+        own.is_some_and(|(p, left)| p == price && size <= left)
+    };
+    let own_touch = only_own(o.own_bid, o.venue_bid, o.venue_bid_size)
+        || only_own(o.own_ask, o.venue_ask, o.venue_ask_size);
     let usable = o.r_age_s <= ref_stale_s
         && o.venue_age_s <= venue_stale_s
         && o.venue_bid < o.venue_ask
@@ -117,12 +125,18 @@ mod tests {
         assert!(b.warmed(160 * S, 60.0));
     }
 
+    /// 0.15 SOL and 1 SOL, nano-SOL.
+    const QTY: i64 = 150_000_000;
+    const ONE_SOL: i64 = 1_000_000_000;
+
     fn seen() -> Observed {
         Observed {
             r_mid: 61.95,
             r_age_s: 0.8,
             venue_bid: 61_990_000_000,
             venue_ask: 62_010_000_000,
+            venue_bid_size: ONE_SOL,
+            venue_ask_size: ONE_SOL,
             venue_age_s: 3.0,
             own_bid: None,
             own_ask: None,
@@ -169,28 +183,90 @@ mod tests {
     }
 
     #[test]
-    fn a_touch_that_is_the_strategy_s_own_order_gives_no_observation() {
+    fn a_touch_that_holds_only_the_strategy_s_own_order_gives_no_observation() {
         let none = |o: Observed| basis_observation(&o, 5.0, 60.0);
-        assert_eq!(
-            none(Observed {
-                own_bid: Some(61_990_000_000),
-                ..seen()
-            }),
-            None
-        );
-        assert_eq!(
-            none(Observed {
-                own_ask: Some(62_010_000_000),
-                ..seen()
-            }),
-            None
-        );
+        // The level's size is the order's remaining quantity, or less (the
+        // venue saw a fill the node has not yet).
+        for size in [QTY, QTY - 1] {
+            assert_eq!(
+                none(Observed {
+                    venue_bid_size: size,
+                    own_bid: Some((61_990_000_000, QTY)),
+                    ..seen()
+                }),
+                None
+            );
+            assert_eq!(
+                none(Observed {
+                    venue_ask_size: size,
+                    own_ask: Some((62_010_000_000, QTY)),
+                    ..seen()
+                }),
+                None
+            );
+        }
         // Own orders behind the touch leave it the market's.
         let behind = Observed {
-            own_bid: Some(61_980_000_000),
-            own_ask: Some(62_020_000_000),
+            venue_bid_size: QTY,
+            venue_ask_size: QTY,
+            own_bid: Some((61_980_000_000, QTY)),
+            own_ask: Some((62_020_000_000, QTY)),
             ..seen()
         };
         assert!(none(behind).is_some());
+    }
+
+    #[test]
+    fn a_touch_level_the_strategy_shares_with_another_order_gives_an_observation() {
+        let x = |o: Observed| basis_observation(&o, 5.0, 60.0);
+        // 1 SOL at each side of the touch, 0.15 SOL of it ours.
+        let shared = Observed {
+            own_bid: Some((61_990_000_000, QTY)),
+            own_ask: Some((62_010_000_000, QTY)),
+            ..seen()
+        };
+        assert!((x(shared).expect("shared") - 0.05).abs() < 1e-9);
+        // One nano-SOL more than ours is another order there.
+        let bid_only = Observed {
+            venue_bid_size: QTY + 1,
+            own_bid: Some((61_990_000_000, QTY)),
+            ..seen()
+        };
+        assert!(x(bid_only).is_some());
+        // After a partial fill the remaining quantity is what is ours.
+        let partly_filled = Observed {
+            venue_ask_size: QTY / 3 + 1,
+            own_ask: Some((62_010_000_000, QTY / 3)),
+            ..seen()
+        };
+        assert!(x(partly_filled).is_some());
+        let alone_after_fill = Observed {
+            venue_ask_size: QTY / 3,
+            ..partly_filled
+        };
+        assert_eq!(x(alone_after_fill), None);
+    }
+
+    #[test]
+    fn one_side_shared_and_the_other_only_the_strategy_s_gives_no_observation() {
+        let none = |o: Observed| basis_observation(&o, 5.0, 60.0);
+        assert_eq!(
+            none(Observed {
+                venue_ask_size: QTY,
+                own_bid: Some((61_990_000_000, QTY)),
+                own_ask: Some((62_010_000_000, QTY)),
+                ..seen()
+            }),
+            None
+        );
+        assert_eq!(
+            none(Observed {
+                venue_bid_size: QTY,
+                own_bid: Some((61_990_000_000, QTY)),
+                own_ask: Some((62_010_000_000, QTY)),
+                ..seen()
+            }),
+            None
+        );
     }
 }

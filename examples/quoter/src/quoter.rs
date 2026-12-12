@@ -658,7 +658,7 @@ impl Quoter {
         if let Some(r) = r_fresh.filter(|r| r.recv_ns != self.last_ref_ns) {
             self.last_ref_ns = r.recv_ns;
             pause_began = self.pause.sample(
-                r.ts_ns,
+                r.at_ns(),
                 r.mid(),
                 self.cfg.pause_window_s,
                 self.cfg.pause_move_bps,

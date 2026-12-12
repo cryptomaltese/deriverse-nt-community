@@ -1208,7 +1208,7 @@ fn quotes(
             }
             let carried = match (line, entry) {
                 (Some(r), Some(e)) => e.quantity.saturating_sub(r.qty),
-                (None, Some(e)) => e.quantity - e.remaining,
+                (None, Some(e)) => e.quantity.saturating_sub(e.remaining),
                 (_, None) => 0,
             };
             Quote {
@@ -5117,10 +5117,10 @@ impl DeriverseExecutionClient {
                     Some(DERIVERSE_MODIFY_IN_FLIGHT.to_owned())
                 }
                 (Some((key, entry)), Some(decs), Some(is_post_only)) => {
-                    let filled = entry.quantity - entry.remaining;
-                    let qty = m
-                        .quantity
-                        .map_or(entry.remaining, |q| qty_to_raw(q.as_f64(), decs) - filled);
+                    let filled = entry.quantity.saturating_sub(entry.remaining);
+                    let qty = m.quantity.map_or(entry.remaining, |q| {
+                        qty_to_raw(q.as_f64(), decs).saturating_sub(filled)
+                    });
                     if qty <= 0 {
                         Some(no("quantity at or below the filled quantity"))
                     } else {
@@ -5460,7 +5460,7 @@ impl ExecutionClient for DeriverseExecutionClient {
     fn cancel_all_orders(&self, cmd: CancelAllOrders) -> anyhow::Result<()> {
         self.read_cache(None, &[]);
         let side = cmd.order_side.map(venue_side);
-        let targets: Vec<Target> = {
+        let (targets, untabled): (Vec<Target>, usize) = {
             let resting = self.resting.lock().expect("resting lock");
             // The command's instrument, as the table keys it; while not
             // connected, an entry is of it by its order's instrument.
@@ -5470,7 +5470,7 @@ impl ExecutionClient for DeriverseExecutionClient {
                 .and_then(|t| t.instruments.get(&cmd.instrument_id))
                 .map(|meta| meta.instr_id);
             let entries = resting.table.entries.iter();
-            entries
+            let targets: Vec<Target> = entries
                 .map(|(key, entry)| Target {
                     key: *key,
                     side: entry.side,
@@ -5482,14 +5482,37 @@ impl ExecutionClient for DeriverseExecutionClient {
                     (None, None) => false,
                 })
                 .filter(|t| side.is_none_or(|side| side == t.side))
-                .collect()
+                .collect();
+            // The orders the node holds open there that the table lacks.
+            let untabled = resting
+                .cached
+                .iter()
+                .filter(|(key, o)| o.open && !resting.table.entries.contains_key(*key))
+                .filter(|(key, o)| match instr_id {
+                    Some(instr_id) => key.0 == instr_id,
+                    None => o.order.instrument_id == cmd.instrument_id,
+                })
+                .filter(|(_, o)| side.is_none_or(|side| side == venue_side(o.side)))
+                .count();
+            (targets, untabled)
         };
         let Some(instr_id) = targets.first().map(|t| t.key.0) else {
-            log::info!(
-                "deriverse: cancel_all_orders {} {:?}: no resting order",
-                cmd.instrument_id,
-                cmd.order_side
-            );
+            if untabled == 0 {
+                log::info!(
+                    "deriverse: cancel_all_orders {} {:?}: no resting order",
+                    cmd.instrument_id,
+                    cmd.order_side
+                );
+            } else {
+                log::warn!(
+                    "deriverse: cancel_all_orders {} {:?}: no resting order in the client's \
+                     table, and the node holds {untabled} open order(s) there that the table \
+                     lacks (closed a moment ago, or not read yet): nothing is sent for them \
+                     [log:mass-cancel-untabled]",
+                    cmd.instrument_id,
+                    cmd.order_side
+                );
+            }
             return Ok(());
         };
         let command_id = cmd.command_id;
@@ -7767,6 +7790,18 @@ mod tests {
             ];
             assert_eq!(out.moves, moves, "left {left}");
         }
+    }
+
+    /// An entry whose `remaining` an endpoint's account made absurd does not
+    /// overflow the quantity a replace carries when no take-off line names
+    /// it: the arithmetic saturates, under the client's lock.
+    #[test]
+    fn an_absurd_remaining_does_not_overflow_what_a_replace_carries() {
+        let mut t = table(&[(700, 0, 3_000)]);
+        t.entries.get_mut(&(0, 700)).expect("entry").remaining = i64::MIN;
+        let lines = logs(&[quote(800, 0, 3_000, PRICE, 22), rests(0, 3_000, 23)]);
+        let out = replace_on(&mut t, &[700], &lines);
+        assert!(out.anomaly.is_some(), "a replace with no take-off line");
     }
 
     /// A quote that crosses: the tag-11 lines of its group are its taker

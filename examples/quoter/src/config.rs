@@ -10,9 +10,13 @@ use crate::requote::RequoteBy;
 pub const NANO_PER_SOL: f64 = 1e9;
 /// The venue's minimum order on WSOL-USDC, SOL (venue error 130 under it).
 pub const MIN_QTY_SOL: f64 = 0.02;
-/// The most `exit_wait_s` takes, s: a day. It, `tick_ms` and
-/// `min_action_gap_ms` reach a `Duration` or nanosecond arithmetic.
+/// The most `exit_wait_s` and `pause_window_s` take, s: a day. The first
+/// reaches a `Duration`, as `tick_ms` and `min_action_gap_ms` do; the samples
+/// of the second are held and read at each new one.
 pub const MAX_WAIT_S: f64 = 86_400.0;
+/// The most a size or a holding takes, SOL: the sum of two in nano-SOL stays
+/// inside `i64`.
+pub const MAX_SOL: f64 = 1e9;
 /// The most `tick_ms` and `min_action_gap_ms` take, ms: a day.
 pub const MAX_WAIT_MS: u64 = 86_400_000;
 
@@ -259,11 +263,20 @@ pub fn parse(text: &str) -> anyhow::Result<Config> {
     );
     anyhow::ensure!(c.requote_steps >= 1, "requote_steps must be at least 1");
     anyhow::ensure!(c.tick_ms >= 1, "tick_ms must be at least 1");
-    anyhow::ensure!(
-        c.exit_wait_s <= MAX_WAIT_S,
-        "exit_wait_s = {}: at most {MAX_WAIT_S} s",
-        c.exit_wait_s
-    );
+    for (key, s) in [
+        ("exit_wait_s", c.exit_wait_s),
+        ("pause_window_s", c.pause_window_s),
+    ] {
+        anyhow::ensure!(s <= MAX_WAIT_S, "{key} = {s}: at most {MAX_WAIT_S} s");
+    }
+    for (key, sol) in [
+        ("quantity_sol", get(raw.quantity_sol)),
+        ("target_sol", get(raw.target_sol)),
+        ("band_sol", get(raw.band_sol)),
+        ("rebalance_max_sol", get(raw.rebalance_max_sol)),
+    ] {
+        anyhow::ensure!(sol <= MAX_SOL, "{key} = {sol}: at most {MAX_SOL} SOL");
+    }
     for (key, ms) in [
         ("tick_ms", c.tick_ms),
         ("min_action_gap_ms", c.min_action_gap_ms),
@@ -467,6 +480,17 @@ mod tests {
         assert!(with("answer_wait_s = 0.0").is_err());
         assert!(with("max_basis_bps = 0.0").is_err());
         assert!(with("max_fair_gap_bps = 0.0").is_err());
+        // A pause window above a day: its samples are held and read.
+        assert!(with("pause_window_s = 86401.0").is_err());
+        assert!(with("pause_window_s = 1e30").is_err());
+        assert!(with("pause_window_s = 86400.0").is_ok());
+        // A SOL amount above what the nano-SOL arithmetic holds.
+        refused("rebalance_max_sol = 0.08", "rebalance_max_sol = 2e9");
+        refused("quantity_sol = 0.02", "quantity_sol = 2e9");
+        let huge = MONEY
+            .replace("target_sol = 0.06", "target_sol = 5e9")
+            .replace("band_sol = 0.04", "band_sol = 5e9");
+        assert!(parse(&huge).is_err());
         // A band edge exactly at zero is allowed.
         assert!(parse(&MONEY.replace("band_sol = 0.04", "band_sol = 0.06")).is_ok());
     }

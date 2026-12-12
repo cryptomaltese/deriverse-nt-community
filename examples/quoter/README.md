@@ -115,10 +115,10 @@ The modifies of one decision go out as one call: `modify_order` for one side,
 While paused or stale, the desired price of each side is none.
 
 **Pause.** Each decision that finds a fresh R with a new receive time adds a
-sample (time = its ts), drops the oldest-arrived samples while their ts is
-more than `pause_window_s` before the new one's, and evaluates the breach
-there over the samples kept: (max − min)/min · 10⁴ > `pause_move_bps`. A breach while not paused starts a pause: one mass cancel.
-The pause ends when now − the last breaching sample's ts ≥ `pause_calm_s`.
+sample (time = the earlier of its ts and its receive time), drops the
+oldest-arrived samples while their time is more than `pause_window_s` before
+the new one's, and evaluates the breach there over the samples kept: (max − min)/min · 10⁴ > `pause_move_bps`. A breach while not paused starts a pause: one mass cancel.
+The pause ends when now − the last breaching sample's time ≥ `pause_calm_s`.
 While paused: no submit.
 
 **Fair-value gap.** g = |F − m_v| / m_v · 10⁴, at each decision while trading
@@ -235,7 +235,8 @@ README, "Operator tools"); a line it refuses exits 2.
 `run`, `rebalance` and `cancel-all` end by printing each order outstanding on
 the instrument (as in the exit, for the command's strategy) with its status and
 `drv-spot-order cancel --keypair <k> --instr <i> --side bid|ask --order-id <n>`
-(from its venue order id `<i>-<n>`; the adapter's tool), or, for an order
+(from its venue order id `<i>-<n>`; the adapter's tool; `<k>` is quoted for
+a shell when it holds a character one would read), or, for an order
 with no venue order id yet, with its status and `drv-exec-live gate0`, which
 reads what the wallet has resting; `run` prints them before the run log's
 writer is closed. A list that is not empty makes the exit
@@ -324,7 +325,8 @@ ends before its run directory or its node exists prints
 which is a dust setup. Required, no default: `quantity_sol` (≥ the venue minimum order),
 `target_sol`, `band_sol` (> 0, ≤ `target_sol`), `loss_total_usd`,
 `loss_hour_usd`, `rebalance_max_sol`, `duration_s` (each > 0). `exit_wait_s`
-is at most 86 400 s, `tick_ms` and `min_action_gap_ms` at most 86 400 000 ms.
+and `pause_window_s` are at most 86 400 s, `tick_ms` and `min_action_gap_ms`
+at most 86 400 000 ms, every key in SOL at most 10⁹.
 Every number is finite; `requote_steps` and `tick_ms` are at least 1;
 `skew_bps`, `warmup_s` and `pause_calm_s` are ≥ 0; every other key in
 seconds, bps or USD is > 0. An unknown key, a missing required key or a value

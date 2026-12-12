@@ -86,6 +86,11 @@
   transactions. A read made after a replace landed and before it is applied keeps the old order
   instead of dropping it with an error; a mass cancel that lands after a replace of one of its
   targets is not rejected for want of a report.
+- **`cancel_all_orders` warns when it sends nothing while the node holds an open order of the
+  instrument that the client's table lacks** (`[log:mass-cancel-untabled]`). After a replace the
+  client could not read whole, the new order is no entry until the next order-state read, and a
+  mass cancel in between sends nothing for it
+  ([#66](https://github.com/cryptomaltese/deriverse-nt-community/issues/66)).
 
 ### Fixed
 

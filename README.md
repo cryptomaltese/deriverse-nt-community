@@ -676,7 +676,14 @@ up to that marker and none after it, so a fill whose line stands before the
 marker reaches the node as any other. `getTransaction` also counts the venue
 program's instructions: when one of them has no invocation that closes before
 the marker, the client logs one error naming the cut, and the order-state
-reads that follow settle what the cut held. Of 1,850 successful transactions
+reads that follow settle what the cut held: an order filled in part after
+the marker is reported with what the read holds of it, and one that the read
+and the fills the client applied since leave nothing of is reported
+`FILLED`. A fill after the marker of an order that rests no more at that
+read reaches the node in no event
+([#69](https://github.com/cryptomaltese/deriverse-nt-community/issues/69));
+orders at the best bid and ask met two such swaps, of 135 and 109 log
+lines, in about three hours on 2026-12-12. Of 1,850 successful transactions
 that invoke the venue on instrument 0's account, read on 2026-12-09, 48 had
 cut logs, all of them routes; in
 47 every venue invocation closed before the marker, in one the cut fell

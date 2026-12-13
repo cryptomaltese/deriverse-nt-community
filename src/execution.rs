@@ -198,7 +198,9 @@
 //! - Re-base ([`rebase`]): `remaining` moves by the difference and the
 //!   entry's `OrderStatusReport` is sent, unless the read's is the one as
 //!   of its head less the entry's first fills of the journal past that
-//!   head, in `seq_no` order; an entry the read lacks goes, one `error`; an
+//!   head, in `seq_no` order; an entry the difference leaves nothing of
+//!   goes with that report, `FILLED`; an entry the read lacks goes, one
+//!   `error`; an
 //!   order the table lacks and no movement of the journal names becomes an
 //!   entry and is reported, once its instrument has no open placement. The
 //!   journal: the table's movements by applied reports; settling a read
@@ -622,6 +624,10 @@ pub struct Rebased {
     /// The entries the read does not hold: gone, with no event and one
     /// `error` each.
     pub gone: Vec<(OrderKey, Entry)>,
+    /// The entries the read, less the fills applied past its head, leaves
+    /// nothing of: gone, each as it went (`remaining` 0), for the
+    /// `OrderStatusReport` that states it `FILLED`.
+    pub filled: Vec<(OrderKey, Entry)>,
     /// What the read and the table cannot both hold: one `error` each.
     pub errors: Vec<String>,
     /// The orders of the read that the table does not hold and that were
@@ -636,7 +642,9 @@ pub struct Rebased {
 /// - An entry whose `remaining` as of `head` differs from the read's: its
 ///   `remaining` moves by the difference, unless the read's is the one as
 ///   of `head` less its first k ≥ 1 fills of `seq_no ≥ head` in `seq_no`
-///   order (`left_by_fills_past`).
+///   order (`left_by_fills_past`). A difference that leaves nothing: the
+///   entry goes, filled in full (`Rebased::filled`); one that would leave
+///   less than nothing: one error, and the entry stays as it is.
 /// - An entry the read does not hold goes, unless `deferred` names it: the
 ///   old order of a member of an open replace, which that replace's own
 ///   take-off line takes off.
@@ -673,6 +681,13 @@ pub fn rebase(
                         entry.remaining += by;
                         entry.quantity = entry.quantity.max(entry.remaining);
                         out.reported.push(key);
+                    }
+                    // The read, less the fills applied past its head, leaves
+                    // nothing: the order is filled in full.
+                    Some(entry) if entry.remaining + by == 0 => {
+                        entry.remaining = 0;
+                        out.filled.push((key, *entry));
+                        table.entries.remove(&key);
                     }
                     Some(entry) => {
                         out.errors.push(format!(
@@ -3934,7 +3949,6 @@ impl Runner {
             table,
             journal,
             placed,
-            registered,
             cached,
             marked,
             ..
@@ -3997,9 +4011,23 @@ impl Runner {
                 p.anomaly = false;
             }
         }
+        let ts = self.clock.get_time_ns();
+        // Before the tables below forget the orders of the entries that went.
+        for (key, entry) in &rebased.filled {
+            log::info!(
+                "{at}: with the fills applied past that head the read leaves nothing of {}:                  the entry goes, reported FILLED [log:rebase-filled]",
+                venue_order_id(*key)
+            );
+            self.send_entry_report(*key, entry, resting.order_of(key), Stated::Open, ts);
+        }
+        let Resting {
+            table,
+            placed,
+            registered,
+            ..
+        } = &mut *resting;
         placed.retain(|key, p| p.anomaly || table.entries.contains_key(key));
         registered.retain(|key, _| table.entries.contains_key(key));
-        let ts = self.clock.get_time_ns();
         for key in &rebased.reported {
             if let Some(entry) = resting.table.entries.get(key) {
                 self.send_entry_report(*key, entry, resting.order_of(key), Stated::Open, ts);
@@ -7198,16 +7226,51 @@ mod tests {
         assert_eq!(out.made, [(0, 691)]);
     }
 
-    /// A read and a table that cannot both be right: `remaining` would fall
-    /// to nothing or below. The entry is left as it is, with one error.
+    /// A read that, with the fills applied past its head, leaves nothing of
+    /// an entry: the order is filled in full. The entry goes, and is handed
+    /// back with `remaining` 0 for its report. KNOWN LIMIT: the same numbers
+    /// are those of a reply whose order accounts are past its header (they
+    /// hold the fill at 21) and hold one fill of 1 000 the client did not
+    /// read, of an order that rests for 1 000. The re-base takes a read as
+    /// of one moment and cannot tell the two apart.
     #[test]
-    fn a_re_base_that_would_leave_nothing_of_an_entry_is_an_error() {
+    fn a_re_base_that_leaves_nothing_of_an_entry_takes_it_off_as_filled() {
+        // As of head 21: 3 000 of 700; the read says 1 000, so 2 000 went
+        // that no applied report took. The fill of 1 000 past the head is
+        // the rest of it.
+        let (mut t, mut journal) = moved_table();
+        let r = read(77, 21, &[(700, 0, 1_000), (690, 1, 500), (691, 0, 800)]);
+        let out = rebase(&mut t, &mut journal, 0, &r, false, &[], |_, q| q);
+        assert_eq!(
+            (out.reported, out.gone, out.errors),
+            (vec![], vec![], vec![])
+        );
+        let filled: Vec<(OrderKey, i64, i64)> = out
+            .filled
+            .iter()
+            .map(|(k, e)| (*k, e.quantity, e.remaining))
+            .collect();
+        assert_eq!(filled, [((0, 700), 3_000, 0)]);
+        assert!(t.entries.is_empty());
+        assert_eq!(t.base[&0], (77, 21));
+        // A later read of the same head still holds the order: the journal
+        // names it, so it does not become an entry again.
+        let out = rebase(&mut t, &mut journal, 0, &r, false, &[], |_, q| q);
+        assert_eq!(out, Rebased::default());
+        assert!(t.entries.is_empty());
+    }
+
+    /// A read and a table that cannot both be right: `remaining` would fall
+    /// below nothing. The entry is left as it is, with one error.
+    #[test]
+    fn a_re_base_that_would_leave_less_than_nothing_of_an_entry_is_an_error() {
         // As of head 21: 3 000 of 700; the read says 900, so 2 100 went. The
         // fill of 1 000 past the head leaves 2 000, and 2 000 − 2 100 < 0.
         let (mut t, mut journal) = moved_table();
         let r = read(77, 21, &[(700, 0, 900), (690, 1, 500), (691, 0, 800)]);
         let out = rebase(&mut t, &mut journal, 0, &r, false, &[], |_, q| q);
         assert_eq!((out.reported, out.errors.len()), (vec![], 1));
+        assert!(out.filled.is_empty());
         assert!(out.errors[0].contains("0-700"), "{}", out.errors[0]);
         assert_eq!(remaining(&t.entries), [(700, 2_000)]);
     }

@@ -712,8 +712,12 @@ poll of each ledger entry; the hint; the scan.
     journal at `seq_no ≥ head`, in `seq_no` order: `remaining`
     moves by the difference, and one `OrderStatusReport` of the entry
     (below) is sent: the node books a lower `remaining` as one fill at the
-    order's price, with no commission; a difference that would leave
-    `remaining ≤ 0`: one `error`, the entry stays as it is;
+    order's price, with no commission; a difference that leaves `remaining
+    = 0`: the entry goes with that report, `FILLED`; one that would leave
+    `remaining < 0`: one `error`, the entry stays as it is. `R` is taken as
+    of one moment: an `R` whose order accounts hold fills of the journal at
+    `seq_no ≥ head` and a fill the client did not read moves `remaining` by
+    those journal fills once more;
   - an entry `R` does not hold: it goes, with no event and one `error` that
     names it (the node's order: open, §7), but an entry that is the old
     order of a member of an open replace (Table) stays as it is;

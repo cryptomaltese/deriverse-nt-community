@@ -379,9 +379,6 @@ The unit of `perp_funding_rate`: Invariant 9; the emitted unit: §6.
   in full: the ClientPrimary header's `spot_filled_orders` plus `i`'s
   `SpotClientInfo` row's `filled_orders` (0 with no row), mod 2³²; none with
   no ClientPrimary account or with a `SpotOrders` row of another instrument.
-  The venue adds one to the row's count in the transaction that fills a
-  resting order of the client in full, and moves the row's count into the
-  header at the client's next transaction on the instrument.
 - Spot `AccountState`, per token `t` of the directory's spot instruments,
   raw `10^-decs(t)` units, `[t = asset_i]` / `[t = crncy_i]` selecting the
   `SpotClientInfo` side of instrument `i`:
@@ -450,9 +447,8 @@ an event come from the logs, never the NT order.
 
 **Table.** The client holds its resting orders, `(instr_id, order_id) →
 { side, price, quantity, remaining }` in raw units, `quantity` being its
-order's whole quantity across its venue orders (`P.qty` of the submit that
-made it, `carried + P.qty` of the replace that did, Apply), and per instrument `base
-= (slot, head)`: the last settled order-state read (§1.8), else the one
+order's whole quantity across its venue orders (Apply), and per instrument
+`base = (slot, head)`: the last settled order-state read (§1.8), else the one
 Apply's first row gives, whether it is marked (Settle), and its journal:
 each movement of its entries by an applied report, in the order applied,
 as the report's `seq_no`, the order, and what the report did to its entry
@@ -643,8 +639,8 @@ lines, in log order, are the members' sorted by side (a member's side: its
 
 A replace's `C_i` lines are read whatever their `seq_no` and `client_id`,
 by these rows and not the fifth. A member's `OrderUpdated`:
-`venue_order_id = "{instr_id}-{P_i.order_id}"`, `quantity = carried_i +
-P_i.qty`, `price = P_i.price`, `causation_id` = its `ModifyOrder`'s id,
+`venue_order_id` = the `VenueOrderId` of `P_i.order_id`, `quantity =
+carried_i + P_i.qty`, `price = P_i.price`, `causation_id` = its `ModifyOrder`'s id,
 `reconciliation = false`.
 
 Take-off wait: a transaction that the poll of a cancel, a mass cancel or a
@@ -660,9 +656,9 @@ poll of each ledger entry; the hint; the scan.
 
 - Hint: the client's `logs_subscribe(program_id)` (§2.1). A notification
   with `err = null` that holds, among its lines (§1.5), a tag-11 or tag-14
-  line with `client_id = c`, and whose signature is no ledger entry's: `getTransaction`, up to
-  `HINT_ATTEMPTS` times `signature_poll_interval_ms` apart while it returns
-  nothing or fails, then the hint hands over the reply when its `err` is
+  line with `client_id = c`, and whose signature is no ledger entry's and not
+  yet applied: `getTransaction`, up to `HINT_ATTEMPTS` times
+  `signature_poll_interval_ms` apart while it returns nothing or fails, then the hint hands over the reply when its `err` is
   null. A transaction the hint hands over is applied (Apply, the take-off
   wait) when each such line of it names an entry. Else it stays unapplied: kept, with its slot, log lines
   and venue instructions, when each such line that names no entry has an
@@ -741,10 +737,7 @@ poll of each ledger entry; the hint; the scan.
     has no `filled` or no count is kept at `base.head`. The count kept at
     `base = (s, head)` of a read with a `filled` is that `filled`; after a
     re-base with `k ≥ 1` entries that so stay and `0 < ahead < 2³¹`, that
-    `filled` less `min(ahead, k)`. A read with no `filled` keeps none. The
-    count is the wallet's: an order of it that is not an entry of the
-    instrument and is filled in full in `[base.head, head)` is in `ahead`
-    too;
+    `filled` less `min(ahead, k)`. A read with no `filled` keeps none;
   - an order of `R` the table as of `head` does not hold and no movement of
     the journal names, once its
     instrument has no open placement (Table): it becomes an entry, `quantity` as
@@ -797,9 +790,10 @@ OrderFilled, maker, per F naming an entry:
 OrderStatusReport of an entry:
                     venue_order_id, client_order_id = the entry's order's (Table) or none
                     LIMIT, GTC, side, price, quantity, filled_qty = quantity − remaining
-                    status = ACCEPTED iff filled_qty = 0, else PARTIALLY_FILLED;
-                             in place of a line's event (Table, Apply): FILLED at
-                             remaining = 0; CANCELED for a cancel line, with
+                    status = FILLED iff remaining = 0, else ACCEPTED iff
+                             filled_qty = 0, else PARTIALLY_FILLED;
+                             in place of a cancel line's event (Table,
+                             Apply): CANCELED, with
                              filled_qty = quantity − the line's qty at
                              0 ≤ qty < remaining, else quantity − remaining;
                              of a replace's C_i that left less (Apply):
@@ -951,6 +945,10 @@ pub fn client_orders(info: &SpotClientInfo, client_id: u32, bid_orders: &[u8], a
 pub struct TxBuilder { … }        // §1.6 steps 1–5, pure up to signing
 pub struct TxSender { … }         // steps 6–7
 pub fn qty_to_raw(qty: f64, decs: u32) -> i64;   // display qty -> raw wire units, rounds; Invariant 13
+pub fn price_to_raw(px: f64) -> i64;             // px · DF, rounded to the nearest
+// v = qty · 10^decs; Err at v ≥ 2^51; else ⌊v + min(v · 10^−12, 0.499)⌋, then
+// down to a multiple of max(qty_to_raw(size_step, decs), 1)
+pub fn snap_qty_to_step_raw(qty: f64, size_step: f64, decs: u32) -> anyhow::Result<i64>;
 pub struct QuoteArgs { pub side: u8, pub price_raw: i64, pub qty_raw: i64, pub old_id: i64 }
 impl TxBuilder {
     pub fn spot_quotes_replace_ix(&self, instr_id: u32, order_type: u8,
@@ -1193,10 +1191,7 @@ the adapter authenticates the venue, not the Strategy.
 4. A transaction's truth is its `getTransaction` reply; an order's, the
    order-state read. `logsSubscribe` never creates an order event by itself:
    a notification names a signature to read (§1.9 Hint). With no
-   notification the table settles to the order-state reads all the same
-   (§1.9 Settle); a notification moves a fill's event earlier, and makes it
-   an applied line (§1.9 Table) where the scan does not apply its
-   transaction and the re-base would report it.
+   notification the table settles to the order-state reads (§1.9 Settle).
 5. A sent transaction is `Pending` until `Confirmed` or expiry is proven
    per §1.6 step 7; no code path treats "not yet visible" as "not landed",
    and a node closes no unacknowledged order of this client
@@ -1307,7 +1302,7 @@ the adapter authenticates the venue, not the Strategy.
 | `DEVNET_PROGRAM_VERSION` | 7 | |
 | `DEFAULT_RPC_HTTP_URL` | `https://rpc-mainnet.deriverse.io` | venue-hosted, keyless |
 | `DEFAULT_RPC_WS_URL` | `wss://rpc-mainnet.deriverse.io` | |
-| `FALLBACK_RPC_HTTP_URL` | `https://api.mainnet-beta.solana.com` | kit-example config; an `rpc_url` value, never switched to by a client |
+| `FALLBACK_RPC_HTTP_URL` | `https://api.mainnet-beta.solana.com` | an `rpc_url` value, never switched to by a client |
 | `MARKET_DEPTH` | 20 | kit `constants.ts` / `constants.rs` |
 | `DF` (price decimal factor) | 1_000_000_000 | kit `constants.ts` |
 | `INSTR_HEADER_LEN` | 1064 bytes | kit `structure_models.ts` |

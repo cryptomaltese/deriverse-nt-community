@@ -334,11 +334,11 @@ at most 86 400 000 ms, every key in SOL at most 10⁹.
 Every number is finite; `requote_steps` and `tick_ms` are at least 1;
 `skew_bps`, `warmup_s` and `pause_calm_s` are ≥ 0; every other key in
 seconds, bps or USD is > 0. `compute_unit_limit` (1 to 1 400 000) and
-`priority_fee_microlamports` are the execution client's keys of those names
-for `run`, the adapter's defaults when absent; the priority fee they ask a
-transaction, ⌈their product / 10⁶⌉ lamports, is at most the priority fee
-ceiling (Constants). `rebalance` and `cancel-all` send at the adapter's
-defaults. An unknown key, a missing required key or a value
+`priority_fee_microlamports` are the adapter's execution-config keys of those
+names (the root README owns what they do), given to the execution client of
+`run`, the adapter's defaults when absent; L less the base fee (Profit and
+loss) is at most the priority fee ceiling (Constants). `rebalance` and
+`cancel-all` send at the adapter's defaults. An unknown key, a missing required key or a value
 out of range refuses the file. A file that is not TOML of these keys is refused by its path, the line
 and column where it fails and toml's message; no line of the file is
 printed.
@@ -461,7 +461,14 @@ What the quoter measured on mainnet, in basis points of the volume it traded:
 - Commission and rebates: +0.11 (maker rebates)
 - Network fees: −1.83
 
-The compute units its transactions used, over one hour on 2026-12-13 (492
-that landed, at the adapter's default limit of 400 000): a cancel at most
-6 573, a mass cancel of up to two orders 8 534, a post-only submit 18 593, a
-replace of one order 19 853 and of two orders 24 052.
+The compute units its transactions used on 2026-12-13, over 657 that landed
+and succeeded at limits of 400 000 and 40 000: a cancel at most 6 573, a mass
+cancel of up to two orders 9 446, a post-only submit 18 593, a replace of one
+order 19 853 and of two orders 24 333.
+
+The same day, with quotes 3% from the touch so that nothing filled, 62
+transactions asking 40 000 units at 10 000 micro-lamports a unit landed 3.3
+slots after their blockhash read on average and 0.55 of the way through their
+block, against 3.4 slots and 0.46 for 114 at the defaults, each paying the
+same 5 400 lamports: no difference beyond chance, on a quiet market. Four
+asking 40 000 units at 10 001 paid 5 401 lamports each.

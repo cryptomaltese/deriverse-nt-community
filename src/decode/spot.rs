@@ -164,9 +164,10 @@ fn spot_trade_row<T: bytemuck::Pod>(bytes: &[u8], name: &str, index: u32) -> any
 /// §1.8): per side, from the head entry of `info` (the low u16 of
 /// `bids_entry` / `asks_entry`) along `cl_next`, exactly the entry count
 /// ([`order_count`]). `Err`: an account whose tag, version or `instr_id` is
-/// not the one asked, an entry whose `orig_client_id` is not `client_id`, an
-/// entry or a line past its account's end, or `NULL_ORDER` before the count
-/// is reached. Entries outside the walk hold stale orders and are not read.
+/// not the one asked, an entry whose `orig_client_id` is not `client_id` or
+/// whose quantity is below zero, an order id the walk meets twice, an entry
+/// or a line past its account's end, or `NULL_ORDER` before the count is
+/// reached. Entries outside the walk hold stale orders and are not read.
 pub fn client_orders(
     info: &SpotClientInfo,
     client_id: u32,
@@ -215,6 +216,11 @@ pub fn client_orders(
                 "{name} entry {at}: orig_client_id {} is not the client's {client_id}",
                 order.orig_client_id.0
             );
+            ensure!(
+                order.qty.value >= 0,
+                "{name} entry {at}: quantity {} is below zero",
+                order.qty.value
+            );
             let line: PxOrders = spot_trade_row(lines, "spot lines", order.line)?;
             out.push(RestingOrder {
                 order_id: order.order_id,
@@ -224,6 +230,11 @@ pub fn client_orders(
             });
             at = order.cl_next;
         }
+    }
+    let mut ids: Vec<i64> = out.iter().map(|o| o.order_id).collect();
+    ids.sort_unstable();
+    if let Some(twice) = ids.windows(2).find(|w| w[0] == w[1]) {
+        anyhow::bail!("order {} is in the client's lists twice", twice[0]);
     }
     Ok(out)
 }
@@ -418,6 +429,54 @@ mod tests {
         row.bids_entry = entry(0, 1);
         let err = client_orders(&row, 7, &bids, &asks, &lines, 1, 0).unwrap_err();
         assert!(err.to_string().contains("orig_client_id 8"), "{err}");
+    }
+
+    /// An entry of the walk whose quantity is below zero is a malformed
+    /// account: no order of it is read. Zero and above are read.
+    #[test]
+    fn an_entry_whose_quantity_is_below_zero_is_an_error() {
+        let (row, _, asks, lines) = book();
+        let bids_with = |qty| {
+            orders_account(
+                AccountType::SpotBidOrders,
+                &[
+                    order(900, 8, 1, 0, NULL),
+                    order(101, 7, qty, 1, NULL),
+                    order(102, 7, 40, 0, 1),
+                ],
+            )
+        };
+        for qty in [-1, i64::MIN] {
+            let err = client_orders(&row, 7, &bids_with(qty), &asks, &lines, 1, 0).unwrap_err();
+            let want = format!("spot bid orders entry 1: quantity {qty} is below zero");
+            assert!(err.to_string().contains(&want), "{err}");
+        }
+        let got = client_orders(&row, 7, &bids_with(0), &asks, &lines, 1, 0).expect("walk");
+        assert_eq!(got[1].remaining, 0);
+    }
+
+    /// An order the walk meets twice is a malformed account: a list that
+    /// turns back on itself, or one order id under two entries.
+    #[test]
+    fn an_order_the_walk_meets_twice_is_an_error() {
+        // Bid entry 2 names itself as its next; the row counts two bids.
+        let (row, _, asks, lines) = book();
+        let bids = orders_account(
+            AccountType::SpotBidOrders,
+            &[
+                order(900, 8, 1, 0, NULL),
+                order(101, 7, 30, 1, NULL),
+                order(102, 7, 40, 0, 2),
+            ],
+        );
+        let err = client_orders(&row, 7, &bids, &asks, &lines, 1, 0).unwrap_err();
+        let want = "order 102 is in the client's lists twice";
+        assert!(err.to_string().contains(want), "{err}");
+        // The ask entry holds the id of a bid.
+        let (row, bids, _, lines) = book();
+        let asks = orders_account(AccountType::SpotAskOrders, &[order(102, 7, 50, 2, NULL)]);
+        let err = client_orders(&row, 7, &bids, &asks, &lines, 1, 0).unwrap_err();
+        assert!(err.to_string().contains(want), "{err}");
     }
 
     #[test]

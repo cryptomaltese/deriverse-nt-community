@@ -371,10 +371,10 @@ The unit of `perp_funding_rate`: Invariant 9; the emitted unit: §6.
   `e` at `24 + 64·e` of that side's orders account), each `{ order_id,
   side, remaining = qty, price = PxOrders[line].price }`, `PxOrders`
   (`state/types.rs:377`, 40 B) at `24 + 40·line` of `SpotLines`. An entry
-  whose `orig_client_id ≠` the header `id`, an entry or a line past its
-  account's end, or `NULL_ORDER` (`0xFFFF`) before the count is reached: the
-  read is `Err` (Invariant 7). Entries outside the walk are not
-  read.
+  whose `orig_client_id ≠` the header `id` or whose `qty < 0`, an
+  `order_id` the walk meets twice, an entry or a line past its account's
+  end, or `NULL_ORDER` (`0xFFFF`) before the count is reached: the read is
+  `Err` (Invariant 7). Entries outside the walk are not read.
 - Spot `AccountState`, per token `t` of the directory's spot instruments,
   raw `10^-decs(t)` units, `[t = asset_i]` / `[t = crncy_i]` selecting the
   `SpotClientInfo` side of instrument `i`:

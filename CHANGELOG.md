@@ -91,6 +91,10 @@
   client could not read whole, the new order is no entry until the next order-state read, and a
   mass cancel in between sends nothing for it
   ([#66](https://github.com/cryptomaltese/deriverse-nt-community/issues/66)).
+- **An order-state read refuses an order entry whose quantity is below zero, and an order it
+  meets twice**, as it refuses an entry of another client: the read is an error and nothing of
+  it is used. A quantity is not bounded from above; the README's "What the adapter trusts"
+  states what a forged one can do to the table's arithmetic.
 
 ### Fixed
 

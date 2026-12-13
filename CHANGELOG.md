@@ -161,6 +161,91 @@ are unchanged.
   pending a cancel.** It read submit entries only; it now accepts an order a cancel of the ledger
   targets, and one a replace of the ledger is for.
 
+### Verified
+
+- 731 tests (`cargo test --workspace --locked`: the adapter's 595 and the quoter's 136), after
+  the format check and the lints, on Rust 1.100.0.
+- Read on 2026-12-13, as CONTRIBUTING asks: no `drv-models` tag is newer than `v0.2.84`,
+  `@deriverse/kit` is at `1.0.77`, and the on-chain program is as the venue last changed it
+  at slot 475,835,000 (unchanged since 0.1.0).
+- The quote replace ran on Solana mainnet on 2026-12-11 against that program, at the minimum
+  size and 5% or more from the touch unless the step needed otherwise.
+  - Through `drv-spot-order replace`, eleven replaces that landed and five refused at
+    preflight with nothing sent: one quote and two; a price off the price step, rounded as a
+    new order's; an ask sent before a bid, which the venue placed after it (bids first, then
+    asks, each side in quote order); a post-only quote through the best ask, which rested at
+    the best bid unfilled, and a plain one, which filled as a taker; a quantity up and down
+    at an unchanged price, each a new venue order id; a bid that locked nearly the whole
+    balance, replaced at the same size (the old order's funds are freed first); a replace
+    naming an order that no longer rested (error 175) and one above the free balance (error
+    132); a bid and an ask that crossed each other (error 323); two bids that both crossed,
+    each filled inside its own group of lines.
+  - Through a `LiveNode` at its default configuration (`drv-node rest-replace`, at commit
+    `d87621c`): a bid and an ask rested 500 basis points from the touch; one `modify_orders`
+    moved both in one transaction, each `OrderUpdated` 0.95 s later under a new venue order
+    id; one `modify_order` moved the ask again; `cancel_order` took the bid under its new id
+    and `cancel_all_orders` the ask. Six transactions, nothing filled, the balances unchanged.
+- A strategy that quotes both sides, the one `examples/quoter` is built from, ran on mainnet
+  on 2026-12-11 in a `LiveNode` at its default configuration, with bids and asks of 0.15 WSOL
+  and its requotes sent as quote replaces.
+  - At commit `dc372b3`, four hours: 1,617 orders, 3,888 order moves in 2,959 replace
+    transactions (929 of two orders) and 1,454 fills, every one `OrderFilled`, maker, with its
+    trade id; the fills summed to the change of the venue account's WSOL to the unit. 3,469
+    moves were answered by an `OrderUpdated` at the price and quantity asked, 0.89 s after the
+    modify at the median and 3.97 s at the longest, and the node timed none out; 248 were
+    refused `DERIVERSE_NOT_RESTING`, their order filled or cancelled first; 171 had their
+    order close with the modify out. 157 of the two-order replaces were refused whole, one of
+    their orders just filled. A partly filled order was replaced 210 times, each update
+    carrying the filled quantity plus the new one. 18 transactions not seen 2 s after their
+    send were sent again and all landed. Twice a mass cancel was confirmed before a placement
+    on its instrument had been applied, and the client held it for the placement. One mass
+    cancel landed just after its order was filled whole: its transaction held no line for the
+    order, and the cancel was answered `OrderCancelRejected` (`DERIVERSE_PROGRAM_ERROR: no
+    cancel report`) 16 ms before the fill's `OrderFilled`. The endpoint reset the WebSocket
+    three times, and no fill was left to the scan.
+  - `examples/quoter` itself (`drv-quoter`, its reference price from NautilusTrader's
+    Hyperliquid data client in the same node) at commit `a05702a`, 15 minutes and 46 fills,
+    then four hours: 737 orders, 2,830 order moves in 2,208 replace transactions (622 of two
+    orders) and 740 fills, every one `OrderFilled`, maker, with its trade id; the fills summed
+    to the change of the venue account's WSOL to the unit, and nothing rested after its exit.
+    2,503 moves were answered at the price and quantity asked; in 19 the order came back
+    larger than asked, by a fill that landed after the replace was sent; in 10 the venue
+    rested a post-only quote that would have crossed one to three price steps away; 176 were
+    refused `DERIVERSE_NOT_RESTING`. 20 transactions were sent again and all landed. The
+    endpoint reset the WebSocket five times, and no fill was left to the scan. The quoter's
+    README gives the run's result in basis points of its volume.
+  - Not run on mainnet: a replace of more than two orders; a modify the node timed out
+    (`INFLIGHT_TIMEOUT`); a replace whose transaction expired.
+- The venue's count of a client's filled orders was measured on mainnet on 2026-12-13 with
+  six dust orders of 0.02 WSOL, the client's account header and its orders row of the
+  instrument read in one reply before and after each. A resting order filled in full adds
+  one to the row's count at its fill, and the client's next transaction on the instrument
+  moves it into the header's; the sum of the two is what the order-state read takes. A
+  resting order filled in part whose remainder the venue removes is not counted, and an
+  order that fills as a taker is not counted either.
+- `examples/quoter` ran one hour on mainnet on 2026-12-13 at commit `409f371`: 75 orders, 615
+  order moves in 414 replace transactions and 78 fills, every one `OrderFilled`, maker, with
+  its trade id; the fills summed to the change of the venue account's WSOL to the unit, and
+  nothing rested after its exit. A move was answered 0.83 s after the modify at the median
+  and 1.45 s at the longest; 21 moves and 4 cancels were refused `DERIVERSE_NOT_RESTING`,
+  their order filled or cancelled first. The endpoint did not reset the WebSocket and no
+  fill was left to the scan. Every order-state read agreed with the table, and at each the
+  venue's count of filled orders equalled the client's own: no line of a count ahead was
+  logged.
+  - Not run on mainnet: an order reported `FILLED` by a re-base, or by the venue's count.
+- Live on Solana mainnet on 2026-12-13, at commit `409f371`, against that program, without a
+  fill.
+  - Through the client (`drv-exec-live`): a FOK order denied locally; an IOC that cannot
+    match, canceled at no cost.
+  - Through a `LiveNode` at its default configuration (`drv-node`): a post-only order denied
+    in `on_order_denied`; an IOC that cannot match, canceled; `rest-cancel` and
+    `rest-mass-cancel`: a post-only bid 500 basis points under the best bid each, accepted,
+    one cancelled by the strategy's `cancel_order` and one by its mass cancel;
+    `rest-replace`: a bid and an ask rested 500 basis points from the touch, both moved by
+    one `modify_orders`, the ask again by `modify_order`, the bid cancelled by `cancel_order`
+    and the ask by `cancel_all_orders`. Nothing left resting.
+  - The wallet's token balances were the same before and after.
+
 ## 0.3.0 (2026-12-11)
 
 Six fixes for resting orders and the transactions that carry them, and one for the account

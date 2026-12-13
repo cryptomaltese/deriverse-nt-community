@@ -1025,11 +1025,14 @@ async fn a_reference_move_pauses_quoting_with_one_mass_cancel() {
 
 /// R moves by more than `pause_move_bps` in a tick whose own time is an hour
 /// ahead of the clock: the pause's window counts the tick at its receive
-/// time, beside the one before it, and the move pauses quoting.
+/// time, beside the one before it, and the move pauses quoting. The window
+/// is ten minutes here: the first tick's time is read before the node
+/// starts, and a slow host must not age it out of the window.
 #[tokio::test(start_paused = true)]
 async fn a_reference_move_stamped_ahead_of_the_clock_still_pauses() {
     let _one_node = ONE_NODE.lock().await;
-    let cfg = test_config(5.0);
+    let mut cfg = test_config(5.0);
+    cfg.pause_window_s = 600.0;
     let mut sends = first_two(&cfg);
     sends.push(SendScript::confirmed(
         910,

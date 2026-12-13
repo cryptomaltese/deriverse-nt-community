@@ -2,6 +2,7 @@
 //! loss limits, the rebalance ceiling, the duration) has no default; every
 //! other key has one. An unknown key is refused.
 
+use deriverse_nt::config::DeriverseExecClientConfig;
 use serde::Deserialize;
 
 use crate::requote::RequoteBy;
@@ -19,6 +20,15 @@ pub const MAX_WAIT_S: f64 = 86_400.0;
 pub const MAX_SOL: f64 = 1e9;
 /// The most `tick_ms` and `min_action_gap_ms` take, ms: a day.
 pub const MAX_WAIT_MS: u64 = 86_400_000;
+/// The most `compute_unit_limit` takes: the runtime's ceiling for one
+/// transaction.
+pub const MAX_COMPUTE_UNIT_LIMIT: u32 = 1_400_000;
+/// The most priority fee the two compute-budget keys may ask for one
+/// transaction, lamports. The adapter caps neither key, and a run sends
+/// several transactions before its loss limits read the first one's fee.
+pub const MAX_PRIORITY_LAMPORTS: u64 = 100_000;
+/// The base fee of a transaction with one signature, lamports.
+pub const BASE_FEE_LAMPORTS: u64 = 5_000;
 
 /// The config as read: every key optional, so a missing required one is
 /// named rather than a parse error.
@@ -52,6 +62,8 @@ struct Raw {
     max_basis_bps: Option<f64>,
     max_fair_gap_bps: Option<f64>,
     requote_by: Option<String>,
+    compute_unit_limit: Option<u32>,
+    priority_fee_microlamports: Option<u64>,
 }
 
 /// The config, validated. Quantities nano-SOL.
@@ -84,6 +96,29 @@ pub struct Config {
     pub max_basis_bps: f64,
     pub max_fair_gap_bps: f64,
     pub requote_by: RequoteBy,
+    /// The execution client's `compute_unit_limit` and
+    /// `priority_fee_microlamports` for `run`; the adapter's defaults when
+    /// the keys are absent.
+    pub compute_unit_limit: u32,
+    pub priority_fee_microlamports: u64,
+}
+
+impl Config {
+    /// Lamports of priority fee a transaction of `run` asks: the limit times
+    /// the price, a part of a lamport counted as one.
+    #[must_use]
+    pub fn priority_lamports(&self) -> u64 {
+        let micro =
+            u128::from(self.compute_unit_limit) * u128::from(self.priority_fee_microlamports);
+        u64::try_from(micro.div_ceil(1_000_000)).unwrap_or(u64::MAX)
+    }
+
+    /// Lamports a transaction of `run` is charged: the base fee and the
+    /// priority fee.
+    #[must_use]
+    pub fn lamports_per_tx(&self) -> u64 {
+        BASE_FEE_LAMPORTS.saturating_add(self.priority_lamports())
+    }
 }
 
 /// Defaults of the keys that have one.
@@ -160,6 +195,7 @@ pub fn parse(text: &str) -> anyhow::Result<Config> {
         Some(word) => RequoteBy::parse(word)
             .ok_or_else(|| anyhow::anyhow!("requote_by {word:?} is not cancel or replace"))?,
     };
+    let adapter = DeriverseExecClientConfig::default();
     let c = Config {
         quantity: nano(get(raw.quantity_sol)),
         target: nano(get(raw.target_sol)),
@@ -192,6 +228,10 @@ pub fn parse(text: &str) -> anyhow::Result<Config> {
         max_basis_bps: raw.max_basis_bps.unwrap_or(defaults::MAX_BASIS_BPS),
         max_fair_gap_bps: raw.max_fair_gap_bps.unwrap_or(defaults::MAX_FAIR_GAP_BPS),
         requote_by,
+        compute_unit_limit: raw.compute_unit_limit.unwrap_or(adapter.compute_unit_limit),
+        priority_fee_microlamports: raw
+            .priority_fee_microlamports
+            .unwrap_or(adapter.priority_fee_microlamports),
     };
     let floats = [
         ("quantity_sol", raw.quantity_sol),
@@ -283,6 +323,19 @@ pub fn parse(text: &str) -> anyhow::Result<Config> {
     ] {
         anyhow::ensure!(ms <= MAX_WAIT_MS, "{key} = {ms}: at most {MAX_WAIT_MS} ms");
     }
+    anyhow::ensure!(
+        (1..=MAX_COMPUTE_UNIT_LIMIT).contains(&c.compute_unit_limit),
+        "compute_unit_limit = {}: from 1 to {MAX_COMPUTE_UNIT_LIMIT}",
+        c.compute_unit_limit
+    );
+    anyhow::ensure!(
+        c.priority_lamports() <= MAX_PRIORITY_LAMPORTS,
+        "priority_fee_microlamports = {} on compute_unit_limit = {} is a priority fee of {} \
+         lamports a transaction: at most {MAX_PRIORITY_LAMPORTS}",
+        c.priority_fee_microlamports,
+        c.compute_unit_limit,
+        c.priority_lamports()
+    );
     Ok(c)
 }
 
@@ -366,6 +419,8 @@ mod tests {
             "max_basis_bps",
             "max_fair_gap_bps",
             "requote_by",
+            "compute_unit_limit",
+            "priority_fee_microlamports",
         ] {
             assert!(
                 EXAMPLE.lines().any(|l| l.starts_with(&format!("{key} ="))),
@@ -493,5 +548,52 @@ mod tests {
         assert!(parse(&huge).is_err());
         // A band edge exactly at zero is allowed.
         assert!(parse(&MONEY.replace("band_sol = 0.04", "band_sol = 0.06")).is_ok());
+    }
+
+    #[test]
+    fn the_compute_budget_is_the_adapters_by_default_and_its_fee_is_bounded() {
+        let adapter = deriverse_nt::config::DeriverseExecClientConfig::default();
+        let c = parse(MONEY).expect("defaults");
+        assert_eq!(c.compute_unit_limit, adapter.compute_unit_limit);
+        assert_eq!(
+            c.priority_fee_microlamports,
+            adapter.priority_fee_microlamports
+        );
+        assert_eq!(c.lamports_per_tx(), 5_400);
+        let with = |extra: &str| parse(&format!("{MONEY}{extra}\n"));
+        // The same priority fee asked on a tenth of the units.
+        let c = with("compute_unit_limit = 40000\npriority_fee_microlamports = 10000").expect("ok");
+        assert_eq!(
+            (c.compute_unit_limit, c.priority_fee_microlamports),
+            (40_000, 10_000)
+        );
+        assert_eq!(c.lamports_per_tx(), 5_400);
+        assert_eq!(
+            with("compute_unit_limit = 40000")
+                .expect("ok")
+                .lamports_per_tx(),
+            5_040
+        );
+        // A part of a lamport is a lamport.
+        let c = with("compute_unit_limit = 1\npriority_fee_microlamports = 1").expect("ok");
+        assert_eq!(c.lamports_per_tx(), 5_001);
+        assert_eq!(
+            with("priority_fee_microlamports = 0")
+                .expect("ok")
+                .lamports_per_tx(),
+            5_000
+        );
+        assert!(with("compute_unit_limit = 0").is_err());
+        assert!(with("compute_unit_limit = 1400000\npriority_fee_microlamports = 0").is_ok());
+        assert!(with("compute_unit_limit = 1400001\npriority_fee_microlamports = 0").is_err());
+        // 100 000 lamports of priority fee a transaction is the most: at
+        // 400 000 units, 250 000 micro-lamports a unit.
+        assert!(with("priority_fee_microlamports = 250000").is_ok());
+        let e = with("priority_fee_microlamports = 250001").expect_err("over");
+        assert!(
+            format!("{e:#}").contains("priority_fee_microlamports"),
+            "{e:#}"
+        );
+        assert!(with("priority_fee_microlamports = 9000000000000000000").is_err());
     }
 }

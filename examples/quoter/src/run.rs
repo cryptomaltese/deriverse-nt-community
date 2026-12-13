@@ -19,8 +19,8 @@ use crate::cli::{self, Command};
 use crate::config;
 use crate::gate::{AdmitAll, QuoteGate};
 use crate::harness::{
-    build_node, clean_end, drive, outstanding_lines, outstanding_orders, say_err, say_out,
-    ACCOUNT_ID, INSTRUMENT_ID,
+    build_node, clean_end, drive, exec_config, outstanding_lines, outstanding_orders, say_err,
+    say_out, ACCOUNT_ID, INSTRUMENT_ID,
 };
 use crate::oneshot::{OneShot, Report, Task};
 use crate::quoter::{Outcome, Quoter, QuoterArgs};
@@ -116,7 +116,8 @@ async fn quote(
     let outcome = Rc::new(RefCell::new(Outcome::default()));
     let grace = Duration::from_secs_f64(cfg.exit_wait_s + 30.0);
 
-    let built = build_node(endpoint, keypair, Some(reference.as_ref())).and_then(|mut node| {
+    let exec = keypair.map(|k| exec_config(k, Some(&cfg)));
+    let built = build_node(endpoint, exec, Some(reference.as_ref())).and_then(|mut node| {
         let strategy = Quoter::new(
             strategy_core(QUOTER_ID),
             QuoterArgs {
@@ -235,17 +236,18 @@ async fn oneshot(task: Task, keypair: &Path, endpoint: &EndpointArgs) -> ExitCod
     let interrupt = Arc::new(AtomicBool::new(false));
     let report = Rc::new(RefCell::new(Report::default()));
     let strategy_id = format!("{name}-001");
-    let built = build_node(endpoint, Some(keypair), None).and_then(|mut node| {
-        node.add_strategy(OneShot::new(
-            strategy_core(&strategy_id),
-            task,
-            InstrumentId::from(INSTRUMENT_ID),
-            AccountId::from(ACCOUNT_ID),
-            interrupt.clone(),
-            report.clone(),
-        ))?;
-        Ok(node)
-    });
+    let built =
+        build_node(endpoint, Some(exec_config(keypair, None)), None).and_then(|mut node| {
+            node.add_strategy(OneShot::new(
+                strategy_core(&strategy_id),
+                task,
+                InstrumentId::from(INSTRUMENT_ID),
+                AccountId::from(ACCOUNT_ID),
+                interrupt.clone(),
+                report.clone(),
+            ))?;
+            Ok(node)
+        });
     let mut node = match built {
         Ok(n) => n,
         Err(e) => {

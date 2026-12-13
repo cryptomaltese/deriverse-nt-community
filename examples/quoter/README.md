@@ -142,8 +142,8 @@ pause also while warming); the starts of one decision send one mass cancel
 between them (none while warming).
 
 **Profit and loss.** At fair value F (the last defined F):
-pnl = cash + (I − I₀) · F − n · L · 10⁻⁹ · F, L = the lamports per transaction
-(Constants), cash = Σ (−σ·p·q) − Σ
+pnl = cash + (I − I₀) · F − n · L · 10⁻⁹ · F, L = the base fee (Constants) +
+⌈`compute_unit_limit` · `priority_fee_microlamports` / 10⁶⌉ lamports, cash = Σ (−σ·p·q) − Σ
 commission (a rebate is a negative commission; a commission in the base
 currency × F, × the fill's price while no F is defined), n = transactions the
 strategy caused (each submit, cancel and modify call, each mass cancel while an
@@ -333,7 +333,12 @@ and `pause_window_s` are at most 86 400 s, `tick_ms` and `min_action_gap_ms`
 at most 86 400 000 ms, every key in SOL at most 10⁹.
 Every number is finite; `requote_steps` and `tick_ms` are at least 1;
 `skew_bps`, `warmup_s` and `pause_calm_s` are ≥ 0; every other key in
-seconds, bps or USD is > 0. An unknown key, a missing required key or a value
+seconds, bps or USD is > 0. `compute_unit_limit` (1 to 1 400 000) and
+`priority_fee_microlamports` are the execution client's keys of those names
+for `run`, the adapter's defaults when absent; the priority fee they ask a
+transaction, ⌈their product / 10⁶⌉ lamports, is at most the priority fee
+ceiling (Constants). `rebalance` and `cancel-all` send at the adapter's
+defaults. An unknown key, a missing required key or a value
 out of range refuses the file. A file that is not TOML of these keys is refused by its path, the line
 and column where it fails and toml's message; no line of the file is
 printed.
@@ -389,7 +394,8 @@ printed.
 | account id | `DERIVERSE-001` |
 | trader id, strategy ids | `DRV-QUOTER-001`; `QUOTER-001`, `REBALANCE-001`, `CANCEL-ALL-001` |
 | venue minimum order | 0.02 SOL |
-| lamports per transaction | 5 400 |
+| base fee of a transaction | 5 000 lamports |
+| priority fee ceiling | 100 000 lamports a transaction |
 | markout horizons | 5, 30, 300 s |
 | equity cadence | 10 s |
 | mass cancels per exit | 3 |
@@ -454,3 +460,8 @@ What the quoter measured on mainnet, in basis points of the volume it traded:
 - Markout: −1.28
 - Commission and rebates: +0.11 (maker rebates)
 - Network fees: −1.83
+
+The compute units its transactions used, over one hour on 2026-12-13 (492
+that landed, at the adapter's default limit of 400 000): a cancel at most
+6 573, a mass cancel of up to two orders 8 534, a post-only submit 18 593, a
+replace of one order 19 853 and of two orders 24 052.

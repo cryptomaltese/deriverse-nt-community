@@ -98,6 +98,23 @@
 
 ### Fixed
 
+- **An order that the settling order-state read showed filled in full stayed open in the node.**
+  When fills the client could not read (their lines at or after a transaction's `Log truncated`
+  marker) came before an order-state read's head and fills it had applied came after it, the
+  re-base's difference left `remaining = 0`. That was handled as an inconsistency: the entry was
+  kept as it was, the next reads dropped it with no event, the node's order stayed open, and
+  every cancel or modify of it was denied `DERIVERSE_NOT_RESTING`. The re-base now takes the
+  entry off and sends the order's status report, `FILLED`: the node books what it had not as one
+  fill at the order's price, with no commission (`[log:rebase-filled]`). A difference that would
+  leave less than nothing is still one error. Seen on mainnet on 2026-12-12, in a swap through
+  many price levels whose 135 log lines the runtime cut
+  ([#69](https://github.com/cryptomaltese/deriverse-nt-community/issues/69)). A fill after the
+  marker of an order that rests no more at the next read still reaches the node in no event.
+  A re-base takes its read as of one moment, as before: a reply whose order accounts are newer
+  than its header and that also reflects a fill the client did not read counts the fills applied
+  past the head twice, and at zero now closes an order that still rests (no such reply has been
+  seen with a fill in it;
+  [#50](https://github.com/cryptomaltese/deriverse-nt-community/issues/50)).
 - **The reconnect warning of an order in flight with no ledger entry fired for every order
   pending a cancel.** It read submit entries only; it now accepts an order a cancel of the ledger
   targets, and one a replace of the ledger is for.

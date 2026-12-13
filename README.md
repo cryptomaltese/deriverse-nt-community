@@ -161,7 +161,7 @@ Because Deriverse has no gateway, this adapter speaks Solana directly:
 | Market-data client (`data.rs`, `factories.rs`) | **Live-proven on Solana mainnet**, wired into Nautilus |
 | Order execution **through Nautilus**, spot IOC orders | **Live-proven on Solana mainnet**. See [Execution](#execution) below |
 | Resting orders (GTC LIMIT, post-only), their cancel and mass cancel | **Run on Solana mainnet, through the client and inside a node.** The order is sent and rests, a cancel is a transaction, a fill by another trader's order is reported to the node, the order status reports state the client's table of resting orders, and a client that connects reads the orders the wallet has resting. See [Execution](#execution) below for what ran and what did not |
-| Replace of resting orders (`modify_order`, `modify_orders`) | **Built and tested offline; the client's path has not run on mainnet yet.** One transaction, the venue's quote replace, for up to 12 resting orders of one instrument, all or none. The instruction itself ran on mainnet on 2026-12-11 through `drv-spot-order replace`: one and two quotes, an ask before a bid, post-only, a quantity up and down, a bid locking the whole balance, and its refusals (175 at preflight, 132). See [Replacing quotes](#replacing-quotes) below |
+| Replace of resting orders (`modify_order`, `modify_orders`) | **Run on Solana mainnet, through a tool and inside a node.** One transaction, the venue's quote replace, for up to 12 resting orders of one instrument, all or none. On 2026-12-11 the instruction ran through `drv-spot-order replace` (one and two quotes, an ask before a bid, post-only, a quantity up and down, a bid locking the whole balance, and its refusals: 175, 132 and 323 at preflight), a strategy moved a bid and an ask through `drv-node rest-replace`, and two four-hour runs of two-sided quoting moved orders 6,718 times in 5,167 replace transactions. A replace of more than two orders has not run on mainnet. See [Replacing quotes](#replacing-quotes) below |
 | Reduce-only | **Not implemented** — denied locally, nothing sent |
 | Dropping a quote subscription (`unsubscribe_quotes`) | **Not implemented** — a subscription stays fed, and is fed again after every reconnect, until the client is reset |
 | Perpetual futures | Fixture-proven, waiting on the venue's perp launch |
@@ -201,7 +201,9 @@ same way. On 2026-12-06 it still had not changed, and release 0.1.3 was run
 against it the same way. On 2026-12-09 it still had not changed, and release
 0.2.0 was run against it, again without a fill. Releases 0.2.1 and 0.2.2 were
 run against it the same day, the same way. On 2026-12-11 it still had not
-changed, and release 0.3.0 was run against it the same way.
+changed, and release 0.3.0 was run against it the same way. On 2026-12-13 it
+still had not changed, and release 0.4.0 was run against it, again without a
+fill.
 
 The account, log and instruction layouts are `drv-models` `v0.2.84`
 (2026-11-25), read against `v0.2.74` on 2026-12-04: no struct, account type,
@@ -792,6 +794,16 @@ landed after the replace was sent, and in 10 the venue rested a post-only
 quote that would have crossed one to three price steps away. The endpoint
 reset the WebSocket five times, and no fill was left to the scan.
 
+At release 0.4.0's code (commit `409f371`) it ran one more hour on 2026-12-13:
+75 orders, 615 order moves in 414 replace transactions, and 78 fills, every
+one `OrderFilled`, maker, with its trade id; the fills summed to the change of
+the venue account's WSOL to the unit, and nothing rested after its exit. The
+endpoint did not reset the WebSocket and no fill was left to the scan. Every
+order-state read of that hour agreed with the table, and at each the venue's
+count of the client's filled orders equalled the client's own: no line of a
+count ahead was logged. So the hour reported no order `FILLED` by that count;
+that report has run in the tests only, not yet on mainnet.
+
 A `getMultipleAccounts` reply of this endpoint is not always of one moment.
 An `AccountState` read from such a reply can hold a total off by a resting
 order's quantity until the next read
@@ -856,6 +868,9 @@ the client. Release 0.2.1 repeated them the same day at commit `7af7aed`, and re
 cancelled one order from a strategy inside a node. Release 0.2.2 repeated them the same day at
 commit `5ebd214`, and rested two orders from a strategy, one cancelled by a mass cancel.
 Release 0.3.0 repeated them on 2026-12-11 at commit `6a9ca04`, the same way.
+Release 0.4.0 repeated them on 2026-12-13 at commit `409f371`, and rested a bid and an ask from a
+strategy inside a node, moved both with one `modify_orders` and the ask again with
+`modify_order`, and cancelled them.
 
 #### Replacing quotes
 

@@ -1,5 +1,26 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **`examples/quoter`: the run's compute budget is two config keys, `compute_unit_limit` and
+  `priority_fee_microlamports`.** They are the adapter's execution-config keys of those names,
+  given to the execution client of `run`; absent, the adapter's defaults (400 000 units, 1 000
+  micro-lamports a unit). `compute_unit_limit` is 1 to 1 400 000, and the priority fee they give,
+  ⌈limit × price / 10⁶⌉ lamports, at most 100 000. `rebalance` and `cancel-all` send at the
+  adapter's defaults. The example's README gives the units its transactions used on mainnet (at
+  most 24 333, a replace of two orders).
+
+### Changed
+
+- **`examples/quoter` charges its books the network fee its config gives**, 5 000 lamports and
+  the priority fee above per transaction, where it charged 5 400 whatever the client sent. The
+  network fee, the result and the loss limits of a run at the defaults are unchanged. In the
+  example's library, `Ledger::new` takes the lamports per transaction, `ledger::LAMPORTS_PER_TX`
+  is gone (`Config::lamports_per_tx`), and `harness::build_node` takes the execution client's
+  config where it took the keypair's path (`harness::exec_config` builds it).
+
 ## 0.4.0 (2026-12-13)
 
 The venue's quote replace, and a strategy that uses it. `modify_order` and `modify_orders` now

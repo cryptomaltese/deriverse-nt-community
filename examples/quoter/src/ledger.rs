@@ -14,8 +14,6 @@ use nautilus_model::types::Currency;
 
 use crate::config::nano;
 
-/// Lamports a transaction the strategy causes is charged.
-pub const LAMPORTS_PER_TX: u64 = 5_400;
 const NANO: f64 = 1e-9;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -88,6 +86,8 @@ pub struct Ledger {
     signed_fair: f64,
     spread: f64,
     txs: u64,
+    /// Lamports each transaction is charged.
+    lamports_per_tx: u64,
     fills: [u64; 2],
     /// nano-SOL and USD, by side (buy, sell).
     volume: [i64; 2],
@@ -107,11 +107,14 @@ pub struct Split {
 }
 
 impl Ledger {
+    /// A ledger starting at `inv0` nano-SOL, each transaction charged
+    /// `lamports_per_tx`.
     #[must_use]
-    pub fn new(inv0: i64) -> Self {
+    pub fn new(inv0: i64, lamports_per_tx: u64) -> Self {
         Self {
             inv0,
             inv: inv0,
+            lamports_per_tx,
             ..Self::default()
         }
     }
@@ -175,7 +178,7 @@ impl Ledger {
     /// Network fees, USD at `f`.
     #[must_use]
     pub fn network_usd(&self, f: f64) -> f64 {
-        (self.txs * LAMPORTS_PER_TX) as f64 * NANO * f
+        (self.txs * self.lamports_per_tx) as f64 * NANO * f
     }
 
     /// Profit and loss at fair value `f`.
@@ -215,7 +218,7 @@ mod tests {
         // Start 1 SOL; buy 0.15 at 61.98 and sell 0.15 at 62.02, F 62.00 at
         // both fills, each with a 0.0006 rebate; four transactions; F 62.10
         // at the end.
-        let mut l = Ledger::new(SOL);
+        let mut l = Ledger::new(SOL, 5_400);
         l.fill(Side::Buy, Q, 61.98, -0.0006, 62.00);
         l.fill(Side::Sell, Q, 62.02, -0.0006, 62.00);
         l.txs(4);
@@ -246,12 +249,19 @@ mod tests {
     fn a_buy_into_a_falling_market_shows_as_negative_markout() {
         // Buy 0.15 at 61.98 with F 62.00, paying 0.0001; one transaction;
         // F falls to 61.90.
-        let mut l = Ledger::new(SOL);
+        let mut l = Ledger::new(SOL, 5_400);
         l.fill(Side::Buy, Q, 61.98, 0.0001, 62.00);
         l.txs(1);
         assert_eq!(l.inventory(), SOL + Q);
         // pnl = −9.2971 + 0.15 × 61.90 − 5 400e-9 × 61.90
         assert!(close(l.pnl(61.90), -0.012_434_26));
+        assert!(close(l.network_usd(61.90), 5_400e-9 * 61.90));
+        // The same transaction charged 5 040 lamports.
+        let mut cheaper = Ledger::new(SOL, 5_040);
+        cheaper.fill(Side::Buy, Q, 61.98, 0.0001, 62.00);
+        cheaper.txs(1);
+        assert!(close(cheaper.network_usd(61.90), 5_040e-9 * 61.90));
+        assert!(close(cheaper.pnl(61.90) - l.pnl(61.90), 360e-9 * 61.90));
         let s = l.split(61.90);
         assert!(close(s.spread, 0.003));
         assert!(close(s.markout, -0.015));
@@ -339,7 +349,7 @@ mod tests {
         let book = |commission: Option<Money>| {
             let fill = filled(OrderSide::Buy, "0.150000000", "61.980000000", commission);
             let e = fill_entry(&fill, Some(wsol()), Some(62.0));
-            let mut l = Ledger::new(SOL);
+            let mut l = Ledger::new(SOL, 5_400);
             l.fill(e.side, e.qty, e.px, e.commission_usd, 62.0);
             l
         };
@@ -353,7 +363,7 @@ mod tests {
 
     #[test]
     fn a_sell_lowers_inventory_and_a_denied_order_takes_back_its_transaction() {
-        let mut l = Ledger::new(SOL);
+        let mut l = Ledger::new(SOL, 5_400);
         l.fill(Side::Sell, Q, 62.02, 0.0, 62.00);
         assert_eq!(l.inventory(), SOL - Q);
         assert_eq!(l.inventory0(), SOL);

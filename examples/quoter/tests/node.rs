@@ -658,7 +658,11 @@ fn first_two(cfg: &Config) -> Vec<SendScript> {
 #[tokio::test(start_paused = true)]
 async fn both_sides_rest_one_modify_orders_moves_both_and_a_stop_is_one_mass_cancel() {
     let _one_node = ONE_NODE.lock().await;
-    let cfg = test_config(1000.0);
+    let mut cfg = test_config(1000.0);
+    // A compute budget of the config's own: 5 000 + 40 000 × 5 000 / 10⁶ =
+    // 5 200 lamports a transaction.
+    cfg.compute_unit_limit = 40_000;
+    cfg.priority_fee_microlamports = 5_000;
     let start = desired(&cfg, R0, SOL0, (None, None));
     let (bid0, ask0) = (start.bid.expect("bid").0, start.ask.expect("ask").0);
     let moved = desired(&cfg, R0 + 0.02, SOL0, (Some(bid0), Some(ask0)));
@@ -729,6 +733,12 @@ async fn both_sides_rest_one_modify_orders_moves_both_and_a_stop_is_one_mass_can
     assert_eq!(summary["modify_transactions"], 1);
     assert_eq!(summary["mass_cancels"], 1);
     assert_eq!(summary["transactions"], 4);
+    let f_at_end = summary["f_at_end"].as_f64().expect("a last fair value");
+    let network = summary["network_fees_usd"].as_f64().expect("fees");
+    assert!(
+        (network - 4.0 * 5_200e-9 * f_at_end).abs() < 1e-12,
+        "{network} at {f_at_end}"
+    );
     assert_eq!(summary["reference"], REFERENCE_INSTRUMENT);
     assert_eq!(run.venue.rpc.sent().len(), 4);
     let subscriptions = run.subscribed.0.borrow().clone();

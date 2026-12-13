@@ -36,3 +36,5 @@ exit_wait_s = 60.0         # how long an exit waits for its mass cancel to be an
 start_wait_s = 120.0       # how long the start waits for the instrument, the account's balances (run), a fresh venue quote and a fresh reference, s
 max_basis_bps = 100.0      # at the end of warm-up, a basis |venue mid - reference| / reference above this ends the run (bad_reference), bps
 max_fair_gap_bps = 15.0    # while |fair value - venue mid| / venue mid is above this, quoting pauses, bps
+compute_unit_limit = 400000        # run: compute units each transaction asks for; one that uses more fails
+priority_fee_microlamports = 1000  # run: priority fee per unit asked; a transaction pays 5000 + limit x this / 1e6 lamports

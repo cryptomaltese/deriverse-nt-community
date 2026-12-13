@@ -744,7 +744,7 @@ impl Quoter {
             } else {
                 self.cfg.target
             };
-            self.ledger = Some(Ledger::new(inv0));
+            self.ledger = Some(Ledger::new(inv0, self.cfg.lamports_per_tx()));
             self.history = Some(PnlHistory::new(now));
             self.trading_ns = Some(now);
             self.phase = Phase::Trading;

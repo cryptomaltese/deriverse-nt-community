@@ -20,6 +20,7 @@ use nautilus_model::orders::{Order, OrderAny};
 use serde_json::{json, Value};
 use tokio::signal::unix::{signal, SignalKind};
 
+use crate::config::Config;
 use crate::exit::{ids, outstanding, removal_command};
 use crate::ledger::Side;
 use crate::reference::Reference;
@@ -28,11 +29,26 @@ pub const INSTRUMENT_ID: &str = "WSOL-USDC.DERIVERSE";
 pub const ACCOUNT_ID: &str = "DERIVERSE-001";
 const TRADER_ID: &str = "DRV-QUOTER-001";
 
+/// The execution client's config for `keypair`: the adapter's defaults,
+/// and with `cfg` (a `run`) its compute-unit limit and price.
+#[must_use]
+pub fn exec_config(keypair: &Path, cfg: Option<&Config>) -> DeriverseExecClientConfig {
+    let mut exec = DeriverseExecClientConfig {
+        keypair_path: Some(keypair.to_path_buf()),
+        ..Default::default()
+    };
+    if let Some(cfg) = cfg {
+        exec.compute_unit_limit = cfg.compute_unit_limit;
+        exec.priority_fee_microlamports = cfg.priority_fee_microlamports;
+    }
+    exec
+}
+
 /// The node: the data client, with `reference` the data clients it adds
-/// (`Reference::add_clients`), and with `keypair` the execution client.
+/// (`Reference::add_clients`), and with `exec` the execution client.
 pub fn build_node(
     endpoint: &EndpointArgs,
-    keypair: Option<&Path>,
+    exec: Option<DeriverseExecClientConfig>,
     reference: Option<&dyn Reference>,
 ) -> anyhow::Result<LiveNode> {
     let data_config = DeriverseDataClientConfig::default().with_endpoint(endpoint);
@@ -47,12 +63,8 @@ pub fn build_node(
     if let Some(reference) = reference {
         builder = reference.add_clients(builder)?;
     }
-    if let Some(keypair) = keypair {
-        let exec_config = DeriverseExecClientConfig {
-            keypair_path: Some(keypair.to_path_buf()),
-            ..Default::default()
-        }
-        .with_endpoint(endpoint);
+    if let Some(exec) = exec {
+        let exec_config = exec.with_endpoint(endpoint);
         eprintln!("exec {}", exec_config.endpoints()?);
         builder = builder.add_exec_client(
             None,
@@ -285,6 +297,39 @@ mod tests {
     use nautilus_model::types::Quantity;
 
     const OURS: &str = "QUOTER-001";
+
+    #[test]
+    fn a_runs_execution_client_takes_the_configs_compute_budget() {
+        let key = Path::new("/w/key.json");
+        let adapter = DeriverseExecClientConfig::default();
+        let example = include_str!("../config/example.toml");
+        let text = example
+            .replace("compute_unit_limit = 400000", "compute_unit_limit = 40000")
+            .replace(
+                "priority_fee_microlamports = 1000",
+                "priority_fee_microlamports = 10000",
+            );
+        let cfg = crate::config::parse(&text).expect("config");
+        let run = exec_config(key, Some(&cfg));
+        assert_eq!(run.keypair_path.as_deref(), Some(key));
+        assert_eq!(
+            (run.compute_unit_limit, run.priority_fee_microlamports),
+            (40_000, 10_000)
+        );
+        // `rebalance` and `cancel-all` take no budget from a config.
+        let oneshot = exec_config(key, None);
+        assert_eq!(oneshot.keypair_path.as_deref(), Some(key));
+        assert_eq!(
+            (
+                oneshot.compute_unit_limit,
+                oneshot.priority_fee_microlamports
+            ),
+            (
+                adapter.compute_unit_limit,
+                adapter.priority_fee_microlamports
+            )
+        );
+    }
 
     /// A writer that notes, at each write, whether the interrupt was set,
     /// and fails each write when `fails` (a closed pipe).

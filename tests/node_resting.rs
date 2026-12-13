@@ -1338,6 +1338,64 @@ async fn a_read_that_leaves_nothing_of_an_order_past_its_head_closes_it_filled()
     node.dispose();
 }
 
+/// Spec §1.9 Re-base, the second bullet, the count, inside a node. As on
+/// mainnet on 2026-12-13 (slot 480 820 965, an ask of 0.15 WSOL): the order
+/// rests, and a read finds it, the venue counting 7 filled orders of the
+/// client. Another trader's swap then fills it whole, in no transaction the
+/// client reads a line of ours in (none is staged here: only the reads show
+/// it). The reads after it hold no order; the instrument's row is kept and
+/// counts one filled order, the header still 7. The first such read is
+/// dropped and marks the instrument; the second is re-based on: the count is
+/// ahead of the client's by the one entry the read lacks, so the entry goes
+/// with the order's status report, `FILLED`. The node infers one fill of the
+/// order's whole quantity at its price and holds the order `FILLED`.
+#[tokio::test(start_paused = true)]
+async fn an_order_the_reads_lack_is_closed_filled_when_the_venue_counts_it_filled() {
+    let _one_node = ONE_NODE.lock().await;
+    let setup = Setup {
+        plan: Plan::Rest,
+        sends: vec![SendScript::confirmed(905, resting_logs(700, 5_000))],
+        ..Default::default()
+    };
+    let Staged {
+        mut node,
+        venue,
+        seen,
+        notes: _,
+        cache,
+    } = stage(setup).await;
+    let ran = play(&mut node, async {
+        until(|| kinds(&seen, CID).contains(&"Accepted")).await;
+        venue.rests_counting(906, 5_002, &[(700, 0, QTY_RAW, PX_RAW)], (7, 0));
+        tokio::time::sleep(TWO_PASSES).await;
+        venue.rests_counting(910, 5_005, &[], (7, 1));
+        tokio::time::sleep(TWO_PASSES).await;
+        tokio::time::sleep(TWO_PASSES).await;
+    })
+    .await;
+
+    assert_eq!(
+        kinds(&seen, CID),
+        ["Initialized", "Submitted", "Accepted", "Filled"]
+    );
+    let booked = fills(&seen, CID);
+    assert_eq!(sized(&booked), [("0.100000000", true)]);
+    assert_eq!(booked[0].2, PX, "at the order's price");
+    assert_eq!(
+        held(&cache),
+        [held_as(
+            CID,
+            STRATEGY,
+            700,
+            OrderStatus::Filled,
+            QTY,
+            "0.100000000"
+        )]
+    );
+    ran.expect("node run");
+    node.dispose();
+}
+
 /// What a node held, in the scripts below, of an order it holds closed when
 /// a read with a stale order account holds it again.
 struct Readopted {

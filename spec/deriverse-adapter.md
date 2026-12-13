@@ -374,7 +374,14 @@ The unit of `perp_funding_rate`: Invariant 9; the emitted unit: §6.
   whose `orig_client_id ≠` the header `id` or whose `qty < 0`, an
   `order_id` the walk meets twice, an entry or a line past its account's
   end, or `NULL_ORDER` (`0xFFFF`) before the count is reached: the read is
-  `Err` (Invariant 7). Entries outside the walk are not read.
+  `Err` (Invariant 7). Entries outside the walk are not read. It also
+  yields `filled`, the venue's count of the client's resting orders filled
+  in full: the ClientPrimary header's `spot_filled_orders` plus `i`'s
+  `SpotClientInfo` row's `filled_orders` (0 with no row), mod 2³²; none with
+  no ClientPrimary account or with a `SpotOrders` row of another instrument.
+  The venue adds one to the row's count in the transaction that fills a
+  resting order of the client in full, and moves the row's count into the
+  header at the client's next transaction on the instrument.
 - Spot `AccountState`, per token `t` of the directory's spot instruments,
   raw `10^-decs(t)` units, `[t = asset_i]` / `[t = crncy_i]` selecting the
   `SpotClientInfo` side of instrument `i`:
@@ -691,7 +698,9 @@ poll of each ledger entry; the hint; the scan.
   `warn` naming the instrument, `s`, `head` and each such entry, and the
   instrument is marked; else the re-base. A read settled equal and a
   re-base unmark the instrument; `stop`, `disconnect` and `dispose` unmark
-  every instrument.
+  every instrument. A read settled equal, or re-based with no entry gone by
+  the re-base's second bullet, whose `ahead` (that bullet) `≠ 0`: one
+  `info`.
 - Scan of `(base.slot, s]`: one `getSignaturesForAddress` page of the
   `Instr` account, its newest `HISTORY_SCAN_MAX` entries. A page of
   `HISTORY_SCAN_MAX` entries whose oldest is at a slot > `base.slot` is not
@@ -713,14 +722,29 @@ poll of each ledger entry; the hint; the scan.
     moves by the difference, and one `OrderStatusReport` of the entry
     (below) is sent: the node books a lower `remaining` as one fill at the
     order's price, with no commission; a difference that leaves `remaining
-    = 0`: the entry goes with that report, `FILLED`; one that would leave
-    `remaining < 0`: one `error`, the entry stays as it is. `R` is taken as
+    = 0`: the entry goes with that report, `FILLED`, and the journal holds
+    it gone at the `seq_no` of the last of its fills there; one that would
+    leave `remaining < 0`: one `error`, the entry stays as it is. `R` is taken as
     of one moment: an `R` whose order accounts hold fills of the journal at
     `seq_no ≥ head` and a fill the client did not read moves `remaining` by
     those journal fills once more;
-  - an entry `R` does not hold: it goes, with no event and one `error` that
-    names it (the node's order: open, §7), but an entry that is the old
-    order of a member of an open replace (Table) stays as it is;
+  - an entry `R` does not hold: it goes, but an entry that is the old
+    order of a member of an open replace (Table) stays as it is. With `n ≥
+    1` entries that go, none that so stays, and `ahead = n`, each that goes
+    was filled in full: one `OrderStatusReport` of it (below) with
+    `remaining = 0`, `FILLED`, which the node books as one fill of what it
+    had not, at the order's price, with no commission. Else each goes with
+    no event and one `error` that names it (the node's order: open, §7).
+    `ahead` = `R.filled − c − e` mod 2³²: `c` the count kept at `base`, and
+    `e` the entries of the instrument the journal holds gone beside a fill
+    of theirs at the same `seq_no` in `[base.head, head)`; none when `R`
+    has no `filled` or no count is kept at `base.head`. The count kept at
+    `base = (s, head)` of a read with a `filled` is that `filled`; after a
+    re-base with `k ≥ 1` entries that so stay and `0 < ahead < 2³¹`, that
+    `filled` less `min(ahead, k)`. A read with no `filled` keeps none. The
+    count is the wallet's: an order of it that is not an entry of the
+    instrument and is filled in full in `[base.head, head)` is in `ahead`
+    too;
   - an order of `R` the table as of `head` does not hold and no movement of
     the journal names, once its
     instrument has no open placement (Table): it becomes an entry, `quantity` as
@@ -737,9 +761,11 @@ replace's apply. Outside it: a fill whose line the client does not read (at
 or after a cut, §1.5; below its instrument's `base.head`, Apply; in a
 transaction the scan skips, or that a page it does not scan lists) of an
 entry that rests no more at those reads and that no line the client applies
-takes off (Apply: the fifth row, a replace's `C_i`), which is in no event
-(Re-base, the second bullet) or, a cancel of the ledger applied after that
-re-base naming the order, in its report of the cached order (below); and
+takes off (Apply: the fifth row, a replace's `C_i`), which is in the
+report of a re-base whose count says the entry was filled in full (Re-base,
+the second bullet), else in no event or, a cancel of the ledger applied
+after that re-base naming the order, in its report of the cached order
+(below); and
 fills whose lines the client does not read, of an entry a re-base leaves by
 its first bullet's condition (their sum equal to that of the entry's first
 fills in the journal past the read's head), which are in a later re-base's

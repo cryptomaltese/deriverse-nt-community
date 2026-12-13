@@ -241,6 +241,13 @@ A hostile or faulty endpoint can:
   refused as no blockhash read; a block height runs millions below its slot
   on mainnet, so a reply wrong in that one field by less than that gap, or
   wrong in both fields, still stops the sends.
+- **wrap the order table's arithmetic.** An order's quantity is an `i64` read
+  from the endpoint's accounts and logs. The client refuses an order-state
+  read that holds an order entry below zero or one order twice, and does not
+  bound a quantity from above: a forged quantity near the `i64` range wraps
+  the table's sums in a release build (a wrong status report, a modify
+  denied), and in a build with overflow checks panics them under the table's
+  lock, after which the client answers no command.
 - **book an earlier process's transaction to a new order.** The record of the
   signatures sent lives in the process, and a new process holds none of an
   earlier one's. When the endpoint serves the new process a blockhash it served

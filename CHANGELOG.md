@@ -109,12 +109,34 @@
   leave less than nothing is still one error. Seen on mainnet on 2026-12-12, in a swap through
   many price levels whose 135 log lines the runtime cut
   ([#69](https://github.com/cryptomaltese/deriverse-nt-community/issues/69)). A fill after the
-  marker of an order that rests no more at the next read still reaches the node in no event.
+  marker of an order that rests no more at the next read is the entry below.
   A re-base takes its read as of one moment, as before: a reply whose order accounts are newer
   than its header and that also reflects a fill the client did not read counts the fills applied
   past the head twice, and at zero now closes an order that still rests (no such reply has been
   seen with a fill in it;
   [#50](https://github.com/cryptomaltese/deriverse-nt-community/issues/50)).
+- **An order filled in full by fills the client could not read stayed open in the node.** When
+  every fill of an order stood at or after a `Log truncated` marker, the reads after it no
+  longer held the order and nothing said why: the entry was dropped with no event, the node's
+  order stayed open, and every cancel or modify of it was denied `DERIVERSE_NOT_RESTING`. The
+  venue counts the resting orders of a client that it fills in full (the instrument row's
+  `filled_orders`, moved into the ClientPrimary header's `spot_filled_orders` at the client's
+  next transaction there). The order-state read now carries that count, and a re-base that
+  finds the count ahead of the orders the client's own fill lines emptied, by exactly the
+  entries the read lacks, reports each `FILLED`: the node books what it had not as one fill at
+  the order's price, with no commission (`[log:rebase-filled-counted]`). The rule needs the
+  wallet's orders rows to be on one instrument; in any other case the entry goes with no event,
+  as before, and the error line states the count. While the old order of a replace in flight is
+  among the orders the read lacks, the count decides nothing at that read: an entry that goes
+  there goes with no event. What the count is ahead by, up to the number of such orders, is
+  kept for the read after, where it counts for whichever entries that read lacks. A settled read whose count is not the client's own, with
+  no such entry, logs one info line (`[log:filled-count-ahead]`). The count is the wallet's: an
+  order that is no entry of the client's (one placed by another program, or one of a submit
+  not yet applied), filled in full in the same interval as an entry that left for another
+  reason, is taken for that entry. Seen on mainnet on 2026-12-13, a swap of 109 log lines
+  ([#69](https://github.com/cryptomaltese/deriverse-nt-community/issues/69)); the venue's
+  counting was measured there with dust orders the same day. Not run on mainnet yet: the rule
+  itself. Not counted by the venue: an order filled in part whose remainder it removes.
 - **The reconnect warning of an order in flight with no ledger entry fired for every order
   pending a cancel.** It read submit entries only; it now accepts an order a cancel of the ledger
   targets, and one a replace of the ledger is for.

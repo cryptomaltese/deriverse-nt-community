@@ -30,8 +30,8 @@ use nautilus_model::events::{OrderEventAny, OrderFilled};
 use nautilus_model::identifiers::{ClientOrderId, TraderId};
 
 use super::{
-    account_id, program_data_lines, script_order_state, signing_key, venue_invocations, HintFeed,
-    Resting, ScriptedRpc, Seq,
+    account_id, program_data_lines, script_order_state, script_order_state_counting, signing_key,
+    venue_invocations, HintFeed, Resting, ScriptedRpc, Seq,
 };
 
 /// The rebate every scripted maker fill pays, raw: 0.000056 USDC.
@@ -53,6 +53,12 @@ impl Venue {
     /// (each later read one slot on).
     pub fn rests(&self, slot: u64, head: i64, orders: &[Resting]) {
         script_order_state(&self.rpc, &self.primary, slot, head, orders);
+    }
+
+    /// [`Self::rests`] with the instrument's row kept and the venue's count
+    /// of the client's filled orders: `(header, row)`.
+    pub fn rests_counting(&self, slot: u64, head: i64, orders: &[Resting], filled: (u32, u32)) {
+        script_order_state_counting(&self.rpc, &self.primary, slot, head, orders, filled);
     }
 
     /// A transaction this client did not send has landed at `slot`:

@@ -199,8 +199,10 @@
 //!   entry's `OrderStatusReport` is sent, unless the read's is the one as
 //!   of its head less the entry's first fills of the journal past that
 //!   head, in `seq_no` order; an entry the difference leaves nothing of
-//!   goes with that report, `FILLED`; an entry the read lacks goes, one
-//!   `error`; an
+//!   goes with that report, `FILLED`; an entry the read lacks goes: reported
+//!   `FILLED` when the venue's count of the client's filled orders
+//!   ([`count_ahead`]) says each such entry was filled in full, else with
+//!   one `error` and no event; an
 //!   order the table lacks and no movement of the journal names becomes an
 //!   entry and is reported, once its instrument has no open placement. The
 //!   journal: the table's movements by applied reports; settling a read
@@ -431,6 +433,11 @@ pub struct OrderTable {
     /// The instruments whose `base` Apply's first row gave, no read having
     /// given it since: a submit applied later lowers it to its own.
     pub base_from_apply: BTreeSet<u32>,
+    /// The venue's count of the client's filled orders in the last settled
+    /// read of an instrument that carried one ([`OrderState::filled`]), with
+    /// that read's head: the count as of `base` while `base.head` is that
+    /// head (spec §1.9 Settle).
+    pub counted: BTreeMap<u32, (i64, u32)>,
 }
 
 /// What the ledger holds an applied transaction as (spec §1.9 Apply).
@@ -628,6 +635,13 @@ pub struct Rebased {
     /// nothing of: gone, each as it went (`remaining` 0), for the
     /// `OrderStatusReport` that states it `FILLED`.
     pub filled: Vec<(OrderKey, Entry)>,
+    /// The entries the read does not hold and the venue's count says were
+    /// filled in full ([`count_ahead`] equal to their number): gone, each
+    /// as the table held it, for the `OrderStatusReport` that states it
+    /// `FILLED`.
+    pub filled_by_count: Vec<(OrderKey, Entry)>,
+    /// [`count_ahead`] of the read, before `base` moved to it.
+    pub count_ahead: Option<u32>,
     /// What the read and the table cannot both hold: one `error` each.
     pub errors: Vec<String>,
     /// The orders of the read that the table does not hold and that were
@@ -647,7 +661,13 @@ pub struct Rebased {
 ///   less than nothing: one error, and the entry stays as it is.
 /// - An entry the read does not hold goes, unless `deferred` names it: the
 ///   old order of a member of an open replace, which that replace's own
-///   take-off line takes off.
+///   take-off line takes off. With [`count_ahead`] equal to the number of
+///   the entries that go, each was filled in full
+///   (`Rebased::filled_by_count`); else `Rebased::gone`. With an entry
+///   `deferred` names among those the read does not hold, the count may be
+///   that order's: every entry that goes is `Rebased::gone`, and what the
+///   count is ahead by, up to the number of such orders, is kept for the
+///   read after (`OrderTable::carry`).
 /// - An order of the read that the table as of `head` does not hold, and
 ///   that no movement of the journal names, becomes an entry, `quantity =
 ///   quantity_of(key, remaining)`, unless `open_placement`: a submit or a
@@ -686,8 +706,26 @@ pub fn rebase(
                     // nothing: the order is filled in full.
                     Some(entry) if entry.remaining + by == 0 => {
                         entry.remaining = 0;
-                        out.filled.push((key, *entry));
+                        let left = *entry;
+                        out.filled.push((key, left));
                         table.entries.remove(&key);
+                        // In the journal as the last of its fills past the
+                        // head left it: what a later settle undoes, and
+                        // what the count of emptied entries holds.
+                        let last = journal
+                            .iter()
+                            .filter(|m| past(m) && m.key == key)
+                            .filter(|m| matches!(m.moved, Moved::Fill(_)))
+                            .map(|m| m.seq_no)
+                            .max();
+                        if let Some(seq_no) = last {
+                            journal.push(Move {
+                                seq_no,
+                                key,
+                                moved: Moved::Gone(left),
+                            });
+                        }
+                        continue;
                     }
                     Some(entry) => {
                         out.errors.push(format!(
@@ -731,12 +769,29 @@ pub fn rebase(
             }
         }
     }
-    for key in going(table, &held, read, deferred) {
+    out.count_ahead = count_ahead(table, journal, instr_id, read);
+    let going = going(table, &held, read, deferred);
+    // The old orders of open replaces that the read lacks: the count may be
+    // theirs, and their replaces' outcomes decide them.
+    let waiting = lacking(table, &held, read)
+        .filter(|key| deferred.contains(key))
+        .count();
+    // The venue counts one filled order more per entry that goes: each was
+    // filled in full.
+    let counted = waiting == 0
+        && !going.is_empty()
+        && out.count_ahead.and_then(|n| usize::try_from(n).ok()) == Some(going.len());
+    for key in going {
         if let Some(entry) = table.entries.remove(&key) {
-            out.gone.push((key, entry));
+            if counted {
+                out.filled_by_count.push((key, entry));
+            } else {
+                out.gone.push((key, entry));
+            }
         }
     }
     settle_to(table, journal, instr_id, read);
+    table.carry(instr_id, out.count_ahead, waiting);
     out
 }
 
@@ -760,20 +815,31 @@ fn left_by_fills_past(journal: &[Move], key: OrderKey, head: i64, was: i64, read
     })
 }
 
+/// The entries `read` lacks (spec §1.9 Re-base, the second bullet): each
+/// that `held`, the table as of the read's head, holds and the read does
+/// not, and that the table still holds.
+fn lacking<'a>(
+    table: &'a OrderTable,
+    held: &'a BTreeMap<OrderKey, Entry>,
+    read: &'a OrderState,
+) -> impl Iterator<Item = OrderKey> + 'a {
+    held.keys()
+        .filter(|key| !read.orders.iter().any(|o| o.order_id == key.1))
+        .filter(|key| table.entries.contains_key(key))
+        .copied()
+}
+
 /// The entries a re-base on `read` takes off (spec §1.9 Re-base, the
-/// second bullet): each that `held`, the table as of the read's head,
-/// holds and the read does not, and that the table still holds, but those
-/// `deferred` names: the old orders of open replaces.
+/// second bullet): those it [`lacking`], but those `deferred` names: the
+/// old orders of open replaces.
 fn going(
     table: &OrderTable,
     held: &BTreeMap<OrderKey, Entry>,
     read: &OrderState,
     deferred: &[OrderKey],
 ) -> Vec<OrderKey> {
-    held.keys()
-        .filter(|key| !read.orders.iter().any(|o| o.order_id == key.1))
-        .filter(|key| table.entries.contains_key(key) && !deferred.contains(key))
-        .copied()
+    lacking(table, held, read)
+        .filter(|key| !deferred.contains(key))
         .collect()
 }
 
@@ -787,7 +853,59 @@ pub fn settle_to(
 ) {
     table.base.insert(instr_id, (read.slot, read.head));
     table.base_from_apply.remove(&instr_id);
+    table.count_at(instr_id, read);
     journal.retain(|m| m.key.0 != instr_id || m.seq_no >= read.head);
+}
+
+/// Settle `read`, which agrees with the table as of its head (spec §1.9
+/// Settle): `base` is the read. Its [`count_ahead`], taken before, is
+/// returned.
+pub fn settle_agreed(
+    table: &mut OrderTable,
+    journal: &mut Vec<Move>,
+    instr_id: u32,
+    read: &OrderState,
+) -> Option<u32> {
+    let ahead = count_ahead(table, journal, instr_id, read);
+    settle_to(table, journal, instr_id, read);
+    ahead
+}
+
+/// The entries of `instr_id` that applied fills emptied at a `seq_no` in
+/// `[from, to)`: each `Gone` of the journal beside a `Fill` of its key at
+/// its `seq_no` (spec §1.9 Re-base, the count).
+fn emptied_by_fills(journal: &[Move], instr_id: u32, from: i64, to: i64) -> u32 {
+    let at = |m: &Move| m.key.0 == instr_id && (from..to).contains(&m.seq_no);
+    let filled = |gone: &Move| {
+        journal.iter().any(|m| {
+            m.key == gone.key && m.seq_no == gone.seq_no && matches!(m.moved, Moved::Fill(_))
+        })
+    };
+    let emptied = journal
+        .iter()
+        .filter(|m| at(m) && matches!(m.moved, Moved::Gone(_)) && filled(m));
+    u32::try_from(emptied.count()).unwrap_or(u32::MAX)
+}
+
+/// How far the venue's count of the client's filled orders in `read` is
+/// ahead of the count kept at `instr_id`'s `base` plus the entries the
+/// applied fills emptied from that head to the read's (spec §1.9 Re-base,
+/// the count): the resting orders filled in full with no fill line applied.
+/// `None`: no count in `read`, or none kept at `base.head`.
+#[must_use]
+pub fn count_ahead(
+    table: &OrderTable,
+    journal: &[Move],
+    instr_id: u32,
+    read: &OrderState,
+) -> Option<u32> {
+    let (head, at_base) = *table.counted.get(&instr_id)?;
+    let (_, base_head) = *table.base.get(&instr_id)?;
+    if head != base_head {
+        return None;
+    }
+    let own = emptied_by_fills(journal, instr_id, head, read.head);
+    Some(read.filled?.wrapping_sub(at_base).wrapping_sub(own))
 }
 
 /// What applying a transaction gave (spec §1.9 Apply).
@@ -1379,6 +1497,26 @@ fn not_whole(logs: &[String], venue_instructions: Option<u32>, program_id: &str)
 }
 
 impl OrderTable {
+    /// Keep the count of `read`, the read `base` is now, with its head; a
+    /// read with no count leaves none (spec §1.9 Settle).
+    fn count_at(&mut self, instr_id: u32, read: &OrderState) {
+        match read.filled {
+            Some(n) => self.counted.insert(instr_id, (read.head, n)),
+            None => self.counted.remove(&instr_id),
+        };
+    }
+
+    /// Keep what the count just kept was `ahead` by, up to `orders`, for
+    /// the read after: the count kept is lower by that much (spec §1.9
+    /// Re-base, the second bullet). A count that is not ahead keeps nothing.
+    fn carry(&mut self, instr_id: u32, ahead: Option<u32>, orders: usize) {
+        let ahead = ahead.map_or(0, u32::cast_signed).max(0).unsigned_abs();
+        let kept = ahead.min(u32::try_from(orders).unwrap_or(u32::MAX));
+        if let Some((_, count)) = self.counted.get_mut(&instr_id) {
+            *count = count.wrapping_sub(kept);
+        }
+    }
+
     /// `seq_no` is below `instr_id`'s `base.head`: the settled read already
     /// holds its report (spec §1.9 Apply).
     fn below_head(&self, instr_id: u32, seq_no: i64) -> bool {
@@ -1396,6 +1534,25 @@ impl OrderTable {
             .get(&instr_id)
             .is_some_and(|(slot, head)| read.slot <= *slot || read.head < *head)
     }
+}
+
+/// One `info` line when a settled read's count of filled orders is not the
+/// client's own while no entry went unexplained: ahead, it holds an order
+/// the table did not; behind (a negative number), the table emptied an
+/// entry the venue did not count (`[log:filled-count-ahead]`).
+fn note_count_ahead(instr_id: u32, read: &OrderState, ahead: Option<u32>) {
+    let Some(n) = ahead.filter(|n| *n != 0) else {
+        return;
+    };
+    // The difference is taken mod 2³²: one past 2³¹ is a count behind.
+    let by = n.cast_signed();
+    log::info!(
+        "deriverse: order-state read of instrument {instr_id} at slot {} (sequence head {}): \
+         the venue's count of filled orders is ahead of the client's by {by} \
+         [log:filled-count-ahead]",
+        read.slot,
+        read.head
+    );
 }
 
 /// The `warn` of orders of a read that are left out of the table while their
@@ -1888,6 +2045,13 @@ pub struct OrderState {
     /// The instruments of the ClientPrimary account's `SpotOrders` rows;
     /// `None`: no such account.
     pub rows: Option<Vec<u32>>,
+    /// The venue's count of the client's resting orders filled in full, as
+    /// of `slot` (spec §1.8): the ClientPrimary header's
+    /// `spot_filled_orders` plus the instrument's row's `filled_orders`.
+    /// `None`: no ClientPrimary account, or a `SpotOrders` row of another
+    /// instrument, whose own count the header takes at the client's next
+    /// transaction there.
+    pub filled: Option<u32>,
 }
 
 /// Read the order state of instrument `meta` (spec §1.8): one
@@ -1935,10 +2099,12 @@ pub async fn read_order_state(
             head,
             orders: Vec::new(),
             rows: None,
+            filled: None,
         });
     };
     let (header, records) = decode_client_primary(primary, version)?;
     let rows = spot_orders_records(&records);
+    let mut in_row = 0;
     let orders = match rows.iter().find(|(i, _)| *i == instr_id) {
         None => Vec::new(),
         Some((_, temp_id)) => {
@@ -1950,6 +2116,7 @@ pub async fn read_order_state(
                 info.client.0,
                 header.id.0
             );
+            in_row = info.filled_orders;
             client_orders(
                 &info,
                 header.id.0,
@@ -1961,12 +2128,23 @@ pub async fn read_order_state(
             )?
         }
     };
+    let filled = filled_count(&rows, instr_id, header.spot_filled_orders, in_row);
     Ok(OrderState {
         slot,
         head,
         orders,
         rows: Some(rows.into_iter().map(|(i, _)| i).collect()),
+        filled,
     })
+}
+
+/// [`OrderState::filled`] of instrument `instr_id` (spec §1.8): the header's
+/// count plus its row's; `None` while `rows`, the client's `SpotOrders` rows
+/// as `(instrument, temp_id)`, hold one of another instrument.
+fn filled_count(rows: &[(u32, u32)], instr_id: u32, in_header: u32, in_row: u32) -> Option<u32> {
+    rows.iter()
+        .all(|(i, _)| *i == instr_id)
+        .then(|| in_header.wrapping_add(in_row))
 }
 
 /// The spec §1.8 emission gate.
@@ -2471,6 +2649,7 @@ impl Resting {
         self.journal.retain(|m| m.key.0 != instr_id);
         self.table.base.insert(instr_id, (read.slot, read.head));
         self.table.base_from_apply.remove(&instr_id);
+        self.table.count_at(instr_id, read);
         self.marked.remove(&instr_id);
         if open_placement {
             if !read.orders.is_empty() {
@@ -3760,7 +3939,8 @@ impl Runner {
         if !agrees(&as_of(table, journal, instr_id, read.head), instr_id, read) {
             return false;
         }
-        settle_to(table, journal, instr_id, read);
+        let ahead = settle_agreed(table, journal, instr_id, read);
+        note_count_ahead(instr_id, read, ahead);
         resting.marked.remove(&instr_id);
         resting.prune_applied();
         true
@@ -3955,7 +4135,8 @@ impl Runner {
         } = &mut *resting;
         let held = as_of(table, journal, instr_id, read.head);
         if agrees(&held, instr_id, read) {
-            settle_to(table, journal, instr_id, read);
+            let ahead = settle_agreed(table, journal, instr_id, read);
+            note_count_ahead(instr_id, read, ahead);
             marked.remove(&instr_id);
             resting.prune_applied();
             return;
@@ -3997,12 +4178,19 @@ impl Runner {
         if !rebased.left_out.is_empty() {
             warn_left_out(instr_id, rebased.left_out.len());
         }
+        let ahead = rebased
+            .count_ahead
+            .map_or_else(|| "not known".to_owned(), |n| n.cast_signed().to_string());
         for (key, entry) in &rebased.gone {
             log::error!(
                 "{at}: {} ({entry:?}) rests no more and no report of its leaving was read: \
-                 the entry goes with no event",
+                 the entry goes with no event (the venue's count of filled orders ahead of the \
+                 client's: {ahead})",
                 venue_order_id(*key)
             );
+        }
+        if rebased.gone.is_empty() && rebased.filled_by_count.is_empty() {
+            note_count_ahead(instr_id, read, rebased.count_ahead);
         }
         // A submit retained on its anomaly whose order became an entry: its
         // order follows the entry from here on.
@@ -4019,6 +4207,20 @@ impl Runner {
                 venue_order_id(*key)
             );
             self.send_entry_report(*key, entry, resting.order_of(key), Stated::Open, ts);
+        }
+        for (key, entry) in &rebased.filled_by_count {
+            log::info!(
+                "{at}: {} ({entry:?}) rests no more, no report of its leaving was read, and \
+                 the venue's count of filled orders is ahead of the client's by the {} such \
+                 entries: the entry goes, reported FILLED [log:rebase-filled-counted]",
+                venue_order_id(*key),
+                rebased.filled_by_count.len()
+            );
+            let filled = Entry {
+                remaining: 0,
+                ..*entry
+            };
+            self.send_entry_report(*key, &filled, resting.order_of(key), Stated::Open, ts);
         }
         let Resting {
             table,
@@ -6960,7 +7162,14 @@ mod tests {
                 })
                 .collect(),
             rows: Some(vec![0]),
+            filled: None,
         }
+    }
+
+    /// `r` with the venue's count of the client's filled orders at `n`.
+    fn counting(mut r: OrderState, n: u32) -> OrderState {
+        r.filled = Some(n);
+        r
     }
 
     /// `(order_id, remaining)` of each entry.
@@ -7258,6 +7467,200 @@ mod tests {
         let out = rebase(&mut t, &mut journal, 0, &r, false, &[], |_, q| q);
         assert_eq!(out, Rebased::default());
         assert!(t.entries.is_empty());
+    }
+
+    /// The entries of the moved table and the journal's movements, settled
+    /// on a read at head 12 that counts `n` filled orders: 700 rests for
+    /// 3 000, and 690 and 691 rest too.
+    fn counted_table(n: u32) -> (OrderTable, Vec<Move>) {
+        let mut t = table(&[(690, 1, 500), (691, 0, 800)]);
+        let mut journal = Vec::new();
+        let out = submit_on(
+            &mut t,
+            &logs(&[place_gtc(700, 3_000, 10), new_order(3_000, 11)]),
+        );
+        journal.extend(out.moves);
+        let r = counting(
+            read(60, 12, &[(700, 0, 3_000), (690, 1, 500), (691, 0, 800)]),
+            n,
+        );
+        settle_to(&mut t, &mut journal, 0, &r);
+        (t, journal)
+    }
+
+    /// Spec §1.9 Re-base, the second bullet: an entry the read lacks, with
+    /// no report of its leaving, was filled in full when the venue's count
+    /// of the client's filled orders is ahead of the one kept at the base by
+    /// the entries the applied fills emptied since and by one more for each
+    /// such entry. It is handed back as the table held it, for its report.
+    #[test]
+    fn a_re_base_takes_an_entry_the_read_lacks_as_filled_when_the_venue_counts_it() {
+        let (mut t, mut journal) = counted_table(40);
+        // A fill empties 690 at 21: applied, so the client counts it.
+        let lines = [
+            place_by(13, 1, 901, 500, 20),
+            fill_of_ours(1, 690, 500, 0, 21),
+        ];
+        journal.extend(other(&mut t, &logs(&lines)).moves);
+        // The read lacks 700 too. The venue counts 42: 690 and one more.
+        let r = counting(read(77, 30, &[(691, 0, 800)]), 42);
+        let out = rebase(&mut t, &mut journal, 0, &r, false, &[], |_, q| q);
+        assert_eq!((out.gone, out.errors), (vec![], vec![]));
+        let filled: Vec<(OrderKey, i64)> = out
+            .filled_by_count
+            .iter()
+            .map(|(k, e)| (*k, e.remaining))
+            .collect();
+        assert_eq!(filled, [((0, 700), 3_000)]);
+        assert_eq!(out.count_ahead, Some(1));
+        assert_eq!(remaining(&t.entries), [(691, 800)]);
+        assert_eq!(t.counted[&0], (30, 42), "the base keeps the read's count");
+        // A placement in flight on the instrument changes nothing of it.
+        let (mut t, mut journal) = counted_table(40);
+        let r = counting(read(77, 30, &[(690, 1, 500), (691, 0, 800)]), 41);
+        let out = rebase(&mut t, &mut journal, 0, &r, true, &[], |_, q| q);
+        assert_eq!(out.filled_by_count.len(), 1);
+        assert_eq!(t.counted[&0], (30, 41));
+        // Two entries the read lacks, and a count ahead by two: both.
+        let (mut t, mut journal) = counted_table(40);
+        let r = counting(read(77, 30, &[(691, 0, 800)]), 42);
+        let out = rebase(&mut t, &mut journal, 0, &r, false, &[], |_, q| q);
+        let filled: Vec<OrderKey> = out.filled_by_count.iter().map(|(k, _)| *k).collect();
+        assert_eq!(filled, [(0, 690), (0, 700)]);
+        assert!(out.gone.is_empty());
+    }
+
+    /// The same read with a count that is not ahead by the entries it lacks:
+    /// the entry goes with no event, as before. So does it with no count in
+    /// the read, and with a count kept at another head than the base's.
+    #[test]
+    fn a_re_base_drops_an_entry_the_read_lacks_when_the_count_does_not_say_filled() {
+        let lacking = |n| counting(read(77, 30, &[(690, 1, 500), (691, 0, 800)]), n);
+        // (the count kept at the base, the read, open placement)
+        for (label, kept, r, open) in [
+            ("not ahead", 40, lacking(40), false),
+            ("ahead by two for one entry", 40, lacking(42), false),
+            ("behind", 40, lacking(39), false),
+            ("ahead by two, a placement in flight", 40, lacking(42), true),
+            (
+                "no count in the read",
+                40,
+                read(77, 30, &[(690, 1, 500), (691, 0, 800)]),
+                false,
+            ),
+        ] {
+            let (mut t, mut journal) = counted_table(kept);
+            let out = rebase(&mut t, &mut journal, 0, &r, open, &[], |_, q| q);
+            assert!(out.filled_by_count.is_empty(), "{label}");
+            let gone: Vec<OrderKey> = out.gone.iter().map(|(k, _)| *k).collect();
+            assert_eq!(gone, [(0, 700)], "{label}");
+            // The count kept is the read's own: nothing of it waits for
+            // the read after.
+            let kept_after = r.filled.map(|n| (30, n));
+            assert_eq!(t.counted.get(&0), kept_after.as_ref(), "{label}");
+        }
+        // A count kept at a head that is not the base's says nothing.
+        let (mut t, mut journal) = counted_table(40);
+        t.counted.insert(0, (11, 40));
+        let out = rebase(&mut t, &mut journal, 0, &lacking(41), false, &[], |_, q| q);
+        assert_eq!(out.count_ahead, None);
+        assert_eq!(out.gone.len(), 1);
+        // Two entries the read lacks, and a count ahead by one: neither.
+        let (mut t, mut journal) = counted_table(40);
+        let r = counting(read(77, 30, &[(691, 0, 800)]), 41);
+        let out = rebase(&mut t, &mut journal, 0, &r, false, &[], |_, q| q);
+        assert!(out.filled_by_count.is_empty());
+        assert_eq!(out.gone.len(), 2);
+        assert_eq!(out.count_ahead, Some(1));
+    }
+
+    /// Spec §1.9 Re-base, the second bullet: with the old order of an open
+    /// replace among the entries the read lacks, the count is not read for
+    /// the entries that go, since it may be that order's. What it is ahead
+    /// by, up to the number of such orders, is kept for the read after:
+    /// there the order, its replace failed, goes as filled.
+    #[test]
+    fn a_count_ahead_beside_the_old_order_of_an_open_replace_is_kept_for_that_order() {
+        // 700 is the old order of an open replace. The read lacks it and
+        // 690, and the venue counts one order more.
+        let (mut t, mut journal) = counted_table(40);
+        let r = counting(read(77, 30, &[(691, 0, 800)]), 41);
+        let out = rebase(&mut t, &mut journal, 0, &r, true, &[(0, 700)], |_, q| q);
+        assert!(out.filled_by_count.is_empty());
+        let gone: Vec<OrderKey> = out.gone.iter().map(|(k, _)| *k).collect();
+        assert_eq!(gone, [(0, 690)]);
+        assert_eq!(remaining(&t.entries), [(691, 800), (700, 3_000)]);
+        assert_eq!(t.counted[&0], (30, 40), "one of the count is kept for 700");
+        // Its replace failed. The next read lacks 700 still: filled.
+        let r = counting(read(99, 40, &[(691, 0, 800)]), 41);
+        let out = rebase(&mut t, &mut journal, 0, &r, false, &[], |_, q| q);
+        let filled: Vec<OrderKey> = out.filled_by_count.iter().map(|(k, _)| *k).collect();
+        assert_eq!(filled, [(0, 700)]);
+        assert_eq!(t.counted[&0], (40, 41));
+        // The read's count -> the count kept: nothing of a count that is not
+        // ahead, and no more than one per such order.
+        for (n, kept) in [(40, 40), (41, 40), (42, 41), (39, 39)] {
+            let (mut t, mut journal) = counted_table(40);
+            let r = counting(read(77, 30, &[(690, 1, 500), (691, 0, 800)]), n);
+            let out = rebase(&mut t, &mut journal, 0, &r, true, &[(0, 700)], |_, q| q);
+            assert!(out.gone.is_empty() && out.filled_by_count.is_empty());
+            assert_eq!(t.counted[&0], (30, kept), "{n}");
+        }
+    }
+
+    /// Spec §1.9 Settle: a read that agrees with the table settles with its
+    /// own count kept, whatever the count kept before; how far it was ahead
+    /// is returned for the one `info` line, a count behind as `-1` mod 2³².
+    #[test]
+    fn a_read_settled_equal_keeps_its_count_and_returns_how_far_it_was_ahead() {
+        let orders = [(700, 0, 3_000), (690, 1, 500), (691, 0, 800)];
+        for (n, ahead) in [(41, 1), (40, 0), (39, u32::MAX)] {
+            let (mut t, mut journal) = counted_table(40);
+            let r = counting(read(90, 20, &orders), n);
+            assert_eq!(settle_agreed(&mut t, &mut journal, 0, &r), Some(ahead));
+            assert_eq!(t.counted[&0], (20, n));
+            assert_eq!(t.base[&0], (90, 20));
+        }
+        assert_eq!(u32::MAX.cast_signed(), -1);
+    }
+
+    /// Spec §1.8: the venue's count for an instrument is the header's plus
+    /// its row's; none while the client has an orders row elsewhere.
+    #[test]
+    fn the_count_of_filled_orders_needs_the_wallet_s_rows_on_one_instrument() {
+        assert_eq!(filled_count(&[(0, 7)], 0, 6_248, 1), Some(6_249));
+        assert_eq!(filled_count(&[], 0, 6_248, 0), Some(6_248));
+        assert_eq!(filled_count(&[(0, 7), (2, 1)], 0, 6_248, 1), None);
+        assert_eq!(filled_count(&[(2, 1)], 0, 6_248, 0), None);
+        assert_eq!(filled_count(&[(0, 7)], 0, u32::MAX, 2), Some(1));
+    }
+
+    /// An entry a re-base takes off as filled (the difference left nothing)
+    /// is in the journal as the last of its fills past the head left it:
+    /// the table as of a head restores it, and the count of the entries the
+    /// applied fills emptied holds it once the venue's does.
+    #[test]
+    fn an_entry_a_re_base_takes_off_as_filled_is_journaled_as_its_last_fill_left_it() {
+        let (mut t, mut journal) = moved_table();
+        let r = counting(
+            read(77, 21, &[(700, 0, 1_000), (690, 1, 500), (691, 0, 800)]),
+            40,
+        );
+        let out = rebase(&mut t, &mut journal, 0, &r, false, &[], |_, q| q);
+        assert_eq!(out.filled.len(), 1);
+        assert_eq!(
+            remaining(&as_of(&t, &journal, 0, 21)),
+            [(690, 500), (691, 800), (700, 1_000)],
+            "as the read holds it"
+        );
+        assert!(remaining(&as_of(&t, &journal, 0, 22))
+            .iter()
+            .all(|(id, _)| *id != 700));
+        // Past the fills, the venue counts 700 and 690 (filled at 31): 42.
+        // The client counts both, so the count is ahead by nothing.
+        let r = counting(read(90, 42, &[]), 42);
+        let out = rebase(&mut t, &mut journal, 0, &r, false, &[], |_, q| q);
+        assert_eq!(out.count_ahead, Some(0));
     }
 
     /// A read and a table that cannot both be right: `remaining` would fall

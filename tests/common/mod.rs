@@ -1050,8 +1050,15 @@ pub fn program_data_lines(reports: &[&[u8]]) -> Vec<String> {
 /// `synthetic_account`).
 #[must_use]
 pub fn client_primary_bytes(records: &[AssetRecord]) -> Vec<u8> {
+    client_primary_counting(records, 0)
+}
+
+/// [`client_primary_bytes`], the header's `spot_filled_orders` at `filled`.
+#[must_use]
+pub fn client_primary_counting(records: &[AssetRecord], filled: u32) -> Vec<u8> {
     let mut h = ClientPrimaryAccountHeader::zeroed();
     h.id = ClientId(65);
+    h.spot_filled_orders = filled;
     h.assets_count = u32::try_from(records.len()).expect("records");
     let mut b = bytemuck::bytes_of(&h).to_vec();
     b[0..4].copy_from_slice(&(AccountType::ClientPrimary as u32).to_le_bytes());
@@ -1142,6 +1149,7 @@ pub fn script_order_state(
         orders,
         !orders.is_empty(),
         [0; 4],
+        (0, 0),
     );
 }
 
@@ -1155,7 +1163,7 @@ pub fn script_order_state_row_kept(
     head: i64,
     orders: &[Resting],
 ) {
-    script_orders(rpc, primary, (slot, head), orders, true, [0; 4]);
+    script_orders(rpc, primary, (slot, head), orders, true, [0; 4], (0, 0));
 }
 
 /// The tokens of a `SpotClientInfo` row, raw: `[avail_asset_tokens,
@@ -1171,7 +1179,21 @@ pub fn script_order_state_holding(
     orders: &[Resting],
     tokens: RowTokens,
 ) {
-    script_orders(rpc, primary, (slot, head), orders, true, tokens);
+    script_orders(rpc, primary, (slot, head), orders, true, tokens, (0, 0));
+}
+
+/// [`script_order_state_row_kept`], the venue counting the client's filled
+/// orders: `(header, row)`, the ClientPrimary header's `spot_filled_orders`
+/// and the row's `filled_orders`.
+pub fn script_order_state_counting(
+    rpc: &ScriptedRpc,
+    primary: &str,
+    slot: u64,
+    head: i64,
+    orders: &[Resting],
+    filled: (u32, u32),
+) {
+    script_orders(rpc, primary, (slot, head), orders, true, [0; 4], filled);
 }
 
 fn script_orders(
@@ -1181,6 +1203,7 @@ fn script_orders(
     orders: &[Resting],
     row: bool,
     [avail_asset, avail_crncy, in_orders_asset, in_orders_crncy]: RowTokens,
+    (filled_in_header, filled_in_row): (u32, u32),
 ) {
     let mut instr = INSTR0_BIN.to_vec();
     let at = offset_of!(InstrAccountHeader, log_seq_no);
@@ -1207,7 +1230,11 @@ fn script_orders(
         },
         row,
     ];
-    rpc.set_account(primary, &[slot], client_primary_bytes(&records));
+    rpc.set_account(
+        primary,
+        &[slot],
+        client_primary_counting(&records, filled_in_header),
+    );
 
     let mut lines = Vec::new();
     let mut entries = [0u32, 0u32];
@@ -1235,6 +1262,7 @@ fn script_orders(
     }
     let row = SpotClientInfo {
         client: ClientId(65),
+        filled_orders: filled_in_row,
         bids_entry: entries[0],
         asks_entry: entries[1],
         avail_asset_tokens: CappedI64 { value: avail_asset },

@@ -679,11 +679,27 @@ the marker, the client logs one error naming the cut, and the order-state
 reads that follow settle what the cut held: an order filled in part after
 the marker is reported with what the read holds of it, and one that the read
 and the fills the client applied since leave nothing of is reported
-`FILLED`. A fill after the marker of an order that rests no more at that
-read reaches the node in no event
-([#69](https://github.com/cryptomaltese/deriverse-nt-community/issues/69));
-orders at the best bid and ask met two such swaps, of 135 and 109 log
-lines, in about three hours on 2026-12-12. Of 1,850 successful transactions
+`FILLED`. An order that rests no more at that read, with no line read of
+its leaving, is reported `FILLED` when the venue's own count of the client's
+filled orders says so: the venue counts each resting order it fills in full,
+and the client compares that count with the orders its own fill lines
+emptied. It does so when the second read in a row that lacks the order is
+settled, two to three `order_state_interval_secs` after the fill (10 to 15 s
+at the default). While a replace of an order the read lacks is in flight,
+the count decides nothing at that read: an order that leaves there leaves
+with no event, and the count is kept for the read after. The count is one
+per wallet,
+so the client uses it only while the wallet has orders on one instrument.
+An order the client's table does not hold (one another program placed on
+the same wallet, or one of the client's own that was filled before its
+placement was applied), filled in full between the same two reads as an
+order that left for another reason, makes the client report that other
+order `FILLED`. With orders on two instruments, or when the count does not
+say so, the order leaves the table with no event
+([#69](https://github.com/cryptomaltese/deriverse-nt-community/issues/69)).
+Orders at the best bid and ask met two such swaps, of 135 and 109 log
+lines, in about three hours on 2026-12-12; the count's rule has not run on
+mainnet yet. Of 1,850 successful transactions
 that invoke the venue on instrument 0's account, read on 2026-12-09, 48 had
 cut logs, all of them routes; in
 47 every venue invocation closed before the marker, in one the cut fell
@@ -766,7 +782,9 @@ a fill of an order found at `connect`.
 Two gaps are measured inside a Nautilus node and not closed
 (`tests/node_resting.rs` pins each):
 
-- An order whose resting entry the client drops with no event (an
+- An order whose resting entry the client drops with no event (the venue's
+  count of the client's filled orders does not say it was filled in full,
+  or the wallet has orders on another instrument, and an
   order-state read no longer holds it while the instrument is marked: the
   first read that lacks an entry of an unmarked instrument is dropped and
   marks it, and a read that agrees with the table, or a re-base, unmarks it;

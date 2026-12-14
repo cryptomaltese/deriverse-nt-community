@@ -246,6 +246,8 @@ struct State {
     /// `get_latest_blockhash` answers `(blockhash, last_valid_block_height,
     /// context.slot)`; `None` serves the one scripted blockhash.
     blockhashes: Option<Seq<(String, u64, u64)>>,
+    /// How long `get_latest_blockhash` takes to answer.
+    blockhash_delay: Duration,
     send_results: VecDeque<Result<(), SendError>>,
     sent: Vec<String>,
     resend_results: VecDeque<Result<(), SendError>>,
@@ -470,6 +472,12 @@ impl ScriptedRpc {
         self.st().blockhashes = Some(answers);
     }
 
+    /// Each `get_latest_blockhash` is counted (`calls`) when it is sent and
+    /// answered `delay` later.
+    pub fn delay_blockhash_reads(&self, delay: Duration) {
+        self.st().blockhash_delay = delay;
+    }
+
     /// Queue a `send_transaction` result: sends take them in order; an
     /// empty queue answers `Ok`.
     pub fn push_send(&self, result: Result<(), SendError>) {
@@ -682,9 +690,16 @@ impl SolanaRpc for ScriptedRpc {
     }
 
     async fn get_latest_blockhash(&self) -> anyhow::Result<(String, u64, u64)> {
+        let delay = {
+            let mut st = self.st();
+            st.answered(Method::GetLatestBlockhash);
+            st.blockhash_delay
+        };
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
         let mut st = self.st();
         let fails = st.blockhash_fails;
-        st.answered(Method::GetLatestBlockhash);
         if fails {
             anyhow::bail!("scripted getLatestBlockhash failure");
         }

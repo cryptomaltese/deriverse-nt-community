@@ -118,6 +118,12 @@ impl<K> Default for Records<K> {
     }
 }
 
+/// A record stays at ledger height `height`: it is not terminal, or its
+/// `last_valid_block_height` is not below `height`.
+fn stays(record: &TxRecord, terminal: bool, height: u64) -> bool {
+    !terminal || record.last_valid_block_height >= height
+}
+
 impl<K> Records<K> {
     /// A block height read at `block_height`: the ledger's height rises to
     /// it, and every terminal record whose `last_valid_block_height` is
@@ -126,7 +132,34 @@ impl<K> Records<K> {
         self.block_height = self.block_height.max(block_height);
         let height = self.block_height;
         self.by_key
-            .retain(|_, (r, terminal)| !*terminal || r.last_valid_block_height >= height);
+            .retain(|_, (r, terminal)| stays(r, *terminal, height));
+    }
+}
+
+impl<K: Eq + Clone> Records<K> {
+    /// Why an insert of `record` under `key` is refused, changing nothing:
+    /// `Expired`, its `last_valid_block_height` is below the ledger's
+    /// height; `Identical(holder)`, a record under another key holds its
+    /// signature and stays when the ledger is shown the record's blockhash
+    /// height, `last_valid_block_height − MAX_PROCESSING_AGE`.
+    fn refusal(&self, key: &K, record: &TxRecord) -> Option<Refusal<K>> {
+        if record.last_valid_block_height < self.block_height {
+            return Some(Refusal::Expired {
+                last_valid_block_height: record.last_valid_block_height,
+                block_height: self.block_height,
+            });
+        }
+        let height = self.block_height.max(
+            record
+                .last_valid_block_height
+                .saturating_sub(MAX_PROCESSING_AGE),
+        );
+        self.by_key
+            .iter()
+            .find(|(k, (r, terminal))| {
+                *k != key && r.signature == record.signature && stays(r, *terminal, height)
+            })
+            .map(|(k, _)| Refusal::Identical(k.clone()))
     }
 }
 
@@ -196,27 +229,24 @@ impl<K: Eq + Hash + Clone> TxLedger<K> {
     /// checks, the height and the insert share one lock.
     pub fn insert_before_send(&self, key: K, record: TxRecord) -> Result<(), Refusal<K>> {
         let mut inner = self.inner.lock().expect("ledger lock");
-        if record.last_valid_block_height < inner.block_height {
-            return Err(Refusal::Expired {
-                last_valid_block_height: record.last_valid_block_height,
-                block_height: inner.block_height,
-            });
+        if let Some(refusal) = inner.refusal(&key, &record) {
+            return Err(refusal);
         }
         inner.show(
             record
                 .last_valid_block_height
                 .saturating_sub(MAX_PROCESSING_AGE),
         );
-        if let Some(holder) = inner
-            .by_key
-            .iter()
-            .find(|(k, (r, _))| **k != key && r.signature == record.signature)
-            .map(|(k, _)| k.clone())
-        {
-            return Err(Refusal::Identical(holder));
-        }
         inner.by_key.insert(key, (record, false));
         Ok(())
+    }
+
+    /// What [`Self::insert_before_send`] of `record` under `key` would
+    /// refuse it as now; `None`: it would take it. The ledger is shown no
+    /// height and changes nothing.
+    #[must_use]
+    pub fn refusal(&self, key: &K, record: &TxRecord) -> Option<Refusal<K>> {
+        self.inner.lock().expect("ledger lock").refusal(key, record)
     }
 
     pub fn bind_order_id(&self, key: &K, venue_order_id: i64) {
@@ -258,17 +288,6 @@ impl<K: Eq + Hash + Clone> TxLedger<K> {
             .by_key
             .get(key)
             .map(|(r, _)| r.clone())
-    }
-
-    /// The key of a record, terminal or not, that holds `signature`.
-    #[must_use]
-    pub fn holder_of(&self, signature: &str) -> Option<K> {
-        let inner = self.inner.lock().expect("ledger lock");
-        inner
-            .by_key
-            .iter()
-            .find(|(_, (r, _))| r.signature == signature)
-            .map(|(k, _)| k.clone())
     }
 
     /// A record, terminal or not, holds `signature`.
@@ -1877,11 +1896,14 @@ mod tests {
         assert!(ledger.get(&"pending").is_some());
     }
 
-    /// `holder_of` names the key of a record that holds the signature, in
-    /// flight or terminal, and none once the record is pruned (by key, or by
-    /// a height past its lvbh) or for a signature no record holds.
+    /// `refusal` answers what `insert_before_send` of the record under the
+    /// key would: `Identical` for a signature another key's record holds, in
+    /// flight or terminal; nothing under that record's own key, once the
+    /// record is pruned by key, or for a signature no record holds;
+    /// `Expired` below a height shown, a pruned-by-height record's signature
+    /// included. It shows the ledger no height.
     #[test]
-    fn the_holder_of_a_signature_is_its_record_s_key_in_flight_or_terminal() {
+    fn the_refusal_query_answers_as_the_insert_and_changes_nothing() {
         let ledger: TxLedger<&str> = TxLedger::new();
         ledger
             .insert_before_send("flying", record("f", 100))
@@ -1890,12 +1912,58 @@ mod tests {
         ledger.mark_terminal(&"done");
         ledger.insert_before_send("gone", record("g", 100)).unwrap();
         ledger.prune_terminal(&"gone");
-        assert_eq!(ledger.holder_of("f"), Some("flying"));
-        assert_eq!(ledger.holder_of("d"), Some("done"), "terminal");
-        assert_eq!(ledger.holder_of("g"), None, "pruned by key");
-        assert_eq!(ledger.holder_of("x"), None, "no record");
+        let identical = |holder| Some(Refusal::Identical(holder));
+        assert_eq!(
+            ledger.refusal(&"new", &record("f", 100)),
+            identical("flying"),
+            "in flight"
+        );
+        assert_eq!(
+            ledger.refusal(&"new", &record("d", 100)),
+            identical("done"),
+            "terminal"
+        );
+        assert_eq!(
+            ledger.refusal(&"flying", &record("f", 100)),
+            None,
+            "same key"
+        );
+        assert_eq!(
+            ledger.refusal(&"new", &record("g", 100)),
+            None,
+            "pruned by key"
+        );
+        assert_eq!(ledger.refusal(&"new", &record("x", 100)), None, "absent");
+
+        // A query shows no height: a record at lvbh 400 leaves the height at
+        // 0, and one at lvbh 100 is still taken after it.
+        assert_eq!(ledger.refusal(&"high", &record("h", 400)), None);
+        assert_eq!(ledger.refusal(&"low", &record("l", 100)), None);
+
         ledger.prune_passed(101);
-        assert_eq!(ledger.holder_of("d"), None, "pruned by height");
-        assert_eq!(ledger.holder_of("f"), Some("flying"), "not terminal");
+        assert!(ledger.get(&"done").is_none());
+        let expired = Some(Refusal::Expired {
+            last_valid_block_height: 100,
+            block_height: 101,
+        });
+        assert_eq!(
+            ledger.refusal(&"new", &record("d", 100)),
+            expired,
+            "pruned by height"
+        );
+        assert_eq!(
+            ledger.refusal(&"new", &record("x", 100)),
+            expired,
+            "expired by height"
+        );
+        for (key, signature, lvbh) in [("new", "f", 100), ("new", "x", 101)] {
+            assert_eq!(
+                ledger.refusal(&key, &record(signature, lvbh)),
+                ledger
+                    .insert_before_send(key, record(signature, lvbh))
+                    .err(),
+                "the insert answers as the query: {signature} at {lvbh}"
+            );
+        }
     }
 }

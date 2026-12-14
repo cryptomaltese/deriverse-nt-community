@@ -307,7 +307,7 @@ use std::future::Future;
 use std::ops::ControlFlow;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use anyhow::Context;
 use async_trait::async_trait;
@@ -1882,6 +1882,8 @@ pub const BLOCKHASH_REUSE_MAX_AGE_MS: u64 = 5_000;
 /// The most `blockhash_refresh_ms` takes: half of
 /// [`BLOCKHASH_REUSE_MAX_AGE_MS`] (spec §2.5).
 pub const BLOCKHASH_REFRESH_MS_MAX: u64 = BLOCKHASH_REUSE_MAX_AGE_MS / 2;
+/// The least `blockhash_refresh_ms` above 0 takes (spec §2.5, §4).
+pub const BLOCKHASH_REFRESH_MS_MIN: u64 = 100;
 
 // Reasons of every event but `OrderDenied` (spec §1.9, §2.4). Each value is
 // its name and meets the consuming strategy's reject-reason contract (spec
@@ -2185,7 +2187,8 @@ struct Transport {
 }
 
 /// A `getLatestBlockhash` reply that is a blockhash read
-/// ([`check_blockhash_read`]), and when it was asked for (spec §1.6 step 3).
+/// ([`check_blockhash_read`]), and when its request was first sent, on the
+/// monotonic clock and on the wall clock (spec §1.6 step 3).
 #[derive(Clone)]
 struct BlockhashRead {
     hash: String,
@@ -2193,6 +2196,7 @@ struct BlockhashRead {
     /// The reply's `context.slot`.
     slot: u64,
     asked: tokio::time::Instant,
+    asked_wall: SystemTime,
 }
 
 impl BlockhashRead {
@@ -2200,6 +2204,7 @@ impl BlockhashRead {
     /// blockhash read.
     async fn of(rpc: &dyn SolanaRpc) -> anyhow::Result<Self> {
         let asked = tokio::time::Instant::now();
+        let asked_wall = SystemTime::now();
         let (hash, last_valid_block_height, slot) = rpc.get_latest_blockhash().await?;
         check_blockhash_read(last_valid_block_height, slot)?;
         Ok(Self {
@@ -2207,12 +2212,19 @@ impl BlockhashRead {
             last_valid_block_height,
             slot,
             asked,
+            asked_wall,
         })
     }
 
-    /// Asked for less than [`BLOCKHASH_REUSE_MAX_AGE_MS`] ago.
+    /// Asked for less than [`BLOCKHASH_REUSE_MAX_AGE_MS`] ago on both
+    /// clocks: the monotonic one stops while the host is suspended. A wall
+    /// clock stepped back before `asked_wall` counts nothing.
     fn young(&self) -> bool {
-        self.asked.elapsed() < Duration::from_millis(BLOCKHASH_REUSE_MAX_AGE_MS)
+        let max = Duration::from_millis(BLOCKHASH_REUSE_MAX_AGE_MS);
+        let wall = SystemTime::now()
+            .duration_since(self.asked_wall)
+            .unwrap_or(Duration::ZERO);
+        self.asked.elapsed() < max && wall < max
     }
 }
 
@@ -3206,7 +3218,7 @@ impl Runner {
                         .build_signed_tx(&[ix], &t.key, &read.hash, lut)?;
                     anyhow::Ok((tx, read))
                 }
-                Some(cache) => self.sign_cached(cache, &ix, lut).await,
+                Some(cache) => self.sign_cached(cache, op, &ix, lut).await,
             }
         };
         let (tx, read) = signed.await.map_err(|e| submit_error(&e))?;
@@ -3248,15 +3260,17 @@ impl Runner {
         Ok((signature, outcome))
     }
 
-    /// `ix` signed against the cached read while it is young and no ledger
-    /// entry holds the signature that gives; else against a read made for
-    /// it, offered to `cache` first (spec §1.6 step 3). The ledger's insert
-    /// decides the rest (spec Invariant 11): two identical transactions
-    /// racing between this query and that insert end with one refused, never
-    /// with a second send. `Err`: the read or the build fails.
+    /// `ix` of `op`, signed against the cached read while it is young and
+    /// the ledger would take that transaction as `op`'s entry; else against
+    /// a read made for it, offered to `cache` first (spec §1.6 step 3). The
+    /// ledger's insert decides the rest (spec Invariant 11): two identical
+    /// transactions racing between this query and that insert end with one
+    /// refused, never with a second send. `Err`: the read or the build
+    /// fails.
     async fn sign_cached(
         &self,
         cache: &Mutex<BlockhashCache>,
+        op: &Operation,
         ix: &Instruction,
         lut: &[ResolvedLut],
     ) -> anyhow::Result<(VersionedTransaction, BlockhashRead)> {
@@ -3273,7 +3287,12 @@ impl Runner {
             .filter(BlockhashRead::young);
         if let Some(read) = young {
             let tx = build(&read)?;
-            if self.ledger.holder_of(&tx.signature_base58()).is_none() {
+            let record = TxRecord {
+                signature: tx.signature_base58(),
+                venue_order_id: None,
+                last_valid_block_height: read.last_valid_block_height,
+            };
+            if self.ledger.refusal(op, &record).is_none() {
                 return Ok((tx, read));
             }
         }
@@ -4752,8 +4771,9 @@ impl DeriverseExecutionClient {
     /// 10 000 or more: a MARKET sell's bound would be zero or below (spec
     /// §1.4 `P_mkt`); at an `order_state_interval_secs` past the clock's
     /// range: the order-state interval's first tick is at `now` plus it
-    /// (spec §2.5); and at a `blockhash_refresh_ms` above
-    /// [`BLOCKHASH_REFRESH_MS_MAX`] (spec §2.5).
+    /// (spec §2.5); and at a `blockhash_refresh_ms` other than 0 below
+    /// [`BLOCKHASH_REFRESH_MS_MIN`] or above [`BLOCKHASH_REFRESH_MS_MAX`]
+    /// (spec §2.5).
     pub fn new(
         core: ExecutionClientCore,
         config: DeriverseExecClientConfig,
@@ -4765,9 +4785,11 @@ impl DeriverseExecutionClient {
             config.market_slippage_bps
         );
         anyhow::ensure!(
-            config.blockhash_refresh_ms <= BLOCKHASH_REFRESH_MS_MAX,
-            "DeriverseExecClientConfig.blockhash_refresh_ms is {}: above \
-             {BLOCKHASH_REFRESH_MS_MAX}, half of BLOCKHASH_REUSE_MAX_AGE_MS",
+            config.blockhash_refresh_ms == 0
+                || (BLOCKHASH_REFRESH_MS_MIN..=BLOCKHASH_REFRESH_MS_MAX)
+                    .contains(&config.blockhash_refresh_ms),
+            "DeriverseExecClientConfig.blockhash_refresh_ms is {}: it is 0, or \
+             {BLOCKHASH_REFRESH_MS_MIN} to {BLOCKHASH_REFRESH_MS_MAX}",
             config.blockhash_refresh_ms
         );
         anyhow::ensure!(
@@ -5054,7 +5076,9 @@ impl DeriverseExecutionClient {
 
     /// With a blockhash cache, a blockhash read every
     /// `blockhash_refresh_ms`, the first at once, offered to the cache; one
-    /// that fails is logged at `warn` and changes nothing (spec §1.6 step 3).
+    /// that fails changes nothing (spec §1.6 step 3). The first failure of a
+    /// run is logged at `warn`, the others at `debug`, and the first success
+    /// after a run at `info`.
     fn spawn_blockhash_refresh(&self, transport: &Transport) {
         let Some(cache) = transport.blockhash.clone() else {
             return;
@@ -5064,13 +5088,26 @@ impl DeriverseExecutionClient {
         self.tasks.spawn(async move {
             let mut every = tokio::time::interval(period);
             every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut failing = false;
             loop {
                 every.tick().await; // the first completes at once
                 match BlockhashRead::of(&*rpc).await {
-                    Ok(read) => cache.lock().expect("blockhash cache lock").offer(read),
-                    Err(e) => log::warn!(
-                        "deriverse: blockhash refresh failed ({e:#}): the cached read is kept"
-                    ),
+                    Ok(read) => {
+                        if std::mem::replace(&mut failing, false) {
+                            log::info!("deriverse: blockhash refresh is answered again");
+                        }
+                        cache.lock().expect("blockhash cache lock").offer(read);
+                    }
+                    Err(e) if failing => {
+                        log::debug!("deriverse: blockhash refresh failed again ({e:#})");
+                    }
+                    Err(e) => {
+                        failing = true;
+                        log::warn!(
+                            "deriverse: blockhash refresh failed ({e:#}): the cached read is \
+                             kept; until one is answered, failures are logged at debug"
+                        );
+                    }
                 }
             }
         });
@@ -6302,6 +6339,32 @@ mod tests {
     }
 
     // ── The task registry (spec Invariant 17) ───────────────────────────
+
+    /// Spec §1.6 step 3: a read is young on both clocks only. Its wall-clock
+    /// stamp past the max age makes it old though its monotonic stamp is
+    /// fresh (the monotonic clock stops while the host is suspended); a wall
+    /// clock stepped back before the stamp counts nothing.
+    #[test]
+    fn a_blockhash_read_past_the_max_age_on_the_wall_clock_is_not_young() {
+        let read = |asked_wall: SystemTime| BlockhashRead {
+            hash: String::new(),
+            last_valid_block_height: 0,
+            slot: 0,
+            asked: tokio::time::Instant::now(),
+            asked_wall,
+        };
+        let now = SystemTime::now();
+        let max = Duration::from_millis(BLOCKHASH_REUSE_MAX_AGE_MS);
+        assert!(read(now).young());
+        assert!(
+            !read(now - max - Duration::from_secs(1)).young(),
+            "suspended"
+        );
+        assert!(
+            read(now + Duration::from_secs(3_600)).young(),
+            "stepped back"
+        );
+    }
 
     /// Spec Invariant 17: `stop`, `disconnect` and `dispose` abort and drain
     /// every task. A task of the session that ended can still reach `spawn`

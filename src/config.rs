@@ -392,7 +392,7 @@ pub struct DeriverseExecClientConfig {
     pub priority_fee_microlamports: u64,
     pub compute_unit_limit: u32,         // budget includes crank CU (§4)
     pub signature_poll_interval_ms: u64, // 0 is read as 1 (§2.5)
-    pub blockhash_refresh_ms: u64,       // §1.6 step 3; 0 = no cache; above 2_500 is Err
+    pub blockhash_refresh_ms: u64,       // §1.6 step 3; 0 = no cache, or 100 to 2_500; else Err
     pub market_slippage_bps: u32,        // → price (P_mkt, §1.4); 10_000 or more is Err (§2.5)
     pub order_state_interval_secs: u64,  // §1.9 Read; 0 is read as 1; past the clock's range is Err
     pub memo_tag: bool,                  // one SPL Memo instruction per transaction (§1.6 step 1)

@@ -269,20 +269,23 @@ A transaction goes through, in order (reference:
 2. Assemble a v0 transaction message; compress with the touched
    instrument's `lut_address` table.
 3. Set fee payer = the hot wallet; set lifetime from a blockhash read: a
-   `getLatestBlockhash { blockhash, last_valid_block_height }` reply, its
-   age counted from its request. A reply with no `context.slot` is a failed
-   read; to the execution client so is one whose `last_valid_block_height`
-   is above `context.slot + MAX_PROCESSING_AGE`. The read is one made for
-   this transaction, except in an execution client whose
-   `blockhash_refresh_ms` (§2.5) is above 0. That client holds `cached`, a
-   read, from `connect` to its teardown. While connected, it makes a read
-   every `blockhash_refresh_ms`, the first at `connect`; a failed one is
-   logged at `warn` and changes nothing. A read, of the refresh or made for
-   a transaction, becomes `cached` unless `cached` is younger than
-   `BLOCKHASH_REUSE_MAX_AGE_MS` and its `context.slot` is higher. A
-   transaction is signed against `cached` when `cached` is younger than
-   `BLOCKHASH_REUSE_MAX_AGE_MS`, unless a ledger entry (Invariant 11) holds
-   the signature that gives it; else against a read made for it.
+   `getLatestBlockhash { blockhash, last_valid_block_height }` reply. A
+   reply with no `context.slot` is a failed read; to the execution client
+   so is one whose `last_valid_block_height` is above `context.slot +
+   MAX_PROCESSING_AGE`. A read's age counts from the first send of its
+   request, and is the greater of the monotonic clock's count and the wall
+   clock's; a wall clock reading earlier than at that send counts 0. The
+   read is one made for this transaction, except in an execution client
+   whose `blockhash_refresh_ms` (§2.5) is above 0. That client holds
+   `cached`, a read, from `connect` to its teardown. While connected, it
+   makes a read every `blockhash_refresh_ms`, the first at `connect`; a
+   failed one changes nothing; the first of a run of failures is logged at
+   `warn`. A read, of the refresh or made for a transaction, becomes
+   `cached` unless `cached` is younger than `BLOCKHASH_REUSE_MAX_AGE_MS`
+   and its `context.slot` is higher. A transaction is signed against
+   `cached` when `cached` is younger than `BLOCKHASH_REUSE_MAX_AGE_MS` and
+   the ledger would not refuse the transaction so signed (Invariant 11);
+   else against a read made for it.
 4. Prepend `ComputeBudget` instructions: `compute_unit_limit`,
    `compute_unit_price` (priority fee) from config.
 5. ed25519-sign with the hot-wallet keypair.
@@ -957,7 +960,7 @@ pub struct TxSender { … }         // steps 6–7
 pub fn qty_to_raw(qty: f64, decs: u32) -> i64;   // display qty -> raw wire units, rounds; Invariant 13
 pub fn price_to_raw(px: f64) -> i64;             // px · DF, rounded to the nearest
 // v = qty · 10^decs; Err at v ≥ 2^51; else ⌊v + min(v · 10^−12, 0.499)⌋, then
-// down to a multiple of max(qty_to_raw(size_step, decs), 1)
+// toward zero to a multiple of max(qty_to_raw(size_step, decs), 1)
 pub fn snap_qty_to_step_raw(qty: f64, size_step: f64, decs: u32) -> anyhow::Result<i64>;
 pub struct QuoteArgs { pub side: u8, pub price_raw: i64, pub qty_raw: i64, pub old_id: i64 }
 impl TxBuilder {
@@ -1074,7 +1077,7 @@ pub struct DeriverseExecClientConfig {
     pub priority_fee_microlamports: u64,    // default 1_000 (compute_unit_price)
     pub compute_unit_limit: u32,        // budget includes crank CU
     pub signature_poll_interval_ms: u64,    // §1.6 status poll wait, §1.9 Hint read and take-off wait; 0 is read as 1
-    pub blockhash_refresh_ms: u64,      // §1.6 step 3; default 0; above BLOCKHASH_REUSE_MAX_AGE_MS / 2 is Err
+    pub blockhash_refresh_ms: u64,      // §1.6 step 3; 0, or BLOCKHASH_REFRESH_MS_MIN to BLOCKHASH_REUSE_MAX_AGE_MS / 2; anything else is Err
     pub market_slippage_bps: u32,       // MARKET bound P_mkt, §1.4; 10 000 or more is Err
     pub order_state_interval_secs: u64, // §1.9 Read; 0 is read as 1; past the clock's range is Err
     pub memo_tag: bool,                 // §1.6 step 1; default false
@@ -1320,7 +1323,8 @@ the adapter authenticates the venue, not the Strategy.
 | `INSTR_SNAPSHOT_LEN` | 2344 bytes (`INSTR_HEADER_LEN + 4·MARKET_DEPTH·16`) | derived |
 | `compute_unit_limit` default | 400_000 | adapter default |
 | `signature_poll_interval_ms` default | 500 ms | adapter default |
-| `blockhash_refresh_ms` default | 0 (a blockhash read per transaction) | adapter default |
+| `blockhash_refresh_ms` default | 0 | adapter default |
+| `BLOCKHASH_REFRESH_MS_MIN` | 100 ms | the least `blockhash_refresh_ms` above 0 (§2.5) |
 | `BLOCKHASH_REUSE_MAX_AGE_MS` | 5 000 ms | the age below which `cached` signs a transaction (§1.6 step 3) |
 | `REBROADCAST_INTERVAL_MS` | 2 000 ms | least wait from a transaction's last send to its resend (§1.6 step 7) |
 | `ROOTING_MARGIN_SLOTS` | 512 slots | expiry proof slot gate (§1.6 step 7, Invariant 5) |
@@ -1391,8 +1395,7 @@ Out:
 - Adapter questions carried open, each with the node's outcome
   (`tests/node_resting.rs`):
   - what closes the node's order of an entry a re-base removes with no event
-    (§1.9): nothing. The order stays ACCEPTED and its cancel is
-    `OrderCancelDenied(DERIVERSE_NOT_RESTING)`; a node whose open-order check
+    (§1.9): nothing. The order stays ACCEPTED; a node whose open-order check
     runs with `open_check_open_only = false` rejects it
     (`NOT_FOUND_AT_VENUE`);
   - a line of an entry with no order under a node that filters unclaimed

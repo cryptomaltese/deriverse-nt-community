@@ -349,7 +349,8 @@ they do), given to the execution client of `run`, the adapter's defaults when
 absent; L less the base fee (Profit and loss) is at most the priority fee
 ceiling (Constants). `rebalance` and `cancel-all` send at the adapter's
 defaults. `signature_poll_interval_ms` spaces the status reads of a sent
-transaction, which go on until its outcome is known. It also spaces the hint's
+transaction, which go on until its outcome is known; a log notification of the
+transaction ends the pause between two of them early. It also spaces the hint's
 `getTransaction` reads of a notified transaction and the hand-overs of the
 take-off wait: of these two, at most `execution::HINT_ATTEMPTS` each (the root
 README, "Other exec-config fields"; the module doc of

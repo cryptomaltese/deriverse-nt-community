@@ -447,12 +447,15 @@ impl Registration<'_> {
 }
 
 impl Drop for Registration<'_> {
+    /// Removes this registration, and not a later one of the same signature.
     fn drop(&mut self) {
-        self.wakes
-            .0
-            .lock()
-            .expect("wakes lock")
-            .remove(&self.signature);
+        let mut polls = self.wakes.0.lock().expect("wakes lock");
+        if polls
+            .get(&self.signature)
+            .is_some_and(|wake| Arc::ptr_eq(wake, &self.wake))
+        {
+            polls.remove(&self.signature);
+        }
     }
 }
 
@@ -1675,6 +1678,24 @@ mod tests {
         assert!(matches!(outcome, TxOutcome::Confirmed { slot: 42, .. }));
         assert!(rpc.sends.lock().unwrap().is_empty());
         assert!(rpc.resends.lock().unwrap().is_empty());
+    }
+
+    /// Two registrations of one signature in one registry: the first one's
+    /// drop leaves the second registered and woken by a wake of that
+    /// signature; the second one's drop leaves none.
+    #[tokio::test(start_paused = true)]
+    async fn a_dropped_registration_leaves_a_later_one_of_its_signature() {
+        let wakes = Wakes::default();
+        let first = wakes.register("sig111");
+        let second = wakes.register("sig111");
+        drop(first);
+        assert_eq!(wakes.polls(), 1);
+        wakes.wake("sig111", 7);
+        let start = tokio::time::Instant::now();
+        assert_eq!(second.pause(Duration::from_secs(60)).await, Some(7));
+        assert_eq!(start.elapsed(), Duration::ZERO, "the pause ended at once");
+        drop(second);
+        assert_eq!(wakes.polls(), 0);
     }
 
     /// The times (ms) of the status reads of a poll of [`resend_tx`], never

@@ -313,8 +313,7 @@ A transaction goes through, in order (reference:
    `signature_poll_interval_ms`, which a wake (§1.9 Hint) ends at once. A
    wake that comes after a poll's status read is sent ends the pause after
    that poll; the wakes that come before one status read is sent are one.
-   Nothing of a wake's notification enters an outcome. Absent
-   confirmation, expiry is proven when `getEpochInfo` (one atomic
+   Absent confirmation, expiry is proven when `getEpochInfo` (one atomic
    response) shows `blockHeight > last_valid_block_height` — its
    `absoluteSlot` recorded as `slot_A` — and then a ledger-backed
    `getSignatureStatuses([sig], searchTransactionHistory: true)` answered
@@ -356,7 +355,7 @@ against (Invariant 11).
 In-flight states:
 `Pending` (Invariant 5), `Confirmed(slot, logs,
 err, venue_instructions)` (landed; `err` = the on-chain transaction error, verbatim, when the
-program failed), `Expired` (the only cancel-by-timeout).
+program failed), `Expired` (Invariant 5).
 
 ### 1.7 Funding
 
@@ -472,7 +471,8 @@ below reads a line by `client_id = c`. `VenueOrderId` =
 time (`UnixNanos`) at which the response resolving it arrives; for a pre-send
 failure, the failure's time; for a transaction applied at a later hand-over
 of a take-off wait (Apply), that hand-over's time. Prices and quantities of
-an event come from the logs, never the NT order.
+an event come from the logs, never the NT order, an entry's `quantity`
+apart (Read).
 
 **Table.** The client holds its resting orders, `(instr_id, order_id) →
 { side, price, quantity, remaining }` in raw units, `quantity` being its
@@ -516,7 +516,8 @@ is its client order id; else none.
 **Submit.** Each submit transaction carries exactly one `NewSpotOrder`. A
 `SubmitOrder` whose order is absent from the cache or closed is logged and
 emits nothing; every other submit emits a §1.4 DENIED row's `OrderDenied`
-and nothing else, or `OrderSubmitted` and then one row below; `OrderRejected`
+and nothing else, or `OrderSubmitted` and then one row below, but for a
+submit whose task is aborted before its ledger entry (below); `OrderRejected`
 per Invariant 6. A submit whose task the session's end (Invariant 17) aborts
 before its ledger entry is inserted, which follows the MARKET book read and
 the blockhash read, has emitted `OrderSubmitted`, has sent nothing and emits
@@ -616,9 +617,9 @@ line), `fees` = Σ tag-15 `fees`.
 
 | Lines | Effect |
 |---|---|
-| submit of `o`, whole: `P`, `F` × k ≥ 0 each convertible by the mapping below, and `N` iff `P.ioc = 0` and `P.qty − Σ F.qty > 0`, with `N.qty` equal to it | `OrderAccepted(P.order_id)`, then `OrderFilled` × k (taker). With `N`: the entry `{P.side, P.price, quantity = P.qty, remaining = N.qty}`; on an instrument with no `base`, `base = (slot − 1, N.seq_no)`, and on one whose `base` this row gave, no read having given it since, `base = (min(base.slot, slot − 1), min(base.head, N.seq_no))`; then `OrderUpdated(price = P.price)` iff `P.price ≠` the wire price sent. Without `N`: then `OrderCanceled` iff `Σ F.qty < P.qty` |
+| submit of `o`, whole: `P`, `F` × k ≥ 0 each convertible by the mapping below, with k ≥ 1 a `fees` total it converts, and `N` iff `P.ioc = 0` and `P.qty − Σ F.qty > 0`, with `N.qty` equal to it | `OrderAccepted(P.order_id)`, then `OrderFilled` × k (taker). With `N`: the entry `{P.side, P.price, quantity = P.qty, remaining = N.qty}`; on an instrument with no `base`, `base = (slot − 1, N.seq_no)`, and on one whose `base` this row gave, no read having given it since, `base = (min(base.slot, slot − 1), min(base.head, N.seq_no))`; then `OrderUpdated(price = P.price)` iff `P.price ≠` the wire price sent. Without `N`: then `OrderCanceled` iff `Σ F.qty < P.qty` |
 | submit of `o`, whole, with log lines: no `P`, no `F`, no `N` | `OrderCanceled` (no venue order id) |
-| submit of `o`, any other logs: none (`meta.logMessages` null), not whole, an `N` the first row does not admit, no `N` where `P.ioc = 0` and `P.qty − Σ F.qty > 0`, `F` without `P`, an `F` the mapping cannot convert, or a `fees` total it cannot (the commission is then 0) | the anomaly row: iff `P` exists, `OrderAccepted` and one `OrderFilled` per `F` the mapping converts; no terminal event, no entry; error logged; ledger retained |
+| submit of `o`, any other logs: none (`meta.logMessages` null), not whole, an `N` the first row does not admit, no `N` where `P.ioc = 0` and `P.qty − Σ F.qty > 0`, `F` without `P`, an `F` the mapping cannot convert, or, with an `F` it converts, a `fees` total it cannot (the commission is then 0) | the anomaly row: iff `P` exists, `OrderAccepted` and one `OrderFilled` per `F` the mapping converts; no terminal event, no entry; error logged; ledger retained |
 | any transaction: a tag-11 line with `client_id = c` naming an entry (instrument per §1.5), `F.side` the entry's and `F.qty ≤ remaining` | `OrderFilled` (maker); `remaining −= F.qty`; at 0 the entry goes |
 | any transaction: a tag-13 or tag-14 line with `client_id = c`, or a tag-17 line under a tag-16 line with `client_id = c`, naming an entry | `OrderCanceled`; the entry goes. A line with `0 ≤ qty <` the entry's `remaining`: the entry's `OrderStatusReport` (below), CANCELED, in place of the `OrderCanceled`; with any other `qty ≠ remaining`: one `error` |
 | any transaction not of the ledger, null logs | no line is read, one `error`; the settling read decides (below) |
@@ -1237,11 +1238,10 @@ the adapter authenticates the venue, not the Strategy.
 
    A read that fails, or whose account does not decode, is logged, sets
    nothing and is not repeated.
-4. A transaction's truth is what its feeder read (§1.9 Apply); an order's,
-   the order-state read. `logsSubscribe` never creates an order event by
-   itself: a notification names a signature to read, or wakes its poll
-   (§1.9 Hint). With no notification the table settles to the order-state
-   reads (§1.9 Settle).
+4. An order's truth is the order-state read. `logsSubscribe` never
+   creates an order event by itself: a notification names a signature to
+   read, or wakes its poll (§1.9 Hint). With no notification the table
+   settles to the order-state reads (§1.9 Settle).
 5. A sent transaction is `Pending` until `Confirmed` or expiry is proven
    per §1.6 step 7; no code path treats "not yet visible" as "not landed",
    and a node closes no unacknowledged order of this client
@@ -1386,7 +1386,7 @@ the adapter authenticates the venue, not the Strategy.
 | `FILL_REPORTS_MAX` | 10 000 | `FillReport`s the fill record keeps (§1.9) |
 | `MEMO_PROGRAM_ID` | `MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr` | SPL Memo v2 (§1.6 step 1) |
 | `MEMO_TEXT` | `drv-nt/<crate version>` | the memo of a transaction built with `memo_tag` (§1.6 step 1); it names the software that built the transaction and nothing else |
-| expiry-proof bound: a blockhash read to its transaction's `Expired` outcome | `(151 + ROOTING_MARGIN_SLOTS)·t_block + 2·signature_poll_interval_ms`, `t_block` ≤ `SLOT_TIME_MAX`: `≤ 398 800 ms` at the default `signature_poll_interval_ms` | 151 = blocks from `getLatestBlockhash` to `blockHeight > last_valid_block_height` (Solana `MAX_PROCESSING_AGE` = 150); one poll interval before the read that records `slot_A`, one before the searched read past the margin |
+| expiry-proof bound: a blockhash read to its transaction's `Expired` outcome | `(151 + ROOTING_MARGIN_SLOTS)·t_block + 2·signature_poll_interval_ms`, `t_block` ≤ `SLOT_TIME_MAX` (`≤ 398 800 ms` at the default `signature_poll_interval_ms`), plus the poll's reads, each bounded by §2.1 | 151 = blocks from `getLatestBlockhash` to `blockHeight > last_valid_block_height` (Solana `MAX_PROCESSING_AGE` = 150); one poll interval before the read that records `slot_A`, one before the searched read past the margin |
 
 ## 5. Acceptance
 

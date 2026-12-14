@@ -1237,10 +1237,11 @@ the adapter authenticates the venue, not the Strategy.
 
    A read that fails, or whose account does not decode, is logged, sets
    nothing and is not repeated.
-4. A transaction's truth is its `getTransaction` reply; an order's, the
-   order-state read. `logsSubscribe` never creates an order event by itself:
-   a notification names a signature to read (§1.9 Hint). With no
-   notification the table settles to the order-state reads (§1.9 Settle).
+4. A transaction's truth is what its feeder read (§1.9 Apply); an order's,
+   the order-state read. `logsSubscribe` never creates an order event by
+   itself: a notification names a signature to read, or wakes its poll
+   (§1.9 Hint). With no notification the table settles to the order-state
+   reads (§1.9 Settle).
 5. A sent transaction is `Pending` until `Confirmed` or expiry is proven
    per §1.6 step 7; no code path treats "not yet visible" as "not landed",
    and a node closes no unacknowledged order of this client

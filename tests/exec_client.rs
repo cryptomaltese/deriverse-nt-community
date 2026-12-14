@@ -9070,39 +9070,58 @@ async fn a_notification_of_a_signature_with_no_running_poll_reads_nothing() {
 }
 
 /// Spec §1.6 step 7: the poll's outcome after a wake is the one after a
-/// pause. The crossing IOC of `crossing_ioc_fixture_fills_by_position`,
-/// unseen at its first status read and confirmed at the next, gives the
-/// same events and the same table whether that read came by a wake or after
-/// the pause.
+/// pause. Two submits, each unseen at its first status read and confirmed at
+/// the next: the crossing IOC of `crossing_ioc_fixture_fills_by_position`
+/// and the resting GTC of
+/// `a_gtc_limit_order_rests_accepted_with_an_entry_and_no_terminal_event`,
+/// whose entry and `base` hold its slot. Each gives the same events and the
+/// same table whether that read came by a wake or after the pause, though
+/// the waking notification names another slot and holds other lines: a
+/// place of order 700 and a fill of 0.06 of it.
 #[tokio::test(start_paused = true)]
 async fn the_events_after_a_wake_are_those_after_a_pause() {
     let spot = spot_id().await;
+    let orders = [
+        (
+            ioc_buy("O-CROSS", spot, Quantity::from("0.064514173")),
+            fixture_logs("tx_2m7vZAmp"),
+        ),
+        (
+            gtc("O-REST", spot, OrderSide::Buy),
+            resting_logs(VID, 0, PX_RAW),
+        ),
+    ];
+    let notified = program_data_lines(&[
+        bytemuck::bytes_of(&place_report(100_000_000)),
+        bytemuck::bytes_of(&fill_report(60_000_000, 11)),
+    ]);
     let mut runs = Vec::new();
-    for woken in [false, true] {
-        let rpc = Arc::new(ScriptedRpc::mainnet());
-        let mut script = SendScript::confirmed(TX_SLOT, fixture_logs("tx_2m7vZAmp"));
-        script.status = Seq::of([None, Some(confirmed_status(TX_SLOT, None))]);
-        let order = ioc_buy("O-CROSS", spot, Quantity::from("0.064514173"));
-        let ((client, mut rx, _cache, feed), signature) =
-            hinted_with_a_poll(&rpc, script, &order).await;
-        let t0 = tokio::time::Instant::now();
-        if woken {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            assert!(feed.notify(&signature, TX_SLOT, Vec::new()));
-        }
-        eventually(|| client.task_count() == HINTED_TASKS).await;
-        let resolved_ms = t0.elapsed().as_millis();
-        let events = drained_orders(&mut rx);
-        runs.push((
-            shape(&events),
-            fills_shown(&events),
-            client.table(),
-            client.in_flight(),
-        ));
-        if woken {
-            assert!(resolved_ms < 200, "by the wake: {resolved_ms} ms");
-        } else {
-            assert!(resolved_ms >= 495, "after the pause: {resolved_ms} ms");
+    for (order, logs) in &orders {
+        for woken in [false, true] {
+            let rpc = Arc::new(ScriptedRpc::mainnet());
+            let mut script = SendScript::confirmed(TX_SLOT, logs.clone());
+            script.status = Seq::of([None, Some(confirmed_status(TX_SLOT, None))]);
+            let ((client, mut rx, _cache, feed), signature) =
+                hinted_with_a_poll(&rpc, script, order).await;
+            let t0 = tokio::time::Instant::now();
+            if woken {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                assert!(feed.notify(&signature, TX_SLOT + 7, notified.clone()));
+            }
+            eventually(|| client.task_count() == HINTED_TASKS).await;
+            let resolved_ms = t0.elapsed().as_millis();
+            let events = drained_orders(&mut rx);
+            runs.push((
+                shape(&events),
+                fills_shown(&events),
+                client.table(),
+                client.in_flight(),
+            ));
+            if woken {
+                assert!(resolved_ms < 200, "by the wake: {resolved_ms} ms");
+            } else {
+                assert!(resolved_ms >= 495, "after the pause: {resolved_ms} ms");
+            }
         }
     }
     let v = vid(17_782_742);
@@ -9133,7 +9152,12 @@ async fn the_events_after_a_wake_are_those_after_a_pause() {
         ]
     );
     assert_eq!(runs[0].3, 0, "terminal");
-    assert_eq!(runs[0], runs[1]);
+    assert_eq!(runs[0], runs[1], "the crossing IOC");
+    assert_eq!(runs[2].0, [("Submitted", None), ("Accepted", vid(VID))]);
+    assert_eq!(runs[2].2.entries, the_resting_entry());
+    assert_eq!(runs[2].2.base, BTreeMap::from([(0, (TX_SLOT - 1, 12))]));
+    assert_eq!(runs[2].3, 0, "terminal");
+    assert_eq!(runs[2], runs[3], "the resting GTC");
 }
 
 /// Spec §1.6 step 7, Invariant 17: the poll `connect` restarts is woken as

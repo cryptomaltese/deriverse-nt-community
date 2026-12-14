@@ -39,4 +39,5 @@ max_fair_gap_bps = 15.0    # while |fair value - venue mid| / venue mid is above
 compute_unit_limit = 400000        # run: compute units each transaction asks for; one that uses more fails
 priority_fee_microlamports = 1000  # run: priority fee per unit asked; a transaction pays 5000 + limit x this / 1e6 lamports
 blockhash_refresh_ms = 0           # run: 0 reads a blockhash for each transaction; 100 to 2500, the client reads one this many ms after each read ends, and a transaction is signed against the latest
+signature_poll_interval_ms = 500   # run: the client's pause between two status reads of a sent transaction, two reads of a hinted one and two hand-overs of the take-off wait, ms; at least 100
 skip_preflight = false             # run: true sends each transaction's first send without the endpoint's simulation; a transaction the venue refuses then lands, fails and pays its fee

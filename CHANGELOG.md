@@ -7,9 +7,11 @@
 - **`blockhash_refresh_ms`, an execution-config key: a transaction signed against a kept
   blockhash read, with no read before its send.** At 0, the default, every transaction is signed
   against a `getLatestBlockhash` read made for it, as before. From 100 to 2 500, the client reads
-  the blockhash that many milliseconds apart while it is connected, and signs a transaction
+  the blockhash while it is connected, each read that many milliseconds after the one before it
+  ended, and signs a transaction
   against the latest read while it is younger than 5 s (`execution::BLOCKHASH_REUSE_MAX_AGE_MS`)
-  by the monotonic clock and by the wall clock, else against a read made for it. A transaction
+  by the monotonic clock and by the wall clock (a wall clock reading earlier than when the read
+  was asked for makes it old), else against a read made for it. A transaction
   the ledger would refuse when signed against the latest read (one identical to a transaction
   the ledger holds, or on a blockhash the ledger knows to be expired) gets a read of its own;
   when that read returns the same blockhash the ledger refuses it before any send

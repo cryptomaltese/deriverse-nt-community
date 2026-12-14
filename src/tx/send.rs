@@ -222,21 +222,25 @@ impl<K: Eq + Hash + Clone> TxLedger<K> {
 
     /// MUST be called before the send hits the wire (Invariant 11). The
     /// record's blockhash read shows block height `last_valid_block_height −
-    /// MAX_PROCESSING_AGE`, which the ledger is shown first. Refused, nothing
-    /// inserted: `Expired`, the record's `last_valid_block_height` is below
-    /// the highest block height the ledger was shown; `Identical(holder)`,
-    /// another key's record, terminal or not, holds the same signature. The
-    /// checks, the height and the insert share one lock.
+    /// MAX_PROCESSING_AGE`, which the ledger is shown unless the record is
+    /// refused as `Expired`: its `last_valid_block_height` is below the
+    /// highest block height the ledger was shown. Then refused as
+    /// `Identical(holder)`: another key's record, terminal or not, holds the
+    /// same signature. Refused, nothing is inserted. The checks, the height
+    /// and the insert share one lock.
     pub fn insert_before_send(&self, key: K, record: TxRecord) -> Result<(), Refusal<K>> {
         let mut inner = self.inner.lock().expect("ledger lock");
-        if let Some(refusal) = inner.refusal(&key, &record) {
+        let refusal = inner.refusal(&key, &record);
+        if !matches!(refusal, Some(Refusal::Expired { .. })) {
+            inner.show(
+                record
+                    .last_valid_block_height
+                    .saturating_sub(MAX_PROCESSING_AGE),
+            );
+        }
+        if let Some(refusal) = refusal {
             return Err(refusal);
         }
-        inner.show(
-            record
-                .last_valid_block_height
-                .saturating_sub(MAX_PROCESSING_AGE),
-        );
         inner.by_key.insert(key, (record, false));
         Ok(())
     }
@@ -1965,5 +1969,52 @@ mod tests {
                 "the insert answers as the query: {signature} at {lvbh}"
             );
         }
+
+        // A terminal holder of the signature whose lvbh is below the
+        // record's blockhash height (lvbh − 150) and not below the ledger's:
+        // the insert's own height drops it, so neither the query nor the
+        // insert refuses.
+        ledger.insert_before_send("old", record("o", 200)).unwrap();
+        ledger.mark_terminal(&"old");
+        assert_eq!(ledger.refusal(&"again", &record("o", 400)), None);
+        ledger
+            .insert_before_send("again", record("o", 400))
+            .unwrap();
+        assert!(ledger.get(&"old").is_none());
+    }
+
+    /// An insert refused as `Identical` still shows the ledger its record's
+    /// blockhash height: a terminal record below it is pruned, and a later
+    /// record below it is refused as expired.
+    #[test]
+    fn an_insert_refused_as_identical_shows_its_height() {
+        let ledger: TxLedger<&str> = TxLedger::new();
+        ledger.insert_before_send("P", record("p", 100)).unwrap();
+        ledger.insert_before_send("H", record("s", 400)).unwrap();
+        ledger.mark_terminal(&"P");
+        assert_eq!(
+            ledger.insert_before_send("X", record("s", 400)),
+            Err(Refusal::Identical("H"))
+        );
+        assert!(ledger.get(&"P").is_none(), "pruned at height 250");
+        assert_eq!(
+            ledger.insert_before_send("late", record("l", 249)),
+            Err(Refusal::Expired {
+                last_valid_block_height: 249,
+                block_height: 250
+            })
+        );
+        // At a higher lvbh, the refused insert raises the height.
+        assert_eq!(
+            ledger.insert_before_send("Y", record("s", 500)),
+            Err(Refusal::Identical("H"))
+        );
+        assert_eq!(
+            ledger.insert_before_send("late", record("l", 349)),
+            Err(Refusal::Expired {
+                last_valid_block_height: 349,
+                block_height: 350
+            })
+        );
     }
 }

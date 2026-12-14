@@ -2217,13 +2217,13 @@ impl BlockhashRead {
     }
 
     /// Asked for less than [`BLOCKHASH_REUSE_MAX_AGE_MS`] ago on both
-    /// clocks: the monotonic one stops while the host is suspended. A wall
-    /// clock stepped back before `asked_wall` counts nothing.
+    /// clocks: the monotonic one stops while the host is suspended. Not
+    /// young while the wall clock reads earlier than `asked_wall`.
     fn young(&self) -> bool {
         let max = Duration::from_millis(BLOCKHASH_REUSE_MAX_AGE_MS);
-        let wall = SystemTime::now()
-            .duration_since(self.asked_wall)
-            .unwrap_or(Duration::ZERO);
+        let Ok(wall) = SystemTime::now().duration_since(self.asked_wall) else {
+            return false;
+        };
         self.asked.elapsed() < max && wall < max
     }
 }
@@ -5074,9 +5074,9 @@ impl DeriverseExecutionClient {
         });
     }
 
-    /// With a blockhash cache, a blockhash read every
-    /// `blockhash_refresh_ms`, the first at once, offered to the cache; one
-    /// that fails changes nothing (spec §1.6 step 3). The first failure of a
+    /// With a blockhash cache, blockhash reads offered to the cache: the
+    /// first at once, each later one `blockhash_refresh_ms` after the read
+    /// before it ended; one that fails changes nothing (spec §1.6 step 3). The first failure of a
     /// run is logged at `warn`, the others at `debug`, and the first success
     /// after a run at `info`.
     fn spawn_blockhash_refresh(&self, transport: &Transport) {
@@ -5086,11 +5086,8 @@ impl DeriverseExecutionClient {
         let rpc = Arc::clone(&transport.rpc);
         let period = Duration::from_millis(self.config.blockhash_refresh_ms);
         self.tasks.spawn(async move {
-            let mut every = tokio::time::interval(period);
-            every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let mut failing = false;
             loop {
-                every.tick().await; // the first completes at once
                 match BlockhashRead::of(&*rpc).await {
                     Ok(read) => {
                         if std::mem::replace(&mut failing, false) {
@@ -5109,6 +5106,7 @@ impl DeriverseExecutionClient {
                         );
                     }
                 }
+                tokio::time::sleep(period).await;
             }
         });
     }
@@ -6342,8 +6340,8 @@ mod tests {
 
     /// Spec §1.6 step 3: a read is young on both clocks only. Its wall-clock
     /// stamp past the max age makes it old though its monotonic stamp is
-    /// fresh (the monotonic clock stops while the host is suspended); a wall
-    /// clock stepped back before the stamp counts nothing.
+    /// fresh (the monotonic clock stops while the host is suspended); so
+    /// does a wall clock stepped back before the stamp.
     #[test]
     fn a_blockhash_read_past_the_max_age_on_the_wall_clock_is_not_young() {
         let read = |asked_wall: SystemTime| BlockhashRead {
@@ -6361,7 +6359,7 @@ mod tests {
             "suspended"
         );
         assert!(
-            read(now + Duration::from_secs(3_600)).young(),
+            !read(now + Duration::from_secs(3_600)).young(),
             "stepped back"
         );
     }

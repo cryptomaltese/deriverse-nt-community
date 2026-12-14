@@ -1006,11 +1006,17 @@ a notified transaction is read again, and a cancel that left less than the
 client held is checked again),
 `blockhash_refresh_ms` (0 by default: each transaction is signed against a
 `getLatestBlockhash` read made for it, one round trip before its send. From
-100 to 2,500, the client reads the blockhash that often while connected and
+100 to 2,500, the client reads the blockhash while connected, each read that
+many milliseconds after the one before it ended, and
 signs a transaction against the latest read while it is younger than 5 s, by
 the monotonic clock and by the wall clock, with no read of its own; when that
-read is older, or there is none, the transaction gets a read of its own,
-which becomes the latest. A transaction the ledger would refuse when signed
+read is older, or there is none, or the wall clock reads earlier than when
+the read was asked for, the transaction gets a read of its own, which becomes
+the latest. A host paused for longer than a blockhash's life whose clocks do
+not show the pause can sign the transactions it sends after the pause,
+until the next refresh is answered, against an expired blockhash; each is
+answered `BlockhashNotFound` and ends by the expiry proof. A transaction the
+ledger would refuse when signed
 against the latest read (one identical to a transaction the ledger holds, or
 on a blockhash the ledger knows to be expired) also gets a read of its own;
 when that read returns the same blockhash the ledger refuses it before any

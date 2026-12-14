@@ -2318,6 +2318,7 @@ async fn inside_the_max_age_a_transaction_is_signed_against_the_cached_read_with
         &ioc_buy("O-TWO", spot, Quantity::from("0.200000000")),
     );
     settled_refreshing(&client, &mut rx).await;
+    // [log:wall-clock-under-paused-time] a real stall of 5 s or more between the refresh read and this send makes the cached read old, and this count one higher. Window: release 0.5.0.
     assert_eq!(
         rpc.calls(Method::GetLatestBlockhash),
         1,
@@ -2559,8 +2560,9 @@ async fn a_cached_read_the_ledger_knows_to_be_expired_signs_no_transaction() {
 
 /// Spec §1.6 step 3: a refresh read that fails is logged at `warn` and
 /// leaves the cached read, which still signs. The first failure of a run is
-/// logged at `warn`, the next at `debug`, and the first answered refresh
-/// after them at `info`.
+/// logged at `warn`, the next at `debug`, the first answered refresh after
+/// them at `info`; the next answered one logs nothing, and the failure
+/// after it starts a run: `warn` again.
 #[tokio::test(start_paused = true)]
 async fn a_failed_blockhash_refresh_leaves_the_cached_read_and_a_run_of_them_warns_once() {
     const EVERY_MS: u64 = 1_000;
@@ -2601,12 +2603,20 @@ async fn a_failed_blockhash_refresh_leaves_the_cached_read_and_a_run_of_them_war
     assert_eq!(sent_blockhash(&rpc.sent()[0]), blockhash());
     tokio::time::sleep(Duration::from_millis(EVERY_MS)).await;
     assert_eq!(rpc.calls(Method::GetLatestBlockhash), 4);
+    tokio::time::sleep(Duration::from_millis(EVERY_MS)).await;
+    assert_eq!(rpc.calls(Method::GetLatestBlockhash), 5);
+    rpc.fail_blockhash();
+    tokio::time::sleep(Duration::from_millis(EVERY_MS)).await;
+    assert_eq!(rpc.calls(Method::GetLatestBlockhash), 6);
     assert_eq!(
         refresh_lines()[2..],
-        [(
-            log::Level::Info,
-            "deriverse: blockhash refresh is answered again".to_string()
-        )]
+        [
+            (
+                log::Level::Info,
+                "deriverse: blockhash refresh is answered again".to_string()
+            ),
+            refresh_warn(failure),
+        ]
     );
 }
 
@@ -2664,6 +2674,7 @@ async fn a_read_at_a_lower_slot_does_not_replace_a_young_cached_read() {
     assert_eq!(rpc.calls(Method::GetLatestBlockhash), 2);
     submit(&client, &cache, &ioc_buy("O-ONE", spot, qty()));
     settled_refreshing(&client, &mut rx).await;
+    // [log:wall-clock-under-paused-time] a real stall of 5 s or more between the refresh read and this send makes the cached read old, and this count one higher. Window: release 0.5.0.
     assert_eq!(
         rpc.calls(Method::GetLatestBlockhash),
         2,

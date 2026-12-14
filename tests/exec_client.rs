@@ -9006,10 +9006,10 @@ async fn with_no_notification_the_status_reads_are_a_pause_apart() {
     }
 }
 
-/// Spec §1.6 step 7, §1.9 Apply: a notification wakes the poll whatever it
-/// holds, an error included, and nothing of it enters the outcome. Here the
-/// notification says venue error 131, `getTransaction` 133, and the woken
-/// status read 132: the order is rejected with 132.
+/// Spec §1.6 step 7, Invariant 4, §1.9 Apply: a notification wakes the poll
+/// whatever it holds, an error included, and nothing of it enters the
+/// outcome. Here the notification says venue error 131, `getTransaction`
+/// 133, and the woken status read 132: the order is rejected with 132.
 #[tokio::test(start_paused = true)]
 async fn a_notification_with_an_error_wakes_too_and_the_outcome_s_error_is_the_status_read_s() {
     let spot = spot_id().await;
@@ -9069,10 +9069,10 @@ async fn a_notification_of_a_signature_with_no_running_poll_reads_nothing() {
     assert_eq!(wakes.polls(), 0, "nothing registered");
 }
 
-/// Spec §1.6 step 7: the poll's outcome after a wake is the one after a
-/// pause. Two submits, each unseen at its first status read and confirmed at
-/// the next: the crossing IOC of `crossing_ioc_fixture_fills_by_position`
-/// and the resting GTC of
+/// Spec Invariant 4, §1.9 Apply: the poll's outcome after a wake is the one
+/// after a pause. Two submits, each unseen at its first status read and
+/// confirmed at the next: the crossing IOC of
+/// `crossing_ioc_fixture_fills_by_position` and the resting GTC of
 /// `a_gtc_limit_order_rests_accepted_with_an_entry_and_no_terminal_event`,
 /// whose entry and `base` hold its slot. Each gives the same events and the
 /// same table whether that read came by a wake or after the pause, though

@@ -325,8 +325,8 @@ A transaction goes through, in order (reference:
    `confirmed` transaction nor an expired one resolves. The §4 expiry-proof
    bound is that of a transaction no poll sees `confirmed`.
    Resend: until `slot_A` is recorded, a poll whose latest answered status
-   read returned no status sends the transaction's signed bytes again,
-   `sendTransaction` to the send endpoint (skip_preflight = true,
+   read, if any, returned no status sends the transaction's signed bytes
+   again, `sendTransaction` to the send endpoint (skip_preflight = true,
    maxRetries = 0), when
    `REBROADCAST_INTERVAL_MS` or more have passed since its last send (step
    6's or the latest resend's); after a step-6 reply that leaves it
@@ -472,7 +472,7 @@ time (`UnixNanos`) at which the response resolving it arrives; for a pre-send
 failure, the failure's time; for a transaction applied at a later hand-over
 of a take-off wait (Apply), that hand-over's time. Prices and quantities of
 an event come from the logs, never the NT order, an entry's `quantity`
-apart (Read).
+(Read) and a cached order's report (below) apart.
 
 **Table.** The client holds its resting orders, `(instr_id, order_id) →
 { side, price, quantity, remaining }` in raw units, `quantity` being its
@@ -517,7 +517,8 @@ is its client order id; else none.
 `SubmitOrder` whose order is absent from the cache or closed is logged and
 emits nothing; every other submit emits a §1.4 DENIED row's `OrderDenied`
 and nothing else, or `OrderSubmitted` and then one row below, but for a
-submit whose task is aborted before its ledger entry (below); `OrderRejected`
+submit whose task is aborted before its ledger entry (below), or whose
+retained entry a `connect` leaves unpolled (Invariant 17); `OrderRejected`
 per Invariant 6. A submit whose task the session's end (Invariant 17) aborts
 before its ledger entry is inserted, which follows the MARKET book read and
 the blockhash read, has emitted `OrderSubmitted`, has sent nothing and emits
@@ -566,7 +567,8 @@ order and its entry's key. Every `OrderModifyDenied` and
 `OrderModifyRejected` of a member carries `causation_id` = its
 `ModifyOrder`'s id and `venue_order_id` = its entry's, else the command's.
 The deny rows are read in this order; a command they deny is neither built
-nor sent. Rows 1 and 2: the first met denies every member with its reason.
+nor sent. Rows 1 and 2, row 2's conditions in the order listed: the first
+met denies every member with its reason.
 Rows 3 to 7: a member's reason is the first of them its own condition
 meets; when a member meets one, every member that meets none is denied
 `DERIVERSE_NO_MODIFY: another member was denied`, and row 8 is not read.
@@ -666,8 +668,8 @@ lines, in log order, are the members' sorted by side (a member's side: its
 
 | Lines | Effect |
 |---|---|
-| replace, whole: each `C_i` names an entry; `n` tag-10 lines; each `P_i` with `ioc = 0` on its member's side; each `F_i` convertible by the mapping below; `N_i` iff `P_i.qty − Σ F_i.qty > 0`, with `N_i.qty` equal to it; each `fees_i` convertible | at `C_i`, the entry `o_i` goes: with `0 ≤ C_i.qty <` its `remaining`, its `OrderStatusReport` (below) with `remaining = C_i.qty`; with `C_i.qty` above it, one `error`. At `P_i`, the member's `OrderUpdated`. Per `F_i`, the member's taker `OrderFilled`. At `N_i`, the entry `{P_i.side, P_i.price, carried_i + P_i.qty, N_i.qty}`, its `base` as the first row's; for a held order, the submit's held arm in its place, of quantity `carried_i + P_i.qty` |
-| replace, any other logs: none (no line is read), not whole, a `C_i` missing or naming no entry, a tag-10 count other than `n`, `P_i.ioc ≠ 0`, a group not on its member's side (no member's), an `N` the first row does not admit or one missing, an `F` or a `fees_i` the mapping cannot convert | each `C_i` read as above; each member with its `P_i`, its `OrderUpdated` and one `OrderFilled` per `F_i` the mapping converts; a member without its `P_i`, no event; no entry; error logged; ledger retained |
+| replace, whole: each `C_i` names an entry; `n` tag-10 lines; each `P_i` with `ioc = 0` on its member's side; each `F_i` convertible by the mapping below; `N_i` iff `P_i.qty − Σ F_i.qty > 0`, with `N_i.qty` equal to it; each `fees_i` of a group with an `F_i` convertible | at `C_i`, the entry `o_i` goes: with `0 ≤ C_i.qty <` its `remaining`, its `OrderStatusReport` (below) with `remaining = C_i.qty`; with `C_i.qty` above it, one `error`. At `P_i`, the member's `OrderUpdated`. Per `F_i`, the member's taker `OrderFilled`. At `N_i`, the entry `{P_i.side, P_i.price, carried_i + P_i.qty, N_i.qty}`, its `base` as the first row's; for a held order, the submit's held arm in its place, of quantity `carried_i + P_i.qty` |
+| replace, any other logs: none (no line is read), not whole, a `C_i` missing or naming no entry, a tag-10 count other than `n`, `P_i.ioc ≠ 0`, a group not on its member's side (no member's), an `N` the first row does not admit or one missing, an `F` the mapping cannot convert, or, with an `F_i` it converts, a `fees_i` it cannot | each `C_i` read as above; each member with its `P_i`, its `OrderUpdated` and one `OrderFilled` per `F_i` the mapping converts; a member without its `P_i`, no event; no entry; error logged; ledger retained |
 
 A replace's `C_i` lines are read whatever their `seq_no` and `client_id`,
 by these rows and not the fifth. A member's `OrderUpdated`:
@@ -782,7 +784,8 @@ the report in its place (Table, Apply), or inside a re-base's report or a
 replace's take-off report (Apply, at `C_i`), by the settling of the first
 read at a slot ≥ `f`, or of the read after it when Settle drops that one:
 `3 · order_state_interval_secs` after the endpoint serves `f` at
-`commitment`, plus the scan's reads, each bounded by §2.1; of the old order
+`commitment`, plus the order-state reads and the scan's reads, each bounded
+by §2.1; of the old order
 of a member of a replace open at that settling, its `C_i` read, by the
 replace's apply. Outside it: a fill whose line the client does not read (at
 or after a cut, §1.5; below its instrument's `base.head`, Apply; in a
@@ -1288,9 +1291,8 @@ the adapter authenticates the venue, not the Strategy.
     block height is the highest it was shown: at an insert the entry's
     `last_valid_block_height − MAX_PROCESSING_AGE`, and at a proven expiry
     (§1.6 step 7) that entry's `last_valid_block_height + 1`. A transaction
-    whose `last_valid_block_height` is below it is never inserted, and none
-    is sent before its insert; a resend (§1.6 step 7) is of an inserted
-    transaction.
+    whose `last_valid_block_height` is below it is never inserted; a resend
+    (§1.6 step 7) is of an inserted transaction.
 12. The configured wallet holds only venue capital + fee-level SOL.
 13. A new order's wire quantity is `qty_to_raw(order.quantity(),
     asset_token_decs_count)` (its refusal at `≤ 0`: §1.4 DENIED row); a
@@ -1386,7 +1388,7 @@ the adapter authenticates the venue, not the Strategy.
 | `FILL_REPORTS_MAX` | 10 000 | `FillReport`s the fill record keeps (§1.9) |
 | `MEMO_PROGRAM_ID` | `MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr` | SPL Memo v2 (§1.6 step 1) |
 | `MEMO_TEXT` | `drv-nt/<crate version>` | the memo of a transaction built with `memo_tag` (§1.6 step 1); it names the software that built the transaction and nothing else |
-| expiry-proof bound: a blockhash read to its transaction's `Expired` outcome | `(151 + ROOTING_MARGIN_SLOTS)·t_block + 2·signature_poll_interval_ms`, `t_block` ≤ `SLOT_TIME_MAX` (`≤ 398 800 ms` at the default `signature_poll_interval_ms`), plus the poll's reads, each bounded by §2.1 | 151 = blocks from `getLatestBlockhash` to `blockHeight > last_valid_block_height` (Solana `MAX_PROCESSING_AGE` = 150); one poll interval before the read that records `slot_A`, one before the searched read past the margin |
+| expiry-proof bound: a blockhash read to its transaction's `Expired` outcome | `(151 + ROOTING_MARGIN_SLOTS)·t_block + 2·signature_poll_interval_ms`, `t_block` ≤ `SLOT_TIME_MAX` (`≤ 398 800 ms` at the default `signature_poll_interval_ms`), plus the step-6 send, bounded by `http_timeout_secs` (§2.5), and the poll's reads, each bounded by §2.1 | 151 = blocks from `getLatestBlockhash` to `blockHeight > last_valid_block_height` (Solana `MAX_PROCESSING_AGE` = 150); one poll interval before the read that records `slot_A`, one before the searched read past the margin |
 
 ## 5. Acceptance
 

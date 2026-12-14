@@ -551,6 +551,12 @@ endpoint's reply is the one a send error is read from.
 `send_api_key_path` names the send endpoint's key file; that key goes to
 `send_rpc_url`'s endpoint alone, as `x-api-key`, and `api_key_path`'s key
 never goes there. `send_api_key_path` without `send_rpc_url` is an error.
+`connect` makes no call to the send endpoint, so a wrong `send_rpc_url` or a
+wrong key shows at the first send. An HTTP 401, 403 or 429 rejects the
+operation with the reply's text. Any other reply that is no JSON-RPC answer
+leaves the outcome unknown: one `warn` line names its HTTP status when that
+is no success, and the operation ends by the expiry proof unless a status
+read finds the transaction.
 
 The first send is preflighted at the client's commitment: the endpoint
 simulates the transaction and refuses one the venue would refuse, before it
@@ -563,7 +569,12 @@ send, not from the send's reply. The operation then takes the event of a
 transaction that landed with that error, without the simulation's log lines:
 `OrderRejected(DERIVERSE_PROGRAM_ERROR: …)`, `OrderCanceled` for an IOC that
 matched nothing, `DERIVERSE_NOT_RESTING` for a cancel or a replace of an order
-that no longer rests.
+that no longer rests. A transaction the cluster refuses before it executes
+(its fee payer short of the fee, an account that does not load) is recorded
+nowhere: sent with `skip_preflight` it never gets a status, and its operation
+ends by the expiry proof, a few minutes later, as a transaction that never
+landed, where a preflighted send is refused at once with the endpoint's
+reason.
 
 While no status read finds a sent transaction, the
 client sends it again, to the endpoint of its first send, the same signed

@@ -128,9 +128,11 @@ sends `edge_price = 0`.
 Perp sends 0|1 (`NewPerpOrderArgsSchema`: "0 - Limit, 1 - Market").
 `side: 0 = Bid, 1 = Ask`, `ioc: u8` flag,
 `leverage: u8` 1–100, isolated only (0 = venue max), `edge_price` = slippage bound for
-`order_type = 1`. Spot rules the program applies; its rejections surface at
-its own preflight simulation with `skip_preflight` false, and as the landed
-transaction's `err` with `skip_preflight` true (§1.6 step 6; Invariant 15):
+`order_type = 1`. Spot rules the program applies; its rejections surface as
+the reply to a send that is simulated (a step-6 send with `skip_preflight`
+false), and as the landed transaction's `err` when a send that is not
+simulated carried it (a step-6 send with `skip_preflight` true, a resend;
+§1.6 step 6; Invariant 15):
 
 | Rule | Outcome |
 |---|---|
@@ -138,7 +140,7 @@ transaction's `err` with `skip_preflight` true (§1.6 step 6; Invariant 15):
 | sell quantity ≤ holdings; never clamped | else `InsufficientFunds` (132) |
 | instr 0 quantity ≥ `20_000_000` raw (0.02 WSOL); not stepped | else `InvalidQuantity` (130, `errors.rs:193–201`) |
 | limit price quantized to the step (kit `utils.ts:27` `getSpotPriceStep`): bids floor, asks ceil | placed at the quantized price (instr 0: bid 100.123456789 → 100.12, ask 106.9999 → 107.00) |
-| an IOC (`ioc = 1`) matches at least one level | else the instruction fails `NoTradeIOC` (210, drv-errors `errors.rs:377`); with `skip_preflight` false, preflight rejects it and nothing lands |
+| an IOC (`ioc = 1`) matches at least one level | else the instruction fails `NoTradeIOC` (210, drv-errors `errors.rs:377`) |
 | an order with `ioc = 0` | matches in its own transaction like any other, against resting orders and the pool; what is left rests (tag 12, §1.5) |
 | `order_type = 3` at a price that would trade | not refused: placed whole at another price, the one its tag-10 line carries (the rule that picks it is open: §7) |
 | `SpotOrderCancel` of an order that does not rest on that side | `NodeWasNotFound` (175, `errors.rs:314`) |
@@ -1083,7 +1085,7 @@ pub struct DeriverseExecClientConfig {
     pub rpc_url: Option<String>,
     pub ws_url: Option<String>,
     pub api_key_path: Option<PathBuf>,  // §2.6; None = keyless endpoint
-    pub send_rpc_url: Option<String>,   // §1.6 steps 6–7; None = rpc_url's endpoint sends
+    pub send_rpc_url: Option<String>,   // §1.6 step 6
     pub send_api_key_path: Option<PathBuf>, // §2.6; None = keyless send endpoint
     pub skip_preflight: bool,           // §1.6 step 6; default false
     pub program_id: Option<String>,     // default PROGRAM_ID (mainnet)
@@ -1120,9 +1122,9 @@ a file holding one API key: visible ASCII, surrounding whitespace ignored, and
 not a JSON byte array (the keypair file's format); `ApiKey::load` reads it. A
 config builds a transport with the key of `api_key_path` iff it sets that
 transport's URL: `rpc_client()` iff `rpc_url`, `subscription_client()` iff
-`ws_url`; `api_key_path` with neither URL set is `Err` from every builder.
+`ws_url`; `api_key_path` with neither URL set is `Err` from both.
 `send_rpc_client()` builds the send endpoint's transport iff `send_rpc_url`
-is set (else none: `rpc_client()`'s transport sends), with the key of
+is set, with the key of
 `send_api_key_path` iff it is set, and never with `api_key_path`'s;
 `send_api_key_path` with `send_rpc_url` unset is `Err` from
 `send_rpc_client()` and `endpoints()`. A key is

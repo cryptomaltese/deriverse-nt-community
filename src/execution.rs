@@ -4716,6 +4716,21 @@ enum Repoll {
 /// A source of log notifications: one receiver per `connect`.
 type HintSource = Box<dyn Fn() -> UnboundedReceiver<LogsNotification>>;
 
+/// The clients `cfg` reads and sends through (spec §1.6 steps 6 and 7): the
+/// read client, and the send endpoint's client when `send_rpc_url` is set,
+/// else the read client again. What `open_transport` calls when no seam is
+/// set.
+fn config_clients(
+    cfg: &DeriverseExecClientConfig,
+) -> anyhow::Result<(Arc<dyn SolanaRpc>, Arc<dyn SolanaRpc>)> {
+    let rpc: Arc<dyn SolanaRpc> = Arc::new(cfg.rpc_client()?);
+    let send: Arc<dyn SolanaRpc> = match cfg.send_rpc_client()? {
+        Some(send) => Arc::new(send),
+        None => Arc::clone(&rpc),
+    };
+    Ok((rpc, send))
+}
+
 /// The Deriverse spot execution client (spec §2.4).
 pub struct DeriverseExecutionClient {
     core: ExecutionClientCore,
@@ -4907,11 +4922,7 @@ impl DeriverseExecutionClient {
                 (Arc::clone(rpc), Arc::clone(send), Arc::clone(key))
             }
             None => {
-                let rpc: Arc<dyn SolanaRpc> = Arc::new(cfg.rpc_client()?);
-                let send: Arc<dyn SolanaRpc> = match cfg.send_rpc_client()? {
-                    Some(send) => Arc::new(send),
-                    None => Arc::clone(&rpc),
-                };
+                let (rpc, send) = config_clients(cfg)?;
                 let path = cfg
                     .keypair_path
                     .as_deref()
@@ -6056,6 +6067,61 @@ mod tests {
     use crate::common::consts::{PROGRAM_ID, USDC_MINT, WSOL_MINT};
     use crate::decode::logs::{LOG_TRUNCATED, PROGRAM_DATA_PREFIX};
     use crate::tx::accounts::{InstrMeta, VenueToken};
+
+    /// What `open_transport` reads and sends through with no seam (spec
+    /// §1.6 steps 6 and 7): with `send_rpc_url`, a send reaches that
+    /// endpoint only and a read `rpc_url`'s only; without it, the send goes
+    /// to `rpc_url`'s; `send_api_key_path` without `send_rpc_url` is `Err`.
+    #[tokio::test]
+    async fn the_configured_clients_send_through_the_send_endpoint_and_read_through_rpc_url() {
+        use crate::rpc::http::tests::spawn_capture_server;
+        const SLOT: &str = r#"{"jsonrpc":"2.0","id":1,"result":7}"#;
+        const SIGNATURE: &str = r#"{"jsonrpc":"2.0","id":1,"result":"sig111"}"#;
+        let methods = |bodies: &std::sync::Mutex<Vec<String>>| -> Vec<String> {
+            let bodies = bodies.lock().expect("bodies");
+            bodies
+                .iter()
+                .map(|b| {
+                    let request: serde_json::Value = serde_json::from_str(b).expect("a request");
+                    request["method"].as_str().unwrap_or_default().to_string()
+                })
+                .collect()
+        };
+
+        let (read_url, read_bodies, _) = spawn_capture_server(vec![SLOT.to_string()]).await;
+        let (send_url, send_bodies, _) = spawn_capture_server(vec![SIGNATURE.to_string()]).await;
+        let both = DeriverseExecClientConfig {
+            rpc_url: Some(read_url),
+            send_rpc_url: Some(send_url),
+            ..Default::default()
+        };
+        let (rpc, send) = config_clients(&both).expect("clients");
+        assert_eq!(send.send_transaction("AQID").await.expect("sent"), "sig111");
+        assert_eq!(rpc.get_slot().await.expect("read"), 7);
+        assert_eq!(methods(&read_bodies), ["getSlot"]);
+        assert_eq!(methods(&send_bodies), ["sendTransaction"]);
+
+        let (one_url, one_bodies, _) = spawn_capture_server(vec![SIGNATURE.to_string()]).await;
+        let one = DeriverseExecClientConfig {
+            rpc_url: Some(one_url),
+            ..Default::default()
+        };
+        let (_, send) = config_clients(&one).expect("clients");
+        assert_eq!(send.send_transaction("AQID").await.expect("sent"), "sig111");
+        assert_eq!(methods(&one_bodies), ["sendTransaction"]);
+
+        let keyed_nowhere = DeriverseExecClientConfig {
+            send_api_key_path: Some("/nonexistent/send-key".into()),
+            ..Default::default()
+        };
+        let err = config_clients(&keyed_nowhere)
+            .map(|_| ())
+            .expect_err("a send key and no send endpoint");
+        assert!(
+            err.to_string().starts_with("send_api_key_path is set"),
+            "{err}"
+        );
+    }
 
     const INVOKE: &str = "Program DRVSpZ2YUYYKgZP8XtLhAGtT1zYSCKzeHfb4DgRnrgqD invoke [1]";
     const SUCCESS: &str = "Program DRVSpZ2YUYYKgZP8XtLhAGtT1zYSCKzeHfb4DgRnrgqD success";

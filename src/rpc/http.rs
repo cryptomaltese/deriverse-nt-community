@@ -321,8 +321,16 @@ impl DeriverseRpcClient {
                 body_excerpt(&resp.body)
             )));
         }
-        let v: Value = serde_json::from_slice(&resp.body)
-            .map_err(|e| SendError::Transport(format!("decode: {e}")))?;
+        // A body that is not JSON: under a status that is not 2xx (a page
+        // at a wrong path), the status and the body; the outcome is unknown
+        // either way.
+        let v: Value = serde_json::from_slice(&resp.body).map_err(|e| {
+            SendError::Transport(if (200..300).contains(&status) {
+                format!("decode: {e}")
+            } else {
+                format!("HTTP {status}: {}", body_excerpt(&resp.body))
+            })
+        })?;
         if let Some(err) = v.get("error") {
             return Err(definitive_reject(err));
         }
@@ -654,7 +662,7 @@ impl SolanaRpc for DeriverseRpcClient {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -871,8 +879,9 @@ mod tests {
 
     /// Minimal loopback HTTP/1.1 responder (hermetic — no external hosts):
     /// serves one canned JSON-RPC body per connection, capturing each
-    /// request's body and its head (lower-cased) for wire assertions.
-    async fn spawn_capture_server(
+    /// request's body and its head (lower-cased) for wire assertions. The
+    /// execution client's tests use it too.
+    pub(crate) async fn spawn_capture_server(
         responses: Vec<String>,
     ) -> (
         String,
@@ -1377,6 +1386,45 @@ mod tests {
             panic!("expected Transport, got {err}");
         };
         assert_bounded(&text, 502);
+    }
+
+    /// A send answered with a status that is not 2xx and a body that is not
+    /// JSON (a page at a mistyped `send_rpc_url` path) is a transport failure
+    /// that names the status and an excerpt of the body; a 2xx body that is
+    /// not JSON stays a decode failure.
+    #[tokio::test]
+    async fn a_send_answered_an_error_status_and_no_json_names_the_status() {
+        for (status, code) in [
+            ("400 Bad Request", 400),
+            ("404 Not Found", 404),
+            ("405 Method Not Allowed", 405),
+        ] {
+            let (url, _bodies, _heads) = spawn_reply_server(vec![Reply {
+                status,
+                headers: &[],
+                body: html_page(),
+            }])
+            .await;
+            let err = plain_client(url)
+                .send_transaction("AQID")
+                .await
+                .expect_err("not JSON");
+            let SendError::Transport(text) = err else {
+                panic!("{status}: expected Transport, got {err}");
+            };
+            assert!(text.starts_with(&format!("HTTP {code}: ")), "{text}");
+            assert_bounded(&text, code);
+        }
+        let (url, _bodies, _heads) =
+            spawn_reply_server(vec![Reply::ok("not json".to_string())]).await;
+        let err = plain_client(url)
+            .send_transaction("AQID")
+            .await
+            .expect_err("not JSON");
+        let SendError::Transport(text) = err else {
+            panic!("expected Transport, got {err}");
+        };
+        assert!(text.starts_with("decode: "), "{text}");
     }
 
     #[tokio::test]

@@ -313,9 +313,8 @@ A transaction goes through, in order (reference:
    response) shows `blockHeight > last_valid_block_height` — its
    `absoluteSlot` recorded as `slot_A` — and then a ledger-backed
    `getSignatureStatuses([sig], searchTransactionHistory: true)` answered
-   at `context.slot ≥ slot_A + ROOTING_MARGIN_SLOTS` returns no status. A
-   cache-backed absence, or one from a node below that slot, is not proof;
-   the proof compares that read's `context.slot` with `slot_A` only.
+   at `context.slot ≥ slot_A + ROOTING_MARGIN_SLOTS` returns no status.
+   The proof compares that read's `context.slot` with `slot_A` only.
    `Expired` has this one proof, whatever an earlier poll saw.
    `getTransaction` and the proof's searched read are answered only by an
    endpoint that serves transaction history: on any other, neither a
@@ -340,8 +339,7 @@ read first. A reply with status 401, 403 or 429 is `Rejected{reason}`,
 reason as below when its body carries a JSON-RPC `error`, else `HTTP
 <status>: <body excerpt>` (§2.1), and the send is not repeated. A reply with status ≥ 500 leaves the transaction `Pending`
 (Invariant 5), whatever its body holds. Of any other reply the body is read:
-a JSON-RPC `error` member (with `skip_preflight` false, a preflight or
-program error) is `Rejected{reason}`,
+a JSON-RPC `error` member is `Rejected{reason}`,
 reason = the error as endpoint text (§2.1); an undecodable body, one with
 neither an `error` nor a signature, and one whose signature is not the
 transaction's, leave the transaction `Pending`, as no reply does. A
@@ -1122,12 +1120,15 @@ a file holding one API key: visible ASCII, surrounding whitespace ignored, and
 not a JSON byte array (the keypair file's format); `ApiKey::load` reads it. A
 config builds a transport with the key of `api_key_path` iff it sets that
 transport's URL: `rpc_client()` iff `rpc_url`, `subscription_client()` iff
-`ws_url`; `api_key_path` with neither URL set is `Err` from both.
+`ws_url`; `api_key_path` with neither URL set is `Err` from both and from
+`endpoints()`.
 `send_rpc_client()` builds the send endpoint's transport iff `send_rpc_url`
 is set, with the key of
 `send_api_key_path` iff it is set, and never with `api_key_path`'s;
 `send_api_key_path` with `send_rpc_url` unset is `Err` from
-`send_rpc_client()` and `endpoints()`. A key is
+`send_rpc_client()` and `endpoints()`. The execution client's `connect`
+calls `rpc_client()`, then `send_rpc_client()`; an `Err` of either is
+`connect`'s. A key is
 sent as the `x-api-key` header of every HTTP request and every websocket
 handshake of a transport built with it, and held nowhere but the `ApiKey`
 (Invariant 10).
@@ -1433,6 +1434,6 @@ Out:
 - RB-tree book reconstruction; candles; LP/launchpad/swap/Kamino surfaces;
   liquidation (`PerpForcedClose`) as an action; seat resale strategy.
 - In a replace: `old_id = 0`; `bail_on_order_not_found = 0`; the second form
-  (88); a replace not of the ledger, which is read as cancels and new
-  orders. `submit_order_list` as one placement; a perp replace (42).
+  (88); a replace not of the ledger. `submit_order_list` as one placement;
+  a perp replace (42).
 - Wiring into a consuming strategy; the reduce-only conflict: §6.

@@ -977,8 +977,8 @@ pub enum TxOutcome {
 }
 ```
 
-`build_signed_tx(...) -> VersionedTransaction`, with `memo_tag` unset, is
-byte-identical to `@deriverse/kit`'s for identical `(keypair, blockhash,
+`build_signed_tx(...) -> anyhow::Result<VersionedTransaction>`: an `Ok`
+transaction, with `memo_tag` unset, is byte-identical to `@deriverse/kit`'s for identical `(keypair, blockhash,
 order)`.
 
 `spot_quotes_replace_ix` is §1.4's `SpotQuotesReplace` of `instr_id`: one
@@ -1154,7 +1154,7 @@ null` and none of those report lines. `place` and `cancel` refuse `--old`,
 any request.
 
 Dedicated hot wallet: the trading signer is the account owner. The ed25519
-keypair loads from `keypair_path` (secrets dir). Wallet isolation is Invariant 12. Trust boundary: every Strategy the
+keypair loads from `keypair_path`. Wallet isolation is Invariant 12. Trust boundary: every Strategy the
 operator loads has unconditional submit/cancel authority over this wallet;
 the adapter authenticates the venue, not the Strategy.
 
@@ -1242,7 +1242,7 @@ the adapter authenticates the venue, not the Strategy.
     included, at `trace` (`drv-probe` caps the handshake's log at `debug`).
     The HTTP client sends the header to `rpc_url`'s origin only: a redirect
     to another origin ends the request.
-11. A session-local ledger entry, the `TxRecord` of one submit, one cancel,
+11. A client-local ledger entry, the `TxRecord` of one submit, one cancel,
     one mass cancel or one replace, is inserted before send (`drv-spot-order
     cancel` and `drv-spot-order replace` keep none); an order has one submit
     entry at most, and is a member of one open replace at most. On a §1.9 row marked terminal it stays, terminal and

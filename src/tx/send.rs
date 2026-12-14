@@ -78,7 +78,7 @@ impl From<TxOutcome> for SubmitOutcome {
     }
 }
 
-/// Session-local record for one sent transaction (spec §1.5). `venue_order_id`
+/// Client-local record for one sent transaction (spec §1.5). `venue_order_id`
 /// binds when the confirmed tx's own logs yield the place report; ids are
 /// i64 end to end (Invariant 8).
 #[derive(Clone, Debug)]
@@ -1981,6 +1981,27 @@ mod tests {
             .insert_before_send("again", record("o", 400))
             .unwrap();
         assert!(ledger.get(&"old").is_none());
+    }
+
+    /// An insert refused as `Expired` shows the ledger no height: a terminal
+    /// record below the height stays, and the height does not move.
+    #[test]
+    fn an_insert_refused_as_expired_shows_no_height() {
+        let ledger: TxLedger<&str> = TxLedger::new();
+        ledger.insert_before_send("P", record("p", 100)).unwrap();
+        ledger.insert_before_send("H", record("h", 400)).unwrap();
+        ledger.mark_terminal(&"P");
+        assert_eq!(
+            ledger.insert_before_send("late", record("l", 249)),
+            Err(Refusal::Expired {
+                last_valid_block_height: 249,
+                block_height: 250
+            })
+        );
+        assert!(ledger.get(&"P").is_some(), "not pruned");
+        ledger
+            .insert_before_send("at", record("a", 250))
+            .expect("the height is still 250");
     }
 
     /// An insert refused as `Identical` still shows the ledger its record's

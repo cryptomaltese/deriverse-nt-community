@@ -2265,6 +2265,21 @@ fn refresh_warn(e: &str) -> (log::Level, String) {
     )
 }
 
+// [log:wall-clock-under-paused-time] The tests below run on tokio's paused clock, and a cached
+// read's age is also counted on the real wall clock. In each test below that asserts a count of
+// blockhash reads with `blockhash_refresh_ms` above 0, a real stall of 5 s or more, or a real wall
+// clock stepped back, between a cached read's request and a send makes that read old: the send
+// makes a read of its own, and the count is one higher. Those tests:
+// inside_the_max_age_a_transaction_is_signed_against_the_cached_read_with_no_read_of_its_own,
+// past_the_max_age_a_transaction_gets_a_read_of_its_own_which_becomes_the_cached_read,
+// an_identical_transaction_on_the_cached_blockhash_gets_a_read_and_is_sent_only_on_another,
+// an_identical_transaction_after_the_first_expired_and_was_pruned_gets_a_read_too,
+// a_cached_read_the_ledger_knows_to_be_expired_signs_no_transaction,
+// a_failed_blockhash_refresh_leaves_the_cached_read_and_a_run_of_them_warns_once,
+// a_refreshed_reply_that_is_no_blockhash_read_is_not_cached,
+// a_read_at_a_lower_slot_does_not_replace_a_young_cached_read,
+// a_read_at_a_lower_slot_replaces_a_cached_read_past_the_max_age. Window: release 0.5.0.
+
 /// Spec §1.6 step 3: at `blockhash_refresh_ms` = 0 each transaction is
 /// signed against a read made for it, and the client makes no other read.
 #[tokio::test(start_paused = true)]
@@ -2318,7 +2333,6 @@ async fn inside_the_max_age_a_transaction_is_signed_against_the_cached_read_with
         &ioc_buy("O-TWO", spot, Quantity::from("0.200000000")),
     );
     settled_refreshing(&client, &mut rx).await;
-    // [log:wall-clock-under-paused-time] a real stall of 5 s or more between the refresh read and this send makes the cached read old, and this count one higher. Window: release 0.5.0.
     assert_eq!(
         rpc.calls(Method::GetLatestBlockhash),
         1,
@@ -2674,7 +2688,6 @@ async fn a_read_at_a_lower_slot_does_not_replace_a_young_cached_read() {
     assert_eq!(rpc.calls(Method::GetLatestBlockhash), 2);
     submit(&client, &cache, &ioc_buy("O-ONE", spot, qty()));
     settled_refreshing(&client, &mut rx).await;
-    // [log:wall-clock-under-paused-time] a real stall of 5 s or more between the refresh read and this send makes the cached read old, and this count one higher. Window: release 0.5.0.
     assert_eq!(
         rpc.calls(Method::GetLatestBlockhash),
         2,
@@ -2732,6 +2745,33 @@ async fn the_blockhash_refresh_runs_only_above_0_and_only_while_connected() {
     assert_eq!(rpc.calls(Method::GetLatestBlockhash), 6, "one refresh");
     client.stop().expect("stop");
     assert_eq!(client.task_count(), 0);
+}
+
+/// Spec §1.6 step 3: each refresh read after the first is sent
+/// `blockhash_refresh_ms` after the read before it ended. At 1 000 ms, with
+/// reads that take 1 500 ms, reads are sent at 0, 2 500 and 5 000 ms; a
+/// schedule that sends a late read as soon as the one before it ends would
+/// send at 0, 1 500, 3 000 and 4 500 ms.
+#[tokio::test(start_paused = true)]
+async fn a_refresh_read_is_sent_its_period_after_the_read_before_it_ended() {
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    rpc.delay_blockhash_reads(Duration::from_millis(1_500));
+    let config = DeriverseExecClientConfig {
+        blockhash_refresh_ms: 1_000,
+        ..Default::default()
+    };
+    let (mut client, _rx, _cache) = test_client_with(rpc.clone(), config);
+    let start = tokio::time::Instant::now();
+    client.connect().await.expect("connect");
+    tokio::time::sleep_until(start + Duration::from_millis(4_900)).await;
+    assert_eq!(
+        rpc.calls(Method::GetLatestBlockhash),
+        2,
+        "sent at 0 and 2 500"
+    );
+    tokio::time::sleep_until(start + Duration::from_millis(5_100)).await;
+    assert_eq!(rpc.calls(Method::GetLatestBlockhash), 3, "and at 5 000");
+    client.stop().expect("stop");
 }
 
 /// Spec §2.5: a client is built at a `blockhash_refresh_ms` of 0, or of

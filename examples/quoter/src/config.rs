@@ -30,6 +30,9 @@ pub const MAX_COMPUTE_UNIT_LIMIT: u32 = 1_400_000;
 pub const MAX_PRIORITY_LAMPORTS: u64 = 100_000;
 /// The base fee of a transaction with one signature, lamports.
 pub const BASE_FEE_LAMPORTS: u64 = 5_000;
+/// The least `signature_poll_interval_ms` takes, ms: under it, the status of
+/// each transaction in flight could be read more than ten times a second.
+pub const MIN_SIGNATURE_POLL_INTERVAL_MS: u64 = 100;
 
 /// The config as read: every key optional, so a missing required one is
 /// named rather than a parse error.
@@ -66,6 +69,7 @@ struct Raw {
     compute_unit_limit: Option<u32>,
     priority_fee_microlamports: Option<u64>,
     blockhash_refresh_ms: Option<u64>,
+    signature_poll_interval_ms: Option<u64>,
     skip_preflight: Option<bool>,
 }
 
@@ -107,6 +111,9 @@ pub struct Config {
     /// The execution client's `blockhash_refresh_ms` for `run`; the
     /// adapter's default when the key is absent.
     pub blockhash_refresh_ms: u64,
+    /// The execution client's `signature_poll_interval_ms` for `run`; the
+    /// adapter's default when the key is absent.
+    pub signature_poll_interval_ms: u64,
     /// The execution client's `skip_preflight` for `run`; the adapter's
     /// default when the key is absent.
     pub skip_preflight: bool,
@@ -244,6 +251,9 @@ pub fn parse(text: &str) -> anyhow::Result<Config> {
         blockhash_refresh_ms: raw
             .blockhash_refresh_ms
             .unwrap_or(adapter.blockhash_refresh_ms),
+        signature_poll_interval_ms: raw
+            .signature_poll_interval_ms
+            .unwrap_or(adapter.signature_poll_interval_ms),
         skip_preflight: raw.skip_preflight.unwrap_or(adapter.skip_preflight),
     };
     let floats = [
@@ -357,6 +367,11 @@ pub fn parse(text: &str) -> anyhow::Result<Config> {
          {BLOCKHASH_REFRESH_MS_MAX} ms",
         c.blockhash_refresh_ms
     );
+    anyhow::ensure!(
+        c.signature_poll_interval_ms >= MIN_SIGNATURE_POLL_INTERVAL_MS,
+        "signature_poll_interval_ms = {}: at least {MIN_SIGNATURE_POLL_INTERVAL_MS} ms",
+        c.signature_poll_interval_ms
+    );
     Ok(c)
 }
 
@@ -443,6 +458,7 @@ mod tests {
             "compute_unit_limit",
             "priority_fee_microlamports",
             "blockhash_refresh_ms",
+            "signature_poll_interval_ms",
             "skip_preflight",
         ] {
             assert!(
@@ -633,6 +649,28 @@ mod tests {
         for ms in [1, 99, 2_501] {
             let e = with(ms).expect_err("out of range");
             assert!(format!("{e:#}").contains("blockhash_refresh_ms"), "{e:#}");
+        }
+    }
+
+    #[test]
+    fn the_signature_poll_interval_is_the_adapters_by_default_and_at_least_100() {
+        let adapter = deriverse_nt::config::DeriverseExecClientConfig::default();
+        let c = parse(MONEY).expect("defaults");
+        assert_eq!(
+            c.signature_poll_interval_ms,
+            adapter.signature_poll_interval_ms
+        );
+        assert_eq!(c.signature_poll_interval_ms, 500);
+        let with = |ms: u64| parse(&format!("{MONEY}signature_poll_interval_ms = {ms}\n"));
+        for ms in [100, 250, 60_000] {
+            assert_eq!(with(ms).expect("taken").signature_poll_interval_ms, ms);
+        }
+        for ms in [0, 99] {
+            let e = with(ms).expect_err("under the least");
+            assert!(
+                format!("{e:#}").contains(&format!("signature_poll_interval_ms = {ms}")),
+                "{e:#}"
+            );
         }
     }
 

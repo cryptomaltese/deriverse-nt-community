@@ -4,6 +4,11 @@
 
 ### Added
 
+- **`examples/quoter`: the config key `signature_poll_interval_ms`**, the adapter's execution-config
+  key of that name, given to the execution client of `run`; absent, the adapter's default (500
+  ms); a value under 100 refuses the config. `rebalance` and `cancel-all` poll at the adapter's
+  default.
+
 - **`send_rpc_url`, `send_api_key_path` and `skip_preflight`, execution-config keys: transactions
   sent through an endpoint of their own, and a first send that skips the endpoint's
   simulation.** With `send_rpc_url` set, every `sendTransaction` of the execution client, the

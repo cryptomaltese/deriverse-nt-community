@@ -32,7 +32,8 @@ const TRADER_ID: &str = "DRV-QUOTER-001";
 
 /// The execution client's config for `keypair`: the adapter's defaults,
 /// the send endpoint of `send`, and with `cfg` (a `run`) its compute-unit
-/// limit and price, its blockhash refresh and its `skip_preflight`.
+/// limit and price, its blockhash refresh, its signature poll interval and
+/// its `skip_preflight`.
 #[must_use]
 pub fn exec_config(
     keypair: &Path,
@@ -49,6 +50,7 @@ pub fn exec_config(
         exec.compute_unit_limit = cfg.compute_unit_limit;
         exec.priority_fee_microlamports = cfg.priority_fee_microlamports;
         exec.blockhash_refresh_ms = cfg.blockhash_refresh_ms;
+        exec.signature_poll_interval_ms = cfg.signature_poll_interval_ms;
         exec.skip_preflight = cfg.skip_preflight;
     }
     exec
@@ -355,6 +357,28 @@ mod tests {
         );
         // `rebalance` and `cancel-all` read a blockhash per transaction.
         assert_eq!(exec_config(key, None, &none).blockhash_refresh_ms, 0);
+    }
+
+    #[test]
+    fn a_runs_execution_client_takes_the_configs_signature_poll_interval() {
+        let key = Path::new("/w/key.json");
+        let example = include_str!("../config/example.toml");
+        let text = example.replace(
+            "signature_poll_interval_ms = 500 ",
+            "signature_poll_interval_ms = 250 ",
+        );
+        assert_ne!(text, example);
+        let cfg = crate::config::parse(&text).expect("config");
+        let none = SendArgs::default();
+        assert_eq!(
+            exec_config(key, Some(&cfg), &none).signature_poll_interval_ms,
+            250
+        );
+        // `rebalance` and `cancel-all` poll at the adapter's default.
+        assert_eq!(
+            exec_config(key, None, &none).signature_poll_interval_ms,
+            DeriverseExecClientConfig::default().signature_poll_interval_ms
+        );
     }
 
     /// The send endpoint's flags reach the execution client of every

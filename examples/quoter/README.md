@@ -341,13 +341,24 @@ at most 86 400 000 ms, every key in SOL at most 10⁹.
 Every number is finite; `requote_steps` and `tick_ms` are at least 1;
 `skew_bps`, `warmup_s` and `pause_calm_s` are ≥ 0; every other key in
 seconds, bps or USD is > 0. `compute_unit_limit` (1 to 1 400 000),
-`priority_fee_microlamports`, `blockhash_refresh_ms` (0, or 100 to 2 500) and
+`priority_fee_microlamports`, `blockhash_refresh_ms` (0, or 100 to 2 500),
+`signature_poll_interval_ms` (at least 100) and
 `skip_preflight` (a bool, default false) are the
 adapter's execution-config keys of those names (the root README owns what
 they do), given to the execution client of `run`, the adapter's defaults when
 absent; L less the base fee (Profit and loss) is at most the priority fee
 ceiling (Constants). `rebalance` and `cancel-all` send at the adapter's
-defaults. An unknown key, a missing required key or a value
+defaults. `signature_poll_interval_ms` spaces the status reads of a sent
+transaction, and also the hint's `getTransaction` reads of a notified
+transaction and the hand-overs of the take-off wait, at most
+`execution::HINT_ATTEMPTS` of each (the root README, "Other exec-config
+fields"; the module doc of [`src/execution.rs`](../../src/execution.rs), Fill
+path). A shorter interval lets `run` learn a transaction's outcome sooner
+after it is confirmed; it also gives a fill's own event less time to arrive
+before a cancel or a replace that took the order off with less left than the
+execution client held is applied as it is, and the hint less time to read a
+notified transaction before leaving it to the scan.
+An unknown key, a missing required key or a value
 out of range refuses the file. A file that is not TOML of these keys is refused by its path, the line
 and column where it fails and toml's message; no line of the file is
 printed.

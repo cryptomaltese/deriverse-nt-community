@@ -69,9 +69,10 @@ use deriverse_nt::decode::logs::{LOG_TRUNCATED, PROGRAM_DATA_PREFIX};
 use deriverse_nt::decode::spot::spot_client_info;
 use deriverse_nt::execution::{
     venue_order_id, DeriverseExecutionClient, Entry, OrderTable, ACCOUNT_STATE_INTERVAL_SECS,
-    ACCOUNT_STATE_ROUNDS, DERIVERSE_EXPIRED, DERIVERSE_MODIFY_IN_FLIGHT, DERIVERSE_NOT_RESTING,
-    DERIVERSE_NO_MODIFY, DERIVERSE_NO_QUOTE, DERIVERSE_PROGRAM_ERROR, DERIVERSE_SUBMIT_ERROR,
-    FILL_REPORTS_MAX, HINT_ATTEMPTS, HINT_KEPT_MAX, HISTORY_SCAN_MAX,
+    ACCOUNT_STATE_ROUNDS, BLOCKHASH_REFRESH_MS_MAX, BLOCKHASH_REUSE_MAX_AGE_MS, DERIVERSE_EXPIRED,
+    DERIVERSE_MODIFY_IN_FLIGHT, DERIVERSE_NOT_RESTING, DERIVERSE_NO_MODIFY, DERIVERSE_NO_QUOTE,
+    DERIVERSE_PROGRAM_ERROR, DERIVERSE_SUBMIT_ERROR, FILL_REPORTS_MAX, HINT_ATTEMPTS,
+    HINT_KEPT_MAX, HISTORY_SCAN_MAX,
 };
 use deriverse_nt::factories::DeriverseExecutionClientFactory;
 use deriverse_nt::rpc::http::definitive_reject;
@@ -2187,6 +2188,518 @@ async fn the_same_bytes_on_a_blockhash_a_height_read_passed_are_refused_unsent()
         3,
         "one read, no retry"
     );
+}
+
+// ── The blockhash cache (spec §1.6 step 3) ──
+
+/// The `blockhash_refresh_ms` of the blockhash-cache tests: the most a
+/// config takes.
+const REFRESH_MS: u64 = BLOCKHASH_REFRESH_MS_MAX;
+
+/// The tasks of a connected client with a blockhash refresh and nothing in
+/// flight: the two intervals and the refresh.
+const IDLE_TASKS_REFRESHING: usize = IDLE_TASKS + 1;
+
+/// A blockhash other than the scripted one: base58 of 32 × `byte`.
+fn other_blockhash(byte: u8) -> String {
+    bs58::encode([byte; 32]).into_string()
+}
+
+/// A started client over `rpc` with `blockhash_refresh_ms` = [`REFRESH_MS`],
+/// connected, its refresh's first read answered.
+async fn connected_refreshing(
+    rpc: Arc<ScriptedRpc>,
+) -> (
+    DeriverseExecutionClient,
+    UnboundedReceiver<ExecutionEvent>,
+    Rc<RefCell<Cache>>,
+) {
+    let config = DeriverseExecClientConfig {
+        blockhash_refresh_ms: REFRESH_MS,
+        ..Default::default()
+    };
+    let (mut client, mut rx, cache) = test_client_with(rpc.clone(), config);
+    client.connect().await.expect("connect");
+    eventually(|| rpc.calls(Method::GetLatestBlockhash) == 1).await;
+    drain(&mut rx);
+    (client, rx, cache)
+}
+
+/// [`settled`] for a client with a blockhash refresh.
+async fn settled_refreshing(
+    client: &DeriverseExecutionClient,
+    rx: &mut UnboundedReceiver<ExecutionEvent>,
+) -> Vec<OrderEventAny> {
+    eventually(|| client.task_count() == IDLE_TASKS_REFRESHING).await;
+    drained_orders(rx)
+}
+
+/// The `warn` lines of the blockhash refresh captured on this thread.
+fn refresh_warns() -> Vec<String> {
+    captured_logs()
+        .into_iter()
+        .filter(|(level, line)| {
+            *level == log::Level::Warn && line.contains("blockhash refresh failed")
+        })
+        .map(|(_, line)| line)
+        .collect()
+}
+
+/// Spec §1.6 step 3: at `blockhash_refresh_ms` = 0 each transaction is
+/// signed against a read made for it, and the client makes no other read.
+#[tokio::test(start_paused = true)]
+async fn at_a_blockhash_refresh_of_0_each_transaction_makes_one_blockhash_read() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let (client, mut rx, cache) = connected(rpc.clone()).await;
+    assert_eq!(client.task_count(), IDLE_TASKS, "no refresh");
+    // Distinct quantities: identical orders sign identical transactions.
+    for (n, (id, q)) in [
+        ("O-ONE", "0.100000000"),
+        ("O-TWO", "0.200000000"),
+        ("O-THREE", "0.300000000"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        submit(&client, &cache, &ioc_buy(id, spot, Quantity::from(q)));
+        settled(&client, &mut rx).await;
+        assert_eq!(rpc.calls(Method::GetLatestBlockhash), n as u64 + 1, "{id}");
+    }
+    assert_eq!(rpc.sent().len(), 3);
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert_eq!(rpc.calls(Method::GetLatestBlockhash), 3);
+}
+
+/// Spec §1.6 step 3: while the cached read is younger than
+/// `BLOCKHASH_REUSE_MAX_AGE_MS`, a transaction is signed against it with no
+/// read of its own, and its ledger entry carries its
+/// `last_valid_block_height`. Every read after the first answers another
+/// blockhash 1 000 blocks lower: a read made for a transaction would sign it
+/// against that one.
+#[tokio::test(start_paused = true)]
+async fn inside_the_max_age_a_transaction_is_signed_against_the_cached_read_with_no_read_of_its_own(
+) {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let high = BLOCKHASH_LVBH + 1_000;
+    let later = other_blockhash(0x6b);
+    rpc.set_blockhashes(Seq::of([
+        (blockhash(), high),
+        (later.clone(), BLOCKHASH_LVBH),
+    ]));
+    let (client, mut rx, cache) = connected_refreshing(rpc.clone()).await;
+    capture_logs();
+    submit(&client, &cache, &ioc_buy("O-ONE", spot, qty()));
+    settled_refreshing(&client, &mut rx).await;
+    submit(
+        &client,
+        &cache,
+        &ioc_buy("O-TWO", spot, Quantity::from("0.200000000")),
+    );
+    settled_refreshing(&client, &mut rx).await;
+    assert_eq!(
+        rpc.calls(Method::GetLatestBlockhash),
+        1,
+        "the refresh's read only"
+    );
+    let sent = rpc.sent();
+    assert_eq!(sent.len(), 2);
+    assert!(sent.iter().all(|tx| sent_blockhash(tx) == blockhash()));
+    let line = format!(
+        "deriverse tx: client_order_id=O-ONE signature={} lvbh={high} blockhash={} \
+         context_slot={BLOCKHASH_SLOT}",
+        tx_signature(&sent[0]),
+        blockhash()
+    );
+    assert!(
+        captured_logs()
+            .iter()
+            .any(|(level, msg)| *level == log::Level::Info && *msg == line),
+        "{line}"
+    );
+
+    // The refresh's second read is cached. A transaction signed against it,
+    // at lvbh BLOCKHASH_LVBH, is below the ledger's block height, `high` −
+    // 150, which the two entries' `high` set: refused before its send.
+    tokio::time::sleep(Duration::from_millis(REFRESH_MS)).await;
+    assert_eq!(rpc.calls(Method::GetLatestBlockhash), 2);
+    let third = ioc_buy("O-THREE", spot, Quantity::from("0.300000000"));
+    submit(&client, &cache, &third);
+    let reason = rejected_reason(
+        &settled_refreshing(&client, &mut rx).await,
+        third.client_order_id(),
+    );
+    assert!(
+        reason.starts_with(&format!(
+            "{DERIVERSE_SUBMIT_ERROR}: blockhash expired: its last valid block height \
+             {BLOCKHASH_LVBH} is below block height {}, already read (",
+            high - 150
+        )),
+        "{reason}"
+    );
+    assert_eq!(
+        rpc.calls(Method::GetLatestBlockhash),
+        2,
+        "no read of its own"
+    );
+    assert_eq!(rpc.sent().len(), 2);
+}
+
+/// Spec §1.6 step 3: a cached read `BLOCKHASH_REUSE_MAX_AGE_MS` old signs
+/// nothing. The next transaction gets a read of its own, which becomes the
+/// cached read: the one after it is signed against that read with no read
+/// of its own.
+#[tokio::test(start_paused = true)]
+async fn past_the_max_age_a_transaction_gets_a_read_of_its_own_which_becomes_the_cached_read() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let later = other_blockhash(0x6b);
+    rpc.set_blockhashes(Seq::of([
+        (blockhash(), BLOCKHASH_LVBH),
+        (later.clone(), BLOCKHASH_LVBH + 10),
+    ]));
+    let (client, mut rx, cache) = connected_refreshing(rpc.clone()).await;
+    // The refresh's next two reads fail: the first read ages past the max
+    // age.
+    rpc.fail_blockhash();
+    tokio::time::sleep(Duration::from_millis(BLOCKHASH_REUSE_MAX_AGE_MS)).await;
+    assert_eq!(rpc.calls(Method::GetLatestBlockhash), 3);
+    rpc.restore_blockhash();
+    submit(&client, &cache, &ioc_buy("O-OWN", spot, qty()));
+    settled_refreshing(&client, &mut rx).await;
+    assert_eq!(
+        rpc.calls(Method::GetLatestBlockhash),
+        4,
+        "a read of its own"
+    );
+    submit(
+        &client,
+        &cache,
+        &ioc_buy("O-NEXT", spot, Quantity::from("0.200000000")),
+    );
+    settled_refreshing(&client, &mut rx).await;
+    assert_eq!(
+        rpc.calls(Method::GetLatestBlockhash),
+        4,
+        "none: O-OWN's read is cached"
+    );
+    let sent: Vec<String> = rpc.sent().iter().map(|tx| sent_blockhash(tx)).collect();
+    assert_eq!(sent, [later.clone(), later]);
+}
+
+/// What [`identical_after`] saw.
+struct Identical {
+    /// `O-FIRST`'s order events before `O-SECOND`'s submit.
+    first_events: Vec<OrderEventAny>,
+    /// `O-FIRST`'s signature.
+    first: String,
+    /// `O-SECOND`'s order events.
+    second_events: Vec<OrderEventAny>,
+    sent: Vec<String>,
+    /// `getLatestBlockhash` reads.
+    reads: u64,
+}
+
+/// Two identical orders, `O-FIRST` with confirm script `first`, then
+/// `O-SECOND` once `O-FIRST` is sent, on a client whose refresh's first read
+/// is the scripted blockhash; every later read answers `read_for_second`.
+async fn identical_after(first: SendScript, read_for_second: (String, u64)) -> Identical {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    rpc.set_blockhashes(Seq::of([(blockhash(), BLOCKHASH_LVBH), read_for_second]));
+    rpc.set_send_scripts(vec![first, SendScript::default()]);
+    let (mut client, mut rx, cache) = connected_refreshing(rpc.clone()).await;
+    submit(&client, &cache, &ioc_buy("O-FIRST", spot, qty()));
+    eventually(|| rpc.sent().len() == 1).await;
+    let first_events = drained_orders(&mut rx);
+    let busy = client.task_count();
+    // Same instrument, side, price and quantity: the same instruction.
+    submit(&client, &cache, &ioc_buy("O-SECOND", spot, qty()));
+    eventually(|| client.task_count() == busy).await;
+    let seen = Identical {
+        first_events,
+        first: tx_signature(&rpc.sent()[0]),
+        second_events: drained_orders(&mut rx),
+        sent: rpc.sent(),
+        reads: rpc.calls(Method::GetLatestBlockhash),
+    };
+    client.stop().expect("stop");
+    seen
+}
+
+/// `O-SECOND` signed against `later`, a blockhash `O-FIRST` was not signed
+/// against, after a read of its own, and sent.
+fn assert_sent_on(seen: &Identical, later: &str) {
+    assert_eq!(seen.sent.len(), 2);
+    assert_eq!(sent_blockhash(&seen.sent[1]), later);
+    assert_ne!(tx_signature(&seen.sent[1]), seen.first);
+    assert_eq!(seen.reads, 2, "the refresh's and O-SECOND's own");
+    assert_eq!(shape(&seen.second_events)[0], ("Submitted", None));
+    assert!(
+        !shape(&seen.second_events).contains(&("Rejected", None)),
+        "{:?}",
+        seen.second_events
+    );
+}
+
+/// `O-SECOND` refused by the ledger before its send, as identical to
+/// `O-FIRST`, after a read of its own.
+fn assert_refused(seen: &Identical) {
+    let cid = ClientOrderId::from("O-SECOND");
+    assert_eq!(
+        rejected_reason(&seen.second_events, cid),
+        format!(
+            "{DERIVERSE_SUBMIT_ERROR}: transaction identical to O-FIRST's ({})",
+            seen.first
+        )
+    );
+    assert_eq!(seen.sent.len(), 1, "nothing sent for O-SECOND");
+    assert_eq!(seen.reads, 2, "the refresh's and O-SECOND's own");
+}
+
+/// Spec §1.6 step 3, Invariant 11: a transaction whose signature against
+/// the cached read a ledger entry holds, here one still in flight, gets a
+/// read of its own. On another blockhash it is signed against that one and
+/// sent; on the same one the ledger refuses it before its send, as
+/// identical.
+#[tokio::test(start_paused = true)]
+async fn an_identical_transaction_on_the_cached_blockhash_gets_a_read_and_is_sent_only_on_another()
+{
+    let later = other_blockhash(0x6b);
+    let seen = identical_after(pending_script(), (later.clone(), BLOCKHASH_LVBH + 10)).await;
+    assert_eq!(
+        shape(&seen.first_events),
+        [("Submitted", None)],
+        "in flight"
+    );
+    assert_sent_on(&seen, &later);
+
+    let seen = identical_after(pending_script(), (blockhash(), BLOCKHASH_LVBH)).await;
+    assert_eq!(
+        shape(&seen.first_events),
+        [("Submitted", None)],
+        "in flight"
+    );
+    assert_refused(&seen);
+}
+
+/// Spec §1.6 step 3, Invariant 11: once the first transaction expired, its
+/// ledger entry is pruned and no entry holds its signature. The identical
+/// transaction is signed against the cached read, with no read of its own
+/// (a read would answer another blockhash), and the ledger, shown a block
+/// height past that read's `last_valid_block_height` by the expiry proof,
+/// refuses it before its send, as expired.
+#[tokio::test(start_paused = true)]
+async fn an_identical_transaction_after_the_first_expired_and_was_pruned_is_refused_as_expired() {
+    let seen = identical_after(
+        SendScript::expires(),
+        (other_blockhash(0x6b), BLOCKHASH_LVBH + 10),
+    )
+    .await;
+    assert_eq!(
+        shape(&seen.first_events),
+        [("Submitted", None), ("Canceled", None)]
+    );
+    assert_eq!(
+        rejected_reason(&seen.second_events, ClientOrderId::from("O-SECOND")),
+        format!(
+            "{DERIVERSE_SUBMIT_ERROR}: blockhash expired: its last valid block height \
+             {BLOCKHASH_LVBH} is below block height {}, already read ({})",
+            BLOCKHASH_LVBH + 1,
+            seen.first
+        )
+    );
+    assert_eq!(seen.sent.len(), 1, "nothing sent for O-SECOND");
+    assert_eq!(seen.reads, 1, "the refresh's only");
+}
+
+/// Spec §1.6 step 3: a refresh read that fails is logged at `warn` and
+/// leaves the cached read, which still signs.
+#[tokio::test(start_paused = true)]
+async fn a_failed_blockhash_refresh_leaves_the_cached_read() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    rpc.set_blockhashes(Seq::of([
+        (blockhash(), BLOCKHASH_LVBH),
+        (other_blockhash(0x6b), BLOCKHASH_LVBH + 10),
+    ]));
+    let (client, mut rx, cache) = connected_refreshing(rpc.clone()).await;
+    capture_logs();
+    rpc.fail_blockhash();
+    tokio::time::sleep(Duration::from_millis(REFRESH_MS)).await;
+    rpc.restore_blockhash();
+    assert_eq!(rpc.calls(Method::GetLatestBlockhash), 2);
+    assert_eq!(
+        refresh_warns(),
+        [
+            "deriverse: blockhash refresh failed (scripted getLatestBlockhash failure): the \
+          cached read is kept"
+        ]
+    );
+    submit(&client, &cache, &ioc_buy("O-KEPT", spot, qty()));
+    settled_refreshing(&client, &mut rx).await;
+    assert_eq!(
+        rpc.calls(Method::GetLatestBlockhash),
+        2,
+        "no read of its own"
+    );
+    assert_eq!(sent_blockhash(&rpc.sent()[0]), blockhash());
+}
+
+/// Spec §1.6 step 3: a refreshed reply whose `last_valid_block_height` is
+/// above its `context.slot` + 150 is no blockhash read: logged at `warn`,
+/// never cached.
+#[tokio::test(start_paused = true)]
+async fn a_refreshed_reply_that_is_no_blockhash_read_is_not_cached() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let poisoned = BLOCKHASH_SLOT + 151;
+    rpc.set_blockhashes(Seq::of([
+        (blockhash(), BLOCKHASH_LVBH),
+        (other_blockhash(0x6b), poisoned),
+    ]));
+    let (client, mut rx, cache) = connected_refreshing(rpc.clone()).await;
+    capture_logs();
+    tokio::time::sleep(Duration::from_millis(REFRESH_MS)).await;
+    assert_eq!(rpc.calls(Method::GetLatestBlockhash), 2);
+    assert_eq!(
+        refresh_warns(),
+        [format!(
+            "deriverse: blockhash refresh failed (getLatestBlockhash: last valid block height \
+             {poisoned} is above context slot {BLOCKHASH_SLOT} + 150): the cached read is kept"
+        )]
+    );
+    submit(&client, &cache, &ioc_buy("O-KEPT", spot, qty()));
+    settled_refreshing(&client, &mut rx).await;
+    assert_eq!(
+        rpc.calls(Method::GetLatestBlockhash),
+        2,
+        "no read of its own"
+    );
+    assert_eq!(sent_blockhash(&rpc.sent()[0]), blockhash());
+}
+
+/// Scripted reads for the slot tests: the first, of the scripted blockhash,
+/// 10 slots above every later one, of another blockhash.
+fn reads_falling_back_a_slot(later: &str) -> Seq<(String, u64, u64)> {
+    Seq::of([
+        (blockhash(), BLOCKHASH_LVBH, BLOCKHASH_SLOT + 10),
+        (later.to_string(), BLOCKHASH_LVBH + 10, BLOCKHASH_SLOT),
+    ])
+}
+
+/// Spec §1.6 step 3: a read at a lower `context.slot` than a cached read
+/// younger than `BLOCKHASH_REUSE_MAX_AGE_MS` does not replace it.
+#[tokio::test(start_paused = true)]
+async fn a_read_at_a_lower_slot_does_not_replace_a_young_cached_read() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    rpc.set_blockhash_reads(reads_falling_back_a_slot(&other_blockhash(0x6b)));
+    let (client, mut rx, cache) = connected_refreshing(rpc.clone()).await;
+    tokio::time::sleep(Duration::from_millis(REFRESH_MS)).await;
+    assert_eq!(rpc.calls(Method::GetLatestBlockhash), 2);
+    submit(&client, &cache, &ioc_buy("O-ONE", spot, qty()));
+    settled_refreshing(&client, &mut rx).await;
+    assert_eq!(
+        rpc.calls(Method::GetLatestBlockhash),
+        2,
+        "no read of its own"
+    );
+    assert_eq!(sent_blockhash(&rpc.sent()[0]), blockhash());
+}
+
+/// Spec §1.6 step 3: a cached read as old as `BLOCKHASH_REUSE_MAX_AGE_MS`
+/// is replaced by a read at a lower `context.slot`.
+#[tokio::test(start_paused = true)]
+async fn a_read_at_a_lower_slot_replaces_a_cached_read_past_the_max_age() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let later = other_blockhash(0x6b);
+    rpc.set_blockhash_reads(reads_falling_back_a_slot(&later));
+    let (client, mut rx, cache) = connected_refreshing(rpc.clone()).await;
+    tokio::time::sleep(Duration::from_millis(BLOCKHASH_REUSE_MAX_AGE_MS)).await;
+    assert_eq!(rpc.calls(Method::GetLatestBlockhash), 3);
+    submit(&client, &cache, &ioc_buy("O-ONE", spot, qty()));
+    settled_refreshing(&client, &mut rx).await;
+    assert_eq!(
+        rpc.calls(Method::GetLatestBlockhash),
+        3,
+        "no read of its own"
+    );
+    assert_eq!(sent_blockhash(&rpc.sent()[0]), later);
+}
+
+/// Spec §1.6 step 3, Invariant 17: the refresh runs only at a
+/// `blockhash_refresh_ms` above 0, from `connect` to the teardown, one per
+/// session.
+#[tokio::test(start_paused = true)]
+async fn the_blockhash_refresh_runs_only_above_0_and_only_while_connected() {
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let (mut client, _rx, _cache) = connected(rpc.clone()).await;
+    assert_eq!(client.task_count(), IDLE_TASKS);
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert_eq!(rpc.calls(Method::GetLatestBlockhash), 0);
+    client.stop().expect("stop");
+
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let (mut client, _rx, _cache) = connected_refreshing(rpc.clone()).await;
+    assert_eq!(client.task_count(), IDLE_TASKS_REFRESHING);
+    tokio::time::sleep(Duration::from_millis(2 * REFRESH_MS)).await;
+    assert_eq!(rpc.calls(Method::GetLatestBlockhash), 3);
+    client.disconnect().await.expect("disconnect");
+    assert_eq!(client.task_count(), 0);
+    tokio::time::sleep(Duration::from_millis(4 * REFRESH_MS)).await;
+    assert_eq!(rpc.calls(Method::GetLatestBlockhash), 3, "stopped");
+    client.connect().await.expect("reconnect");
+    assert_eq!(client.task_count(), IDLE_TASKS_REFRESHING);
+    eventually(|| rpc.calls(Method::GetLatestBlockhash) == 4).await;
+    tokio::time::sleep(Duration::from_millis(2 * REFRESH_MS)).await;
+    assert_eq!(rpc.calls(Method::GetLatestBlockhash), 6, "one refresh");
+    client.stop().expect("stop");
+    assert_eq!(client.task_count(), 0);
+}
+
+/// Spec §2.5: no client is built at a `blockhash_refresh_ms` above
+/// `BLOCKHASH_REUSE_MAX_AGE_MS` / 2, by hand or by the factory.
+#[tokio::test]
+async fn no_client_is_built_at_a_blockhash_refresh_above_half_the_max_age() {
+    assert_eq!(
+        (BLOCKHASH_REUSE_MAX_AGE_MS, BLOCKHASH_REFRESH_MS_MAX),
+        (5_000, 2_500)
+    );
+    let factory = DeriverseExecutionClientFactory::new(account_id());
+    let cache = || CacheView::new(Rc::new(RefCell::new(Cache::default())));
+    for (ms, builds) in [(0, true), (2_500, true), (2_501, false), (u64::MAX, false)] {
+        let config = DeriverseExecClientConfig {
+            blockhash_refresh_ms: ms,
+            ..Default::default()
+        };
+        let by_hand = DeriverseExecutionClient::new(
+            factory.core(trader_id(), "DERIVERSE", cache()),
+            config.clone(),
+        )
+        .map(|_| ());
+        let by_factory = factory
+            .create(
+                trader_id(),
+                "DERIVERSE",
+                &config,
+                cache(),
+                Rc::new(RefCell::new(VirtualClock::new())),
+            )
+            .map(|_| ());
+        for (how, built) in [("new", by_hand), ("factory", by_factory)] {
+            assert_eq!(built.is_ok(), builds, "{how} at {ms}");
+            if let Err(e) = built {
+                let text = e.to_string();
+                assert!(
+                    text.contains("blockhash_refresh_ms") && text.contains(&ms.to_string()),
+                    "{how}: {text}"
+                );
+            }
+        }
+    }
 }
 
 #[tokio::test]

@@ -1004,6 +1004,16 @@ Other exec-config fields: `priority_fee_microlamports` and
 `signature_poll_interval_ms` (how often a sent transaction's status is polled,
 a notified transaction is read again, and a cancel that left less than the
 client held is checked again),
+`blockhash_refresh_ms` (0 by default: each transaction is signed against a
+`getLatestBlockhash` read made for it, one round trip before its send. From 1
+to 2,500, the client reads the blockhash that often while connected and signs
+a transaction against the latest read while it is younger than 5 s, with no
+read of its own; when that read is older, or there is none, the transaction
+gets a read of its own, which becomes the latest. A transaction identical to
+one the client holds in its ledger also gets a read of its own; when that
+read returns the same blockhash the ledger refuses it before any send
+(`DERIVERSE_SUBMIT_ERROR: transaction identical to …`). A refresh that fails
+is logged at `warn`. No client is built above 2,500),
 `order_state_interval_secs` (how often the wallet's resting orders are read
 from the instrument's order accounts, 5 by default and 1 at the least: it sets
 both the HTTP calls a resting order costs, one `getMultipleAccounts` per

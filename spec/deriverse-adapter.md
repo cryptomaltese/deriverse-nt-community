@@ -268,11 +268,21 @@ A transaction goes through, in order (reference:
    `MEMO_PROGRAM_ID`, no account, data = `MEMO_TEXT`.
 2. Assemble a v0 transaction message; compress with the touched
    instrument's `lut_address` table.
-3. Set fee payer = the hot wallet; set lifetime from a
-   `getLatestBlockhash { blockhash, last_valid_block_height }` read for this
-   transaction. A reply with no `context.slot` is a failed read; to the
-   execution client so is one whose `last_valid_block_height` is above
-   `context.slot + MAX_PROCESSING_AGE`.
+3. Set fee payer = the hot wallet; set lifetime from a blockhash read: a
+   `getLatestBlockhash { blockhash, last_valid_block_height }` reply, its
+   age counted from its request. A reply with no `context.slot` is a failed
+   read; to the execution client so is one whose `last_valid_block_height`
+   is above `context.slot + MAX_PROCESSING_AGE`. The read is one made for
+   this transaction, except in an execution client whose
+   `blockhash_refresh_ms` (§2.5) is above 0. That client holds `cached`, a
+   read, from `connect` to its teardown. While connected, it makes a read
+   every `blockhash_refresh_ms`, the first at `connect`; a failed one is
+   logged at `warn` and changes nothing. A read, of the refresh or made for
+   a transaction, becomes `cached` unless `cached` is younger than
+   `BLOCKHASH_REUSE_MAX_AGE_MS` and its `context.slot` is higher. A
+   transaction is signed against `cached` when `cached` is younger than
+   `BLOCKHASH_REUSE_MAX_AGE_MS`, unless a ledger entry (Invariant 11) holds
+   the signature that gives it; else against a read made for it.
 4. Prepend `ComputeBudget` instructions: `compute_unit_limit`,
    `compute_unit_price` (priority fee) from config.
 5. ed25519-sign with the hot-wallet keypair.
@@ -1064,6 +1074,7 @@ pub struct DeriverseExecClientConfig {
     pub priority_fee_microlamports: u64,    // default 1_000 (compute_unit_price)
     pub compute_unit_limit: u32,        // budget includes crank CU
     pub signature_poll_interval_ms: u64,    // §1.6 status poll wait, §1.9 Hint read and take-off wait; 0 is read as 1
+    pub blockhash_refresh_ms: u64,      // §1.6 step 3; default 0; above BLOCKHASH_REUSE_MAX_AGE_MS / 2 is Err
     pub market_slippage_bps: u32,       // MARKET bound P_mkt, §1.4; 10 000 or more is Err
     pub order_state_interval_secs: u64, // §1.9 Read; 0 is read as 1; past the clock's range is Err
     pub memo_tag: bool,                 // §1.6 step 1; default false
@@ -1256,7 +1267,7 @@ the adapter authenticates the venue, not the Strategy.
     connected, never an empty answer.
 17. Every task the execution client spawns (each ledger entry's
     confirm/expire poll, unbounded at the transport layer; each hint's read;
-    the account-state and order-state intervals) is tracked; `stop`, `disconnect` and `dispose` abort and drain them
+    the account-state and order-state intervals; the blockhash refresh) is tracked; `stop`, `disconnect` and `dispose` abort and drain them
     idempotently, and a task spawned after that, before the next `connect`,
     does not run. An aborted poll's ledger entry is retained (Invariant 11).
     The next `connect` restarts the §1.6 step-7 poll of every retained entry
@@ -1309,6 +1320,8 @@ the adapter authenticates the venue, not the Strategy.
 | `INSTR_SNAPSHOT_LEN` | 2344 bytes (`INSTR_HEADER_LEN + 4·MARKET_DEPTH·16`) | derived |
 | `compute_unit_limit` default | 400_000 | adapter default |
 | `signature_poll_interval_ms` default | 500 ms | adapter default |
+| `blockhash_refresh_ms` default | 0 (a blockhash read per transaction) | adapter default |
+| `BLOCKHASH_REUSE_MAX_AGE_MS` | 5 000 ms | the age below which `cached` signs a transaction (§1.6 step 3) |
 | `REBROADCAST_INTERVAL_MS` | 2 000 ms | least wait from a transaction's last send to its resend (§1.6 step 7) |
 | `ROOTING_MARGIN_SLOTS` | 512 slots | expiry proof slot gate (§1.6 step 7, Invariant 5) |
 | `RECONNECT_DELAY_MIN`, `RECONNECT_DELAY_MAX` | 250 ms, 10 s | websocket reconnect delay (§2.1) |

@@ -12,8 +12,8 @@
 //! one registration per running poll, by signature, for as long as the poll
 //! runs: [`Wakes::wake`] ends the poll's pause at once; one that comes after
 //! an iteration's status read is sent ends the pause after that iteration;
-//! the wakes before one status read is sent are one. A wake carries nothing
-//! into the outcome (spec §1.6 step 7).
+//! the wakes before one status read is sent are one (spec §1.6 step 7). A
+//! wake carries nothing into the outcome (spec Invariant 4, §1.9 Apply).
 
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -577,12 +577,13 @@ impl<R: SolanaRpc + ?Sized> TxSender<R> {
     }
 
     /// [`Self::poll_to_outcome`], resending `sent`'s bytes (spec §1.6 step
-    /// 7): after an iteration whose latest answered status read returned no
-    /// status, with slot_A not recorded, `REBROADCAST_INTERVAL_MS` or more
-    /// after the last send (at once after a send that forwarded nothing),
-    /// and no resend unanswered. A resend runs beside the poll, which never
-    /// waits for it; its reply is logged and read no further. The poll is
-    /// registered in `wakes` until it returns or is dropped.
+    /// 7): after an iteration whose latest answered status read, if any,
+    /// returned no status, with slot_A not recorded,
+    /// `REBROADCAST_INTERVAL_MS` or more after the last send (at once after
+    /// a send that forwarded nothing), and no resend unanswered. A resend
+    /// runs beside the poll, which never waits for it; its reply is logged
+    /// and read no further. The poll is registered in `wakes` until it
+    /// returns or is dropped.
     async fn poll(
         &self,
         signature: &str,

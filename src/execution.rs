@@ -170,7 +170,8 @@
 //!   notification's own lines yield nothing. Every notification, whatever
 //!   its `err` and lines, first wakes the poll of its signature when one
 //!   runs in the session (spec §1.6 step 7): the poll's pause ends at once,
-//!   and nothing of the notification enters the outcome.
+//!   and nothing of the notification enters the outcome (spec Invariant 4,
+//!   §1.9 Apply).
 //! - Read: at `connect`, after its account-state read, then every
 //!   `order_state_interval_secs`, one [`read_order_state`] of each
 //!   directory instrument that has an entry, or a `SpotOrders` row in the
@@ -959,7 +960,7 @@ pub struct Applied {
 /// | no submit, null logs | `anomaly`; no line is read |
 /// | no submit, not whole | `anomaly`, naming the cut and the venue invocations that do not close before it; its lines are read by the rows of any transaction |
 /// | any transaction: a tag-11 or tag-14 line of `c` with no instrument (spec §1.5), or a tag-11 line naming an entry that does not admit it | one text in `errors`; the other lines are read |
-/// | a replace of old orders `o_1…o_n`, whole: each `C_i` names an entry; `n` tag-10 lines; each `P_i` with `ioc = 0` on `C_i`'s side; each `F_i` convertible; `N_i` iff `P_i.qty − Σ F_i.qty > 0`, with `N_i.qty` equal to it; `fees_i` convertible | per line, in log order: at `C_i` the entry `o_i` goes, with `TakenOffShort` when `C_i` left less than its `remaining`, one text in `errors` when more; at `P_i`, `Replaced` with `quantity = carried_i + P_i.qty`, `carried_i` = `o_i`'s `quantity − C_i.qty`; per `F_i`, `Filled` under `P_i`'s order (`fees_i` on the last); at `N_i`, the entry `{P_i.side, P_i.price, carried_i + P_i.qty, N_i.qty}`, or, for a held order, `Canceled` or `CanceledShort` in its place |
+/// | a replace of old orders `o_1…o_n`, whole: each `C_i` names an entry; `n` tag-10 lines; each `P_i` with `ioc = 0` on `C_i`'s side; each `F_i` convertible; `N_i` iff `P_i.qty − Σ F_i.qty > 0`, with `N_i.qty` equal to it; `fees_i` convertible in a group with an `F_i` | per line, in log order: at `C_i` the entry `o_i` goes, with `TakenOffShort` when `C_i` left less than its `remaining`, one text in `errors` when more; at `P_i`, `Replaced` with `quantity = carried_i + P_i.qty`, `carried_i` = `o_i`'s `quantity − C_i.qty`; per `F_i`, `Filled` under `P_i`'s order (`fees_i` on the last); at `N_i`, the entry `{P_i.side, P_i.price, carried_i + P_i.qty, N_i.qty}`, or, for a held order, `Canceled` or `CanceledShort` in its place |
 /// | a replace, any other logs (null: no line is read) | `anomaly`: each `C_i` takes its entry off as above; each member with `P_i` on its side, `Replaced` (`carried_i` from its entry, `quantity − remaining`, without `C_i`) and one `Filled` per convertible `F_i`; no entry |
 ///
 /// A replace's lines: `C_i` = the tag-13 line naming `o_i`, read whatever

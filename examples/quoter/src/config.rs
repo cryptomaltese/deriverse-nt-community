@@ -3,7 +3,7 @@
 //! other key has one. An unknown key is refused.
 
 use deriverse_nt::config::DeriverseExecClientConfig;
-use deriverse_nt::execution::BLOCKHASH_REFRESH_MS_MAX;
+use deriverse_nt::execution::{BLOCKHASH_REFRESH_MS_MAX, BLOCKHASH_REFRESH_MS_MIN};
 use serde::Deserialize;
 
 use crate::requote::RequoteBy;
@@ -345,8 +345,11 @@ pub fn parse(text: &str) -> anyhow::Result<Config> {
         c.priority_lamports()
     );
     anyhow::ensure!(
-        c.blockhash_refresh_ms <= BLOCKHASH_REFRESH_MS_MAX,
-        "blockhash_refresh_ms = {}: at most {BLOCKHASH_REFRESH_MS_MAX} ms",
+        c.blockhash_refresh_ms == 0
+            || (BLOCKHASH_REFRESH_MS_MIN..=BLOCKHASH_REFRESH_MS_MAX)
+                .contains(&c.blockhash_refresh_ms),
+        "blockhash_refresh_ms = {}: 0, or {BLOCKHASH_REFRESH_MS_MIN} to \
+         {BLOCKHASH_REFRESH_MS_MAX} ms",
         c.blockhash_refresh_ms
     );
     Ok(c)
@@ -612,19 +615,18 @@ mod tests {
     }
 
     #[test]
-    fn the_blockhash_refresh_is_the_adapters_by_default_and_at_most_its_bound() {
+    fn the_blockhash_refresh_is_the_adapters_by_default_and_0_or_100_to_2_500() {
         let adapter = deriverse_nt::config::DeriverseExecClientConfig::default();
         let c = parse(MONEY).expect("defaults");
         assert_eq!(c.blockhash_refresh_ms, adapter.blockhash_refresh_ms);
         assert_eq!(c.blockhash_refresh_ms, 0);
-        let with = |extra: &str| parse(&format!("{MONEY}{extra}\n"));
-        assert_eq!(
-            with("blockhash_refresh_ms = 2500")
-                .expect("ok")
-                .blockhash_refresh_ms,
-            2_500
-        );
-        let e = with("blockhash_refresh_ms = 2501").expect_err("over");
-        assert!(format!("{e:#}").contains("blockhash_refresh_ms"), "{e:#}");
+        let with = |ms: u64| parse(&format!("{MONEY}blockhash_refresh_ms = {ms}\n"));
+        for ms in [0, 100, 2_500] {
+            assert_eq!(with(ms).expect("in range").blockhash_refresh_ms, ms);
+        }
+        for ms in [1, 99, 2_501] {
+            let e = with(ms).expect_err("out of range");
+            assert!(format!("{e:#}").contains("blockhash_refresh_ms"), "{e:#}");
+        }
     }
 }

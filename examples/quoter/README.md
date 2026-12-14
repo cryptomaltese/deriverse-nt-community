@@ -334,7 +334,7 @@ at most 86 400 000 ms, every key in SOL at most 10⁹.
 Every number is finite; `requote_steps` and `tick_ms` are at least 1;
 `skew_bps`, `warmup_s` and `pause_calm_s` are ≥ 0; every other key in
 seconds, bps or USD is > 0. `compute_unit_limit` (1 to 1 400 000),
-`priority_fee_microlamports` and `blockhash_refresh_ms` (0 to 2 500) are the
+`priority_fee_microlamports` and `blockhash_refresh_ms` (0, or 100 to 2 500) are the
 adapter's execution-config keys of those names (the root README owns what
 they do), given to the execution client of `run`, the adapter's defaults when
 absent; L less the base fee (Profit and loss) is at most the priority fee

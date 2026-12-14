@@ -300,14 +300,20 @@ A transaction goes through, in order (reference:
    preflightCommitment: commitment}`; with it true: `{encoding: base64,
    skipPreflight: true}`.
 7. Confirm by signature polling: `getSignatureStatuses([sig])`
-   (`searchTransactionHistory: false`, recent-status cache) on an interval
+   (`searchTransactionHistory: false`, recent-status cache), one per poll,
    until the status' `confirmationStatus` is `confirmed` or `finalized`, at
    either `commitment` (`processed` is still in flight), then
    `getTransaction` at `commitment` for its slot, logs and venue instructions
    (§2.1; its `err`: §1.9 Apply); a poll that sees such a status and whose
    `getTransaction` returns nothing (at `commitment = finalized`, every poll
    until the transaction is finalized) ends in neither failure nor
-   `Expired`, loudly, and the next poll starts at the status read again. Absent
+   `Expired`, loudly, and the next poll starts at the status read again.
+   Pace: the first poll is at once, after the step-6 send or at the restart
+   at `connect`; each next one follows the poll before it by a pause of
+   `signature_poll_interval_ms`, which a wake (§1.9 Hint) ends at once. A
+   wake that comes after a poll's status read is sent ends the pause after
+   that poll; the wakes that come before one status read is sent are one.
+   Nothing of a wake's notification enters an outcome. Absent
    confirmation, expiry is proven when `getEpochInfo` (one atomic
    response) shows `blockHeight > last_valid_block_height` — its
    `absoluteSlot` recorded as `slot_A` — and then a ledger-backed
@@ -680,6 +686,8 @@ transaction and a submit's poll apply at their hand-over.
 poll of each ledger entry; the hint; the scan.
 
 - Hint: the client's `logs_subscribe(program_id)` (§2.1). A notification
+  of the signature of a ledger entry whose poll runs, whatever it holds, is
+  a wake of that poll (§1.6 step 7). A notification
   with `err = null` that holds, among its lines (§1.5), a tag-11 or tag-14
   line with `client_id = c`, and whose signature is no ledger entry's and not
   yet applied: `getTransaction`, up to `HINT_ATTEMPTS` times
@@ -1091,7 +1099,7 @@ pub struct DeriverseExecClientConfig {
     pub http_timeout_secs: u64,             // default 15; 0 is Err at connect
     pub priority_fee_microlamports: u64,    // default 1_000 (compute_unit_price)
     pub compute_unit_limit: u32,
-    pub signature_poll_interval_ms: u64,    // §1.6 status poll wait, §1.9 Hint read and take-off wait; 0 is read as 1
+    pub signature_poll_interval_ms: u64,    // §1.6 step 7 pause, §1.9 Hint read and take-off wait; 0 is read as 1
     pub blockhash_refresh_ms: u64,      // §1.6 step 3; 0, or BLOCKHASH_REFRESH_MS_MIN to BLOCKHASH_REUSE_MAX_AGE_MS / 2; anything else is Err
     pub market_slippage_bps: u32,       // MARKET bound P_mkt, §1.4; 10 000 or more is Err
     pub order_state_interval_secs: u64, // §1.9 Read; 0 is read as 1; past the clock's range is Err

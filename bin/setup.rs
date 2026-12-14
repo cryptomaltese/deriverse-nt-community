@@ -28,7 +28,7 @@ use deriverse_nt::rpc::{DeriverseRpcClient, SolanaRpc};
 use deriverse_nt::tx::accounts::{associated_token_address, resolve_directory, VenueContext};
 use deriverse_nt::tx::build::{DepositArgs, TxBuilder};
 use deriverse_nt::tx::keys::{load_signing_key, signer_pubkey};
-use deriverse_nt::tx::send::{SubmitOutcome, TxSender};
+use deriverse_nt::tx::send::{SubmitOutcome, TxSender, Wakes};
 
 async fn context(
     cfg: &DeriverseExecClientConfig,
@@ -196,6 +196,7 @@ async fn main() -> anyhow::Result<()> {
                 rpc: Arc::clone(&rpc),
                 send_rpc: Arc::clone(&rpc),
                 poll_interval_ms: cfg.signature_poll_interval_ms,
+                wakes: Wakes::default(),
             };
             match sender.submit_and_confirm(&tx, lvbh).await {
                 SubmitOutcome::Confirmed {

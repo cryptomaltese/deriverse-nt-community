@@ -56,7 +56,7 @@ use deriverse_nt::tx::build::{
     price_to_raw, snap_qty_to_step_raw, NewSpotOrderArgs, QuoteArgs, SpotOrderCancelArgs, TxBuilder,
 };
 use deriverse_nt::tx::keys::{load_signing_key, signer_pubkey};
-use deriverse_nt::tx::send::{SubmitOutcome, TxLedger, TxRecord, TxSender};
+use deriverse_nt::tx::send::{SubmitOutcome, TxLedger, TxRecord, TxSender, Wakes};
 
 const SUBCOMMANDS: &[&str] = &["place", "cancel", "replace"];
 const VALUE_FLAGS: &[(&str, Takes)] = &[
@@ -353,6 +353,7 @@ async fn main() -> anyhow::Result<()> {
         rpc: Arc::clone(&rpc),
         send_rpc: Arc::clone(&rpc),
         poll_interval_ms: cfg.signature_poll_interval_ms,
+        wakes: Wakes::default(),
     };
 
     match cmd {

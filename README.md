@@ -230,6 +230,11 @@ A hostile or faulty endpoint can:
   away from the top of a book read from the endpoint at submit.
 - **forge outcomes and balances.** Fills, cancels, rejects and the account
   state are decoded from the statuses, logs and accounts the endpoint returns.
+- **hurry the status reads.** A log notification on the websocket that names
+  a pending transaction makes the client poll it at once, where it would wait
+  `signature_poll_interval_ms`: one poll at most for each notification it
+  sends. It cannot change an outcome: nothing of the notification enters
+  it, and the poll's reads go to `rpc_url`'s endpoint.
 - **defeat the operator tools' spend caps.** `drv-setup`, `drv-spot-order`,
   `drv-exec-live` and `drv-node` each cap a run's spend in USD, and work the
   amount out with a price and token decimals read from the endpoint.
@@ -1063,9 +1068,11 @@ Other exec-config fields: `send_rpc_url`, `send_api_key_path` and
 `skip_preflight` (where transactions are sent, and whether their first send
 is simulated: "Point it at an RPC endpoint" above), `priority_fee_microlamports` and
 `compute_unit_limit` (Solana fee/compute budget),
-`signature_poll_interval_ms` (how often a sent transaction's status is polled,
-a notified transaction is read again, and a cancel that left less than the
-client held is checked again),
+`signature_poll_interval_ms` (how often a sent transaction's status is
+polled, unless a log notification on the client's websocket names the
+transaction: its poll then reads its status at once, and the poll's own reads
+still decide the outcome; how often a notified transaction is read again; and
+how often a cancel that left less than the client held is checked again),
 `blockhash_refresh_ms` (0 by default: each transaction is signed against a
 `getLatestBlockhash` read made for it, one round trip before its send. From
 100 to 2,500, the client reads the blockhash while connected, each read that

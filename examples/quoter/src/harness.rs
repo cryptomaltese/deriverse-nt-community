@@ -30,7 +30,8 @@ pub const ACCOUNT_ID: &str = "DERIVERSE-001";
 const TRADER_ID: &str = "DRV-QUOTER-001";
 
 /// The execution client's config for `keypair`: the adapter's defaults,
-/// and with `cfg` (a `run`) its compute-unit limit and price.
+/// and with `cfg` (a `run`) its compute-unit limit and price and its
+/// blockhash refresh.
 #[must_use]
 pub fn exec_config(keypair: &Path, cfg: Option<&Config>) -> DeriverseExecClientConfig {
     let mut exec = DeriverseExecClientConfig {
@@ -40,6 +41,7 @@ pub fn exec_config(keypair: &Path, cfg: Option<&Config>) -> DeriverseExecClientC
     if let Some(cfg) = cfg {
         exec.compute_unit_limit = cfg.compute_unit_limit;
         exec.priority_fee_microlamports = cfg.priority_fee_microlamports;
+        exec.blockhash_refresh_ms = cfg.blockhash_refresh_ms;
     }
     exec
 }
@@ -329,6 +331,18 @@ mod tests {
                 adapter.priority_fee_microlamports
             )
         );
+    }
+
+    #[test]
+    fn a_runs_execution_client_takes_the_configs_blockhash_refresh() {
+        let key = Path::new("/w/key.json");
+        let example = include_str!("../config/example.toml");
+        let text = example.replace("blockhash_refresh_ms = 0 ", "blockhash_refresh_ms = 400 ");
+        assert_ne!(text, example);
+        let cfg = crate::config::parse(&text).expect("config");
+        assert_eq!(exec_config(key, Some(&cfg)).blockhash_refresh_ms, 400);
+        // `rebalance` and `cancel-all` read a blockhash per transaction.
+        assert_eq!(exec_config(key, None).blockhash_refresh_ms, 0);
     }
 
     /// A writer that notes, at each write, whether the interrupt was set,

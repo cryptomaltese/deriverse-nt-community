@@ -392,6 +392,7 @@ pub struct DeriverseExecClientConfig {
     pub priority_fee_microlamports: u64,
     pub compute_unit_limit: u32,         // budget includes crank CU (§4)
     pub signature_poll_interval_ms: u64, // 0 is read as 1 (§2.5)
+    pub blockhash_refresh_ms: u64,       // §1.6 step 3; 0 = no cache; above 2_500 is Err
     pub market_slippage_bps: u32,        // → price (P_mkt, §1.4); 10_000 or more is Err (§2.5)
     pub order_state_interval_secs: u64,  // §1.9 Read; 0 is read as 1; past the clock's range is Err
     pub memo_tag: bool,                  // one SPL Memo instruction per transaction (§1.6 step 1)
@@ -412,6 +413,7 @@ impl Default for DeriverseExecClientConfig {
             priority_fee_microlamports: 1_000,
             compute_unit_limit: 400_000,
             signature_poll_interval_ms: 500,
+            blockhash_refresh_ms: 0,
             market_slippage_bps: 50,
             order_state_interval_secs: 5,
             memo_tag: false,
@@ -1147,6 +1149,7 @@ mod tests {
         assert_eq!(e.wire_leverage(), 0);
         assert!(e.keypair_path.is_none());
         assert_eq!(e.signature_poll_interval_ms, 500);
+        assert_eq!(e.blockhash_refresh_ms, 0);
         assert_eq!(e.order_state_interval_secs, 5);
         assert!(!e.memo_tag);
     }

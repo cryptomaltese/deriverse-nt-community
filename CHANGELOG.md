@@ -4,6 +4,16 @@
 
 ### Added
 
+- **`blockhash_refresh_ms`, an execution-config key: a transaction signed against a kept
+  blockhash read, with no read before its send.** At 0, the default, every transaction is signed
+  against a `getLatestBlockhash` read made for it, as before. From 1 to 2 500, the client reads
+  the blockhash that many milliseconds apart while it is connected, and signs a transaction
+  against the latest read while it is younger than 5 s (`execution::BLOCKHASH_REUSE_MAX_AGE_MS`),
+  else against a read made for it. A transaction identical to one the client's ledger holds gets
+  a read of its own; when that read returns the same blockhash the ledger refuses it before any
+  send (`DERIVERSE_SUBMIT_ERROR: transaction identical to …`). A refresh that fails is logged at
+  warn. Above 2 500 no client is built.
+  `examples/quoter` takes the key for `run`.
 - **`examples/quoter`: the run's compute budget is two config keys, `compute_unit_limit` and
   `priority_fee_microlamports`.** They are the adapter's execution-config keys of those names,
   given to the execution client of `run`; absent, the adapter's defaults (400 000 units, 1 000

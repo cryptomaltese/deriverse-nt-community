@@ -243,9 +243,9 @@ struct State {
     account_reads_waiting: usize,
     program_accounts: HashMap<String, Vec<(String, Vec<u8>)>>,
     blockhash_fails: bool,
-    /// `get_latest_blockhash` answers; `None` serves the one scripted
-    /// blockhash.
-    blockhashes: Option<Seq<(String, u64)>>,
+    /// `get_latest_blockhash` answers `(blockhash, last_valid_block_height,
+    /// context.slot)`; `None` serves the one scripted blockhash.
+    blockhashes: Option<Seq<(String, u64, u64)>>,
     send_results: VecDeque<Result<(), SendError>>,
     sent: Vec<String>,
     resend_results: VecDeque<Result<(), SendError>>,
@@ -455,8 +455,18 @@ impl ScriptedRpc {
     }
 
     /// `get_latest_blockhash` answers `(blockhash, last_valid_block_height)`
-    /// from `answers`, one per read (the last repeats).
+    /// from `answers`, one per read that does not fail (the last repeats),
+    /// at `BLOCKHASH_SLOT`.
     pub fn set_blockhashes(&self, answers: Seq<(String, u64)>) {
+        let at_slot = answers
+            .0
+            .into_iter()
+            .map(|(hash, lvbh)| (hash, lvbh, BLOCKHASH_SLOT));
+        self.st().blockhashes = Some(Seq(at_slot.collect()));
+    }
+
+    /// [`Self::set_blockhashes`] with each answer's `context.slot`.
+    pub fn set_blockhash_reads(&self, answers: Seq<(String, u64, u64)>) {
         self.st().blockhashes = Some(answers);
     }
 
@@ -678,11 +688,10 @@ impl SolanaRpc for ScriptedRpc {
         if fails {
             anyhow::bail!("scripted getLatestBlockhash failure");
         }
-        let (hash, lvbh) = match st.blockhashes.as_mut() {
+        Ok(match st.blockhashes.as_mut() {
             Some(answers) => answers.next(),
-            None => (blockhash(), BLOCKHASH_LVBH),
-        };
-        Ok((hash, lvbh, BLOCKHASH_SLOT))
+            None => (blockhash(), BLOCKHASH_LVBH, BLOCKHASH_SLOT),
+        })
     }
 
     async fn get_block_height(&self) -> anyhow::Result<u64> {

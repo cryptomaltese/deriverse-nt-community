@@ -260,6 +260,17 @@ impl<K: Eq + Hash + Clone> TxLedger<K> {
             .map(|(r, _)| r.clone())
     }
 
+    /// The key of a record, terminal or not, that holds `signature`.
+    #[must_use]
+    pub fn holder_of(&self, signature: &str) -> Option<K> {
+        let inner = self.inner.lock().expect("ledger lock");
+        inner
+            .by_key
+            .iter()
+            .find(|(_, (r, _))| r.signature == signature)
+            .map(|(k, _)| k.clone())
+    }
+
     /// A record, terminal or not, holds `signature`.
     #[must_use]
     pub fn holds_signature(&self, signature: &str) -> bool {
@@ -1864,5 +1875,27 @@ mod tests {
         ledger.prune_passed(301);
         assert!(ledger.get(&"late").is_none());
         assert!(ledger.get(&"pending").is_some());
+    }
+
+    /// `holder_of` names the key of a record that holds the signature, in
+    /// flight or terminal, and none once the record is pruned (by key, or by
+    /// a height past its lvbh) or for a signature no record holds.
+    #[test]
+    fn the_holder_of_a_signature_is_its_record_s_key_in_flight_or_terminal() {
+        let ledger: TxLedger<&str> = TxLedger::new();
+        ledger
+            .insert_before_send("flying", record("f", 100))
+            .unwrap();
+        ledger.insert_before_send("done", record("d", 100)).unwrap();
+        ledger.mark_terminal(&"done");
+        ledger.insert_before_send("gone", record("g", 100)).unwrap();
+        ledger.prune_terminal(&"gone");
+        assert_eq!(ledger.holder_of("f"), Some("flying"));
+        assert_eq!(ledger.holder_of("d"), Some("done"), "terminal");
+        assert_eq!(ledger.holder_of("g"), None, "pruned by key");
+        assert_eq!(ledger.holder_of("x"), None, "no record");
+        ledger.prune_passed(101);
+        assert_eq!(ledger.holder_of("d"), None, "pruned by height");
+        assert_eq!(ledger.holder_of("f"), Some("flying"), "not terminal");
     }
 }

@@ -3,6 +3,7 @@
 //! other key has one. An unknown key is refused.
 
 use deriverse_nt::config::DeriverseExecClientConfig;
+use deriverse_nt::execution::BLOCKHASH_REFRESH_MS_MAX;
 use serde::Deserialize;
 
 use crate::requote::RequoteBy;
@@ -64,6 +65,7 @@ struct Raw {
     requote_by: Option<String>,
     compute_unit_limit: Option<u32>,
     priority_fee_microlamports: Option<u64>,
+    blockhash_refresh_ms: Option<u64>,
 }
 
 /// The config, validated. Quantities nano-SOL.
@@ -101,6 +103,9 @@ pub struct Config {
     /// the keys are absent.
     pub compute_unit_limit: u32,
     pub priority_fee_microlamports: u64,
+    /// The execution client's `blockhash_refresh_ms` for `run`; the
+    /// adapter's default when the key is absent.
+    pub blockhash_refresh_ms: u64,
 }
 
 impl Config {
@@ -232,6 +237,9 @@ pub fn parse(text: &str) -> anyhow::Result<Config> {
         priority_fee_microlamports: raw
             .priority_fee_microlamports
             .unwrap_or(adapter.priority_fee_microlamports),
+        blockhash_refresh_ms: raw
+            .blockhash_refresh_ms
+            .unwrap_or(adapter.blockhash_refresh_ms),
     };
     let floats = [
         ("quantity_sol", raw.quantity_sol),
@@ -336,6 +344,11 @@ pub fn parse(text: &str) -> anyhow::Result<Config> {
         c.compute_unit_limit,
         c.priority_lamports()
     );
+    anyhow::ensure!(
+        c.blockhash_refresh_ms <= BLOCKHASH_REFRESH_MS_MAX,
+        "blockhash_refresh_ms = {}: at most {BLOCKHASH_REFRESH_MS_MAX} ms",
+        c.blockhash_refresh_ms
+    );
     Ok(c)
 }
 
@@ -421,6 +434,7 @@ mod tests {
             "requote_by",
             "compute_unit_limit",
             "priority_fee_microlamports",
+            "blockhash_refresh_ms",
         ] {
             assert!(
                 EXAMPLE.lines().any(|l| l.starts_with(&format!("{key} ="))),
@@ -595,5 +609,22 @@ mod tests {
             "{e:#}"
         );
         assert!(with("priority_fee_microlamports = 9000000000000000000").is_err());
+    }
+
+    #[test]
+    fn the_blockhash_refresh_is_the_adapters_by_default_and_at_most_its_bound() {
+        let adapter = deriverse_nt::config::DeriverseExecClientConfig::default();
+        let c = parse(MONEY).expect("defaults");
+        assert_eq!(c.blockhash_refresh_ms, adapter.blockhash_refresh_ms);
+        assert_eq!(c.blockhash_refresh_ms, 0);
+        let with = |extra: &str| parse(&format!("{MONEY}{extra}\n"));
+        assert_eq!(
+            with("blockhash_refresh_ms = 2500")
+                .expect("ok")
+                .blockhash_refresh_ms,
+            2_500
+        );
+        let e = with("blockhash_refresh_ms = 2501").expect_err("over");
+        assert!(format!("{e:#}").contains("blockhash_refresh_ms"), "{e:#}");
     }
 }

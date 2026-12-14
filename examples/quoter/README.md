@@ -333,12 +333,13 @@ and `pause_window_s` are at most 86 400 s, `tick_ms` and `min_action_gap_ms`
 at most 86 400 000 ms, every key in SOL at most 10⁹.
 Every number is finite; `requote_steps` and `tick_ms` are at least 1;
 `skew_bps`, `warmup_s` and `pause_calm_s` are ≥ 0; every other key in
-seconds, bps or USD is > 0. `compute_unit_limit` (1 to 1 400 000) and
-`priority_fee_microlamports` are the adapter's execution-config keys of those
-names (the root README owns what they do), given to the execution client of
-`run`, the adapter's defaults when absent; L less the base fee (Profit and
-loss) is at most the priority fee ceiling (Constants). `rebalance` and
-`cancel-all` send at the adapter's defaults. An unknown key, a missing required key or a value
+seconds, bps or USD is > 0. `compute_unit_limit` (1 to 1 400 000),
+`priority_fee_microlamports` and `blockhash_refresh_ms` (0 to 2 500) are the
+adapter's execution-config keys of those names (the root README owns what
+they do), given to the execution client of `run`, the adapter's defaults when
+absent; L less the base fee (Profit and loss) is at most the priority fee
+ceiling (Constants). `rebalance` and `cancel-all` send at the adapter's
+defaults. An unknown key, a missing required key or a value
 out of range refuses the file. A file that is not TOML of these keys is refused by its path, the line
 and column where it fails and toml's message; no line of the file is
 printed.

@@ -208,8 +208,7 @@ carries one base64-encoded tag-prefixed `Pod` report
 `kit/src/engine/logs-decoder.ts`). The venue program emitted a line iff the
 innermost `Program <id> invoke [<depth>]` line open before it names
 `program_id` (§2.5), an invocation being open until its `Program <id>
-success` or `Program <id> failed` line. Other programs emit lines with that
-prefix: Invariant 21.
+success` or `Program <id> failed` line.
 
 A transaction's lines are its log lines before its first `Log truncated`
 line, its cut, and all of them when it has none; a line at or after the cut is
@@ -256,7 +255,7 @@ of the nearest report before it, in its transaction, that carries one (tags
 A crossing order logs one tag-11 line per resting order or pool fill
 matched.
 
-Venue order-id binding (the venue has no client-order-id field): §1.9.
+Venue order-id binding: §1.9.
 `TxRecord { signature, venue_order_id:
 Option<i64>, last_valid_block_height }` (Invariant 11): `drv-spot-order`
 binds `venue_order_id`; the execution client leaves it `None`.
@@ -305,7 +304,7 @@ A transaction goes through, in order (reference:
    until the status' `confirmationStatus` is `confirmed` or `finalized`, at
    either `commitment` (`processed` is still in flight), then
    `getTransaction` at `commitment` for its slot, logs and venue instructions
-   (§2.1; status `err` → `Confirmed.err`); a poll that sees such a status and whose
+   (§2.1; its `err`: §1.9 Apply); a poll that sees such a status and whose
    `getTransaction` returns nothing (at `commitment = finalized`, every poll
    until the transaction is finalized) ends in neither failure nor
    `Expired`, loudly, and the next poll starts at the status read again. Absent
@@ -337,7 +336,7 @@ step-6 send. A reply of status below 500 whose JSON-RPC
 `Pending` by `BlockhashNotFound`. Of every other reply the HTTP status is
 read first. A reply with status 401, 403 or 429 is `Rejected{reason}`,
 reason as below when its body carries a JSON-RPC `error`, else `HTTP
-<status>: <body excerpt>` (§2.1), and the send is not repeated. A reply with status ≥ 500 leaves the transaction `Pending`
+<status>: <body excerpt>` (§2.1). A reply with status ≥ 500 leaves the transaction `Pending`
 (Invariant 5), whatever its body holds. Of any other reply the body is read:
 a JSON-RPC `error` member is `Rejected{reason}`,
 reason = the error as endpoint text (§2.1); an undecodable body, one with
@@ -349,7 +348,7 @@ transaction's, leave the transaction `Pending`, as no reply does. A
 Each `TxRecord` pins the `last_valid_block_height` its transaction was signed
 against (Invariant 11).
 In-flight states:
-`Pending` (sent; may land until expiry is proven), `Confirmed(slot, logs,
+`Pending` (Invariant 5), `Confirmed(slot, logs,
 err, venue_instructions)` (landed; `err` = the on-chain transaction error, verbatim, when the
 program failed), `Expired` (the only cancel-by-timeout).
 
@@ -441,7 +440,7 @@ Instrument provider: `getProgramAccounts` filtered to
 the `Instr` discriminator (§1.3) → decode headers → one
 `CurrencyPair` per `Instr` account, whatever its `mask`; the token registry (`state/token.rs` / kit
 `TokenStateModel`) resolves `asset_token_id` / `crncy_token_id` to mint +
-decimals — it carries no ticker names. An `Instr` account over a token the
+decimals. An `Instr` account over a token the
 registry does not hold is skipped, one `warn`; a registry with no token, and a
 directory with no instrument, are `connect`'s `Err`. Price precision 9, from `DF`, and
 `price_increment` = `1/DF`; size precision `min(asset_token_decs_count, 9)`
@@ -599,8 +598,10 @@ A node's in-flight check rejects a modify it holds unacknowledged,
 (Invariant 5); the replace's outcome after it applies all the same.
 
 **Apply.** Every event of a landed transaction comes from applying it: its
-signature, slot, `err`, log lines and venue instructions as `getTransaction`
-returned them (§1.6 step 7, §2.1). A transaction is applied once, by signature, and only with
+signature, slot, log lines and venue instructions as `getTransaction`
+returned them (§1.6 step 7, §2.1), and its `err` as its feeder read it: the
+poll's from its status read, the hint's and the scan's from `getTransaction`.
+A transaction is applied once, by signature, and only with
 `err = null`; an applied signature is kept while its slot is above the least
 `base.slot` of the instruments with a `base` or an entry. In a submit transaction of the ledger, of order `o`, among its lines
 (§1.5): `P` = the tag-10 line, `F` = the tag-11 lines after `P` (with no `P`:
@@ -832,8 +833,6 @@ OrderStatusReport of a cached order that is no entry (Apply):
                     order's; LIMIT, GTC, no price; CANCELED,
                     filled_qty = quantity − the line's qty
 ```
-
-`TradeId` ≤ 36 chars (NT `model/src/identifiers/trade_id.rs:67`).
 
 **Fill record.** The `FillReport` of each `OrderFilled` this client has
 emitted since `new`, with that event's `VenueOrderId`, `ClientOrderId`,
@@ -1091,7 +1090,7 @@ pub struct DeriverseExecClientConfig {
     pub commitment: Commitment,
     pub http_timeout_secs: u64,             // default 15; 0 is Err at connect
     pub priority_fee_microlamports: u64,    // default 1_000 (compute_unit_price)
-    pub compute_unit_limit: u32,        // budget includes crank CU
+    pub compute_unit_limit: u32,
     pub signature_poll_interval_ms: u64,    // §1.6 status poll wait, §1.9 Hint read and take-off wait; 0 is read as 1
     pub blockhash_refresh_ms: u64,      // §1.6 step 3; 0, or BLOCKHASH_REFRESH_MS_MIN to BLOCKHASH_REUSE_MAX_AGE_MS / 2; anything else is Err
     pub market_slippage_bps: u32,       // MARKET bound P_mkt, §1.4; 10 000 or more is Err
@@ -1127,8 +1126,8 @@ is set, with the key of
 `send_api_key_path` iff it is set, and never with `api_key_path`'s;
 `send_api_key_path` with `send_rpc_url` unset is `Err` from
 `send_rpc_client()` and `endpoints()`. The execution client's `connect`
-calls `rpc_client()`, then `send_rpc_client()`; an `Err` of either is
-`connect`'s. A key is
+calls `subscription_client()`, then `rpc_client()`, then
+`send_rpc_client()`; an `Err` of any of them is `connect`'s. A key is
 sent as the `x-api-key` header of every HTTP request and every websocket
 handshake of a transport built with it, and held nowhere but the `ApiKey`
 (Invariant 10).
@@ -1204,7 +1203,7 @@ the adapter authenticates the venue, not the Strategy.
      notification, in this session (`connect` sets it to 0).
 
    Nothing else moves the flag but `reset` (Invariant 18).
-3. The WS is a latency hint, never truth. The REST reads
+3. The REST reads
    (`get_account_info`, `data_slice = (0, INSTR_SNAPSHOT_LEN)`) are a
    subscription's first and the interval's:
    - First read: when the subscription's drain starts, in a task of its
@@ -1228,7 +1227,8 @@ the adapter authenticates the venue, not the Strategy.
      `last_slot` as it is; any other sets it when its slot is newer, whether
      or not it emits a quote (§1.3).
 
-   A read that fails is logged and not repeated.
+   A read that fails, or whose account does not decode, is logged, sets
+   nothing and is not repeated.
 4. A transaction's truth is its `getTransaction` reply; an order's, the
    order-state read. `logsSubscribe` never creates an order event by itself:
    a notification names a signature to read (§1.9 Hint). With no
@@ -1429,8 +1429,7 @@ Out:
   - a line of an entry with no order under a node that filters unclaimed
     external orders (`filter_unclaimed_external_orders`): the node drops the
     report, creates no order and books no fill (§1.9 Table).
-- L2 depth beyond TOB in NT (the ladders are decoded; only `QuoteTick`
-  is emitted).
+- L2 depth beyond TOB in NT.
 - RB-tree book reconstruction; candles; LP/launchpad/swap/Kamino surfaces;
   liquidation (`PerpForcedClose`) as an action; seat resale strategy.
 - In a replace: `old_id = 0`; `bail_on_order_not_found = 0`; the second form

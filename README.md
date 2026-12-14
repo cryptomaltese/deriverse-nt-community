@@ -450,8 +450,9 @@ in two cases:
 - the slot heartbeat is silent;
 - the socket is not serving the instrument: two snapshot checks found the top
   price moved, and the socket delivered no notification for it since the first
-  of them. A notification clears it, and so does the next `connect`; nothing
-  else does. On a socket that recovered while the book is quiet, it stays
+  of them. A notification clears it, and so does the next `connect`; a
+  `reset` clears it with the subscription; nothing else does. On a socket
+  that recovered while the book is quiet, it stays
   raised until one of the two.
 
 A quiet book, a failed snapshot read and the commitment level do not flag it.
@@ -620,7 +621,8 @@ endpoints: rpc my-private-rpc.example.com (api key), ws rpc-mainnet.deriverse.io
 Rate limits: a read the provider answers with HTTP 429 waits the `Retry-After`
 it names (1 s if it names none, 5 s at most) and is sent again, three sends in
 all. An order whose send is refused with HTTP 429, 401 or 403 is rejected at
-once and not sent again: your strategy decides whether to resubmit. The reason
+once and not sent again (`Blockhash not found` apart: above): your strategy
+decides whether to resubmit. The reason
 of that `OrderRejected` is the provider's JSON-RPC message, then each log line
 it carries. For a body that is not JSON-RPC it is `HTTP <status>: ` and the
 body: whole up to 200 characters, else its first 200 followed by

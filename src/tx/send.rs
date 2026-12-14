@@ -7,14 +7,22 @@
 //! Expiry is the only cancel-by-timeout the transport offers (Invariant 5).
 //! The poll that follows a send resends the transaction's bytes while it
 //! sees no status, until slot_A is recorded.
+//!
+//! A poll pauses `poll_interval_ms` between two iterations. [`Wakes`] holds
+//! one registration per running poll, by signature, for as long as the poll
+//! runs: [`Wakes::wake`] ends the poll's pause at once; one that comes after
+//! an iteration's status read is sent ends the pause after that iteration;
+//! the wakes before one status read is sent are one. A wake carries nothing
+//! into the outcome (spec §1.6 step 7).
 
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::hash::Hash;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use futures_util::FutureExt;
 use tokio::sync::Notify;
 use tokio::time::Instant;
 
@@ -366,6 +374,88 @@ pub const REBROADCAST_INTERVAL_MS: u64 = 2_000;
 /// hold the transaction's blockhash: nothing was forwarded (spec §1.6).
 const BLOCKHASH_NOT_FOUND: &str = "BlockhashNotFound";
 
+/// The running polls a caller can wake, by signature (spec §1.6 step 7): one
+/// registration per poll, made when the poll starts and removed when it
+/// ends, its future dropped included. A clone is the same registry.
+#[derive(Clone, Default)]
+pub struct Wakes(Arc<Mutex<HashMap<String, Arc<Wake>>>>);
+
+/// One poll's wake: at most one stored permit, and the slot of the latest
+/// notification that woke it, which the poll's `[log:wake]` line alone
+/// reads.
+#[derive(Default)]
+struct Wake {
+    permit: Notify,
+    slot: AtomicU64,
+}
+
+impl Wakes {
+    /// The poll of `signature`, when one runs, ends its pause at once, or
+    /// its next pause when it is in an iteration; `slot` is the waking
+    /// notification's. With no poll of `signature`: nothing.
+    pub fn wake(&self, signature: &str, slot: u64) {
+        let wake = self.0.lock().expect("wakes lock").get(signature).cloned();
+        if let Some(wake) = wake {
+            wake.slot.store(slot, Ordering::SeqCst);
+            wake.permit.notify_one();
+        }
+    }
+
+    /// The polls registered.
+    #[must_use]
+    pub fn polls(&self) -> usize {
+        self.0.lock().expect("wakes lock").len()
+    }
+
+    /// Register the poll of `signature` until the registration drops.
+    fn register(&self, signature: &str) -> Registration<'_> {
+        let wake = Arc::new(Wake::default());
+        self.0
+            .lock()
+            .expect("wakes lock")
+            .insert(signature.to_string(), Arc::clone(&wake));
+        Registration {
+            wakes: self,
+            signature: signature.to_string(),
+            wake,
+        }
+    }
+}
+
+/// A poll's registration in [`Wakes`]; dropped, it is removed.
+struct Registration<'a> {
+    wakes: &'a Wakes,
+    signature: String,
+    wake: Arc<Wake>,
+}
+
+impl Registration<'_> {
+    /// Consumes a stored wake: the status read about to be sent answers it.
+    fn take(&self) {
+        let _ = self.wake.permit.notified().now_or_never();
+    }
+
+    /// A pause of `period`, ended at once by a wake. `Some(slot)`: a wake
+    /// ended it, `slot` the waking notification's.
+    async fn pause(&self, period: Duration) -> Option<u64> {
+        tokio::select! {
+            biased;
+            () = self.wake.permit.notified() => Some(self.wake.slot.load(Ordering::SeqCst)),
+            () = tokio::time::sleep(period) => None,
+        }
+    }
+}
+
+impl Drop for Registration<'_> {
+    fn drop(&mut self) {
+        self.wakes
+            .0
+            .lock()
+            .expect("wakes lock")
+            .remove(&self.signature);
+    }
+}
+
 /// A sent transaction's signed bytes and its sends, which the poll that
 /// follows its send resends from.
 struct Sent<'a> {
@@ -379,11 +469,13 @@ struct Sent<'a> {
 }
 
 /// `send_rpc` takes the first send and every resend (spec §1.6 steps 6 and
-/// 7); `rpc` every read.
+/// 7); `rpc` every read. Each poll is registered in `wakes` while it runs
+/// (`Wakes::default()`: a registry no caller wakes).
 pub struct TxSender<R: SolanaRpc + ?Sized> {
     pub rpc: Arc<R>,
     pub send_rpc: Arc<R>,
     pub poll_interval_ms: u64,
+    pub wakes: Wakes,
 }
 
 impl<R: SolanaRpc + ?Sized> TxSender<R> {
@@ -469,6 +561,10 @@ impl<R: SolanaRpc + ?Sized> TxSender<R> {
     /// teardown, retains its ledger entry and restarts the poll at the next
     /// `connect` (spec Invariant 17). This poll holds no bytes and sends
     /// nothing.
+    ///
+    /// The first iteration is at once; each next one follows a pause of
+    /// `poll_interval_ms`, which a wake of `signature` in `wakes` ends at
+    /// once (module doc).
     pub async fn poll_to_outcome(
         &self,
         signature: &str,
@@ -482,7 +578,8 @@ impl<R: SolanaRpc + ?Sized> TxSender<R> {
     /// status, with slot_A not recorded, `REBROADCAST_INTERVAL_MS` or more
     /// after the last send (at once after a send that forwarded nothing),
     /// and no resend unanswered. A resend runs beside the poll, which never
-    /// waits for it; its reply is logged and read no further.
+    /// waits for it; its reply is logged and read no further. The poll is
+    /// registered in `wakes` until it returns or is dropped.
     async fn poll(
         &self,
         signature: &str,
@@ -492,12 +589,22 @@ impl<R: SolanaRpc + ?Sized> TxSender<R> {
         let bytes = sent.as_ref().map(|s| s.bytes);
         let unanswered = AtomicBool::new(false);
         let resend = Notify::new();
+        let registration = self.wakes.register(signature);
         let polls = async {
             let mut slot_a = None;
             let mut seen = false;
+            // The slot of the notification that ended the last pause.
+            let mut woken = None;
             loop {
+                registration.take();
                 match self
-                    .poll_once(signature, last_valid_block_height, &mut slot_a, &mut seen)
+                    .poll_once(
+                        signature,
+                        last_valid_block_height,
+                        &mut slot_a,
+                        &mut seen,
+                        woken,
+                    )
                     .await
                 {
                     Ok(Some(outcome)) => return outcome,
@@ -525,7 +632,8 @@ impl<R: SolanaRpc + ?Sized> TxSender<R> {
                     }
                 }
                 // 0 is read as 1 (spec §2.5), matching reconcile_interval_secs.
-                tokio::time::sleep(Duration::from_millis(self.poll_interval_ms.max(1))).await;
+                let period = Duration::from_millis(self.poll_interval_ms.max(1));
+                woken = registration.pause(period).await;
             }
         };
         let resends = async {
@@ -564,14 +672,35 @@ impl<R: SolanaRpc + ?Sized> TxSender<R> {
     /// `slot_a` is `None` until the height proof; the iteration that makes
     /// it records slot_A there, and every later iteration reads it. `seen`
     /// is whether the latest answered status read returned a status.
+    /// `woken`: the slot of the notification whose wake ended the pause
+    /// before this iteration, for its `[log:wake]` line alone.
     async fn poll_once(
         &self,
         signature: &str,
         last_valid_block_height: u64,
         slot_a: &mut Option<u64>,
         seen: &mut bool,
+        woken: Option<u64>,
     ) -> anyhow::Result<Option<TxOutcome>> {
-        let mut status = self.rpc.get_signature_status(signature).await?;
+        let read = self.rpc.get_signature_status(signature).await;
+        if let Some(slot) = woken {
+            let found = match &read {
+                Ok(None) => "found no status",
+                Ok(Some(s)) => match s.confirmation_status.as_str() {
+                    "confirmed" => "found confirmed",
+                    "finalized" => "found finalized",
+                    "processed" => "found processed",
+                    _ => "found another status",
+                },
+                Err(_) => "failed",
+            };
+            // Window: release 0.5.0.
+            log::info!(
+                "deriverse: poll of {signature} woken by its log notification at slot {slot}: \
+                 the status read {found} [log:wake]"
+            );
+        }
+        let mut status = read?;
         *seen = status.is_some();
         if status.is_none() {
             if slot_a.is_none() {
@@ -801,6 +930,7 @@ mod tests {
             rpc: Arc::clone(&rpc),
             send_rpc: Arc::clone(&rpc),
             poll_interval_ms: 1,
+            wakes: Wakes::default(),
         };
         let outcome = sender.poll_to_outcome("sig111", 105).await;
         assert_eq!(outcome, TxOutcome::Expired);
@@ -817,6 +947,7 @@ mod tests {
             rpc: Arc::clone(&rpc),
             send_rpc: Arc::clone(&rpc),
             poll_interval_ms: 1,
+            wakes: Wakes::default(),
         };
         let lvbh = 105u64;
         let outcome = sender.poll_to_outcome("sig111", lvbh).await;
@@ -836,6 +967,7 @@ mod tests {
             rpc: Arc::clone(&rpc),
             send_rpc: Arc::clone(&rpc),
             poll_interval_ms: 0,
+            wakes: Wakes::default(),
         };
         let start = tokio::time::Instant::now();
         let outcome = sender.poll_to_outcome("sig111", 105).await;
@@ -859,6 +991,7 @@ mod tests {
             rpc: Arc::clone(&rpc),
             send_rpc: rpc,
             poll_interval_ms: 1,
+            wakes: Wakes::default(),
         };
         // heights: 105 (== lvbh ⇒ pending), 106 (> lvbh ⇒ slot_A; expired
         // at the rooting margin)
@@ -880,6 +1013,7 @@ mod tests {
             rpc: Arc::clone(rpc),
             send_rpc: Arc::clone(rpc),
             poll_interval_ms: 1,
+            wakes: Wakes::default(),
         };
         tokio::time::timeout(POLL_BOUND, sender.poll_to_outcome("sig111", lvbh)).await
     }
@@ -1057,6 +1191,7 @@ mod tests {
             rpc: Arc::clone(&rpc),
             send_rpc: rpc,
             poll_interval_ms: 1,
+            wakes: Wakes::default(),
         };
         let outcome = sender.poll_to_outcome("sig111", 105).await;
         assert!(
@@ -1079,6 +1214,7 @@ mod tests {
             rpc: Arc::clone(&rpc),
             send_rpc: Arc::clone(&rpc),
             poll_interval_ms: 1,
+            wakes: Wakes::default(),
         };
         let outcome = sender.poll_to_outcome("sig111", 105).await;
         assert!(
@@ -1192,6 +1328,7 @@ mod tests {
             rpc: Arc::clone(&rpc),
             send_rpc: Arc::clone(&rpc),
             poll_interval_ms: 1,
+            wakes: Wakes::default(),
         };
         let lvbh = 340_000_000u64; // block-height units; slots run ~2e7 above
         let outcome = sender.poll_to_outcome("sig111", lvbh).await;
@@ -1216,7 +1353,9 @@ mod tests {
     /// rooting margin until `proof`, at it after, with no status. The first
     /// send answers `send` (none: the signature); each resend the next of
     /// `resend_replies` (the signature when none is left), or never with
-    /// `resends_held`. Every send and resend is recorded with its time.
+    /// `resends_held`. Every send and resend is recorded with its time, and
+    /// every status read with the time it was asked; a status read takes
+    /// `status_delay` to answer.
     struct ResendRpc {
         start: tokio::time::Instant,
         signature: String,
@@ -1228,6 +1367,8 @@ mod tests {
         resends_held: bool,
         sends: Mutex<Vec<(Duration, String)>>,
         resends: Mutex<Vec<(Duration, String)>>,
+        status_delay: Duration,
+        status_reads: Mutex<Vec<Duration>>,
     }
 
     impl ResendRpc {
@@ -1243,6 +1384,8 @@ mod tests {
                 resends_held: false,
                 sends: Mutex::new(Vec::new()),
                 resends: Mutex::new(Vec::new()),
+                status_delay: Duration::ZERO,
+                status_reads: Mutex::new(Vec::new()),
             }
         }
 
@@ -1297,6 +1440,10 @@ mod tests {
             unimplemented!("not used")
         }
         async fn get_signature_status(&self, _s: &str) -> anyhow::Result<Option<SignatureStatus>> {
+            self.status_reads.lock().unwrap().push(self.at());
+            if !self.status_delay.is_zero() {
+                tokio::time::sleep(self.status_delay).await;
+            }
             let at = self.at().as_millis();
             Ok(self
                 .statuses
@@ -1376,6 +1523,7 @@ mod tests {
             rpc: Arc::clone(&rpc),
             send_rpc: Arc::clone(&rpc),
             poll_interval_ms: 500,
+            wakes: Wakes::default(),
         };
         let outcome = sender.submit_and_confirm(&resend_tx(), RESEND_LVBH).await;
         let at = rpc.at().as_millis();
@@ -1519,6 +1667,7 @@ mod tests {
             rpc: Arc::clone(&rpc),
             send_rpc: Arc::clone(&rpc),
             poll_interval_ms: 500,
+            wakes: Wakes::default(),
         };
         let outcome = sender
             .poll_to_outcome(&resend_tx().signature_base58(), RESEND_LVBH)
@@ -1526,6 +1675,61 @@ mod tests {
         assert!(matches!(outcome, TxOutcome::Confirmed { slot: 42, .. }));
         assert!(rpc.sends.lock().unwrap().is_empty());
         assert!(rpc.resends.lock().unwrap().is_empty());
+    }
+
+    /// The times (ms) of the status reads of a poll of [`resend_tx`], never
+    /// seen, whose pause is 500 ms and whose status reads take 100 ms each,
+    /// woken at each of `wakes_at` (ms, in order), up to 1 450 ms.
+    async fn woken_reads(wakes_at: &[u64]) -> Vec<u128> {
+        let mut rpc = ResendRpc::new(vec![(0, None)]);
+        rpc.status_delay = Duration::from_millis(100);
+        let rpc = Arc::new(rpc);
+        let sender = TxSender {
+            rpc: Arc::clone(&rpc),
+            send_rpc: Arc::clone(&rpc),
+            poll_interval_ms: 500,
+            wakes: Wakes::default(),
+        };
+        let signature = resend_tx().signature_base58();
+        let wakes = async {
+            for at in wakes_at {
+                // Wakes at one time come back to back, with no await between.
+                let due = rpc.start + Duration::from_millis(*at);
+                if tokio::time::Instant::now() < due {
+                    tokio::time::sleep_until(due).await;
+                }
+                sender.wakes.wake(&signature, 905);
+            }
+            tokio::time::sleep_until(rpc.start + Duration::from_millis(1_450)).await;
+        };
+        tokio::select! {
+            outcome = sender.poll_to_outcome(&signature, RESEND_LVBH) => {
+                panic!("an outcome of a transaction never seen: {outcome:?}")
+            }
+            () = wakes => {}
+        }
+        let reads = rpc.status_reads.lock().unwrap();
+        reads.iter().map(Duration::as_millis).collect()
+    }
+
+    /// Spec §1.6 step 7, Pace: a wake during a pause ends it at once; one
+    /// after a poll's status read is sent (here, during its 100 ms read)
+    /// ends the pause after that poll at once; the wakes before one status
+    /// read is sent are one: two at once in a pause, two or three during one
+    /// read. With none, the polls are a read and a pause apart.
+    #[tokio::test(start_paused = true)]
+    async fn a_wake_ends_a_pause_at_once_and_wakes_during_one_poll_are_one() {
+        let cases: [(&[u64], &[u128]); 6] = [
+            (&[], &[0, 600, 1_200]),
+            (&[300], &[0, 300, 900]),
+            (&[300, 300], &[0, 300, 900]),
+            (&[50], &[0, 100, 700, 1_300]),
+            (&[30, 60], &[0, 100, 700, 1_300]),
+            (&[20, 40, 60], &[0, 100, 700, 1_300]),
+        ];
+        for (wakes_at, reads) in cases {
+            assert_eq!(woken_reads(wakes_at).await, reads, "woken at {wakes_at:?}");
+        }
     }
 
     /// Mock RPC for the lifecycle edges: the first
@@ -1632,6 +1836,7 @@ mod tests {
             rpc: Arc::clone(&rpc),
             send_rpc: rpc,
             poll_interval_ms: 1,
+            wakes: Wakes::default(),
         };
         let outcome = sender.poll_to_outcome("sig111", 105).await;
         assert!(
@@ -1655,6 +1860,7 @@ mod tests {
             rpc: Arc::clone(&rpc),
             send_rpc: Arc::clone(&rpc),
             poll_interval_ms: 1,
+            wakes: Wakes::default(),
         };
         let outcome = sender.poll_to_outcome("sig111", 105).await;
         assert!(matches!(outcome, TxOutcome::Confirmed { slot: 55, .. }));
@@ -1755,6 +1961,7 @@ mod tests {
             rpc: Arc::clone(&rpc),
             send_rpc: rpc,
             poll_interval_ms: 1,
+            wakes: Wakes::default(),
         };
         let outcome = sender.poll_to_outcome("sig111", 105).await;
         match outcome {
@@ -1777,6 +1984,7 @@ mod tests {
             rpc: Arc::clone(&rpc),
             send_rpc: rpc,
             poll_interval_ms: 1,
+            wakes: Wakes::default(),
         };
         let outcome = sender.poll_to_outcome("sig111", 105).await;
         assert!(matches!(outcome, TxOutcome::Confirmed { err: None, .. }));

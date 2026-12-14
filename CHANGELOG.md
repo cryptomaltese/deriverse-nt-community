@@ -56,6 +56,18 @@
 
 ### Changed
 
+- **A sent transaction's poll reads its status at once when the client's log subscription
+  notifies its signature.** The status read that waited `signature_poll_interval_ms` after the
+  one before it now comes at once on such a notification, whatever the notification holds, for
+  the poll after a send and the poll restarted at `connect`; one that comes after a poll's status
+  read was sent ends the pause after that poll, and those that come before one status read is sent
+  are one. With no notification (the websocket down
+  or late), the polls are spaced as before. Nothing of a notification enters an outcome: the
+  poll's own reads decide it, as before. Two `info` lines measure the path, `[log:wake]` (the
+  woken status read and what it found) and `[log:hint-read]` (the attempt at which a hinted
+  transaction was read and its time from the notification, or that it was not read); they are
+  temporary. In the API: `TxSender` has a field `wakes`, the running polls a caller can wake
+  (`tx::send::Wakes`; `Wakes::default()` for a sender nothing wakes).
 - **`examples/quoter` charges its books the network fee its config gives**, 5 000 lamports and
   the priority fee above per transaction, where it charged 5 400 whatever the client sent. The
   network fee, the result and the loss limits of a run at the defaults are unchanged. In the

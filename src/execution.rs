@@ -167,7 +167,10 @@
 //!   over again, and applied at once when each such line names an entry,
 //!   with no take-off wait; at most [`HINT_KEPT_MAX`] are kept, the oldest
 //!   giving way, and `stop`, `disconnect` and `dispose` empty them. The
-//!   notification's own lines yield nothing.
+//!   notification's own lines yield nothing. Every notification, whatever
+//!   its `err` and lines, first wakes the poll of its signature when one
+//!   runs in the session (spec §1.6 step 7): the poll's pause ends at once,
+//!   and nothing of the notification enters the outcome.
 //! - Read: at `connect`, after its account-state read, then every
 //!   `order_state_interval_secs`, one [`read_order_state`] of each
 //!   directory instrument that has an entry, or a `SpotOrders` row in the
@@ -368,7 +371,7 @@ use crate::tx::build::{
     TxBuilder, VersionedTransaction, FIRST_VENUE_IX,
 };
 use crate::tx::keys::{load_signing_key, signer_pubkey};
-use crate::tx::send::{check_blockhash_read, SubmitOutcome, TxLedger, TxRecord, TxSender};
+use crate::tx::send::{check_blockhash_read, SubmitOutcome, TxLedger, TxRecord, TxSender, Wakes};
 
 /// `mantissa · 10^-decs` in `currency`, checked: the composition NT's
 /// `Price`/`Quantity::from_mantissa_exponent_checked` make (`nautilus-model`
@@ -4175,8 +4178,10 @@ impl Runner {
     /// [`HINT_ATTEMPTS`] times `signature_poll_interval_ms` apart while it
     /// returns nothing, then the reply's hand-over to Apply
     /// ([`Self::hand_over`]), and one spec §1.8 read when it gave an event.
-    /// A transaction not read by then is left to the scan.
-    async fn read_hint(&self, signature: &str) {
+    /// A transaction not read by then is left to the scan. `hinted_slot` and
+    /// `arrived` are the notification's slot and when it arrived, for the
+    /// `[log:hint-read]` line alone.
+    async fn read_hint(&self, signature: &str, hinted_slot: u64, arrived: tokio::time::Instant) {
         let t = &self.transport;
         let wait = Duration::from_millis(t.sender.poll_interval_ms.max(1));
         for attempt in 0..HINT_ATTEMPTS {
@@ -4185,6 +4190,13 @@ impl Runner {
             }
             match t.rpc.get_transaction(signature).await {
                 Ok(Some((slot, err, logs, venue_instructions))) => {
+                    // Window: release 0.5.0.
+                    log::info!(
+                        "deriverse: hinted tx {signature} at slot {hinted_slot}: read at attempt \
+                         {} of {HINT_ATTEMPTS}, {} ms after its notification [log:hint-read]",
+                        attempt + 1,
+                        arrived.elapsed().as_millis()
+                    );
                     // A transaction is applied only with `err = null`.
                     if err.is_none() {
                         let ts = self.clock.get_time_ns();
@@ -4200,6 +4212,11 @@ impl Runner {
                 Err(e) => log::warn!("deriverse: hinted tx {signature}: read failed ({e:#})"),
             }
         }
+        // Window: release 0.5.0.
+        log::info!(
+            "deriverse: hinted tx {signature} at slot {hinted_slot}: not read in {HINT_ATTEMPTS} \
+             attempts [log:hint-read]"
+        );
         log::warn!(
             "deriverse: hinted tx {signature} not read in {HINT_ATTEMPTS} attempts: left to \
              the scan"
@@ -4882,6 +4899,13 @@ impl DeriverseExecutionClient {
         self.ledger.entries().len()
     }
 
+    /// The connected session's registry of running polls (spec §1.6 step 7).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn poll_wakes(&self) -> Option<Wakes> {
+        self.transport.as_ref().map(|t| t.sender.wakes.clone())
+    }
+
     /// Spawned tasks not yet finished (spec Invariant 17).
     #[doc(hidden)]
     #[must_use]
@@ -4959,6 +4983,9 @@ impl DeriverseExecutionClient {
                 rpc: Arc::clone(&rpc),
                 send_rpc: send,
                 poll_interval_ms: cfg.signature_poll_interval_ms,
+                // The session's: its polls register there, its hint loop
+                // wakes them.
+                wakes: Wakes::default(),
             },
             rpc,
             program_id: ctx.dir.program_id.to_string(),
@@ -5076,17 +5103,24 @@ impl DeriverseExecutionClient {
     }
 
     /// The task that reads the client's log notifications (spec §1.9 Hint):
-    /// each one that names a signature to read gets a task of its own for
-    /// the read (spec Invariant 17).
+    /// each one first wakes the session's poll of its signature, whatever it
+    /// holds (spec §1.6 step 7); each one that names a signature to read
+    /// then gets a task of its own for the read (spec Invariant 17).
     fn spawn_hints(&self, runner: Runner, mut hints: UnboundedReceiver<LogsNotification>) {
         let tasks = self.tasks.clone();
         self.tasks.spawn(async move {
             while let Some(notification) = hints.recv().await {
+                let arrived = tokio::time::Instant::now();
+                let (signature, slot) = (&notification.signature, notification.slot);
+                runner.transport.sender.wakes.wake(signature, slot);
                 if !runner.hinted(&notification) {
                     continue;
                 }
                 let runner = runner.clone();
-                tasks.spawn(async move { runner.read_hint(&notification.signature).await });
+                tasks.spawn(async move {
+                    let (signature, slot) = (&notification.signature, notification.slot);
+                    runner.read_hint(signature, slot, arrived).await;
+                });
             }
         });
     }

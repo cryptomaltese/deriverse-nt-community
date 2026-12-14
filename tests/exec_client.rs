@@ -82,7 +82,7 @@ use deriverse_nt::tx::accounts::{
 };
 use deriverse_nt::tx::build::{NewSpotOrderArgs, TxBuilder, VersionedTransaction};
 use deriverse_nt::tx::keys::signer_pubkey;
-use deriverse_nt::tx::send::{SubmitOutcome, TxSender, ROOTING_MARGIN_SLOTS};
+use deriverse_nt::tx::send::{SubmitOutcome, TxSender, Wakes, ROOTING_MARGIN_SLOTS};
 
 use bytemuck::Zeroable;
 use drv_models::instruction_data::{
@@ -305,6 +305,7 @@ async fn scripted_rpc_drives_tx_sender_to_confirmed_and_expired() {
         rpc: Arc::clone(&dyn_rpc),
         send_rpc: dyn_rpc,
         poll_interval_ms: 1,
+        wakes: Wakes::default(),
     };
     let tx1 = spot_ioc_tx(&ctx, 0, 1_000);
     let tx2 = spot_ioc_tx(&ctx, 1, 2_000);
@@ -8930,6 +8931,334 @@ async fn the_hint_tasks_stop_at_disconnect_and_connect_subscribes_again() {
     assert!(feed.notify("SWAP", 905, lines));
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(shape(&drained_orders(&mut rx)), [("Filled", vid(700))]);
+}
+
+// ── Client: a notification wakes the poll of its transaction (spec §1.6 step 7, §1.9 Hint) ──
+
+/// A connected client that takes hints, with `order` submitted and sent as
+/// send 0, answered by `script`: the client, and the signature, once its
+/// poll's first status read is made. That read was made 5 ms before this
+/// returns; the pause after it ends 495 ms after it returns.
+async fn hinted_with_a_poll(
+    rpc: &Arc<ScriptedRpc>,
+    script: SendScript,
+    order: &OrderAny,
+) -> (Hinted, String) {
+    rpc.set_send_scripts(vec![script]);
+    let (mut client, mut rx, cache, feed) = test_client_hinted(rpc.clone());
+    client.connect().await.expect("connect");
+    drain(&mut rx);
+    submit(&client, &cache, order);
+    eventually(|| rpc.calls(Method::GetSignatureStatus) == 1).await;
+    let signature = tx_signature(&rpc.sent()[0]);
+    ((client, rx, cache, feed), signature)
+}
+
+/// Lets every task that is ready run, at the same virtual time give or take
+/// a millisecond.
+async fn ready_tasks_run() {
+    tokio::time::sleep(Duration::from_millis(1)).await;
+}
+
+/// Spec §1.6 step 7, Pace: a notification of a sent transaction's signature
+/// ends its poll's pause at once: the next status read comes then, not 500
+/// ms after the read before it, and the pause after it is a whole one.
+#[tokio::test(start_paused = true)]
+async fn a_notification_of_a_sent_transaction_makes_its_next_status_read_at_once() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let order = ioc_buy("O-WAKE", spot, qty());
+    let ((_client, _rx, _cache, feed), signature) =
+        hinted_with_a_poll(&rpc, pending_script(), &order).await;
+    let t0 = tokio::time::Instant::now();
+    tokio::time::sleep_until(t0 + Duration::from_millis(100)).await;
+    assert_eq!(rpc.status_calls(&signature), 1);
+    assert!(feed.notify(&signature, 905, Vec::new()));
+    ready_tasks_run().await;
+    assert_eq!(rpc.status_calls(&signature), 2, "at once");
+    // The woken read was at t0 + 100 ms: the next is at t0 + 600 ms, not at
+    // t0 + 495 ms.
+    tokio::time::sleep_until(t0 + Duration::from_millis(595)).await;
+    assert_eq!(rpc.status_calls(&signature), 2, "a whole pause after it");
+    tokio::time::sleep_until(t0 + Duration::from_millis(605)).await;
+    assert_eq!(rpc.status_calls(&signature), 3);
+}
+
+/// Spec §1.6 step 7, Pace: with no notification, the status reads of a sent
+/// transaction are `signature_poll_interval_ms` apart (500 ms by default).
+#[tokio::test(start_paused = true)]
+async fn with_no_notification_the_status_reads_are_a_pause_apart() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let order = ioc_buy("O-WAKE", spot, qty());
+    let (_hinted, signature) = hinted_with_a_poll(&rpc, pending_script(), &order).await;
+    let t0 = tokio::time::Instant::now();
+    for (at_ms, reads) in [
+        (490, 1),
+        (500, 2),
+        (990, 2),
+        (1_000, 3),
+        (1_490, 3),
+        (1_500, 4),
+    ] {
+        tokio::time::sleep_until(t0 + Duration::from_millis(at_ms)).await;
+        assert_eq!(rpc.status_calls(&signature), reads, "at {at_ms} ms");
+    }
+}
+
+/// Spec §1.6 step 7, §1.9 Apply: a notification wakes the poll whatever it
+/// holds, an error included, and nothing of it enters the outcome. Here the
+/// notification says venue error 131, `getTransaction` 133, and the woken
+/// status read 132: the order is rejected with 132.
+#[tokio::test(start_paused = true)]
+async fn a_notification_with_an_error_wakes_too_and_the_outcome_s_error_is_the_status_read_s() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let status_err = Some(instruction_error(2, 132));
+    let mut script = SendScript::confirmed_err(TX_SLOT, Vec::new(), status_err.clone());
+    script.status = Seq::of([None, Some(confirmed_status(TX_SLOT, status_err))]);
+    let read_err = Some(instruction_error(2, 133));
+    script.transaction = Seq::of([Some((TX_SLOT, read_err, Vec::new(), Some(1)))]);
+    let order = ioc_buy("O-WAKE", spot, qty());
+    let ((_client, mut rx, _cache, feed), signature) =
+        hinted_with_a_poll(&rpc, script, &order).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(feed.send(deriverse_nt::rpc::ws::LogsNotification {
+        slot: 905,
+        signature: signature.clone(),
+        err: Some(instruction_error(2, 131)),
+        logs: Vec::new(),
+    }));
+    ready_tasks_run().await;
+    assert_eq!(rpc.status_calls(&signature), 2, "woken at once");
+    assert_eq!(
+        rejected_reason(&drained_orders(&mut rx), order.client_order_id()),
+        format!(r#"{DERIVERSE_PROGRAM_ERROR}: {{"InstructionError":[2,{{"Custom":132}}]}}"#)
+    );
+}
+
+/// Spec §1.9 Hint: a notification whose signature has no running poll, a
+/// terminal entry's or one the client never sent, reads nothing, gives no
+/// event, and registers nothing.
+#[tokio::test(start_paused = true)]
+async fn a_notification_of_a_signature_with_no_running_poll_reads_nothing() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let placed = program_data_lines(&[bytemuck::bytes_of(&place_report(100_000_000))]);
+    let order = ioc_buy("O-DONE", spot, qty());
+    let ((client, mut rx, _cache, feed), signature) =
+        hinted_with_a_poll(&rpc, SendScript::confirmed(TX_SLOT, placed), &order).await;
+    eventually(|| client.task_count() == HINTED_TASKS).await;
+    assert_eq!(
+        shape(&drained_orders(&mut rx)),
+        [
+            ("Submitted", None),
+            ("Accepted", vid(VID)),
+            ("Canceled", vid(VID))
+        ]
+    );
+    let wakes = client.poll_wakes().expect("connected");
+    assert_eq!(wakes.polls(), 0);
+    let calls = rpc.total_calls();
+
+    assert!(feed.notify(&signature, 905, Vec::new()));
+    assert!(feed.notify("NEVER-SENT", 905, Vec::new()));
+    tokio::time::sleep(Duration::from_millis(1_000)).await;
+    assert_eq!(rpc.total_calls(), calls, "no read");
+    assert!(drain(&mut rx).is_empty(), "no event");
+    assert_eq!(wakes.polls(), 0, "nothing registered");
+}
+
+/// Spec §1.6 step 7: the poll's outcome after a wake is the one after a
+/// pause. The crossing IOC of `crossing_ioc_fixture_fills_by_position`,
+/// unseen at its first status read and confirmed at the next, gives the
+/// same events and the same table whether that read came by a wake or after
+/// the pause.
+#[tokio::test(start_paused = true)]
+async fn the_events_after_a_wake_are_those_after_a_pause() {
+    let spot = spot_id().await;
+    let mut runs = Vec::new();
+    for woken in [false, true] {
+        let rpc = Arc::new(ScriptedRpc::mainnet());
+        let mut script = SendScript::confirmed(TX_SLOT, fixture_logs("tx_2m7vZAmp"));
+        script.status = Seq::of([None, Some(confirmed_status(TX_SLOT, None))]);
+        let order = ioc_buy("O-CROSS", spot, Quantity::from("0.064514173"));
+        let ((client, mut rx, _cache, feed), signature) =
+            hinted_with_a_poll(&rpc, script, &order).await;
+        let t0 = tokio::time::Instant::now();
+        if woken {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(feed.notify(&signature, TX_SLOT, Vec::new()));
+        }
+        eventually(|| client.task_count() == HINTED_TASKS).await;
+        let resolved_ms = t0.elapsed().as_millis();
+        let events = drained_orders(&mut rx);
+        runs.push((
+            shape(&events),
+            fills_shown(&events),
+            client.table(),
+            client.in_flight(),
+        ));
+        if woken {
+            assert!(resolved_ms < 200, "by the wake: {resolved_ms} ms");
+        } else {
+            assert!(resolved_ms >= 495, "after the pause: {resolved_ms} ms");
+        }
+    }
+    let v = vid(17_782_742);
+    assert_eq!(
+        runs[0].0,
+        [
+            ("Submitted", None),
+            ("Accepted", v),
+            ("Filled", v),
+            ("Filled", v)
+        ]
+    );
+    assert_eq!(
+        runs[0].1,
+        [
+            taker_usdc(
+                "0-54698712",
+                "0.060904329",
+                "76.720000000",
+                "0.00000000 USDC"
+            ),
+            taker_usdc(
+                "0-54698713",
+                "0.003609844",
+                "76.717442637",
+                "0.00024600 USDC"
+            ),
+        ]
+    );
+    assert_eq!(runs[0].3, 0, "terminal");
+    assert_eq!(runs[0], runs[1]);
+}
+
+/// Spec §1.6 step 7, Invariant 17: the poll `connect` restarts is woken as
+/// the poll after a send is.
+#[tokio::test(start_paused = true)]
+async fn a_poll_restarted_at_connect_is_woken_by_a_notification() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let order = ioc_buy("O-WAKE", spot, qty());
+    let ((mut client, mut rx, _cache, feed), signature) =
+        hinted_with_a_poll(&rpc, pending_script(), &order).await;
+    client.disconnect().await.unwrap();
+    drain(&mut rx);
+    client.connect().await.expect("reconnect");
+    eventually(|| rpc.status_calls(&signature) == 2).await;
+    let t0 = tokio::time::Instant::now();
+    tokio::time::sleep_until(t0 + Duration::from_millis(100)).await;
+    assert_eq!(rpc.status_calls(&signature), 2);
+    assert!(feed.notify(&signature, 905, Vec::new()));
+    ready_tasks_run().await;
+    assert_eq!(rpc.status_calls(&signature), 3, "at once");
+    assert_eq!(rpc.calls(Method::SendTransaction), 1);
+}
+
+/// Spec §1.6 step 7: a poll is registered to be woken while it runs, and no
+/// longer: not after its outcome (confirmed, expired), not for a send
+/// rejected before any poll, and not after the teardown aborts it.
+#[tokio::test(start_paused = true)]
+async fn a_poll_is_registered_while_it_runs_and_no_longer() {
+    let spot = spot_id().await;
+    let placed = program_data_lines(&[bytemuck::bytes_of(&place_report(100_000_000))]);
+    let rejected = SendError::Definitive {
+        reason: "insufficient funds for fee".to_string(),
+        err: None,
+    };
+    let accepted_canceled = [("Accepted", vid(VID)), ("Canceled", vid(VID))];
+    let canceled = [("Canceled", None)];
+    let rejected_event = [("Rejected", None)];
+    let ended = [
+        (
+            SendScript::confirmed(TX_SLOT, placed),
+            None,
+            &accepted_canceled[..],
+        ),
+        (SendScript::expires(), None, &canceled[..]),
+        (SendScript::default(), Some(rejected), &rejected_event[..]),
+    ];
+    for (script, send, events) in ended {
+        let rpc = Arc::new(ScriptedRpc::mainnet());
+        rpc.set_send_scripts(vec![script]);
+        if let Some(e) = send {
+            rpc.push_send(Err(e));
+        }
+        let (mut client, mut rx, cache, _feed) = test_client_hinted(rpc.clone());
+        client.connect().await.expect("connect");
+        drain(&mut rx);
+        submit(&client, &cache, &ioc_buy("O-ENDS", spot, qty()));
+        eventually(|| client.task_count() == HINTED_TASKS).await;
+        let shown = shape(&drained_orders(&mut rx));
+        assert_eq!(shown[0], ("Submitted", None));
+        assert_eq!(&shown[1..], events);
+        let wakes = client.poll_wakes().expect("connected");
+        assert_eq!(wakes.polls(), 0, "after {events:?}");
+    }
+
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let order = ioc_buy("O-WAKE", spot, qty());
+    let ((mut client, _rx, _cache, _feed), _signature) =
+        hinted_with_a_poll(&rpc, pending_script(), &order).await;
+    let wakes = client.poll_wakes().expect("connected");
+    assert_eq!(wakes.polls(), 1, "while it runs");
+    client.disconnect().await.unwrap();
+    eventually(|| wakes.polls() == 0).await;
+    assert_eq!(client.in_flight(), 1, "the entry is retained");
+}
+
+/// The info records this thread logged that hold `tag`.
+fn infos_tagged(tag: &str) -> Vec<String> {
+    captured_logs()
+        .into_iter()
+        .filter(|(level, msg)| *level == log::Level::Info && msg.contains(tag))
+        .map(|(_, msg)| msg)
+        .collect()
+}
+
+/// The two lines that measure the path, at `info`: a woken poll's, after
+/// the woken status read, with the notification's slot and what the read
+/// found; a hint's read, with its attempt and its time from the
+/// notification, or that it was not read.
+#[tokio::test(start_paused = true)]
+async fn the_wake_and_the_hint_read_are_logged_with_their_fields() {
+    let spot = spot_id().await;
+    capture_logs();
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let order = ioc_buy("O-WAKE", spot, qty());
+    let ((_client, _rx, _cache, feed), signature) =
+        hinted_with_a_poll(&rpc, pending_script(), &order).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(feed.notify(&signature, 905, Vec::new()));
+    ready_tasks_run().await;
+    assert_eq!(
+        infos_tagged("[log:wake]"),
+        [format!(
+            "deriverse: poll of {signature} woken by its log notification at slot 905: the \
+             status read found no status [log:wake]"
+        )]
+    );
+
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let (_client, _rx, _cache, feed) = hinted_with_an_order_on_chain(&rpc).await;
+    let lines = swap_logs(700, 0, 10_000_000, 56, 5_000, false);
+    let read = (905, None, lines.clone(), venue_invocations(&lines));
+    rpc.set_transaction("SWAP", Seq::of([None, Some(read)]));
+    rpc.set_transaction("LOST", Seq::of([None]));
+    assert!(feed.notify("SWAP", 905, lines.clone()));
+    assert!(feed.notify("LOST", 906, lines));
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    assert_eq!(
+        infos_tagged("[log:hint-read]"),
+        [
+            "deriverse: hinted tx SWAP at slot 905: read at attempt 2 of 3, 500 ms after its \
+             notification [log:hint-read]",
+            "deriverse: hinted tx LOST at slot 906: not read in 3 attempts [log:hint-read]",
+        ]
+    );
 }
 
 // ── Client: logs the runtime cut (spec §1.5, §1.9 Apply) ──

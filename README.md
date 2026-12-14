@@ -455,10 +455,9 @@ in two cases:
 - the slot heartbeat is silent;
 - the socket is not serving the instrument: two snapshot checks found the top
   price moved, and the socket delivered no notification for it since the first
-  of them. A notification clears it, and so does the next `connect`; a
-  `reset` clears it with the subscription; nothing else does. On a socket
-  that recovered while the book is quiet, it stays
-  raised until one of the two.
+  of them. A notification clears it, and so do the next `connect` and a
+  `reset`, which ends the subscription; nothing else does. On a socket that
+  recovered while the book is quiet, it stays raised until one of them.
 
 A quiet book, a failed snapshot read and the commitment level do not flag it.
 What the flag does not see:

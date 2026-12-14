@@ -23,9 +23,9 @@
   beside `with_rpc` for tests. `examples/quoter` takes `--send-rpc-url` and
   `--send-api-key-file` on `run`, `rebalance` and `cancel-all`, and the config key
   `skip_preflight` for `run`; `harness::exec_config` takes the send flags. On any endpoint, a
-  send answered an HTTP status that is no success with a body that is no JSON (a page at a
-  mistyped path) now names the status in its transport failure (`HTTP 404: …`), where it named
-  a decode failure; the outcome stays unknown.
+  send answered a 3xx status, or a 4xx one other than 401, 403 and 429, with a body that is no
+  JSON (a page at a mistyped path) now names the status in its transport failure
+  (`HTTP 404: …`), where it named a decode failure; the outcome stays unknown.
 
 - **`blockhash_refresh_ms`, an execution-config key: a transaction signed against a kept
   blockhash read, with no read before its send.** At 0, the default, every transaction is signed

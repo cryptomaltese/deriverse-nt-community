@@ -328,10 +328,11 @@ lands, and can:
 - **drop or delay any transaction.** A dropped one resolves by its expiry
   proof, read from `rpc_url`'s endpoint: a submit `OrderCanceled`, a cancel
   or a replace rejected `DERIVERSE_EXPIRED`.
-- **reject an operation it forwarded.** A reply of 401, 403 or 429, or a
-  JSON-RPC error, to a first send rejects it with the reply's text, whether
-  or not the endpoint passed the transaction on; one it passed on can still
-  land.
+- **reject an operation it forwarded.** A reply to a first send of 401, 403
+  or 429, or one of a status below 500 that holds a JSON-RPC error, rejects
+  the operation with the reply's text (`Blockhash not found` apart: below),
+  whether or not the endpoint passed the transaction on; one it passed on
+  can still land.
 
 It cannot change a transaction (the wallet's signature covers every byte),
 and it cannot forge a status, a log line, a balance or a blockhash: every
@@ -552,11 +553,11 @@ endpoint's reply is the one a send error is read from.
 `send_rpc_url`'s endpoint alone, as `x-api-key`, and `api_key_path`'s key
 never goes there. `send_api_key_path` without `send_rpc_url` is an error.
 `connect` makes no call to the send endpoint, so a wrong `send_rpc_url` or a
-wrong key shows at the first send. An HTTP 401, 403 or 429 rejects the
-operation with the reply's text. Any other reply that is no JSON-RPC answer
-leaves the outcome unknown: one `warn` line names its HTTP status when that
-is no success, and the operation ends by the expiry proof unless a status
-read finds the transaction.
+wrong key shows at the first send, by what the endpoint answers: a rejected
+operation (a 401 or a 403, say), or a `warn` line (`deriverse send transport
+failure (HTTP 404: …); outcome unknown` for an HTML page at a mistyped path)
+and an operation that ends by the expiry proof unless a status read finds
+the transaction.
 
 The first send is preflighted at the client's commitment: the endpoint
 simulates the transaction and refuses one the venue would refuse, before it

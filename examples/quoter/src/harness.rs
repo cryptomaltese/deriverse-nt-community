@@ -20,6 +20,7 @@ use nautilus_model::orders::{Order, OrderAny};
 use serde_json::{json, Value};
 use tokio::signal::unix::{signal, SignalKind};
 
+use crate::cli::SendArgs;
 use crate::config::Config;
 use crate::exit::{ids, outstanding, removal_command};
 use crate::ledger::Side;
@@ -30,18 +31,25 @@ pub const ACCOUNT_ID: &str = "DERIVERSE-001";
 const TRADER_ID: &str = "DRV-QUOTER-001";
 
 /// The execution client's config for `keypair`: the adapter's defaults,
-/// and with `cfg` (a `run`) its compute-unit limit and price and its
-/// blockhash refresh.
+/// the send endpoint of `send`, and with `cfg` (a `run`) its compute-unit
+/// limit and price, its blockhash refresh and its `skip_preflight`.
 #[must_use]
-pub fn exec_config(keypair: &Path, cfg: Option<&Config>) -> DeriverseExecClientConfig {
+pub fn exec_config(
+    keypair: &Path,
+    cfg: Option<&Config>,
+    send: &SendArgs,
+) -> DeriverseExecClientConfig {
     let mut exec = DeriverseExecClientConfig {
         keypair_path: Some(keypair.to_path_buf()),
+        send_rpc_url: send.rpc_url.clone(),
+        send_api_key_path: send.api_key_path.clone(),
         ..Default::default()
     };
     if let Some(cfg) = cfg {
         exec.compute_unit_limit = cfg.compute_unit_limit;
         exec.priority_fee_microlamports = cfg.priority_fee_microlamports;
         exec.blockhash_refresh_ms = cfg.blockhash_refresh_ms;
+        exec.skip_preflight = cfg.skip_preflight;
     }
     exec
 }
@@ -312,14 +320,14 @@ mod tests {
                 "priority_fee_microlamports = 10000",
             );
         let cfg = crate::config::parse(&text).expect("config");
-        let run = exec_config(key, Some(&cfg));
+        let run = exec_config(key, Some(&cfg), &SendArgs::default());
         assert_eq!(run.keypair_path.as_deref(), Some(key));
         assert_eq!(
             (run.compute_unit_limit, run.priority_fee_microlamports),
             (40_000, 10_000)
         );
         // `rebalance` and `cancel-all` take no budget from a config.
-        let oneshot = exec_config(key, None);
+        let oneshot = exec_config(key, None, &SendArgs::default());
         assert_eq!(oneshot.keypair_path.as_deref(), Some(key));
         assert_eq!(
             (
@@ -340,9 +348,67 @@ mod tests {
         let text = example.replace("blockhash_refresh_ms = 0 ", "blockhash_refresh_ms = 400 ");
         assert_ne!(text, example);
         let cfg = crate::config::parse(&text).expect("config");
-        assert_eq!(exec_config(key, Some(&cfg)).blockhash_refresh_ms, 400);
+        let none = SendArgs::default();
+        assert_eq!(
+            exec_config(key, Some(&cfg), &none).blockhash_refresh_ms,
+            400
+        );
         // `rebalance` and `cancel-all` read a blockhash per transaction.
-        assert_eq!(exec_config(key, None).blockhash_refresh_ms, 0);
+        assert_eq!(exec_config(key, None, &none).blockhash_refresh_ms, 0);
+    }
+
+    /// The send endpoint's flags reach the execution client of every
+    /// command that sends, and the config's `skip_preflight` that of `run`;
+    /// the `exec` start-up line names the send endpoint's host and whether
+    /// its key goes to it, never the key.
+    #[test]
+    fn the_send_endpoint_and_skip_preflight_reach_the_execution_client() {
+        let key = Path::new("/w/key.json");
+        let send_key =
+            std::env::temp_dir().join(format!("{}-drv-quoter-send-key", std::process::id()));
+        std::fs::write(&send_key, "k-send-4c7e-secret\n").expect("key file");
+        let send = SendArgs {
+            rpc_url: Some("https://send.example:8443/v1".to_owned()),
+            api_key_path: Some(send_key.clone()),
+        };
+        let example = include_str!("../config/example.toml");
+        let text = example.replace("skip_preflight = false ", "skip_preflight = true ");
+        assert_ne!(text, example);
+        let cfg = crate::config::parse(&text).expect("config");
+        let run = exec_config(key, Some(&cfg), &send);
+        assert_eq!(
+            (
+                run.send_rpc_url.as_deref(),
+                run.send_api_key_path.as_deref(),
+                run.skip_preflight
+            ),
+            (
+                Some("https://send.example:8443/v1"),
+                Some(send_key.as_path()),
+                true
+            )
+        );
+        // `rebalance` and `cancel-all` send there too, preflighted.
+        let oneshot = exec_config(key, None, &send);
+        assert_eq!(oneshot.send_rpc_url, run.send_rpc_url);
+        assert_eq!(oneshot.send_api_key_path, run.send_api_key_path);
+        assert!(!oneshot.skip_preflight);
+        // The `exec` line `build_node` prints.
+        let line = run
+            .with_endpoint(&EndpointArgs::default())
+            .endpoints()
+            .expect("endpoints");
+        assert_eq!(
+            line,
+            "rpc rpc-mainnet.deriverse.io (no api key), ws rpc-mainnet.deriverse.io (no api \
+             key), send send.example:8443 (api key)"
+        );
+        assert!(!line.contains("4c7e"), "{line}");
+        let unsent = exec_config(key, Some(&cfg), &SendArgs::default());
+        assert_eq!(
+            unsent.endpoints().expect("endpoints"),
+            "rpc rpc-mainnet.deriverse.io (no api key), ws rpc-mainnet.deriverse.io (no api key)"
+        );
     }
 
     /// A writer that notes, at each write, whether the interrupt was set,

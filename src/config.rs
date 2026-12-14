@@ -1,12 +1,13 @@
 //! Client configs (spec §2.5 — field names/types verbatim).
 //! `program_id`/`program_version` default to the mainnet constants;
-//! overriding BOTH selects devnet. `keypair_path` and `api_key_path` are
-//! PATHS (the values never appear in this crate's logs, Debug or errors —
-//! Invariant 10, with its two limits outside the crate; the paths
-//! themselves are not secret and may be shown). `rpc_url` and `ws_url`
-//! carry no credential: a keyed provider is authenticated by `api_key_path`
-//! (spec §2.6), and the key goes to the endpoints the config names, never
-//! to a default one.
+//! overriding BOTH selects devnet. `keypair_path`, `api_key_path` and
+//! `send_api_key_path` are PATHS (the values never appear in this crate's
+//! logs, Debug or errors — Invariant 10, with its two limits outside the
+//! crate; the paths themselves are not secret and may be shown). `rpc_url`,
+//! `ws_url` and `send_rpc_url` carry no credential: a keyed provider is
+//! authenticated by `api_key_path`, a keyed send endpoint by
+//! `send_api_key_path` (spec §2.6), and each key goes to the endpoints the
+//! config names for it, never to a default one.
 
 use std::path::PathBuf;
 
@@ -385,6 +386,9 @@ pub struct DeriverseExecClientConfig {
     pub rpc_url: Option<String>,
     pub ws_url: Option<String>,
     pub api_key_path: Option<PathBuf>, // RPC provider key file; None = keyless
+    pub send_rpc_url: Option<String>,  // §1.6 steps 6–7; None = sends go to rpc_url
+    pub send_api_key_path: Option<PathBuf>, // send endpoint's key file; None = keyless
+    pub skip_preflight: bool,          // §1.6 step 6; default false
     pub program_id: Option<String>,    // default PROGRAM_ID (mainnet)
     pub program_version: Option<u32>,  // default PROGRAM_VERSION (mainnet)
     pub commitment: Commitment,
@@ -406,6 +410,9 @@ impl Default for DeriverseExecClientConfig {
             rpc_url: None,
             ws_url: None,
             api_key_path: None,
+            send_rpc_url: None,
+            send_api_key_path: None,
+            skip_preflight: false,
             program_id: None,
             program_version: None,
             commitment: Commitment::Confirmed,
@@ -448,20 +455,39 @@ impl DeriverseExecClientConfig {
         )
     }
 
+    /// The key file of the send endpoint: `send_api_key_path`. `Err` when it
+    /// is set and `send_rpc_url` is not.
+    fn send_key_path(&self) -> anyhow::Result<Option<&PathBuf>> {
+        anyhow::ensure!(
+            self.send_api_key_path.is_none() || self.send_rpc_url.is_some(),
+            "send_api_key_path is set and send_rpc_url is not: a send key is sent only to the \
+             send endpoint the config names"
+        );
+        Ok(self.send_api_key_path.as_ref())
+    }
+
     /// Where this config points, for an operator to read: `rpc <host> (api
-    /// key), ws <host> (no api key)`. `Err` as the client builders are.
+    /// key), ws <host> (no api key)`, then `, send <host> (api key)` when
+    /// `send_rpc_url` is set. `Err` as the client builders are.
     pub fn endpoints(&self) -> anyhow::Result<String> {
         let rpc = endpoint_host("rpc_url", &self.effective_rpc_url(), HTTP_SCHEMES)?;
         let ws = endpoint_host("ws_url", &self.effective_ws_url(), WS_SCHEMES)?;
-        Ok(format!(
+        let mut line = format!(
             "rpc {}, ws {}",
             describe_endpoint(&rpc, self.rpc_key_path()?.is_some()),
             describe_endpoint(&ws, self.ws_key_path()?.is_some()),
-        ))
+        );
+        let send_keyed = self.send_key_path()?.is_some();
+        if let Some(url) = &self.send_rpc_url {
+            let send = endpoint_host("send_rpc_url", url, HTTP_SCHEMES)?;
+            line.push_str(&format!(", send {}", describe_endpoint(&send, send_keyed)));
+        }
+        Ok(line)
     }
 
     /// The HTTP client of this config's endpoint, authenticated by the key
-    /// of `api_key_path` when `rpc_url` is set. `Err` when `rpc_url` is not
+    /// of `api_key_path` when `rpc_url` is set; its first send skips
+    /// preflight with `skip_preflight`. `Err` when `rpc_url` is not
     /// an absolute `http` or `https` URL, at an `http_timeout_secs` of 0,
     /// and at `Commitment::Processed`:
     /// the expiry proof (spec Invariant 5) reads the block height at this
@@ -473,13 +499,37 @@ impl DeriverseExecClientConfig {
             "DeriverseExecClientConfig.commitment is processed: execution reads at confirmed \
              or finalized"
         );
-        DeriverseRpcClient::new(
+        let client = DeriverseRpcClient::new(
             self.effective_rpc_url(),
             self.effective_program_id(),
             self.commitment,
             self.http_timeout_secs,
             load_api_key(self.rpc_key_path()?)?,
-        )
+        )?;
+        Ok(client.with_skip_preflight(self.skip_preflight))
+    }
+
+    /// The HTTP client of the send endpoint (spec §1.6 steps 6 and 7) when
+    /// `send_rpc_url` is set, authenticated by the key of
+    /// `send_api_key_path`; its first send skips preflight with
+    /// `skip_preflight`. `None` when `send_rpc_url` is not set: the client
+    /// of [`Self::rpc_client`] sends. `Err` when `send_api_key_path` is set
+    /// and `send_rpc_url` is not, when `send_rpc_url` is not an absolute
+    /// `http` or `https` URL, and at an `http_timeout_secs` of 0.
+    pub fn send_rpc_client(&self) -> anyhow::Result<Option<DeriverseRpcClient>> {
+        let key_path = self.send_key_path()?;
+        let Some(url) = &self.send_rpc_url else {
+            return Ok(None);
+        };
+        let client = DeriverseRpcClient::of_field(
+            "send_rpc_url",
+            url.clone(),
+            self.effective_program_id(),
+            self.commitment,
+            self.http_timeout_secs,
+            load_api_key(key_path)?,
+        )?;
+        Ok(Some(client.with_skip_preflight(self.skip_preflight)))
     }
 
     /// The websocket client of this config's endpoint, for the client's
@@ -994,6 +1044,92 @@ mod tests {
         assert!(nowhere.endpoints().is_err());
     }
 
+    /// A send endpoint's key and no send endpoint: nothing to send it to.
+    /// `send_rpc_client()` and `endpoints()` refuse it by the field's name;
+    /// neither key's value is in that error, nor in the `Debug` of the
+    /// config or of the clients it builds.
+    #[test]
+    fn a_send_key_without_a_send_endpoint_is_an_error_and_no_key_is_shown() {
+        let file = |name: &str, key: &str| {
+            let path = std::env::temp_dir().join(format!("{}-apikey-{name}", std::process::id()));
+            std::fs::write(&path, format!("{key}\n")).expect("write key file");
+            path
+        };
+        let read_key = file("shown-read", "k-read-71f0-secret");
+        let send_key = file("shown-send", "k-send-6f3d-secret");
+        let nowhere = DeriverseExecClientConfig {
+            rpc_url: Some("https://rpc.example".to_string()),
+            api_key_path: Some(read_key.clone()),
+            send_api_key_path: Some(send_key.clone()),
+            ..Default::default()
+        };
+        for err in [
+            nowhere.send_rpc_client().map(|_| ()).expect_err("send"),
+            nowhere.endpoints().map(|_| ()).expect_err("endpoints"),
+        ] {
+            let err = err.to_string();
+            assert!(err.starts_with("send_api_key_path is set"), "{err}");
+            assert!(!err.contains("71f0") && !err.contains("6f3d"), "{err}");
+        }
+        let both = DeriverseExecClientConfig {
+            send_rpc_url: Some("https://send.example".to_string()),
+            ..nowhere
+        };
+        let shown = format!(
+            "{both:?} {:?} {:?}",
+            both.rpc_client().expect("read client"),
+            both.send_rpc_client().expect("send client")
+        );
+        assert!(
+            !shown.contains("71f0") && !shown.contains("6f3d"),
+            "{shown}"
+        );
+    }
+
+    /// The exec config names the send endpoint after the websocket when one
+    /// is set: its host and whether its own key goes to it, and nothing
+    /// else of its URL; `api_key_path` does not key it. A value that is not
+    /// an absolute `http` or `https` URL is refused by the field's name.
+    #[test]
+    fn endpoints_names_the_send_endpoint_and_whether_its_own_key_goes_to_it() {
+        let send = DeriverseExecClientConfig {
+            rpc_url: Some("https://rpc.example".to_string()),
+            api_key_path: unreadable_key(),
+            send_rpc_url: Some(
+                "https://u:pw-SECRET@send.example:8443/v1-SECRET?t=q-SECRET".to_string(),
+            ),
+            ..Default::default()
+        };
+        assert_eq!(
+            send.endpoints().expect("keyless send endpoint"),
+            "rpc rpc.example (api key), ws rpc-mainnet.deriverse.io (no api key), send \
+             send.example:8443 (no api key)"
+        );
+        let keyed = DeriverseExecClientConfig {
+            send_api_key_path: unreadable_key(),
+            ..send
+        };
+        assert_eq!(
+            keyed.endpoints().expect("keyed send endpoint"),
+            "rpc rpc.example (api key), ws rpc-mainnet.deriverse.io (no api key), send \
+             send.example:8443 (api key)"
+        );
+        for value in ["sk_live_abc123", "wss://send.example", "foo://SECRET123"] {
+            let config = DeriverseExecClientConfig {
+                send_rpc_url: Some(value.to_string()),
+                ..Default::default()
+            };
+            for refused in [
+                config.endpoints().map(|_| ()),
+                config.send_rpc_client().map(|_| ()),
+            ] {
+                let err = refused.expect_err("no send transport").to_string();
+                assert!(err.starts_with("send_rpc_url"), "{value}: {err}");
+                assert!(!err.contains(value), "{value}: {err}");
+            }
+        }
+    }
+
     /// A key given where the URL goes parses as a host name. Such a value
     /// builds no transport, and the error names its field alone.
     #[test]
@@ -1152,6 +1288,8 @@ mod tests {
         assert_eq!(e.blockhash_refresh_ms, 0);
         assert_eq!(e.order_state_interval_secs, 5);
         assert!(!e.memo_tag);
+        assert_eq!((e.send_rpc_url, e.send_api_key_path), (None, None));
+        assert!(!e.skip_preflight);
     }
 
     #[test]

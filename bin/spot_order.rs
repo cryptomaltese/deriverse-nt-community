@@ -351,6 +351,7 @@ async fn main() -> anyhow::Result<()> {
     let ledger: TxLedger<String> = TxLedger::new();
     let sender = TxSender {
         rpc: Arc::clone(&rpc),
+        send_rpc: Arc::clone(&rpc),
         poll_interval_ms: cfg.signature_poll_interval_ms,
     };
 

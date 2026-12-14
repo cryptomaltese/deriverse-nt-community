@@ -378,14 +378,18 @@ struct Sent<'a> {
     resends: u32,
 }
 
+/// `send_rpc` takes the first send and every resend (spec §1.6 steps 6 and
+/// 7); `rpc` every read.
 pub struct TxSender<R: SolanaRpc + ?Sized> {
     pub rpc: Arc<R>,
+    pub send_rpc: Arc<R>,
     pub poll_interval_ms: u64,
 }
 
 impl<R: SolanaRpc + ?Sized> TxSender<R> {
     /// Send, then poll to a terminal outcome, resending the same bytes
-    /// while the poll sees no status (spec §1.6). Error taxonomy:
+    /// while the poll sees no status (spec §1.6). The send's reply is
+    /// `send_rpc`'s. Error taxonomy:
     /// - a definitive RPC error response → `Rejected` (reason the
     ///   endpoint's text), but one whose `err` is `"BlockhashNotFound"`:
     ///   nothing was forwarded, and the poll resends at its first iteration,
@@ -403,7 +407,7 @@ impl<R: SolanaRpc + ?Sized> TxSender<R> {
         let bytes = tx.base64();
         let first = Instant::now();
         let mut last = Some(first);
-        match self.rpc.send_transaction(&bytes).await {
+        match self.send_rpc.send_transaction(&bytes).await {
             Ok(sig) if sig == signature => {}
             Ok(sig) => log::warn!(
                 "deriverse send of {signature}: the node echoed a foreign signature ({sig}); \
@@ -537,8 +541,9 @@ impl<R: SolanaRpc + ?Sized> TxSender<R> {
         }
     }
 
-    /// Send `bytes` again, skipping preflight, at each notification of
-    /// `resend`, then clear `unanswered`. Its reply decides nothing.
+    /// Send `bytes` again through `send_rpc`, skipping preflight, at each
+    /// notification of `resend`, then clear `unanswered`. Its reply decides
+    /// nothing.
     async fn resends(
         &self,
         signature: &str,
@@ -548,7 +553,7 @@ impl<R: SolanaRpc + ?Sized> TxSender<R> {
     ) -> Infallible {
         loop {
             resend.notified().await;
-            let reply = self.rpc.resend_transaction(bytes).await;
+            let reply = self.send_rpc.resend_transaction(bytes).await;
             log::debug!("deriverse tx: resend of signature={signature} answered: {reply:?}");
             unanswered.store(false, Ordering::SeqCst);
         }
@@ -794,6 +799,7 @@ mod tests {
         let rpc: Arc<dyn SolanaRpc> = Arc::new(NodeRpc::new(100, 2));
         let sender = TxSender {
             rpc: Arc::clone(&rpc),
+            send_rpc: Arc::clone(&rpc),
             poll_interval_ms: 1,
         };
         let outcome = sender.poll_to_outcome("sig111", 105).await;
@@ -809,6 +815,7 @@ mod tests {
         let rpc = Arc::new(NodeRpc::new(100, 2));
         let sender = TxSender {
             rpc: Arc::clone(&rpc),
+            send_rpc: Arc::clone(&rpc),
             poll_interval_ms: 1,
         };
         let lvbh = 105u64;
@@ -827,6 +834,7 @@ mod tests {
         let rpc = Arc::new(NodeRpc::new(100, 2));
         let sender = TxSender {
             rpc: Arc::clone(&rpc),
+            send_rpc: Arc::clone(&rpc),
             poll_interval_ms: 0,
         };
         let start = tokio::time::Instant::now();
@@ -848,7 +856,8 @@ mod tests {
         // predicate directly at the boundary by giving exactly two heights.
         let rpc = Arc::new(NodeRpc::new(105, 2));
         let sender = TxSender {
-            rpc,
+            rpc: Arc::clone(&rpc),
+            send_rpc: rpc,
             poll_interval_ms: 1,
         };
         // heights: 105 (== lvbh ⇒ pending), 106 (> lvbh ⇒ slot_A; expired
@@ -869,6 +878,7 @@ mod tests {
     ) -> Result<TxOutcome, tokio::time::error::Elapsed> {
         let sender = TxSender {
             rpc: Arc::clone(rpc),
+            send_rpc: Arc::clone(rpc),
             poll_interval_ms: 1,
         };
         tokio::time::timeout(POLL_BOUND, sender.poll_to_outcome("sig111", lvbh)).await
@@ -1040,10 +1050,12 @@ mod tests {
     /// proven only by a status read taken AFTER height > lvbh.
     #[tokio::test]
     async fn landing_between_status_and_height_reads_is_confirmed_not_expired() {
+        let rpc = Arc::new(RaceRpc {
+            status_calls: AtomicU64::new(0),
+        });
         let sender = TxSender {
-            rpc: Arc::new(RaceRpc {
-                status_calls: AtomicU64::new(0),
-            }),
+            rpc: Arc::clone(&rpc),
+            send_rpc: rpc,
             poll_interval_ms: 1,
         };
         let outcome = sender.poll_to_outcome("sig111", 105).await;
@@ -1065,6 +1077,7 @@ mod tests {
         });
         let sender = TxSender {
             rpc: Arc::clone(&rpc),
+            send_rpc: Arc::clone(&rpc),
             poll_interval_ms: 1,
         };
         let outcome = sender.poll_to_outcome("sig111", 105).await;
@@ -1177,6 +1190,7 @@ mod tests {
         });
         let sender = TxSender {
             rpc: Arc::clone(&rpc),
+            send_rpc: Arc::clone(&rpc),
             poll_interval_ms: 1,
         };
         let lvbh = 340_000_000u64; // block-height units; slots run ~2e7 above
@@ -1360,6 +1374,7 @@ mod tests {
         let rpc = Arc::new(rpc);
         let sender = TxSender {
             rpc: Arc::clone(&rpc),
+            send_rpc: Arc::clone(&rpc),
             poll_interval_ms: 500,
         };
         let outcome = sender.submit_and_confirm(&resend_tx(), RESEND_LVBH).await;
@@ -1502,6 +1517,7 @@ mod tests {
         ]));
         let sender = TxSender {
             rpc: Arc::clone(&rpc),
+            send_rpc: Arc::clone(&rpc),
             poll_interval_ms: 500,
         };
         let outcome = sender
@@ -1606,13 +1622,15 @@ mod tests {
     /// abandon an in-flight transaction — the loop rides through to proof.
     #[tokio::test]
     async fn transient_rpc_failure_rides_through_to_confirmed() {
+        let rpc = Arc::new(FlakyRpc {
+            status_errors: 3,
+            tx_lags: 0,
+            status_calls: AtomicU64::new(0),
+            tx_calls: AtomicU64::new(0),
+        });
         let sender = TxSender {
-            rpc: Arc::new(FlakyRpc {
-                status_errors: 3,
-                tx_lags: 0,
-                status_calls: AtomicU64::new(0),
-                tx_calls: AtomicU64::new(0),
-            }),
+            rpc: Arc::clone(&rpc),
+            send_rpc: rpc,
             poll_interval_ms: 1,
         };
         let outcome = sender.poll_to_outcome("sig111", 105).await;
@@ -1635,6 +1653,7 @@ mod tests {
         });
         let sender = TxSender {
             rpc: Arc::clone(&rpc),
+            send_rpc: Arc::clone(&rpc),
             poll_interval_ms: 1,
         };
         let outcome = sender.poll_to_outcome("sig111", 105).await;
@@ -1729,10 +1748,12 @@ mod tests {
     #[tokio::test]
     async fn confirmed_with_program_error_carries_err_verbatim() {
         let on_chain_err = serde_json::json!({"InstructionError": [1, {"Custom": 132}]});
+        let rpc = Arc::new(LandsRpc {
+            err: Some(on_chain_err.clone()),
+        });
         let sender = TxSender {
-            rpc: Arc::new(LandsRpc {
-                err: Some(on_chain_err.clone()),
-            }),
+            rpc: Arc::clone(&rpc),
+            send_rpc: rpc,
             poll_interval_ms: 1,
         };
         let outcome = sender.poll_to_outcome("sig111", 105).await;
@@ -1751,8 +1772,10 @@ mod tests {
 
     #[tokio::test]
     async fn confirmed_without_error_has_err_none() {
+        let rpc = Arc::new(LandsRpc { err: None });
         let sender = TxSender {
-            rpc: Arc::new(LandsRpc { err: None }),
+            rpc: Arc::clone(&rpc),
+            send_rpc: rpc,
             poll_interval_ms: 1,
         };
         let outcome = sender.poll_to_outcome("sig111", 105).await;

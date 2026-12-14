@@ -194,6 +194,7 @@ async fn main() -> anyhow::Result<()> {
             );
             let sender = TxSender {
                 rpc: Arc::clone(&rpc),
+                send_rpc: Arc::clone(&rpc),
                 poll_interval_ms: cfg.signature_poll_interval_ms,
             };
             match sender.submit_and_confirm(&tx, lvbh).await {

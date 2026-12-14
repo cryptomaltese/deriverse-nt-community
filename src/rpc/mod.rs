@@ -191,7 +191,9 @@ pub trait SolanaRpc: Send + Sync {
         &self,
         signature: &str,
     ) -> anyhow::Result<(u64, Option<SignatureStatus>)>;
-    /// `sendTransaction` (base64, skipPreflight = false).
+    /// `sendTransaction`: a first send (spec §1.6 step 6), base64,
+    /// skipPreflight = false at the client's commitment, or skipPreflight =
+    /// true alone on a client built to skip it.
     async fn send_transaction(&self, tx_base64: &str) -> Result<String, SendError>;
     /// `sendTransaction` of a transaction already sent (base64,
     /// skipPreflight = true, maxRetries = 0): a resend (spec §1.6 step 7),

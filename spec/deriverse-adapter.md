@@ -129,7 +129,8 @@ Perp sends 0|1 (`NewPerpOrderArgsSchema`: "0 - Limit, 1 - Market").
 `side: 0 = Bid, 1 = Ask`, `ioc: u8` flag,
 `leverage: u8` 1–100, isolated only (0 = venue max), `edge_price` = slippage bound for
 `order_type = 1`. Spot rules the program applies; its rejections surface at
-its own preflight simulation (Invariant 15):
+its own preflight simulation with `skip_preflight` false, and as the landed
+transaction's `err` with `skip_preflight` true (§1.6 step 6; Invariant 15):
 
 | Rule | Outcome |
 |---|---|
@@ -137,7 +138,7 @@ its own preflight simulation (Invariant 15):
 | sell quantity ≤ holdings; never clamped | else `InsufficientFunds` (132) |
 | instr 0 quantity ≥ `20_000_000` raw (0.02 WSOL); not stepped | else `InvalidQuantity` (130, `errors.rs:193–201`) |
 | limit price quantized to the step (kit `utils.ts:27` `getSpotPriceStep`): bids floor, asks ceil | placed at the quantized price (instr 0: bid 100.123456789 → 100.12, ask 106.9999 → 107.00) |
-| an IOC (`ioc = 1`) matches at least one level | else the instruction fails `NoTradeIOC` (210, drv-errors `errors.rs:377`); preflight rejects it and nothing lands |
+| an IOC (`ioc = 1`) matches at least one level | else the instruction fails `NoTradeIOC` (210, drv-errors `errors.rs:377`); with `skip_preflight` false, preflight rejects it and nothing lands |
 | an order with `ioc = 0` | matches in its own transaction like any other, against resting orders and the pool; what is left rests (tag 12, §1.5) |
 | `order_type = 3` at a price that would trade | not refused: placed whole at another price, the one its tag-10 line carries (the rule that picks it is open: §7) |
 | `SpotOrderCancel` of an order that does not rest on that side | `NodeWasNotFound` (175, `errors.rs:314`) |
@@ -292,7 +293,11 @@ A transaction goes through, in order (reference:
 4. Prepend `ComputeBudget` instructions: `compute_unit_limit`,
    `compute_unit_price` (priority fee) from config.
 5. ed25519-sign with the hot-wallet keypair.
-6. `sendTransaction` (skip_preflight = false, preflightCommitment = `commitment`).
+6. `sendTransaction` to the send endpoint: `send_rpc_url`'s (§2.5) when it
+   is set, else `rpc_url`'s; every other HTTP call goes to `rpc_url`'s. With
+   `skip_preflight` false: `{encoding: base64, skipPreflight: false,
+   preflightCommitment: commitment}`; with it true: `{encoding: base64,
+   skipPreflight: true}`.
 7. Confirm by signature polling: `getSignatureStatuses([sig])`
    (`searchTransactionHistory: false`, recent-status cache) on an interval
    until the status' `confirmationStatus` is `confirmed` or `finalized`, at
@@ -316,7 +321,8 @@ A transaction goes through, in order (reference:
    bound is that of a transaction no poll sees `confirmed`.
    Resend: until `slot_A` is recorded, a poll whose latest answered status
    read returned no status sends the transaction's signed bytes again,
-   `sendTransaction` (skip_preflight = true, maxRetries = 0), when
+   `sendTransaction` to the send endpoint (skip_preflight = true,
+   maxRetries = 0), when
    `REBROADCAST_INTERVAL_MS` or more have passed since its last send (step
    6's or the latest resend's); after a step-6 reply that leaves it
    `Pending` by `BlockhashNotFound`, the first such poll resends. One resend
@@ -324,14 +330,16 @@ A transaction goes through, in order (reference:
    resend's reply enters an outcome. The poll restarted at `connect`
    (Invariant 17) holds no bytes and sends nothing.
 
-Send errors (`SubmitOutcome`). A reply of status below 500 whose JSON-RPC
+Send errors (`SubmitOutcome`), read from the send endpoint's reply to the
+step-6 send. A reply of status below 500 whose JSON-RPC
 `error` has `data.err` `"BlockhashNotFound"` leaves the transaction
 `Pending` by `BlockhashNotFound`. Of every other reply the HTTP status is
 read first. A reply with status 401, 403 or 429 is `Rejected{reason}`,
 reason as below when its body carries a JSON-RPC `error`, else `HTTP
 <status>: <body excerpt>` (§2.1), and the send is not repeated. A reply with status ≥ 500 leaves the transaction `Pending`
 (Invariant 5), whatever its body holds. Of any other reply the body is read:
-a JSON-RPC `error` member (preflight or program error) is `Rejected{reason}`,
+a JSON-RPC `error` member (with `skip_preflight` false, a preflight or
+program error) is `Rejected{reason}`,
 reason = the error as endpoint text (§2.1); an undecodable body, one with
 neither an `error` nor a signature, and one whose signature is not the
 transaction's, leave the transaction `Pending`, as no reply does. A
@@ -853,6 +861,8 @@ overtaken by one, it is booked twice.
 ```rust
 pub struct DeriverseRpcClient    // JSON-RPC over HTTP; implements SolanaRpc
 // new(rpc_url, program_id, commitment, timeout_secs, api_key)     [§2.6]
+// with_skip_preflight(bool) -> Self   [§1.6 step 6's first send; new: false;
+//                                      the exec config's builders: skip_preflight]
 // methods: the SolanaRpc trait
 
 pub struct DeriverseRpcSubscriptionClient   // JSON-RPC over WS
@@ -1073,6 +1083,9 @@ pub struct DeriverseExecClientConfig {
     pub rpc_url: Option<String>,
     pub ws_url: Option<String>,
     pub api_key_path: Option<PathBuf>,  // §2.6; None = keyless endpoint
+    pub send_rpc_url: Option<String>,   // §1.6 steps 6–7; None = rpc_url's endpoint sends
+    pub send_api_key_path: Option<PathBuf>, // §2.6; None = keyless send endpoint
+    pub skip_preflight: bool,           // §1.6 step 6; default false
     pub program_id: Option<String>,     // default PROGRAM_ID (mainnet)
     pub program_version: Option<u32>,   // default PROGRAM_VERSION (mainnet)
     pub commitment: Commitment,
@@ -1092,27 +1105,35 @@ Overriding `program_id` and `program_version` together selects devnet.
 
 ### 2.6 Credential model
 
-RPC endpoint: `rpc_url` and `ws_url` carry no credential. `rpc_url` is an
-absolute `http` or `https` URL and `ws_url` an absolute `ws` or `wss` URL
-(those two in lower case), each with a host that is not empty and no port
-or a `u16` port;
-for any other value `endpoints()`, the config's builder of that transport and
-the transport's constructor (`DeriverseRpcClient::new`,
-`DeriverseRpcSubscriptionClient::new`) are `Err`, and the error names the
-field and no part of the value. A transport's constructor given an `http` or a
-`ws` URL logs one `warn` record naming the field and `<host>[:<port>]`.
-`api_key_path` names
+RPC endpoint: `rpc_url`, `ws_url` and `send_rpc_url` carry no credential.
+`rpc_url` and `send_rpc_url` are absolute `http` or `https` URLs and `ws_url`
+an absolute `ws` or `wss` URL (those two in lower case), each with a host
+that is not empty and no port or a `u16` port;
+for any other value `endpoints()`, the config's builder of that transport
+(`send_rpc_client()` for `send_rpc_url`) and the transport's constructor
+(`DeriverseRpcClient::new`, `DeriverseRpcSubscriptionClient::new`) are
+`Err`, and the error names the field and no part of the value. A transport's
+constructor given an `http` or a `ws` URL logs one `warn` record naming the
+field and `<host>[:<port>]`.
+`api_key_path` and `send_api_key_path` each name
 a file holding one API key: visible ASCII, surrounding whitespace ignored, and
 not a JSON byte array (the keypair file's format); `ApiKey::load` reads it. A
-config builds a transport with the key iff it sets that transport's URL:
-`rpc_client()` iff `rpc_url`, `subscription_client()` iff `ws_url`;
-`api_key_path` with neither URL set is `Err` from every builder. The key is
+config builds a transport with the key of `api_key_path` iff it sets that
+transport's URL: `rpc_client()` iff `rpc_url`, `subscription_client()` iff
+`ws_url`; `api_key_path` with neither URL set is `Err` from every builder.
+`send_rpc_client()` builds the send endpoint's transport iff `send_rpc_url`
+is set (else none: `rpc_client()`'s transport sends), with the key of
+`send_api_key_path` iff it is set, and never with `api_key_path`'s;
+`send_api_key_path` with `send_rpc_url` unset is `Err` from
+`send_rpc_client()` and `endpoints()`. A key is
 sent as the `x-api-key` header of every HTTP request and every websocket
 handshake of a transport built with it, and held nowhere but the `ApiKey`
 (Invariant 10).
 
 `endpoints()` of a config is `rpc <host>[:<port>] (api key)` or
-`(no api key)`, followed by `, ws …` in the same form: no other part of a URL. A bin's command line is
+`(no api key)`, followed by `, ws …` in the same form, and in an exec config
+with `send_rpc_url` set by `, send …` in the same form, `(api key)` iff
+`send_api_key_path` is set: no other part of a URL. A bin's command line is
 `[<subcommand>] [--flag <value>]… [--switch]…`, read whole by
 `CliArgs::parse` before any request or file write. Every bin
 takes `--rpc-url <url>`, `--ws-url <url>` and `--api-key-file <path>`, and
@@ -1233,15 +1254,16 @@ the adapter authenticates the venue, not the Strategy.
    to end; none pass through `f64`.
 9. Funding: no `FundingRateUpdate` is emitted; the unit of
    `perp_funding_rate` is unverified.
-10. The keypair path and the API key path are config; the key bytes and the
+10. The keypair path and the API key paths are config; the key bytes and an
     API key's value never serialize into any URL, error or debug output, nor
     into a log record this crate writes, unless the endpoint sends the API
     key back: an error and a reject reason hold the endpoint's own text
     (endpoint text, §2.1). Outside the crate:
     the websocket library logs the handshake request, the key header
     included, at `trace` (`drv-probe` caps the handshake's log at `debug`).
-    The HTTP client sends the header to `rpc_url`'s origin only: a redirect
-    to another origin ends the request.
+    An HTTP client sends its key's header to its own URL's origin only
+    (`rpc_url`'s, `send_rpc_url`'s): a redirect to another origin ends the
+    request.
 11. A client-local ledger entry, the `TxRecord` of one submit, one cancel,
     one mass cancel or one replace, is inserted before send (`drv-spot-order
     cancel` and `drv-spot-order replace` keep none); an order has one submit

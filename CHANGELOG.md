@@ -4,6 +4,26 @@
 
 ### Added
 
+- **`send_rpc_url`, `send_api_key_path` and `skip_preflight`, execution-config keys: transactions
+  sent through an endpoint of their own, and a first send that skips the endpoint's
+  simulation.** With `send_rpc_url` set, every `sendTransaction` of the execution client, the
+  first send and each resend, goes to that endpoint; every read (the blockhash, the statuses,
+  `getTransaction`, `getEpochInfo`, the account and order state) stays on `rpc_url`'s, and the
+  websocket on `ws_url`'s. A send error is read from the send endpoint's reply.
+  `send_api_key_path` is that endpoint's key file, sent as `x-api-key` to it alone;
+  `api_key_path`'s key never goes there. `send_api_key_path` without `send_rpc_url` is an error
+  of `send_rpc_client()` (and so of `connect`) and of `endpoints()`, which names the send
+  endpoint after the websocket: `, send <host> (api key)`. With `skip_preflight` the first send
+  is `{"encoding":"base64","skipPreflight":true}` where it was preflighted at the commitment: a
+  transaction the venue refuses then lands, fails and pays its network fee, and resolves at the
+  poll by the existing rows of a landed transaction with an error. Both off by default: nothing
+  changes. In the API: `TxSender` has a `send_rpc` field beside `rpc` (the same client for the
+  old behaviour), `DeriverseRpcClient::with_skip_preflight`,
+  `DeriverseExecClientConfig::send_rpc_client`, and `DeriverseExecutionClient::with_send_rpc`
+  beside `with_rpc` for tests. `examples/quoter` takes `--send-rpc-url` and
+  `--send-api-key-file` on `run`, `rebalance` and `cancel-all`, and the config key
+  `skip_preflight` for `run`; `harness::exec_config` takes the send flags.
+
 - **`blockhash_refresh_ms`, an execution-config key: a transaction signed against a kept
   blockhash read, with no read before its send.** At 0, the default, every transaction is signed
   against a `getLatestBlockhash` read made for it, as before. From 100 to 2 500, the client reads

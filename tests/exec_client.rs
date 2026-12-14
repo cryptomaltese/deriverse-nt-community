@@ -76,7 +76,7 @@ use deriverse_nt::execution::{
 };
 use deriverse_nt::factories::DeriverseExecutionClientFactory;
 use deriverse_nt::rpc::http::definitive_reject;
-use deriverse_nt::rpc::{SendError, SolanaRpc};
+use deriverse_nt::rpc::{SendError, SignatureEntry, SignatureStatus, SolanaRpc, TransactionRead};
 use deriverse_nt::tx::accounts::{
     resolve_directory, resolve_instrument_lut, spot_client_infos_address, VenueContext,
 };
@@ -302,7 +302,8 @@ async fn scripted_rpc_drives_tx_sender_to_confirmed_and_expired() {
 
     let dyn_rpc: Arc<dyn SolanaRpc> = rpc.clone();
     let sender = TxSender {
-        rpc: dyn_rpc,
+        rpc: Arc::clone(&dyn_rpc),
+        send_rpc: dyn_rpc,
         poll_interval_ms: 1,
     };
     let tx1 = spot_ioc_tx(&ctx, 0, 1_000);
@@ -2908,6 +2909,267 @@ async fn a_send_refused_blockhash_not_found_is_pending_and_its_order_lands() {
     ] {
         assert!(info.contains(&line), "{line} in {info:?}");
     }
+}
+
+// ── Client: a send endpoint apart from the read endpoint (spec §1.6 steps 6, 7) ──
+
+/// One endpoint of a client that reads through one endpoint and sends
+/// through another: each call is recorded by its method and goes on to
+/// `chain`, the venue both endpoints reach. While `replies` holds one, a
+/// send is answered with it in place of the chain's answer.
+struct Endpoint {
+    chain: Arc<ScriptedRpc>,
+    calls: std::sync::Mutex<Vec<Method>>,
+    replies: std::sync::Mutex<std::collections::VecDeque<SendError>>,
+}
+
+impl Endpoint {
+    fn of(chain: &Arc<ScriptedRpc>) -> Arc<Self> {
+        Arc::new(Self {
+            chain: Arc::clone(chain),
+            calls: std::sync::Mutex::default(),
+            replies: std::sync::Mutex::default(),
+        })
+    }
+
+    fn call(&self, method: Method) {
+        self.calls.lock().expect("calls").push(method);
+    }
+
+    fn calls(&self) -> Vec<Method> {
+        self.calls.lock().expect("calls").clone()
+    }
+
+    /// The next of `replies`, else `answer`.
+    fn reply(&self, answer: Result<String, SendError>) -> Result<String, SendError> {
+        match self.replies.lock().expect("replies").pop_front() {
+            Some(error) => Err(error),
+            None => answer,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl SolanaRpc for Endpoint {
+    async fn get_account_info(
+        &self,
+        pubkey: &str,
+        data_slice: Option<(u64, u64)>,
+    ) -> anyhow::Result<Option<(u64, Vec<u8>)>> {
+        self.call(Method::GetAccountInfo);
+        self.chain.get_account_info(pubkey, data_slice).await
+    }
+    async fn get_program_accounts(
+        &self,
+        memcmp_offset0_base58: &str,
+        data_slice: Option<(u64, u64)>,
+    ) -> anyhow::Result<Vec<(String, Vec<u8>)>> {
+        self.call(Method::GetProgramAccounts);
+        self.chain
+            .get_program_accounts(memcmp_offset0_base58, data_slice)
+            .await
+    }
+    async fn get_latest_blockhash(&self) -> anyhow::Result<(String, u64, u64)> {
+        self.call(Method::GetLatestBlockhash);
+        self.chain.get_latest_blockhash().await
+    }
+    async fn get_block_height(&self) -> anyhow::Result<u64> {
+        self.call(Method::GetBlockHeight);
+        self.chain.get_block_height().await
+    }
+    async fn get_epoch_info(&self) -> anyhow::Result<(u64, u64)> {
+        self.call(Method::GetEpochInfo);
+        self.chain.get_epoch_info().await
+    }
+    async fn get_slot(&self) -> anyhow::Result<u64> {
+        self.call(Method::GetSlot);
+        self.chain.get_slot().await
+    }
+    async fn get_balance(&self, pubkey: &str) -> anyhow::Result<u64> {
+        self.call(Method::GetBalance);
+        self.chain.get_balance(pubkey).await
+    }
+    async fn get_signature_status(
+        &self,
+        signature: &str,
+    ) -> anyhow::Result<Option<SignatureStatus>> {
+        self.call(Method::GetSignatureStatus);
+        self.chain.get_signature_status(signature).await
+    }
+    async fn get_signature_status_searched(
+        &self,
+        signature: &str,
+    ) -> anyhow::Result<(u64, Option<SignatureStatus>)> {
+        self.call(Method::GetSignatureStatusSearched);
+        self.chain.get_signature_status_searched(signature).await
+    }
+    async fn send_transaction(&self, tx_base64: &str) -> Result<String, SendError> {
+        self.call(Method::SendTransaction);
+        let answer = self.chain.send_transaction(tx_base64).await;
+        self.reply(answer)
+    }
+    async fn resend_transaction(&self, tx_base64: &str) -> Result<String, SendError> {
+        self.call(Method::ResendTransaction);
+        let answer = self.chain.resend_transaction(tx_base64).await;
+        self.reply(answer)
+    }
+    async fn get_transaction(&self, signature: &str) -> anyhow::Result<Option<TransactionRead>> {
+        self.call(Method::GetTransaction);
+        self.chain.get_transaction(signature).await
+    }
+    async fn get_multiple_accounts(
+        &self,
+        pubkeys: &[String],
+    ) -> anyhow::Result<(u64, Vec<Option<Vec<u8>>>)> {
+        self.call(Method::GetMultipleAccounts);
+        self.chain.get_multiple_accounts(pubkeys).await
+    }
+    async fn get_signatures_for_address(
+        &self,
+        address: &str,
+        limit: usize,
+    ) -> anyhow::Result<Vec<SignatureEntry>> {
+        self.call(Method::GetSignaturesForAddress);
+        self.chain.get_signatures_for_address(address, limit).await
+    }
+}
+
+/// A connected client, at the default config, that reads through `reads`
+/// and sends through `sends` (`with_send_rpc`).
+async fn connected_through(
+    reads: Arc<Endpoint>,
+    sends: Arc<Endpoint>,
+) -> (
+    DeriverseExecutionClient,
+    UnboundedReceiver<ExecutionEvent>,
+    Rc<RefCell<Cache>>,
+) {
+    let (sender, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    replace_exec_event_sender(sender);
+    let cache = Rc::new(RefCell::new(Cache::default()));
+    let core = DeriverseExecutionClientFactory::new(account_id()).core(
+        trader_id(),
+        "DERIVERSE",
+        CacheView::new(cache.clone()),
+    );
+    let mut client = DeriverseExecutionClient::new(core, DeriverseExecClientConfig::default())
+        .expect("client")
+        .with_rpc(reads, signing_key())
+        .with_send_rpc(sends);
+    client.start().expect("start");
+    client.connect().await.expect("connect");
+    drain(&mut rx);
+    (client, rx, cache)
+}
+
+const SENDS: [Method; 2] = [Method::SendTransaction, Method::ResendTransaction];
+
+/// Spec §1.6 steps 6 and 7: with a send endpoint, the first send and the
+/// resend go to it and to no other, and every read of the submit (the
+/// blockhash, the statuses, `getEpochInfo`, `getTransaction`) goes to the
+/// read endpoint and to no other.
+#[tokio::test(start_paused = true)]
+async fn with_a_send_endpoint_the_sends_go_there_and_every_read_to_the_read_endpoint() {
+    let spot = spot_id().await;
+    let chain = Arc::new(ScriptedRpc::mainnet());
+    // Unseen by the polls at 0 to 2 s: one resend, at the poll at 2 s;
+    // confirmed at 2.5 s.
+    let mut script = SendScript::confirmed(TX_SLOT, resting_logs(VID, 0, PX_RAW));
+    let mut statuses = vec![None; 5];
+    statuses.push(Some(confirmed_status(TX_SLOT, None)));
+    script.status = Seq::of(statuses);
+    chain.set_send_scripts(vec![script]);
+    let (reads, sends) = (Endpoint::of(&chain), Endpoint::of(&chain));
+    let (client, mut rx, cache) = connected_through(reads.clone(), sends.clone()).await;
+    submit(&client, &cache, &gtc("O-SEND", spot, OrderSide::Buy));
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(
+        shape(&settled(&client, &mut rx).await),
+        [("Submitted", None), ("Accepted", vid(VID))]
+    );
+    assert_eq!(sends.calls(), SENDS);
+    let read = reads.calls();
+    for method in [
+        Method::GetLatestBlockhash,
+        Method::GetSignatureStatus,
+        Method::GetEpochInfo,
+        Method::GetTransaction,
+    ] {
+        assert!(read.contains(&method), "{method:?} not in {read:?}");
+    }
+    assert!(!read.iter().any(|m| SENDS.contains(m)), "{read:?}");
+    assert_eq!(chain.resent(), chain.sent(), "the same bytes, once each");
+}
+
+/// Spec §1.6, send errors: the outcome reads the send endpoint's reply. A
+/// definitive error there rejects the order with its reason, though the
+/// chain behind the read endpoint takes the transaction.
+#[tokio::test]
+async fn a_definitive_error_of_the_send_endpoint_rejects_the_order() {
+    let spot = spot_id().await;
+    let chain = Arc::new(ScriptedRpc::mainnet());
+    let (reads, sends) = (Endpoint::of(&chain), Endpoint::of(&chain));
+    let verbatim = "Transaction simulation failed: Error processing Instruction 2: \
+                    custom program error: 0x84";
+    sends
+        .replies
+        .lock()
+        .expect("replies")
+        .push_back(SendError::Definitive {
+            reason: verbatim.to_string(),
+            err: None,
+        });
+    let (client, mut rx, cache) = connected_through(reads.clone(), sends.clone()).await;
+    let order = limit(
+        "O-SEND-DEF",
+        spot,
+        OrderSide::Buy,
+        qty(),
+        TimeInForce::Ioc,
+        NO_FLAGS,
+    );
+    submit(&client, &cache, &order);
+    assert_eq!(
+        rejected_reason(&order_events(&mut rx, 2).await, order.client_order_id()),
+        verbatim
+    );
+    assert_eq!(client.in_flight(), 0, "terminal");
+    assert_eq!(sends.calls(), [Method::SendTransaction]);
+    let read = reads.calls();
+    assert!(!read.iter().any(|m| SENDS.contains(m)), "{read:?}");
+    assert!(!read.contains(&Method::GetSignatureStatus), "{read:?}");
+}
+
+/// Spec §1.6: a `BlockhashNotFound` reply of the send endpoint leaves the
+/// transaction pending, and its resend, at the first poll, goes to the send
+/// endpoint; the order lands.
+#[tokio::test(start_paused = true)]
+async fn a_blockhash_not_found_of_the_send_endpoint_is_pending_and_resent_there() {
+    let spot = spot_id().await;
+    let chain = Arc::new(ScriptedRpc::mainnet());
+    let mut script = SendScript::confirmed(TX_SLOT, resting_logs(VID, 0, PX_RAW));
+    script.status = Seq::of([None, Some(confirmed_status(TX_SLOT, None))]);
+    chain.set_send_scripts(vec![script]);
+    let (reads, sends) = (Endpoint::of(&chain), Endpoint::of(&chain));
+    sends
+        .replies
+        .lock()
+        .expect("replies")
+        .push_back(blockhash_not_found());
+    let (client, mut rx, cache) = connected_through(reads.clone(), sends.clone()).await;
+    submit(&client, &cache, &gtc("O-SEND-BHNF", spot, OrderSide::Buy));
+    assert_eq!(
+        shape(&settled(&client, &mut rx).await),
+        [("Submitted", None), ("Accepted", vid(VID))]
+    );
+    assert_eq!(sends.calls(), SENDS);
+    let read = reads.calls();
+    assert!(!read.iter().any(|m| SENDS.contains(m)), "{read:?}");
+    assert_eq!(
+        chain.resent(),
+        chain.sent(),
+        "the same bytes, at the first poll"
+    );
 }
 
 #[tokio::test(start_paused = true)]

@@ -1,6 +1,6 @@
 //! JSON-RPC over HTTP via `nautilus_network::http::HttpClient`. Every call
 //! POSTs a `{"jsonrpc":"2.0",...}` envelope
-//! to the configured `rpc_url`. A JSON-RPC `error` member on
+//! to the URL the client was built with. A JSON-RPC `error` member on
 //! `sendTransaction` maps to `SendError::Definitive` with the RPC error
 //! text (spec §1.6) and the simulation's transaction error, and
 //! so does a send answered HTTP 401, 403 or 429 (refused before any node
@@ -110,6 +110,8 @@ pub struct DeriverseRpcClient {
     /// Sent with each request, never held by `client`: its `Debug` prints
     /// the headers it holds.
     api_key: Option<ApiKey>,
+    /// `send_transaction` skips preflight (spec §1.6 step 6).
+    skip_preflight: bool,
     next_id: AtomicU64,
 }
 
@@ -118,8 +120,29 @@ impl DeriverseRpcClient {
     /// URL is sent as given. `Err` when `rpc_url` is not an absolute `http`
     /// or `https` URL, and at a `timeout_secs` of 0: the HTTP client ends a
     /// request at `now + timeout`, so every call would fail with a timeout
-    /// while its request may still reach the endpoint.
+    /// while its request may still reach the endpoint. `send_transaction`
+    /// is preflighted ([`Self::with_skip_preflight`]).
     pub fn new(
+        rpc_url: String,
+        program_id: String,
+        commitment: Commitment,
+        timeout_secs: u64,
+        api_key: Option<ApiKey>,
+    ) -> anyhow::Result<Self> {
+        Self::of_field(
+            "rpc_url",
+            rpc_url,
+            program_id,
+            commitment,
+            timeout_secs,
+            api_key,
+        )
+    }
+
+    /// [`Self::new`] of the URL the config field `field` names: an error
+    /// and the plain-scheme `warn` record name `field`.
+    pub(crate) fn of_field(
+        field: &str,
         rpc_url: String,
         program_id: String,
         commitment: Commitment,
@@ -130,8 +153,8 @@ impl DeriverseRpcClient {
             timeout_secs > 0,
             "http_timeout_secs is 0: every request would time out"
         );
-        let host = super::endpoint_host("rpc_url", &rpc_url, super::HTTP_SCHEMES)?;
-        super::warn_plain_scheme("rpc_url", &rpc_url, &host);
+        let host = super::endpoint_host(field, &rpc_url, super::HTTP_SCHEMES)?;
+        super::warn_plain_scheme(field, &rpc_url, &host);
         let mut headers = HashMap::new();
         headers.insert("Content-Type".to_string(), "application/json".to_string());
         let kept = vec![RETRY_AFTER_HEADER.to_string()];
@@ -147,8 +170,17 @@ impl DeriverseRpcClient {
             commitment,
             client,
             api_key,
+            skip_preflight: false,
             next_id: AtomicU64::new(1),
         })
+    }
+
+    /// This client, its `send_transaction` skipping preflight or not (spec
+    /// §1.6 step 6).
+    #[must_use]
+    pub fn with_skip_preflight(mut self, skip_preflight: bool) -> Self {
+        self.skip_preflight = skip_preflight;
+        self
     }
 
     /// The number of a `getTransaction` reply's instructions whose program
@@ -514,15 +546,16 @@ impl SolanaRpc for DeriverseRpcClient {
     }
 
     async fn send_transaction(&self, tx_base64: &str) -> Result<String, SendError> {
-        self.send(
-            tx_base64,
+        let config = if self.skip_preflight {
+            json!({"encoding": "base64", "skipPreflight": true})
+        } else {
             json!({
                 "encoding": "base64",
                 "skipPreflight": false,
                 "preflightCommitment": self.commitment.as_str(),
-            }),
-        )
-        .await
+            })
+        };
+        self.send(tx_base64, config).await
     }
 
     async fn resend_transaction(&self, tx_base64: &str) -> Result<String, SendError> {
@@ -1560,6 +1593,154 @@ mod tests {
                 json!(["AQID", {"encoding": "base64", "skipPreflight": false, "preflightCommitment": "confirmed"}]),
                 json!(["AQID", {"encoding": "base64", "skipPreflight": true, "maxRetries": 0}]),
             ]
+        );
+    }
+
+    const SIGNATURE_REPLY: &str = r#"{"jsonrpc":"2.0","id":1,"result":"sig111"}"#;
+
+    /// The `params` of each request among `bodies`, every one a
+    /// `sendTransaction`.
+    fn send_params(bodies: &std::sync::Mutex<Vec<String>>) -> Vec<Value> {
+        bodies
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|body| {
+                let req: Value = serde_json::from_str(body).unwrap();
+                assert_eq!(req["method"], "sendTransaction");
+                req["params"].clone()
+            })
+            .collect()
+    }
+
+    /// Spec §1.6 steps 6 and 7, the default config: no send endpoint is
+    /// built, and the one endpoint's client sends the first send preflighted
+    /// at the commitment and the resend skipping preflight with no retries,
+    /// as before `send_rpc_url` and `skip_preflight` existed.
+    #[tokio::test]
+    async fn by_default_the_one_endpoint_sends_the_first_send_preflighted() {
+        use crate::config::DeriverseExecClientConfig;
+        let (url, bodies, _heads) =
+            spawn_capture_server(vec![SIGNATURE_REPLY.to_string(); 2]).await;
+        let config = DeriverseExecClientConfig {
+            rpc_url: Some(url),
+            ..Default::default()
+        };
+        assert!(config.send_rpc_client().expect("no send key").is_none());
+        let client = config.rpc_client().unwrap();
+        assert_eq!(client.send_transaction("AQID").await.unwrap(), "sig111");
+        assert_eq!(client.resend_transaction("AQID").await.unwrap(), "sig111");
+        assert_eq!(
+            send_params(&bodies),
+            [
+                json!(["AQID", {"encoding": "base64", "skipPreflight": false, "preflightCommitment": "confirmed"}]),
+                json!(["AQID", {"encoding": "base64", "skipPreflight": true, "maxRetries": 0}]),
+            ]
+        );
+    }
+
+    /// Spec §1.6 step 6: with `skip_preflight` the first send is
+    /// `{"encoding":"base64","skipPreflight":true}` and nothing else; without
+    /// it, preflighted at the commitment. It holds on the client that sends:
+    /// `rpc_client()`'s without `send_rpc_url`, `send_rpc_client()`'s with
+    /// it. The resend is the same in all four.
+    #[tokio::test]
+    async fn the_first_send_skips_preflight_exactly_when_skip_preflight_is_set() {
+        use crate::config::DeriverseExecClientConfig;
+        let preflighted = json!({
+            "encoding": "base64", "skipPreflight": false, "preflightCommitment": "confirmed",
+        });
+        let skipped = json!({"encoding": "base64", "skipPreflight": true});
+        let resend = json!({"encoding": "base64", "skipPreflight": true, "maxRetries": 0});
+        for (skip_preflight, first) in [(false, preflighted), (true, skipped)] {
+            for at_send_endpoint in [false, true] {
+                let (url, bodies, _heads) =
+                    spawn_capture_server(vec![SIGNATURE_REPLY.to_string(); 2]).await;
+                let mut config = DeriverseExecClientConfig {
+                    skip_preflight,
+                    ..Default::default()
+                };
+                let client = if at_send_endpoint {
+                    config.send_rpc_url = Some(url);
+                    config.send_rpc_client().unwrap().expect("a send endpoint")
+                } else {
+                    config.rpc_url = Some(url);
+                    config.rpc_client().unwrap()
+                };
+                assert_eq!(client.send_transaction("AQID").await.unwrap(), "sig111");
+                assert_eq!(client.resend_transaction("AQID").await.unwrap(), "sig111");
+                assert_eq!(
+                    send_params(&bodies),
+                    [json!(["AQID", first]), json!(["AQID", resend])],
+                    "skip_preflight {skip_preflight}, at the send endpoint {at_send_endpoint}"
+                );
+            }
+        }
+    }
+
+    /// Spec §2.6, Invariant 10: the read endpoint's key (`api_key_path`)
+    /// goes to `rpc_url`'s endpoint only, the send endpoint's
+    /// (`send_api_key_path`) to `send_rpc_url`'s only; a send endpoint with
+    /// no key file of its own is sent no key.
+    #[tokio::test]
+    async fn each_key_is_sent_to_its_own_endpoint_only() {
+        use crate::config::DeriverseExecClientConfig;
+        let file = |name: &str, key: &str| {
+            let path = std::env::temp_dir().join(format!("{}-apikey-{name}", std::process::id()));
+            std::fs::write(&path, format!("{key}\n")).unwrap();
+            path
+        };
+        let read_key = file("own-read", "k-read-5e1a");
+        let send_key = file("own-send", "k-send-8b2c");
+        let (read_url, _bodies, read_heads) =
+            spawn_capture_server(vec![SLOT_REPLY.to_string(); 2]).await;
+        let (send_url, _bodies, send_heads) =
+            spawn_capture_server(vec![SIGNATURE_REPLY.to_string(); 2]).await;
+        let (keyless_url, _bodies, keyless_heads) =
+            spawn_capture_server(vec![SIGNATURE_REPLY.to_string()]).await;
+        let config = DeriverseExecClientConfig {
+            rpc_url: Some(read_url),
+            api_key_path: Some(read_key),
+            send_rpc_url: Some(send_url),
+            send_api_key_path: Some(send_key),
+            ..Default::default()
+        };
+        assert_eq!(
+            config.rpc_client().unwrap().get_slot().await.unwrap(),
+            361_000_500
+        );
+        let send = config.send_rpc_client().unwrap().expect("a send endpoint");
+        send.send_transaction("AQID").await.unwrap();
+        send.resend_transaction("AQID").await.unwrap();
+        let keyless = DeriverseExecClientConfig {
+            send_rpc_url: Some(keyless_url),
+            send_api_key_path: None,
+            ..config
+        };
+        assert_eq!(
+            keyless.rpc_client().unwrap().get_slot().await.unwrap(),
+            361_000_500
+        );
+        let keyless_send = keyless.send_rpc_client().unwrap().expect("a send endpoint");
+        keyless_send.send_transaction("AQID").await.unwrap();
+
+        let read_heads = read_heads.lock().unwrap();
+        let send_heads = send_heads.lock().unwrap();
+        assert_eq!((read_heads.len(), send_heads.len()), (2, 2));
+        for head in read_heads.iter() {
+            assert!(has_line(head, "x-api-key: k-read-5e1a"), "{head}");
+            assert!(!head.contains("8b2c"), "{head}");
+        }
+        for head in send_heads.iter() {
+            assert!(has_line(head, "x-api-key: k-send-8b2c"), "{head}");
+            assert!(!head.contains("5e1a"), "{head}");
+        }
+        let keyless_heads = keyless_heads.lock().unwrap();
+        assert_eq!(keyless_heads.len(), 1);
+        assert!(
+            !keyless_heads[0].contains("x-api-key"),
+            "{}",
+            keyless_heads[0]
         );
     }
 

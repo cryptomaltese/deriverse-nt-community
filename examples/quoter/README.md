@@ -227,7 +227,14 @@ drv-quoter cancel-all --keypair <path>
 Every command also takes `--rpc-url <url>`, `--ws-url <url>`,
 `--api-key-file <path>` (the Deriverse endpoints; the Hyperliquid client runs at
 its mainnet defaults), and is parsed by the adapter's `CliArgs` (the root
-README, "Operator tools"); a line it refuses exits 2.
+README, "Operator tools"); a line it refuses exits 2. `run`, `rebalance` and
+`cancel-all` also take `--send-rpc-url <url>` and `--send-api-key-file
+<path>`: the execution client's `send_rpc_url` and `send_api_key_path` (the
+root README owns what they do), its sends' endpoint and that endpoint's key
+file; `dry-run` refuses them. The node's start-up lines name each endpoint's
+host and whether a key goes to it, never the key: `data rpc …, ws …` and
+`exec rpc …, ws …`, followed by `, send <host> (api key)` or `(no api key)`
+when `--send-rpc-url` is given.
 
 | Command | Node | Does |
 |---|---|---|
@@ -334,7 +341,8 @@ at most 86 400 000 ms, every key in SOL at most 10⁹.
 Every number is finite; `requote_steps` and `tick_ms` are at least 1;
 `skew_bps`, `warmup_s` and `pause_calm_s` are ≥ 0; every other key in
 seconds, bps or USD is > 0. `compute_unit_limit` (1 to 1 400 000),
-`priority_fee_microlamports` and `blockhash_refresh_ms` (0, or 100 to 2 500) are the
+`priority_fee_microlamports`, `blockhash_refresh_ms` (0, or 100 to 2 500) and
+`skip_preflight` (a bool, default false) are the
 adapter's execution-config keys of those names (the root README owns what
 they do), given to the execution client of `run`, the adapter's defaults when
 absent; L less the base fee (Profit and loss) is at most the priority fee

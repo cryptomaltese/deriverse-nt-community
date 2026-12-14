@@ -66,6 +66,7 @@ struct Raw {
     compute_unit_limit: Option<u32>,
     priority_fee_microlamports: Option<u64>,
     blockhash_refresh_ms: Option<u64>,
+    skip_preflight: Option<bool>,
 }
 
 /// The config, validated. Quantities nano-SOL.
@@ -106,6 +107,9 @@ pub struct Config {
     /// The execution client's `blockhash_refresh_ms` for `run`; the
     /// adapter's default when the key is absent.
     pub blockhash_refresh_ms: u64,
+    /// The execution client's `skip_preflight` for `run`; the adapter's
+    /// default when the key is absent.
+    pub skip_preflight: bool,
 }
 
 impl Config {
@@ -240,6 +244,7 @@ pub fn parse(text: &str) -> anyhow::Result<Config> {
         blockhash_refresh_ms: raw
             .blockhash_refresh_ms
             .unwrap_or(adapter.blockhash_refresh_ms),
+        skip_preflight: raw.skip_preflight.unwrap_or(adapter.skip_preflight),
     };
     let floats = [
         ("quantity_sol", raw.quantity_sol),
@@ -438,6 +443,7 @@ mod tests {
             "compute_unit_limit",
             "priority_fee_microlamports",
             "blockhash_refresh_ms",
+            "skip_preflight",
         ] {
             assert!(
                 EXAMPLE.lines().any(|l| l.starts_with(&format!("{key} ="))),
@@ -628,5 +634,18 @@ mod tests {
             let e = with(ms).expect_err("out of range");
             assert!(format!("{e:#}").contains("blockhash_refresh_ms"), "{e:#}");
         }
+    }
+
+    #[test]
+    fn skip_preflight_is_the_adapters_by_default_and_a_bool() {
+        let adapter = deriverse_nt::config::DeriverseExecClientConfig::default();
+        let c = parse(MONEY).expect("defaults");
+        assert_eq!(c.skip_preflight, adapter.skip_preflight);
+        assert!(!c.skip_preflight);
+        for (value, skip) in [("true", true), ("false", false)] {
+            let c = parse(&format!("{MONEY}skip_preflight = {value}\n")).expect(value);
+            assert_eq!(c.skip_preflight, skip);
+        }
+        assert!(parse(&format!("{MONEY}skip_preflight = 1\n")).is_err());
     }
 }

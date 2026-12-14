@@ -4727,6 +4727,9 @@ pub struct DeriverseExecutionClient {
     /// [`Self::with_rpc`]: the RPC client and signer `connect` uses instead
     /// of the configured ones.
     seam: Option<(Arc<dyn SolanaRpc>, Arc<SigningKey>)>,
+    /// [`Self::with_send_rpc`]: the RPC client that sends on the seam's
+    /// path, instead of the seam's.
+    send_seam: Option<Arc<dyn SolanaRpc>>,
     /// [`Self::with_hints`]: what each `connect` takes its log
     /// notifications from, instead of a websocket.
     hint_seam: Option<HintSource>,
@@ -4815,6 +4818,7 @@ impl DeriverseExecutionClient {
             tasks: TaskRegistry::default(),
             transport: None,
             seam: None,
+            send_seam: None,
             hint_seam: None,
             ws: None,
             ledger: Arc::new(TxLedger::new()),
@@ -4833,6 +4837,15 @@ impl DeriverseExecutionClient {
     #[must_use]
     pub fn with_rpc(mut self, rpc: Arc<dyn SolanaRpc>, key: SigningKey) -> Self {
         self.seam = Some((rpc, Arc::new(key)));
+        self
+    }
+
+    /// With [`Self::with_rpc`], `connect` sends every transaction, its first
+    /// send and its resends (spec §1.6 steps 6 and 7), through `send`, and
+    /// reads through `with_rpc`'s client. Without `with_rpc` it is not read.
+    #[must_use]
+    pub fn with_send_rpc(mut self, send: Arc<dyn SolanaRpc>) -> Self {
+        self.send_seam = Some(send);
         self
     }
 
@@ -4884,19 +4897,26 @@ impl DeriverseExecutionClient {
             .last_read_slot
     }
 
-    /// The RPC client, the signer, the venue directory, the spot
-    /// instruments and their LUTs.
+    /// The RPC client, the one that sends (spec §1.6 steps 6 and 7), the
+    /// signer, the venue directory, the spot instruments and their LUTs.
     async fn open_transport(&self) -> anyhow::Result<Transport> {
         let cfg = &self.config;
-        let (rpc, key): (Arc<dyn SolanaRpc>, Arc<SigningKey>) = match &self.seam {
-            Some((rpc, key)) => (Arc::clone(rpc), Arc::clone(key)),
+        let (rpc, send, key) = match &self.seam {
+            Some((rpc, key)) => {
+                let send = self.send_seam.as_ref().unwrap_or(rpc);
+                (Arc::clone(rpc), Arc::clone(send), Arc::clone(key))
+            }
             None => {
-                let rpc = cfg.rpc_client()?;
+                let rpc: Arc<dyn SolanaRpc> = Arc::new(cfg.rpc_client()?);
+                let send: Arc<dyn SolanaRpc> = match cfg.send_rpc_client()? {
+                    Some(send) => Arc::new(send),
+                    None => Arc::clone(&rpc),
+                };
                 let path = cfg
                     .keypair_path
                     .as_deref()
                     .context("DeriverseExecClientConfig.keypair_path is not set")?;
-                (Arc::new(rpc), Arc::new(load_signing_key(path)?))
+                (rpc, send, Arc::new(load_signing_key(path)?))
             }
         };
         let program_id = Pubkey::from_str(&cfg.effective_program_id())
@@ -4926,6 +4946,7 @@ impl DeriverseExecutionClient {
         Ok(Transport {
             sender: TxSender {
                 rpc: Arc::clone(&rpc),
+                send_rpc: send,
                 poll_interval_ms: cfg.signature_poll_interval_ms,
             },
             rpc,

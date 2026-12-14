@@ -299,8 +299,8 @@ error.
 | a deposit names one token and every account is another token's | refuses it: `DifferentTokenIds` (280) |
 | a deposit's token program is the other one | refuses it: `InvalidTokenProgramId` (122) |
 
-So a wrong account of these fails the transaction, at preflight, and moves
-nothing. Not measured:
+So a wrong account of these fails the transaction, at preflight (with
+`skip_preflight`, on chain, its fee paid), and moves nothing. Not measured:
 
 - the other accounts of an order, one by one (the two trees, the two order
   accounts, the client-infos account), and a lookup table at another address;
@@ -320,16 +320,35 @@ What the program cannot check, the endpoint still decides: the first four
 items of what a hostile endpoint can do, above (decimals, which market a
 symbol names, the book a MARKET bound is taken from, outcomes and balances).
 
+A send endpoint (`send_rpc_url`, see "Point it at an RPC endpoint") is a
+second endpoint, and it is trusted with less: it reads nothing for the
+client. A hostile or faulty one sees every signed transaction before it
+lands, and can:
+
+- **drop or delay any transaction.** A dropped one resolves by its expiry
+  proof, read from `rpc_url`'s endpoint: a submit `OrderCanceled`, a cancel
+  or a replace rejected `DERIVERSE_EXPIRED`.
+- **reject an operation it forwarded.** A reply of 401, 403 or 429, or a
+  JSON-RPC error, to a first send rejects it with the reply's text, whether
+  or not the endpoint passed the transaction on; one it passed on can still
+  land.
+
+It cannot change a transaction (the wallet's signature covers every byte),
+and it cannot forge a status, a log line, a balance or a blockhash: every
+read goes to `rpc_url`'s endpoint.
+
 Transport:
 
-- `rpc_url` takes `http` as well as `https`, and `ws_url` takes `ws` as well
-  as `wss`. On a plain scheme the API key and every signed transaction travel
-  in clear, and whoever sits on the path can do what a hostile endpoint can.
-  A client built on one logs a `WARN` line that names the field and the host.
+- `rpc_url` and `send_rpc_url` take `http` as well as `https`, and `ws_url`
+  takes `ws` as well as `wss`. On a plain scheme the API key and every signed
+  transaction travel in clear, and whoever sits on the path can do what a
+  hostile endpoint can. A client built on one logs a `WARN` line that names
+  the field and the host.
 - The HTTP client honours the proxy environment variables (`HTTPS_PROXY`,
   `HTTP_PROXY`, `ALL_PROXY`, `NO_PROXY`).
-- The HTTP client sends the key header and the request to `rpc_url`'s origin
-  only (scheme, host and port). A redirect to another origin ends the call
+- Each HTTP client sends its key header and its requests to its own URL's
+  origin only (scheme, host and port): `rpc_url`'s, or `send_rpc_url`'s. A
+  redirect to another origin ends the call
   with an error, a redirect from `https` to `http` included. A redirect within
   the origin is followed, ten at most. That holds from `v0.1.3`; the tags up
   to `v0.1.2` follow a redirect to another origin with the key (see "Point it
@@ -467,9 +486,11 @@ Two limits of the feed itself:
 `rpc_url` and `ws_url`, here and in the exec config, carry no credential: no
 key in the path or query. A keyed provider is authenticated by header: put the
 key in a file (one line) and set `api_key_path`, in both configs. The adapter
-sends it as `x-api-key` on every HTTP request and websocket handshake to an
-endpoint you set, and never to a default one. With `rpc_url` set and `ws_url`
-left out, reads and orders go to your provider with the key, and the feed and
+sends it as `x-api-key` on every HTTP request and websocket handshake to the
+`rpc_url` or `ws_url` endpoint you set, and never to a default one, nor to a
+send endpoint (`send_rpc_url`, below), which has a key of its own. With
+`rpc_url` set and `ws_url` left out, reads and orders (without
+`send_rpc_url`) go to your provider with the key, and the feed and
 the execution client's log subscription run on Deriverse's endpoint without
 it. `api_key_path` with neither URL set is an
 error, and so is a key file that holds a wallet keypair. A URL that does hold a
@@ -507,7 +528,7 @@ directory read at connect), and transaction history: `getTransaction` and
 `getSignatureStatuses` with `searchTransactionHistory` (the confirm and expiry
 reads). A node without history answers both with `TransactionHistoryNotAvailable`
 (Agave `rpc/src/rpc.rs`, `check_if_transaction_history_enabled`), so an order
-whose transaction passes preflight never reaches a terminal event. The
+whose transaction its send does not refuse never reaches a terminal event. The
 execution client also asks for `logsSubscribe` (the logs that mention the
 venue program), `getMultipleAccounts` and `getSignaturesForAddress`: how it
 learns of a resting order's fill; `getMultipleAccounts` also reads the
@@ -521,9 +542,32 @@ by the `program_id` override) the client takes the socket for dead and
 reconnects: one error line each time and a short gap in the notifications,
 while the periodic read of the order accounts still finds a fill.
 
-Orders, cancels and mass cancels go out by `sendTransaction`, preflighted at
-the client's commitment. While no status read finds a sent transaction, the
-client sends it again, the same signed bytes, with `skipPreflight: true` and
+Orders, cancels, mass cancels and replaces go out by `sendTransaction`, to
+`rpc_url`'s endpoint, or to `send_rpc_url`'s when the exec config sets it: a
+provider with a faster path to the block leaders, say, while every read stays
+on `rpc_url`'s endpoint (the blockhash, the statuses, the transactions, the
+account and order state) and the log subscription on `ws_url`'s. The send
+endpoint's reply is the one a send error is read from.
+`send_api_key_path` names the send endpoint's key file; that key goes to
+`send_rpc_url`'s endpoint alone, as `x-api-key`, and `api_key_path`'s key
+never goes there. `send_api_key_path` without `send_rpc_url` is an error.
+
+The first send is preflighted at the client's commitment: the endpoint
+simulates the transaction and refuses one the venue would refuse, before it
+passes anything on. With `skip_preflight` set (off by default) the first send
+is `skipPreflight: true` alone: some rate-limited providers charge a simulated
+send several times a plain one. What that costs: a transaction the venue refuses
+lands, fails and pays its network fee (5,000 lamports and the priority fee),
+and the client learns of the refusal at its poll, a confirmation after the
+send, not from the send's reply. The operation then takes the event of a
+transaction that landed with that error, without the simulation's log lines:
+`OrderRejected(DERIVERSE_PROGRAM_ERROR: …)`, `OrderCanceled` for an IOC that
+matched nothing, `DERIVERSE_NOT_RESTING` for a cancel or a replace of an order
+that no longer rests.
+
+While no status read finds a sent transaction, the
+client sends it again, to the endpoint of its first send, the same signed
+bytes, with `skipPreflight: true` and
 `maxRetries: 0`, 2 s or more after its last send, until it reads the block
 height past the transaction's `last_valid_block_height`; the reply to such a
 resend decides nothing. A send refused at preflight with `Blockhash not
@@ -940,8 +984,10 @@ What to know before quoting with it:
   its new venue order id. Wait for the `OrderUpdated` before cancelling, or
   use `cancel_all_orders`, which takes the new order.
 - **A `modify_orders` whose new bid is at or above its new ask is refused
-  whole by the venue** (error 323, at preflight): every order gets
-  `OrderModifyRejected` with the venue's reason, and nothing is sent.
+  whole by the venue** (error 323): every order gets `OrderModifyRejected`.
+  At preflight, its reason is the venue's and nothing lands; with
+  `skip_preflight`, the transaction lands and fails, its fee paid, and the
+  reason is `DERIVERSE_PROGRAM_ERROR: …`.
 - **A mass cancel acts on the client's table.** After a replace the client
   could not read whole, the new order is no entry until the next order-state
   read (`order_state_interval_secs`): a `cancel_all_orders` in between sends
@@ -999,7 +1045,9 @@ Key material is never written to logs or error messages — only the public key
 and the file path ever appear. Treat the file as a secret: a hot wallet holds
 real funds, so fund it with what you are willing to have exposed.
 
-Other exec-config fields: `priority_fee_microlamports` and
+Other exec-config fields: `send_rpc_url`, `send_api_key_path` and
+`skip_preflight` (where transactions are sent, and whether their first send
+is simulated: "Point it at an RPC endpoint" above), `priority_fee_microlamports` and
 `compute_unit_limit` (Solana fee/compute budget),
 `signature_poll_interval_ms` (how often a sent transaction's status is polled,
 a notified transaction is read again, and a cancel that left less than the
@@ -1015,7 +1063,8 @@ the read was asked for, the transaction gets a read of its own, which becomes
 the latest. A host paused for longer than a blockhash's life whose clocks do
 not show the pause can sign the transactions it sends after the pause,
 until the next refresh is answered, against an expired blockhash; each is
-answered `BlockhashNotFound` and ends by the expiry proof. A transaction the
+answered `BlockhashNotFound` (with `skip_preflight`, accepted and never
+landed) and ends by the expiry proof. A transaction the
 ledger would refuse when signed
 against the latest read (one identical to a transaction the ledger holds, or
 on a blockhash the ledger knows to be expired) also gets a read of its own;

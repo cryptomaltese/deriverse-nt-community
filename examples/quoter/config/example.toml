@@ -1,7 +1,7 @@
 # drv-quoter config: every key, each with one line on what it is. The keys under "Required"
 # bound money and have no default: a config without any of them is refused. The others are at
 # the quoter's defaults, except answer_wait_s. Endpoints are command-line flags (--rpc-url,
-# --ws-url, --api-key-file), not keys here.
+# --ws-url, --api-key-file, --send-rpc-url, --send-api-key-file), not keys here.
 #
 # These values are a dust setup: one 0.02 SOL order a side (the venue's minimum), about 0.06 SOL
 # and a few USDC on the venue account.
@@ -39,3 +39,4 @@ max_fair_gap_bps = 15.0    # while |fair value - venue mid| / venue mid is above
 compute_unit_limit = 400000        # run: compute units each transaction asks for; one that uses more fails
 priority_fee_microlamports = 1000  # run: priority fee per unit asked; a transaction pays 5000 + limit x this / 1e6 lamports
 blockhash_refresh_ms = 0           # run: 0 reads a blockhash for each transaction; 100 to 2500, the client reads one this many ms after each read ends, and a transaction is signed against the latest
+skip_preflight = false             # run: true sends each transaction's first send without the endpoint's simulation; a transaction the venue refuses then lands, fails and pays its fee

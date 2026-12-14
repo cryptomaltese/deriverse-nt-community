@@ -15,7 +15,7 @@ use nautilus_model::identifiers::{AccountId, InstrumentId, StrategyId};
 use nautilus_trading::strategy::{StrategyConfig, StrategyCore};
 use serde_json::json;
 
-use crate::cli::{self, Command};
+use crate::cli::{self, Command, SendArgs};
 use crate::config;
 use crate::gate::{AdmitAll, QuoteGate};
 use crate::harness::{
@@ -82,6 +82,7 @@ async fn quote(
     keypair: Option<&Path>,
     cancel_resting: bool,
     endpoint: &EndpointArgs,
+    send: &SendArgs,
     seams: Seams,
 ) -> ExitCode {
     let cfg = match config::load(config) {
@@ -116,7 +117,7 @@ async fn quote(
     let outcome = Rc::new(RefCell::new(Outcome::default()));
     let grace = Duration::from_secs_f64(cfg.exit_wait_s + 30.0);
 
-    let exec = keypair.map(|k| exec_config(k, Some(&cfg)));
+    let exec = keypair.map(|k| exec_config(k, Some(&cfg), send));
     let built = build_node(endpoint, exec, Some(reference.as_ref())).and_then(|mut node| {
         let strategy = Quoter::new(
             strategy_core(QUOTER_ID),
@@ -228,7 +229,7 @@ async fn quote(
 }
 
 /// `rebalance` and `cancel-all`.
-async fn oneshot(task: Task, keypair: &Path, endpoint: &EndpointArgs) -> ExitCode {
+async fn oneshot(task: Task, keypair: &Path, endpoint: &EndpointArgs, send: &SendArgs) -> ExitCode {
     let name = match task {
         Task::Rebalance { .. } => "REBALANCE",
         Task::CancelAll => "CANCEL-ALL",
@@ -237,7 +238,7 @@ async fn oneshot(task: Task, keypair: &Path, endpoint: &EndpointArgs) -> ExitCod
     let report = Rc::new(RefCell::new(Report::default()));
     let strategy_id = format!("{name}-001");
     let built =
-        build_node(endpoint, Some(exec_config(keypair, None)), None).and_then(|mut node| {
+        build_node(endpoint, Some(exec_config(keypair, None, send)), None).and_then(|mut node| {
             node.add_strategy(OneShot::new(
                 strategy_core(&strategy_id),
                 task,
@@ -318,9 +319,11 @@ pub async fn run_cli(argv: &[String], seams: Seams) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let endpoint = parsed.endpoint;
+    let (endpoint, send) = (parsed.endpoint, parsed.send);
     match parsed.command {
-        Command::DryRun { config } => quote(true, &config, None, false, &endpoint, seams).await,
+        Command::DryRun { config } => {
+            quote(true, &config, None, false, &endpoint, &send, seams).await
+        }
         Command::Run {
             config,
             keypair,
@@ -332,6 +335,7 @@ pub async fn run_cli(argv: &[String], seams: Seams) -> ExitCode {
                 Some(&keypair),
                 cancel_resting,
                 &endpoint,
+                &send,
                 seams,
             )
             .await
@@ -348,9 +352,11 @@ pub async fn run_cli(argv: &[String], seams: Seams) -> ExitCode {
                 target: cfg.target,
                 max: cfg.rebalance_max,
             };
-            oneshot(task, &keypair, &endpoint).await
+            oneshot(task, &keypair, &endpoint, &send).await
         }
-        Command::CancelAll { keypair } => oneshot(Task::CancelAll, &keypair, &endpoint).await,
+        Command::CancelAll { keypair } => {
+            oneshot(Task::CancelAll, &keypair, &endpoint, &send).await
+        }
     }
 }
 

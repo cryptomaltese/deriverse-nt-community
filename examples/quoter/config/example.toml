@@ -38,4 +38,4 @@ max_basis_bps = 100.0      # at the end of warm-up, a basis |venue mid - referen
 max_fair_gap_bps = 15.0    # while |fair value - venue mid| / venue mid is above this, quoting pauses, bps
 compute_unit_limit = 400000        # run: compute units each transaction asks for; one that uses more fails
 priority_fee_microlamports = 1000  # run: priority fee per unit asked; a transaction pays 5000 + limit x this / 1e6 lamports
-blockhash_refresh_ms = 0           # run: 0 reads a blockhash for each transaction; 100 to 2500, the client reads one this often, ms, and a transaction is signed against it
+blockhash_refresh_ms = 0           # run: 0 reads a blockhash for each transaction; 100 to 2500, the client reads one this many ms after each read ends, and a transaction is signed against the latest

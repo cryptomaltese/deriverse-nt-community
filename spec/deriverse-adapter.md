@@ -274,18 +274,21 @@ A transaction goes through, in order (reference:
    so is one whose `last_valid_block_height` is above `context.slot +
    MAX_PROCESSING_AGE`. A read's age counts from the first send of its
    request, and is the greater of the monotonic clock's count and the wall
-   clock's; a wall clock reading earlier than at that send counts 0. The
-   read is one made for this transaction, except in an execution client
-   whose `blockhash_refresh_ms` (§2.5) is above 0. That client holds
-   `cached`, a read, from `connect` to its teardown. While connected, it
-   makes a read every `blockhash_refresh_ms`, the first at `connect`; a
-   failed one changes nothing; the first of a run of failures is logged at
-   `warn`. A read, of the refresh or made for a transaction, becomes
-   `cached` unless `cached` is younger than `BLOCKHASH_REUSE_MAX_AGE_MS`
-   and its `context.slot` is higher. A transaction is signed against
-   `cached` when `cached` is younger than `BLOCKHASH_REUSE_MAX_AGE_MS` and
-   the ledger would not refuse the transaction so signed (Invariant 11);
-   else against a read made for it.
+   clock's; while the wall clock reads earlier than at that send, the age
+   is infinite. The read is one made for this transaction, except in an
+   execution client whose `blockhash_refresh_ms` (§2.5) is above 0. That
+   client holds `cached`, a read, from `connect` to its teardown, and
+   refreshes it while connected: `connect` starts the refresh and does not
+   wait for its first read, which is sent at once. Each later read is sent
+   `blockhash_refresh_ms` after the read before it ended (answered or
+   failed). A failed read changes nothing; the first of a run of failures
+   is logged at `warn`. A read, of
+   the refresh or made for a transaction, becomes `cached` unless `cached`
+   is younger than `BLOCKHASH_REUSE_MAX_AGE_MS` and its `context.slot` is
+   higher. A transaction is signed against `cached` when `cached` is
+   younger than `BLOCKHASH_REUSE_MAX_AGE_MS` and the ledger would not
+   refuse the transaction so signed (Invariant 11); else against a read
+   made for it.
 4. Prepend `ComputeBudget` instructions: `compute_unit_limit`,
    `compute_unit_price` (priority fee) from config.
 5. ed25519-sign with the hot-wallet keypair.
@@ -1336,7 +1339,7 @@ the adapter authenticates the venue, not the Strategy.
 | `ENDPOINT_TEXT_CHARS` | 16 384 | any other endpoint text (§2.1); adapter default |
 | `ACCOUNT_DATA_MAX` | 10 485 760 bytes (10 MiB) | the data a Solana account holds at the most, `MAX_PERMITTED_DATA_LENGTH` of `solana-system-interface` (§2.1) |
 | `reconcile_interval_secs` default | 30 s | adapter default |
-| `staleness_threshold_slots` default | 50 slots (silent after 30 s) | adapter default |
+| `staleness_threshold_slots` default | 50 slots | adapter default |
 | `SLOT_TIME_MAX` | 600 ms | ceiling of mainnet's mean time per block (Invariant 2's silence, the expiry-proof bound) |
 | `UNSERVED_AFTER` | 2 | `contradictions` at which a subscription is unserved (Invariant 2) |
 | `market_slippage_bps` default | 50 bps | adapter default |

@@ -288,7 +288,7 @@
 //! | Method | Behaviour | Spec |
 //! |---|---|---|
 //! | `submit_order` | §1.4 mapping, §1.9 events | §1.4, §1.9 |
-//! | `submit_order_list` | `OrderDenied(UNSUPPORTED_ORDER_LIST: …)` per order, no `OrderSubmitted` | §1.4 |
+//! | `submit_order_list` | with `deriverse_mass_replace` = `true`, one mass replace; any other list: `OrderDenied(UNSUPPORTED_ORDER_LIST: …)` per order, no `OrderSubmitted` | §1.9 Mass replace, §1.4 |
 //! | `modify_order`, `batch_modify_orders` | Replace, above | §1.9 |
 //! | `cancel_order`, `batch_cancel_orders`, `cancel_all_orders` | Cancel, above | §1.9 |
 //! | `query_order` | no event; the order's §1.6 step-7 poll resolves it | §2.4, §4 |

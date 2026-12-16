@@ -53,7 +53,12 @@ use base64::Engine as _;
 use bytemuck::Zeroable;
 use drv_models::constants::nulls::NULL_ORDER;
 use drv_models::instruction_data::NewSpotOrderData;
+use drv_models::log::{
+    log_type, SpotMassCancelReport, SpotNewOrderReport, SpotPlaceMassCancelReport,
+    SpotPlaceOrderReport,
+};
 use drv_models::new_types::client::ClientId;
+use drv_models::new_types::instrument::InstrId;
 use drv_models::state::client_primary_account_header::ClientPrimaryAccountHeader;
 use drv_models::state::instrument::InstrAccountHeader;
 use drv_models::state::spots::spot_infos::SpotClientInfo;
@@ -1067,6 +1072,68 @@ pub fn program_data_lines(reports: &[&[u8]]) -> Vec<String> {
     }));
     v.push(format!("Program {PROGRAM_ID} success"));
     v
+}
+
+/// The lines of a landed `SpotQuotesReplaceV2` with `MassCancel` of client
+/// `client_id` on instrument `instr_id`: its tag-16 line; one tag-17 line
+/// per `removed` `(order_id, side, qty)`; then per `placed` `(order_id,
+/// side, qty, price)` a tag-10 line (`ioc` 0, `order_type` 0) and a tag-12
+/// line of `qty`. `seq_no` rises by one per line from `seq_no`.
+#[must_use]
+pub fn mass_replace_lines(
+    client_id: u32,
+    instr_id: u32,
+    removed: &[(i64, u8, i64)],
+    placed: &[(i64, u8, i64, i64)],
+    seq_no: i64,
+) -> Vec<String> {
+    let mut seq = seq_no..;
+    let mut next = || seq.next().expect("seq_no");
+    let head = SpotPlaceMassCancelReport {
+        tag: log_type::SPOT_PLACE_MASS_CANCEL,
+        client_id: ClientId(client_id),
+        instr_id: InstrId(instr_id),
+        seq_no: next(),
+        ..Default::default()
+    };
+    let mut reports = vec![bytemuck::bytes_of(&head).to_vec()];
+    for &(order_id, side, qty) in removed {
+        let line = SpotMassCancelReport {
+            tag: log_type::SPOT_MASS_CANCEL,
+            side,
+            order_id,
+            qty,
+            seq_no: next(),
+            ..Default::default()
+        };
+        reports.push(bytemuck::bytes_of(&line).to_vec());
+    }
+    for &(order_id, side, qty, price) in placed {
+        let place = SpotPlaceOrderReport {
+            tag: log_type::SPOT_PLACE_ORDER,
+            ioc: 0,
+            side,
+            order_type: 0,
+            client_id: ClientId(client_id),
+            order_id,
+            qty,
+            price,
+            instr_id: InstrId(instr_id),
+            seq_no: next(),
+            ..Default::default()
+        };
+        let new = SpotNewOrderReport {
+            tag: log_type::SPOT_NEW_ORDER,
+            side,
+            qty,
+            seq_no: next(),
+            ..Default::default()
+        };
+        reports.push(bytemuck::bytes_of(&place).to_vec());
+        reports.push(bytemuck::bytes_of(&new).to_vec());
+    }
+    let reports: Vec<&[u8]> = reports.iter().map(Vec::as_slice).collect();
+    program_data_lines(&reports)
 }
 
 /// A `ClientPrimary` account (`PROGRAM_VERSION`) with header id 65, the

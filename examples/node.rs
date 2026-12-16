@@ -1,11 +1,14 @@
 //! One `LiveNode` at its default config around the Deriverse data and
 //! execution clients, and one strategy that sends one order on the first
-//! quote. Mainnet `WSOL-USDC.DERIVERSE`; at most one order per run, and the
-//! two IOC commands and `rest-touch` spend real funds.
+//! quote. Mainnet `WSOL-USDC.DERIVERSE`; at most one order per run
+//! (`rest-replace` two, `rest-ladder` its lists), and the two IOC commands
+//! and `rest-touch` spend real funds.
 //!
 //!   cargo run --release --example drv-node --
-//!       <ioc-nomatch|ioc-fill|post-only|rest-cancel|rest-mass-cancel|rest-touch|rest-replace>
+//!       <ioc-nomatch|ioc-fill|post-only|rest-cancel|rest-mass-cancel|rest-touch|rest-replace|
+//!        rest-ladder>
 //!       --keypair <path> [--below-bps <b>] [--wait-secs <s>] [--qty <q>]
+//!       [--ladder-a <file> --ladder-b <file>]
 //!       [--rpc-url <url>] [--ws-url <url>] [--api-key-file <path>]
 //!
 //! | Command | Order | Passes on |
@@ -17,14 +20,16 @@
 //! | `rest-mass-cancel` | the order of `rest-cancel`, under the same `--below-bps b`; on its `OrderAccepted`, one `cancel_all_orders` of the instrument with no side, which the client sends as one `SpotMassCancel` and which cancels every order the wallet has resting on the instrument | as `rest-cancel` |
 //! | `rest-replace` | two orders, LIMIT GTC post-only, `QTY` each: a BUY `--below-bps b` under the best bid (default 500, `200 ≤ b ≤ 600`) and a SELL `b` over the best ask, each on the venue's price step. Once both are accepted, one `modify_orders` of both, each 100 bps further from the touch (one quote replace); once both are updated, one `modify_order` of the SELL, 200 bps further than its first price; once it is updated, `cancel_order` of the BUY; once that is canceled, one `cancel_all_orders` of the instrument with no side. Each event is printed as it comes | BUY: `Submitted`, `Accepted`, `Updated`, `Canceled`; SELL: `Submitted`, `Accepted`, `Updated`, `Updated`, `Canceled`; each `OrderUpdated` under a new venue order id, at the price planned for that order and step; each `OrderCanceled` under the order's last venue order id; the node's cache resolving every venue order id each order had to it, and holding these two orders on the instrument and no other; nothing filled |
 //! | `rest-touch` | LIMIT GTC post-only BUY `--qty q` (default 0.02, `0.02 ≤ q ≤ 0.06`) at the best bid, floored to the price step; a fill is waited for `--wait-secs s` (default 120, `1 ≤ s ≤ 3600`) from its `OrderAccepted`, then what is left is cancelled, after a partial fill too | `Submitted`, `Accepted`, (`Updated`), then `Filled`, `Canceled`, `CancelRejected`, `CancelDenied` only; each `OrderFilled` a maker fill at the order's price; the order `FILLED` or `CANCELED`, its fills summing to its `filled_qty`; a refused cancel only on an order that ends `FILLED`, or `CANCELED` when each refusal is `DERIVERSE_NOT_RESTING` |
+//! | `rest-ladder` | the ladders of `--ladder-a` and `--ladder-b`, each a file of 1 to 32 quotes, one per line, `bid\|ask <price> <qty>` at up to nine decimals (`#` lines ignored; `drv-quoter draw` prints one), each quote a LIMIT GTC post-only order. Step 1: list A, one `submit_order_list` with `deriverse_mass_replace`, which the client sends as one mass replace (instruction 88), taking every order the wallet has resting on the instrument off first; step 2: list B, the same way; step 3: list C, one bid of 0.01 at B's lowest bid price, under the venue's minimum; step 4: one `cancel_all_orders` of the instrument with no side. Each step is sent once the step before has its answers and its venue read. Before step 1, and after each step once its answers are in, the node's open orders on the instrument are printed, then a direct read of the venue (the wallet's orders there, side, price and remaining, and the wallet's lamports), 2 s after. Each event is printed as it comes | step 1: every order of A `Accepted` (`Updated` allowed); step 2: every order of A `Canceled`, every order of B `Accepted` (`Updated` allowed); step 3: the order of C `Rejected` with a reason holding `"Custom":130`; step 4: every order of B `Canceled`. The venue read after steps 1 and 2 holding as many bids and asks as the list, at the price and remaining of the node's open orders; after step 3 equal to the read after step 2; after step 4 holding no order. Nothing filled |
 //!
 //! Each step is recorded in the strategy callback of its name. The run
 //! prints `drv-node <command>: <steps>`, whatever the node's end, then `PASS`
 //! or `FAIL: <why>`, and exits 0 iff it passed and the node stopped clean.
 //! Ctrl-C stops the node.
 //!
-//! The resting commands send nothing when the node holds an open order on
-//! the instrument, when the bid is not under the best ask, when an order is
+//! The resting commands but `rest-ladder` (below) send nothing when the node
+//! holds an open order on the instrument, when the bid is not under the best
+//! ask, when an order is
 //! above the spend cap, or when the free balance of the quote currency in
 //! the node's account does not cover the bid or is not known (`rest-replace`:
 //! nor that of the base currency its SELL); a one-sided book emits no quote,
@@ -46,18 +51,39 @@
 //! failed run each order's last venue order id with that command). A
 //! `rest-replace` whose first submit fails sends nothing more; its clean-up
 //! ends once each of its orders is closed, whatever closed it.
+//!
+//! `rest-ladder` reads its two files before the node is built, and sends
+//! nothing when a ladder holds no quote or more than 32, a quote under 0.02
+//! or over 0.03, a price that is not a multiple of the venue's price step at
+//! that price, a quote less than `REST_BELOW_BPS_MIN` bps behind the best
+//! price of its side, or a bid at or above an ask of its ladder; when ladder
+//! B holds no bid; when the node holds an open order on the instrument; and
+//! when the venue read before step 1 holds an order of the wallet there or
+//! fails. Before step 2 it checks ladder B against the latest quote again.
+//! Each step's answers, and each venue read, are waited for `ANSWER_WAIT`; a
+//! wait that ends, an event no step waits for, a fill, or a refusal of ladder
+//! B before step 2 sends one `cancel_all_orders` of the instrument and waits
+//! `CLEANUP_WAIT` for the lists' orders to close; the run then fails. Before
+//! its steps line it prints how each list's orders ended, the totals of the
+//! base and quote currencies in the node's account before step 1 and after
+//! step 4 and the wallet's lamports at the venue reads before step 1 and
+//! after step 4, each with its difference, and, on a failed run that sent a
+//! list, what a venue read after the clean-up holds, each order with the
+//! `drv-spot-order cancel` command that removes it.
 
 use std::cell::RefCell;
 use std::fmt;
+use std::path::Path;
 use std::process::ExitCode;
 use std::rc::Rc;
+use std::str::FromStr;
 use std::time::Duration;
 
 use anyhow::Context;
 use nautilus_common::actor::DataActor;
 use nautilus_common::enums::Environment;
 use nautilus_common::timer::TimeEvent;
-use nautilus_core::DurationNanos;
+use nautilus_core::{DurationNanos, Params};
 use nautilus_live::node::LiveNode;
 use nautilus_model::data::QuoteTick;
 use nautilus_model::enums::{LiquiditySide, OrderSide, OrderStatus, TimeInForce};
@@ -69,10 +95,11 @@ use nautilus_model::identifiers::{
     AccountId, ClientOrderId, InstrumentId, StrategyId, TraderId, VenueOrderId,
 };
 use nautilus_model::instruments::Instrument;
-use nautilus_model::orders::Order;
+use nautilus_model::orders::{Order, OrderAny};
 use nautilus_model::types::{Money, Price, Quantity};
 use nautilus_trading::nautilus_strategy;
 use nautilus_trading::strategy::{Strategy, StrategyConfig, StrategyCore};
+use solana_pubkey::Pubkey;
 
 use deriverse_nt::common::consts::{DF, PRICE_PRECISION};
 use deriverse_nt::common::resting::{
@@ -80,12 +107,17 @@ use deriverse_nt::common::resting::{
     TOUCH_WAIT_SECS, TOUCH_WAIT_SECS_MAX,
 };
 use deriverse_nt::config::{CliArgs, DeriverseDataClientConfig, DeriverseExecClientConfig, Takes};
+use deriverse_nt::data::instrument_from_meta;
+use deriverse_nt::execution::read_order_state;
 use deriverse_nt::factories::{DeriverseDataClientFactory, DeriverseExecutionClientFactory};
-use deriverse_nt::tx::build::price_to_raw;
+use deriverse_nt::rpc::{DeriverseRpcClient, SolanaRpc};
+use deriverse_nt::tx::accounts::{resolve_directory, InstrMeta, VenueContext};
+use deriverse_nt::tx::build::{price_to_raw, qty_to_raw, MASS_REPLACE_MAX};
+use deriverse_nt::tx::keys::{load_signing_key, signer_pubkey};
 
 const USAGE: &str = "drv-node <ioc-nomatch|ioc-fill|post-only|rest-cancel|rest-mass-cancel|\
-                     rest-touch|rest-replace> --keypair <path> [--below-bps <b>] [--wait-secs <s>] \
-                     [--qty <q>]";
+                     rest-touch|rest-replace|rest-ladder> --keypair <path> [--below-bps <b>] \
+                     [--wait-secs <s>] [--qty <q>] [--ladder-a <file> --ladder-b <file>]";
 const SUBCOMMANDS: &[&str] = &[
     "ioc-nomatch",
     "ioc-fill",
@@ -94,12 +126,15 @@ const SUBCOMMANDS: &[&str] = &[
     "rest-mass-cancel",
     "rest-touch",
     "rest-replace",
+    "rest-ladder",
 ];
 const VALUE_FLAGS: &[(&str, Takes)] = &[
     ("--keypair", Takes::Text),
     ("--below-bps", Takes::U32),
     ("--wait-secs", Takes::U64),
     ("--qty", Takes::Number),
+    ("--ladder-a", Takes::Text),
+    ("--ladder-b", Takes::Text),
 ];
 const INSTRUMENT_ID: &str = "WSOL-USDC.DERIVERSE";
 const ACCOUNT_ID: &str = "DERIVERSE-001";
@@ -130,6 +165,23 @@ const CLEANUP_WAIT: Duration = Duration::from_secs(120);
 /// The timer a resting command reads the end of its waits by, every second.
 const TICK: &str = "DRV-NODE-TICK";
 const TICK_EVERY: DurationNanos = DurationNanos::from_millis(1_000);
+/// `rest-ladder`: the decimals of a ladder file's prices (`DF`) and
+/// quantities (WSOL's), and of the raw values they are read to.
+const LADDER_DECIMALS: u32 = 9;
+/// `rest-ladder`: the least and the most quantity of a ladder's quote, raw:
+/// 0.02 (the venue's minimum order) and 0.03.
+const LADDER_QTY_MIN_RAW: i64 = 20_000_000;
+const LADDER_QTY_MAX_RAW: i64 = 30_000_000;
+/// `rest-ladder` step 3: the quantity of list C's bid, raw: 0.01, under the
+/// venue's minimum (error 130).
+const SHORT_QTY_RAW: i64 = 10_000_000;
+/// `rest-ladder`: the client order id prefixes of lists A, B and C.
+const LIST_A: &str = "O-DRV-LA-";
+const LIST_B: &str = "O-DRV-LB-";
+const LIST_C: &str = "O-DRV-LC-";
+/// `rest-ladder`: from a step's last answer to the venue read, which the
+/// endpoint serves a few slots after the transaction the answers came from.
+const VENUE_READ_DELAY: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Rung {
@@ -140,6 +192,7 @@ enum Rung {
     RestMassCancel { below_bps: u32 },
     RestTouch { wait_secs: u64, qty: f64 },
     RestReplace { below_bps: u32 },
+    RestLadder,
 }
 
 /// What a resting command waits for once its order is sent.
@@ -188,6 +241,8 @@ struct Run {
     /// `rest-replace`: the orders the node's cache holds on the instrument
     /// after the last event.
     cached_orders: usize,
+    /// `rest-ladder`: what it planned and what the node and the venue held.
+    ladder: LadderRun,
 }
 
 /// One `OrderFilled` of the order.
@@ -307,7 +362,11 @@ impl OneOrder {
             Rung::RestTouch { wait_secs, .. } => {
                 self.enter(Phase::Touch, Duration::from_secs(wait_secs));
             }
-            Rung::IocNomatch | Rung::IocFill | Rung::PostOnly | Rung::RestReplace { .. } => {}
+            Rung::IocNomatch
+            | Rung::IocFill
+            | Rung::PostOnly
+            | Rung::RestReplace { .. }
+            | Rung::RestLadder => {}
         }
     }
 
@@ -442,6 +501,12 @@ impl DataActor for OneOrder {
             Rung::RestReplace { .. } => {
                 let mut run = self.run.borrow_mut();
                 run.refused = Some("rest-replace runs its own strategy: not sent".to_owned());
+                run.done = true;
+                return Ok(());
+            }
+            Rung::RestLadder => {
+                let mut run = self.run.borrow_mut();
+                run.refused = Some("rest-ladder runs its own strategy: not sent".to_owned());
                 run.done = true;
                 return Ok(());
             }
@@ -1131,6 +1196,1136 @@ fn verdict_replace(run: &Run) -> Result<(), String> {
     }
 }
 
+/// `rest-ladder`'s lists: A and B from the files, C its step-3 bid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum List {
+    A,
+    B,
+    C,
+}
+
+impl List {
+    fn prefix(self) -> &'static str {
+        match self {
+            Self::A => LIST_A,
+            Self::B => LIST_B,
+            Self::C => LIST_C,
+        }
+    }
+}
+
+/// The client order ids of `n` orders of `list`: its prefix, then 01, 02, ….
+fn list_ids(list: List, n: usize) -> Vec<String> {
+    (1..=n)
+        .map(|i| format!("{}{i:02}", list.prefix()))
+        .collect()
+}
+
+/// One quote of a ladder file: `side` 0 bid, 1 ask; its price and quantity
+/// raw, at `LADDER_DECIMALS`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LadderQuote {
+    side: u8,
+    price_raw: i64,
+    qty_raw: i64,
+}
+
+/// A list's orders as Nautilus holds them, in list order.
+type NtList = Vec<(OrderSide, Quantity, Price)>;
+
+/// An order a venue read or the node holds: side (0 bid, 1 ask), price and
+/// what is left of it, raw.
+type Held = (u8, i64, i64);
+
+/// One direct read of the venue: the wallet's resting orders on the
+/// instrument, `(order id, side, price, remaining)` raw, by order id, and
+/// the wallet's lamports.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct VenueRead {
+    instr_id: u32,
+    orders: Vec<(i64, u8, i64, i64)>,
+    lamports: u64,
+}
+
+impl VenueRead {
+    /// Its orders, sorted.
+    fn held(&self) -> Vec<Held> {
+        let mut held: Vec<Held> = self
+            .orders
+            .iter()
+            .map(|&(_, side, price, left)| (side, price, left))
+            .collect();
+        held.sort_unstable();
+        held
+    }
+
+    /// Its bids and its asks.
+    fn sides(&self) -> (usize, usize) {
+        let bids = self.orders.iter().filter(|o| o.1 == 0).count();
+        (bids, self.orders.len() - bids)
+    }
+}
+
+/// `rest-ladder`: what it planned, and what the node and the venue held.
+#[derive(Debug, Default)]
+struct LadderRun {
+    /// The bids and the asks of ladders A and B.
+    sizes: [(usize, usize); 2],
+    /// The venue read the strategy waits for: its number.
+    read_due: Option<usize>,
+    /// The venue reads, in order: before step 1, then after each step.
+    reads: Vec<Result<VenueRead, String>>,
+    /// The node's open orders on the instrument, sorted, at each step's
+    /// venue read, in step order.
+    node: Vec<Vec<Held>>,
+    /// Each order of the lists the node's cache holds: its status and
+    /// filled quantity after the last event.
+    orders: Vec<(String, OrderStatus, Quantity)>,
+    /// The totals of the base and the quote currencies in the node's
+    /// account, before step 1 and after step 4.
+    totals: [Option<(Money, Money)>; 2],
+    /// A failed run's venue read after its clean-up.
+    left: Option<Result<VenueRead, String>>,
+}
+
+/// Where `rest-ladder` is: what it waits for, `ANSWER_WAIT` each but the
+/// clean-up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LadderStage {
+    /// The venue read of this number: 0 before step 1, else that step's.
+    Read(usize),
+    /// Step 1: every order of A `ACCEPTED`.
+    ListA,
+    /// Step 2: every order of A `CANCELED`, every order of B `ACCEPTED`.
+    ListB,
+    /// Step 3: the order of C `REJECTED`.
+    ListC,
+    /// Step 4: every order of B `CANCELED`.
+    CancelAll,
+    /// The lists' orders' close after a clean-up's `cancel_all_orders`,
+    /// `CLEANUP_WAIT`.
+    CleanUp,
+}
+
+/// An order event a step can wait for; `Rejected` carries whether its
+/// reason holds `"Custom":130`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Answer {
+    Accepted,
+    Updated,
+    Canceled,
+    Rejected(bool),
+}
+
+/// `rest-ladder`'s strategy (module doc).
+struct Ladderer {
+    core: StrategyCore,
+    instrument_id: InstrumentId,
+    /// Ladders A and B, as their files give them.
+    ladders: [Vec<LadderQuote>; 2],
+    /// Lists A, B and C, once planned on the first quote.
+    lists: Option<[NtList; 3]>,
+    /// The latest quote.
+    quote: Option<QuoteTick>,
+    /// What it waits for, and the clock time its wait ends, ns.
+    stage: Option<(LadderStage, u64)>,
+    run: Rc<RefCell<Run>>,
+}
+
+impl Ladderer {
+    /// The client order ids of `list`, once planned.
+    fn ids(&self, list: List) -> Vec<ClientOrderId> {
+        let n = self
+            .lists
+            .as_ref()
+            .map_or(0, |lists| lists[list as usize].len());
+        list_ids(list, n)
+            .iter()
+            .map(|id| ClientOrderId::from(id.as_str()))
+            .collect()
+    }
+
+    /// The client order ids of the three lists.
+    fn all_ids(&self) -> Vec<ClientOrderId> {
+        [List::A, List::B, List::C]
+            .into_iter()
+            .flat_map(|list| self.ids(list))
+            .collect()
+    }
+
+    /// Record `step` of the order `cid`, print it, and keep each list
+    /// order's status and filled quantity.
+    fn step(&mut self, cid: ClientOrderId, step: String) {
+        let line = format!("{cid} {step}");
+        println!("{line}");
+        let orders: Vec<(String, OrderStatus, Quantity)> = self
+            .all_ids()
+            .into_iter()
+            .filter_map(|id| {
+                let cache = self.cache();
+                let order = cache.order(&id)?;
+                Some((id.to_string(), order.status(), order.filled_qty()))
+            })
+            .collect();
+        let mut run = self.run.borrow_mut();
+        run.steps.push(line);
+        run.ladder.orders = orders;
+    }
+
+    fn enter(&mut self, stage: LadderStage, wait: Duration) {
+        let now = self.clock().timestamp_ns().as_u64();
+        let wait = u64::try_from(wait.as_nanos()).unwrap_or(u64::MAX);
+        self.stage = Some((stage, now.saturating_add(wait)));
+    }
+
+    fn refuse(&mut self, why: String) {
+        let mut run = self.run.borrow_mut();
+        run.refused = Some(why);
+        run.done = true;
+    }
+
+    /// The first quote: the refusals, the clock the waits are read by, then
+    /// the venue read before step 1.
+    fn start(&mut self, quote: &QuoteTick) {
+        let open =
+            self.cache()
+                .orders_open_count(None, Some(&self.instrument_id), None, None, None);
+        let lists = match plan_ladder(&self.ladders, quote, open) {
+            Ok(lists) => lists,
+            Err(why) => return self.refuse(why),
+        };
+        let tick = self
+            .clock()
+            .set_timer_ns(TICK, TICK_EVERY, None, None, None, None, None);
+        if let Err(e) = tick {
+            return self.refuse(format!("no timer for the waits ({e:#}): not sent"));
+        }
+        self.lists = Some(lists);
+        let totals = self.totals();
+        {
+            let mut run = self.run.borrow_mut();
+            run.ladder.sizes = [sides_of(&self.ladders[0]), sides_of(&self.ladders[1])];
+            run.ladder.totals[0] = totals;
+        }
+        self.ask_read(0);
+    }
+
+    /// The totals of the instrument's base and quote currencies in the
+    /// node's account, when it holds both.
+    fn totals(&self) -> Option<(Money, Money)> {
+        let cache = self.cache();
+        let instrument = cache.instrument(&self.instrument_id)?;
+        let (base, quote) = (instrument.base_currency()?, instrument.quote_currency());
+        let account = cache.account(&AccountId::from(ACCOUNT_ID))?;
+        let total = |c| account.balance(Some(c)).map(|b| b.total);
+        Some((total(base)?, total(quote)?))
+    }
+
+    /// The node's open orders on the instrument: client order id, side,
+    /// price and what is left, raw.
+    fn node_open(&self) -> Vec<(String, Held)> {
+        let cache = self.cache();
+        let open = cache.orders_open(None, Some(&self.instrument_id), None, None, None);
+        open.iter()
+            .map(|o| {
+                let side = u8::from(o.order_side() == OrderSide::Sell);
+                let price = o.price().map_or(0, |p| price_to_raw(p.as_f64()));
+                let left = qty_to_raw(o.leaves_qty().as_f64(), LADDER_DECIMALS);
+                (o.client_order_id().to_string(), (side, price, left))
+            })
+            .collect()
+    }
+
+    /// Ask for the venue read `k`, and wait for it.
+    fn ask_read(&mut self, k: usize) {
+        self.run.borrow_mut().ladder.read_due = Some(k);
+        self.enter(LadderStage::Read(k), ANSWER_WAIT);
+    }
+
+    /// The venue read `k` is in: the node's open orders and the read are
+    /// printed, then the next step is sent, or the run ends.
+    fn after_read(&mut self, k: usize, read: Result<VenueRead, String>) {
+        if k > 0 {
+            let open = self.node_open();
+            println!(
+                "node after step {k}: {} open order(s) on {INSTRUMENT_ID}",
+                open.len()
+            );
+            for (cid, (side, price, left)) in &open {
+                println!(
+                    "  node {} {} {} {cid}",
+                    side_name(*side),
+                    nine(*price),
+                    nine(*left)
+                );
+            }
+            let mut held: Vec<Held> = open.into_iter().map(|(_, held)| held).collect();
+            held.sort_unstable();
+            self.run.borrow_mut().ladder.node.push(held);
+        }
+        if k == 4 {
+            let totals = self.totals();
+            self.run.borrow_mut().ladder.totals[1] = totals;
+        }
+        for line in read_lines(k, &read) {
+            println!("{line}");
+        }
+        match (k, read) {
+            (0, Err(e)) => self.refuse(format!(
+                "the venue read before step 1 failed ({e}): not sent"
+            )),
+            (0, Ok(r)) if !r.orders.is_empty() => self.refuse(format!(
+                "the wallet has {} order(s) resting on {INSTRUMENT_ID}: not sent",
+                r.orders.len()
+            )),
+            (_, Err(e)) => self.clean_up(format!("venue read {k} failed: {e}")),
+            (0, Ok(_)) => self.send(List::A, LadderStage::ListA),
+            (1, Ok(_)) => {
+                // Ladder B lands on the book as it is now.
+                let checked = self
+                    .quote
+                    .as_ref()
+                    .map(|q| check_ladder("B", &self.ladders[1], touch_of(q)));
+                match checked {
+                    Some(Ok(())) => self.send(List::B, LadderStage::ListB),
+                    Some(Err(why)) => self.clean_up(format!("{why} at the latest quote: not sent")),
+                    None => self.clean_up("no quote: ladder B not sent".to_owned()),
+                }
+            }
+            (2, Ok(_)) => self.send(List::C, LadderStage::ListC),
+            (3, Ok(_)) => {
+                let sent = self.cancel_all_orders(self.instrument_id, None, None, false, None);
+                self.enter(LadderStage::CancelAll, ANSWER_WAIT);
+                if let Err(e) = sent {
+                    self.clean_up(format!("cancel_all_orders: {e:#}"));
+                }
+            }
+            (_, Ok(_)) => self.run.borrow_mut().done = true,
+        }
+    }
+
+    /// `list` as one `submit_order_list` with `deriverse_mass_replace`, and
+    /// the wait for its answers.
+    fn send(&mut self, list: List, stage: LadderStage) {
+        let Some(planned) = self
+            .lists
+            .as_ref()
+            .map(|lists| lists[list as usize].clone())
+        else {
+            return;
+        };
+        let instrument_id = self.instrument_id;
+        let orders: Vec<OrderAny> = planned
+            .iter()
+            .zip(list_ids(list, planned.len()))
+            .map(|((side, quantity, price), cid)| {
+                self.order().limit(
+                    instrument_id,
+                    *side,
+                    *quantity,
+                    *price,
+                    Some(TimeInForce::Gtc),
+                    None,
+                    Some(true),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(ClientOrderId::from(cid.as_str())),
+                )
+            })
+            .collect();
+        self.enter(stage, ANSWER_WAIT);
+        if list == List::A {
+            self.run.borrow_mut().submitted = true;
+        }
+        let params =
+            serde_json::from_value::<Params>(serde_json::json!({"deriverse_mass_replace": true}));
+        let sent = match params {
+            Ok(params) => self.submit_order_list(orders, None, None, Some(params)),
+            Err(e) => Err(e.into()),
+        };
+        if let Err(e) = sent {
+            let why = format!("submit_order_list of list {list:?}: {e:#}");
+            if list == List::A {
+                // Nothing was sent: nothing to clean up.
+                let mut run = self.run.borrow_mut();
+                run.submitted = false;
+                run.refused = Some(why);
+                run.done = true;
+            } else {
+                self.clean_up(why);
+            }
+        }
+    }
+
+    /// An event `answer` of the order `cid`: one its step waits for moves the
+    /// run on once the step's answers are all in; any other cleans up.
+    fn answer(&mut self, cid: ClientOrderId, answer: Answer) {
+        use LadderStage::{CancelAll, CleanUp, ListA, ListB, ListC, Read};
+        let of = |list: List| cid.as_str().starts_with(list.prefix());
+        let stage = self.stage.map(|(stage, _)| stage);
+        let waited = match (answer, stage) {
+            (_, Some(CleanUp)) => return self.end_clean_up(),
+            // An order the venue placed at another price: its `OrderUpdated`
+            // follows its `OrderAccepted`, after the step's last one too.
+            (Answer::Accepted, Some(ListA)) | (Answer::Updated, Some(ListA | Read(1))) => {
+                of(List::A)
+            }
+            (Answer::Accepted, Some(ListB)) | (Answer::Updated, Some(ListB | Read(2))) => {
+                of(List::B)
+            }
+            (Answer::Canceled, Some(ListB)) => of(List::A),
+            (Answer::Canceled, Some(CancelAll)) => of(List::B),
+            (Answer::Rejected(code_130), Some(ListC)) => code_130 && of(List::C),
+            _ => false,
+        };
+        if waited {
+            self.next();
+        } else {
+            self.unexpected(format!("{cid} {answer:?} at {stage:?}"));
+        }
+    }
+
+    /// The venue read after a step whose answers are all in.
+    fn next(&mut self) {
+        let Some((stage, _)) = self.stage else {
+            return;
+        };
+        let all = |list: List, want: OrderStatus| {
+            let ids = self.ids(list);
+            let cache = self.cache();
+            !ids.is_empty()
+                && ids
+                    .iter()
+                    .all(|id| cache.order(id).is_some_and(|o| o.status() == want))
+        };
+        let k = match stage {
+            LadderStage::ListA if all(List::A, OrderStatus::Accepted) => 1,
+            LadderStage::ListB
+                if all(List::A, OrderStatus::Canceled) && all(List::B, OrderStatus::Accepted) =>
+            {
+                2
+            }
+            LadderStage::ListC if all(List::C, OrderStatus::Rejected) => 3,
+            LadderStage::CancelAll if all(List::B, OrderStatus::Canceled) => 4,
+            _ => return,
+        };
+        self.ask_read(k);
+    }
+
+    /// An event no step waits for.
+    fn unexpected(&mut self, why: String) {
+        self.run.borrow_mut().problems.push(why.clone());
+        if matches!(self.stage, Some((LadderStage::CleanUp, _))) {
+            self.end_clean_up();
+        } else {
+            self.clean_up(why);
+        }
+    }
+
+    /// The clean-up ends once every order of the lists the cache holds is
+    /// closed.
+    fn end_clean_up(&mut self) {
+        let closed = self.all_ids().iter().all(|id| {
+            let cache = self.cache();
+            cache.order(id).is_none_or(|o| o.is_closed())
+        });
+        if closed {
+            self.run.borrow_mut().done = true;
+        }
+    }
+
+    /// After `why`: one `cancel_all_orders` of the instrument, and the wait
+    /// for the lists' orders to close.
+    fn clean_up(&mut self, why: String) {
+        let sent = match self.cancel_all_orders(self.instrument_id, None, None, false, None) {
+            Ok(()) => "cancel_all_orders sent".to_owned(),
+            Err(e) => format!("cancel_all_orders not sent ({e:#})"),
+        };
+        self.run.borrow_mut().cleanup = Some(format!("{why}: {sent}"));
+        self.enter(LadderStage::CleanUp, CLEANUP_WAIT);
+        self.end_clean_up();
+    }
+
+    /// The venue read it waits for, and the end of a wait, read every
+    /// `TICK_EVERY`.
+    fn tick(&mut self) {
+        let Some((stage, ends)) = self.stage else {
+            return;
+        };
+        if self.run.borrow().done {
+            return;
+        }
+        if let LadderStage::Read(k) = stage {
+            let read = self.run.borrow().ladder.reads.get(k).cloned();
+            if let Some(read) = read {
+                return self.after_read(k, read);
+            }
+        }
+        if self.clock().timestamp_ns().as_u64() < ends {
+            return;
+        }
+        match stage {
+            LadderStage::CleanUp => self.run.borrow_mut().done = true,
+            LadderStage::Read(0) => {
+                self.refuse(format!("no venue read within {ANSWER_WAIT:?}: not sent"));
+            }
+            _ => self.clean_up(format!("no answer within {ANSWER_WAIT:?} at {stage:?}")),
+        }
+    }
+}
+
+nautilus_strategy!(Ladderer, {
+    fn on_order_denied(&mut self, event: OrderDenied) {
+        self.step(event.client_order_id, format!("Denied({})", event.reason));
+        self.unexpected(format!("{} denied", event.client_order_id));
+    }
+
+    fn on_order_submitted(&mut self, event: OrderSubmitted) {
+        self.step(event.client_order_id, "Submitted".to_owned());
+    }
+
+    fn on_order_accepted(&mut self, event: OrderAccepted) {
+        let step = format!("Accepted {}", event.venue_order_id);
+        self.step(event.client_order_id, step);
+        self.answer(event.client_order_id, Answer::Accepted);
+    }
+
+    fn on_order_updated(&mut self, event: OrderUpdated) {
+        let id = event
+            .venue_order_id
+            .map(|v| v.to_string())
+            .unwrap_or_default();
+        let price = event.price.map(|p| p.to_string()).unwrap_or_default();
+        self.step(event.client_order_id, format!("Updated {id} {price}"));
+        self.answer(event.client_order_id, Answer::Updated);
+    }
+
+    fn on_order_canceled(&mut self, event: &OrderCanceled) {
+        let id = event
+            .venue_order_id
+            .map(|v| v.to_string())
+            .unwrap_or_default();
+        self.step(event.client_order_id, format!("Canceled {id}"));
+        self.answer(event.client_order_id, Answer::Canceled);
+    }
+
+    fn on_order_rejected(&mut self, event: OrderRejected) {
+        self.step(event.client_order_id, format!("Rejected({})", event.reason));
+        let code_130 = event.reason.as_str().contains("\"Custom\":130");
+        self.answer(event.client_order_id, Answer::Rejected(code_130));
+    }
+
+    fn on_order_filled(&mut self, event: &OrderFilled) {
+        self.run.borrow_mut().fills.push(Fill {
+            qty: event.last_qty,
+            px: event.last_px,
+            liquidity: event.liquidity_side,
+            commission: event.commission,
+            reconciliation: event.reconciliation,
+        });
+        self.step(event.client_order_id, "Filled".to_owned());
+        self.unexpected(format!("{} filled", event.client_order_id));
+    }
+
+    fn on_order_cancel_rejected(&mut self, event: OrderCancelRejected) {
+        self.step(
+            event.client_order_id,
+            format!("CancelRejected({})", event.reason),
+        );
+        self.unexpected(format!("{} cancel rejected", event.client_order_id));
+    }
+
+    fn on_order_cancel_denied(&mut self, event: OrderCancelDenied) {
+        self.step(
+            event.client_order_id,
+            format!("CancelDenied({})", event.reason),
+        );
+        self.unexpected(format!("{} cancel denied", event.client_order_id));
+    }
+
+    fn on_order_modify_rejected(&mut self, event: OrderModifyRejected) {
+        self.step(
+            event.client_order_id,
+            format!("ModifyRejected({})", event.reason),
+        );
+        self.unexpected(format!("{} modify rejected", event.client_order_id));
+    }
+
+    fn on_order_modify_denied(&mut self, event: OrderModifyDenied) {
+        self.step(
+            event.client_order_id,
+            format!("ModifyDenied({})", event.reason),
+        );
+        self.unexpected(format!("{} modify denied", event.client_order_id));
+    }
+});
+
+impl fmt::Debug for Ladderer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Ladderer")
+            .field("stage", &self.stage)
+            .finish_non_exhaustive()
+    }
+}
+
+impl DataActor for Ladderer {
+    fn on_start(&mut self) -> anyhow::Result<()> {
+        self.subscribe_quotes(self.instrument_id, None, None);
+        Ok(())
+    }
+
+    fn on_quote(&mut self, quote: &QuoteTick) -> anyhow::Result<()> {
+        let first = self.quote.is_none();
+        self.quote = Some(*quote);
+        if first {
+            self.start(quote);
+        }
+        Ok(())
+    }
+
+    fn on_time_event(&mut self, event: &TimeEvent) -> anyhow::Result<()> {
+        if event.name.as_str() == TICK {
+            self.tick();
+        }
+        Ok(())
+    }
+}
+
+/// `rest-ladder`'s direct reads of the venue, beside the node: the
+/// wallet's resting orders on the instrument (spec §1.8 order-state read)
+/// and its lamports.
+struct VenueReader {
+    rpc: DeriverseRpcClient,
+    ctx: VenueContext,
+    meta: InstrMeta,
+}
+
+impl VenueReader {
+    /// From the execution client's config: its endpoint, the venue
+    /// directory, the wallet of its keypair (its public key; the key is
+    /// dropped here) and `INSTRUMENT_ID`'s instrument.
+    async fn new(config: &DeriverseExecClientConfig, keypair: &str) -> anyhow::Result<Self> {
+        let rpc = config.rpc_client()?;
+        let program_id = Pubkey::from_str(&config.effective_program_id())?;
+        let dir = resolve_directory(&rpc, &program_id, config.effective_program_version()).await?;
+        let wallet = signer_pubkey(&load_signing_key(Path::new(keypair))?);
+        let wanted = InstrumentId::from(INSTRUMENT_ID);
+        let meta = dir
+            .instruments
+            .values()
+            .find(|meta| {
+                instrument_from_meta(meta, &dir, Default::default())
+                    .is_some_and(|(id, _)| id == wanted)
+            })
+            .cloned()
+            .with_context(|| format!("{INSTRUMENT_ID} is not in the venue directory"))?;
+        Ok(Self {
+            rpc,
+            ctx: VenueContext::new(dir, wallet),
+            meta,
+        })
+    }
+
+    async fn read(&self) -> Result<VenueRead, String> {
+        let state = read_order_state(&self.rpc, &self.ctx, &self.meta)
+            .await
+            .map_err(|e| format!("{e:#}"))?;
+        let lamports = self
+            .rpc
+            .get_balance(&self.ctx.signer.to_string())
+            .await
+            .map_err(|e| format!("{e:#}"))?;
+        let mut orders: Vec<(i64, u8, i64, i64)> = state
+            .orders
+            .iter()
+            .map(|o| (o.order_id, o.side, o.price, o.remaining))
+            .collect();
+        orders.sort_unstable();
+        Ok(VenueRead {
+            instr_id: self.meta.instr_id,
+            orders,
+            lamports,
+        })
+    }
+
+    /// The venue read the strategy waits for, `VENUE_READ_DELAY` after it
+    /// asked.
+    async fn serve(&self, run: &RefCell<Run>) {
+        let due = {
+            let run = run.borrow();
+            run.ladder.read_due.filter(|k| *k == run.ladder.reads.len())
+        };
+        if due.is_none() {
+            return;
+        }
+        tokio::time::sleep(VENUE_READ_DELAY).await;
+        let read = self.read().await;
+        let mut run = run.borrow_mut();
+        run.ladder.reads.push(read);
+        run.ladder.read_due = None;
+    }
+
+    /// A failed run that sent a list: what the venue holds after its
+    /// clean-up.
+    async fn last(&self, run: &RefCell<Run>) {
+        let failed = {
+            let run = run.borrow();
+            run.submitted && (run.cleanup.is_some() || !run.problems.is_empty())
+        };
+        if failed {
+            let read = self.read().await;
+            run.borrow_mut().ladder.left = Some(read);
+        }
+    }
+}
+
+/// `raw` ≥ 0 at nine decimals.
+fn nine(raw: i64) -> String {
+    format!("{}.{:09}", raw / 1_000_000_000, raw % 1_000_000_000)
+}
+
+fn side_name(side: u8) -> &'static str {
+    if side == 0 {
+        "bid"
+    } else {
+        "ask"
+    }
+}
+
+/// A number of digits with at most `LADDER_DECIMALS` after its point, raw.
+fn raw_of(text: &str) -> Option<i64> {
+    let (whole, part) = text.split_once('.').unwrap_or((text, ""));
+    let digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+    if whole.is_empty() || part.len() > LADDER_DECIMALS as usize || !digits(whole) || !digits(part)
+    {
+        return None;
+    }
+    let whole: i64 = whole.parse().ok()?;
+    let part: i64 = format!("{part:0<9}").parse().ok()?;
+    whole.checked_mul(1_000_000_000)?.checked_add(part)
+}
+
+/// The quotes of a ladder file, in its order (module doc). `Err`: the first
+/// line that is no quote, by its number.
+fn ladder_quotes(text: &str) -> Result<Vec<LadderQuote>, String> {
+    text.lines()
+        .enumerate()
+        .map(|(at, line)| (at + 1, line.trim()))
+        .filter(|(_, line)| !line.is_empty() && !line.starts_with('#'))
+        .map(|(n, line)| {
+            let words: Vec<&str> = line.split_whitespace().collect();
+            let [side, price, qty] = words[..] else {
+                return Err(format!("line {n}: not `bid|ask <price> <qty>`"));
+            };
+            let side = match side {
+                "bid" => 0,
+                "ask" => 1,
+                _ => return Err(format!("line {n}: the side is not bid or ask")),
+            };
+            let positive = |text: &str, what: &str| {
+                raw_of(text).filter(|raw| *raw > 0).ok_or_else(|| {
+                    format!("line {n}: the {what} is no number above 0 with at most nine decimals")
+                })
+            };
+            Ok(LadderQuote {
+                side,
+                price_raw: positive(price, "price")?,
+                qty_raw: positive(qty, "quantity")?,
+            })
+        })
+        .collect()
+}
+
+/// Ladders A and B, from the files of `--ladder-a` and `--ladder-b`.
+fn read_ladders(cli: &CliArgs) -> anyhow::Result<[Vec<LadderQuote>; 2]> {
+    let read = |flag: &str| -> anyhow::Result<Vec<LadderQuote>> {
+        let text = std::fs::read_to_string(cli.required(flag)?)
+            .with_context(|| format!("{flag}: the file is not read"))?;
+        ladder_quotes(&text).map_err(|why| anyhow::anyhow!("{flag}: {why}"))
+    };
+    Ok([read("--ladder-a")?, read("--ladder-b")?])
+}
+
+/// The bids and the asks of a ladder.
+fn sides_of(quotes: &[LadderQuote]) -> (usize, usize) {
+    let bids = quotes.iter().filter(|q| q.side == 0).count();
+    (bids, quotes.len() - bids)
+}
+
+/// The best bid and ask of `quote`, raw.
+fn touch_of(quote: &QuoteTick) -> (i64, i64) {
+    (
+        price_to_raw(quote.bid_price.as_f64()),
+        price_to_raw(quote.ask_price.as_f64()),
+    )
+}
+
+/// Whether a quote at `price_raw` rests `REST_BELOW_BPS_MIN` bps or more
+/// behind `touch_raw`, the best price of its own side: a bid at or under
+/// `touch·(10 000 − min) / 10 000`, an ask at or over `touch·(10 000 + min)
+/// / 10 000`.
+fn rests_behind_touch(side: u8, price_raw: i64, touch_raw: i64) -> bool {
+    let price = i128::from(price_raw) * 10_000;
+    let (touch, min) = (i128::from(touch_raw), i128::from(REST_BELOW_BPS_MIN));
+    if side == 0 {
+        price <= touch * (10_000 - min)
+    } else {
+        price >= touch * (10_000 + min)
+    }
+}
+
+/// Why ladder `name` is not sent against the touch `(best bid, best ask)`,
+/// raw: no quote, more than `MASS_REPLACE_MAX`; a quantity outside
+/// `LADDER_QTY_MIN_RAW..=LADDER_QTY_MAX_RAW`, a price that is not a multiple
+/// of the venue's price step at that price, a quote less than
+/// `REST_BELOW_BPS_MIN` bps behind the touch of its side; a bid at or above
+/// an ask.
+fn check_ladder(name: &str, quotes: &[LadderQuote], (bid, ask): (i64, i64)) -> Result<(), String> {
+    if quotes.is_empty() {
+        return Err(format!("ladder {name} holds no quote"));
+    }
+    if quotes.len() > MASS_REPLACE_MAX {
+        return Err(format!(
+            "ladder {name} holds {} quotes, more than {MASS_REPLACE_MAX}",
+            quotes.len()
+        ));
+    }
+    for q in quotes {
+        let side = side_name(q.side);
+        let shown = format!(
+            "ladder {name}: {side} {} {}",
+            nine(q.price_raw),
+            nine(q.qty_raw)
+        );
+        if !(LADDER_QTY_MIN_RAW..=LADDER_QTY_MAX_RAW).contains(&q.qty_raw) {
+            return Err(format!("{shown}: a quantity outside 0.02 to 0.03"));
+        }
+        let step = spot_price_step_raw(q.price_raw);
+        if q.price_raw % step != 0 {
+            return Err(format!(
+                "{shown}: a price that is not a multiple of the venue's step {} at that price",
+                nine(step)
+            ));
+        }
+        let touch = if q.side == 0 { bid } else { ask };
+        if !rests_behind_touch(q.side, q.price_raw, touch) {
+            return Err(format!(
+                "{shown}: less than {REST_BELOW_BPS_MIN} bps behind the best {side} {}",
+                nine(touch)
+            ));
+        }
+    }
+    let price = |side: u8| {
+        quotes
+            .iter()
+            .filter(move |q| q.side == side)
+            .map(|q| q.price_raw)
+    };
+    if let (Some(top), Some(low)) = (price(0).max(), price(1).min()) {
+        if top >= low {
+            return Err(format!(
+                "ladder {name}: a bid {} at or above an ask {}",
+                nine(top),
+                nine(low)
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// `rest-ladder`'s lists over the first quote, from what the node holds:
+/// `open` orders on the instrument. A and B as their ladders give them, C one
+/// bid of `SHORT_QTY_RAW` at B's lowest bid price. `Err`: why nothing is
+/// sent.
+fn plan_ladder(
+    ladders: &[Vec<LadderQuote>; 2],
+    quote: &QuoteTick,
+    open: usize,
+) -> Result<[NtList; 3], String> {
+    if open != 0 {
+        return Err(format!(
+            "the node holds {open} open order(s) on {INSTRUMENT_ID}: not sent"
+        ));
+    }
+    let touch = touch_of(quote);
+    for (name, ladder) in [("A", &ladders[0]), ("B", &ladders[1])] {
+        check_ladder(name, ladder, touch).map_err(|why| format!("{why}: not sent"))?;
+    }
+    let Some(lowest) = ladders[1]
+        .iter()
+        .filter(|q| q.side == 0)
+        .map(|q| q.price_raw)
+        .min()
+    else {
+        return Err("ladder B holds no bid, and step 3 bids at its lowest: not sent".to_owned());
+    };
+    let short = LadderQuote {
+        side: 0,
+        price_raw: lowest,
+        qty_raw: SHORT_QTY_RAW,
+    };
+    let exponent = -(LADDER_DECIMALS as i8);
+    let nt = |q: &LadderQuote| -> Option<(OrderSide, Quantity, Price)> {
+        let side = if q.side == 0 {
+            OrderSide::Buy
+        } else {
+            OrderSide::Sell
+        };
+        let mantissa = u64::try_from(q.qty_raw).ok()?;
+        let quantity =
+            Quantity::from_mantissa_exponent_checked(mantissa, exponent, quote.bid_size.precision)
+                .ok()?;
+        let price =
+            Price::from_mantissa_exponent_checked(q.price_raw, exponent, quote.bid_price.precision)
+                .ok()?;
+        Some((side, quantity, price))
+    };
+    let list = |quotes: &[LadderQuote]| quotes.iter().map(nt).collect::<Option<NtList>>();
+    match (list(&ladders[0]), list(&ladders[1]), list(&[short])) {
+        (Some(a), Some(b), Some(c)) => Ok([a, b, c]),
+        _ => Err("a price or a quantity is none Nautilus holds: not sent".to_owned()),
+    }
+}
+
+/// What a venue read prints: its orders and the wallet's lamports.
+fn read_lines(k: usize, read: &Result<VenueRead, String>) -> Vec<String> {
+    let read = match read {
+        Ok(read) => read,
+        Err(e) => return vec![format!("venue read {k} failed: {e}")],
+    };
+    let (bids, asks) = read.sides();
+    let head = format!(
+        "venue read {k}: {bids} bid(s), {asks} ask(s); wallet {} lamports",
+        read.lamports
+    );
+    std::iter::once(head)
+        .chain(read.orders.iter().map(|&(id, side, price, left)| {
+            format!(
+                "  venue {} {} {} {}-{id}",
+                side_name(side),
+                nine(price),
+                nine(left),
+                read.instr_id
+            )
+        }))
+        .collect()
+}
+
+/// `Err`: why `run` does not pass `rest-ladder` (module doc).
+fn verdict_ladder(run: &Run) -> Result<(), String> {
+    if !run.submitted {
+        return Err(format!(
+            "no two-sided quote within {RUN_WAIT:?}: nothing sent"
+        ));
+    }
+    let ladder = &run.ladder;
+    // The steps of `cid`, after its id.
+    let steps = |cid: &str| -> Vec<String> {
+        run.steps
+            .iter()
+            .filter_map(|s| s.strip_prefix(cid)?.strip_prefix(' '))
+            .map(str::to_owned)
+            .collect()
+    };
+    let kind = |step: &String| step.split([' ', '(']).next().unwrap_or_default().to_owned();
+    let mut why = Vec::new();
+    let [a, b] = ladder.sizes.map(|(bids, asks)| bids + asks);
+    for (list, n) in [(List::A, a), (List::B, b)] {
+        for cid in list_ids(list, n) {
+            let kinds: Vec<String> = steps(&cid).iter().map(kind).collect();
+            let shape = kinds.len() >= 3
+                && kinds[..2] == ["Submitted", "Accepted"]
+                && kinds.last().is_some_and(|k| k == "Canceled")
+                && kinds[2..kinds.len() - 1].iter().all(|k| k == "Updated");
+            if !shape {
+                why.push(format!(
+                    "{cid} events {kinds:?}, expected Submitted, Accepted, (Updated), Canceled"
+                ));
+            }
+        }
+    }
+    for cid in list_ids(List::C, 1) {
+        let got = steps(&cid);
+        let refused = matches!(&got[..], [submitted, rejected]
+            if submitted == "Submitted"
+                && rejected.starts_with("Rejected(")
+                && rejected.contains("\"Custom\":130"));
+        if !refused {
+            why.push(format!(
+                "{cid} events {got:?}, expected Submitted, Rejected with \"Custom\":130"
+            ));
+        }
+    }
+    for (cid, status, filled) in &ladder.orders {
+        let want = if cid.starts_with(LIST_C) {
+            OrderStatus::Rejected
+        } else {
+            OrderStatus::Canceled
+        };
+        if *status != want || !filled.is_zero() {
+            why.push(format!("{cid} ended {status}, {filled} filled"));
+        }
+    }
+    if ladder.orders.len() != a + b + 1 {
+        why.push(format!(
+            "the node holds {} of the {} orders of the three lists",
+            ladder.orders.len(),
+            a + b + 1
+        ));
+    }
+    for (k, read) in ladder.reads.iter().enumerate() {
+        if let Err(e) = read {
+            why.push(format!("venue read {k} failed: {e}"));
+        }
+    }
+    if ladder.reads.len() < 5 {
+        why.push(format!(
+            "{} of the 5 venue reads were made",
+            ladder.reads.len()
+        ));
+    }
+    let read = |k: usize| ladder.reads.get(k).and_then(|r| r.as_ref().ok());
+    for (k, sizes) in [(1, ladder.sizes[0]), (2, ladder.sizes[1])] {
+        let Some(read) = read(k) else {
+            continue;
+        };
+        if read.sides() != sizes {
+            why.push(format!(
+                "venue read {k} holds {:?} bids and asks, the list {sizes:?}",
+                read.sides()
+            ));
+        }
+        if ladder.node.get(k - 1) != Some(&read.held()) {
+            why.push(format!(
+                "venue read {k} holds {:?}, the node's open orders {:?}",
+                read.held(),
+                ladder.node.get(k - 1)
+            ));
+        }
+    }
+    if let (Some(two), Some(three)) = (read(2), read(3)) {
+        if two.orders != three.orders {
+            why.push("venue read 3 differs from venue read 2".to_owned());
+        }
+    }
+    if let Some(four) = read(4) {
+        if !four.orders.is_empty() {
+            why.push(format!("venue read 4 holds {} order(s)", four.orders.len()));
+        }
+    }
+    if !run.fills.is_empty() {
+        why.push(format!(
+            "{} fill(s) of orders that were to rest and be cancelled",
+            run.fills.len()
+        ));
+    }
+    why.extend(run.problems.iter().cloned());
+    if let Some(cleanup) = &run.cleanup {
+        why.push(format!("clean-up: {cleanup}"));
+    }
+    if !run.done {
+        why.push("the node stopped before the run's end".to_owned());
+    }
+    if why.is_empty() {
+        Ok(())
+    } else {
+        Err(why.join("; "))
+    }
+}
+
+/// What `rest-ladder` prints before its steps line: how each list's orders
+/// ended at the node, the account's totals and the wallet's lamports before
+/// step 1 and after step 4 with their differences, and, on a failed run
+/// that sent a list, what the venue held after the clean-up, each order
+/// with the command that removes it.
+fn ladder_run_lines(run: &Run, keypair: &str, failed: bool) -> Vec<String> {
+    let ladder = &run.ladder;
+    let mut lines = Vec::new();
+    for list in [List::A, List::B, List::C] {
+        let mut ended: std::collections::BTreeMap<String, usize> = Default::default();
+        for (_, status, _) in ladder
+            .orders
+            .iter()
+            .filter(|(cid, ..)| cid.starts_with(list.prefix()))
+        {
+            *ended.entry(status.to_string()).or_default() += 1;
+        }
+        if !ended.is_empty() {
+            let shown: Vec<String> = ended.iter().map(|(s, n)| format!("{n} {s}")).collect();
+            lines.push(format!("list {list:?}: {}", shown.join(", ")));
+        }
+    }
+    let shown = |totals: Option<(Money, Money)>| {
+        totals.map_or("unknown".to_owned(), |(base, quote)| {
+            format!("{base}, {quote}")
+        })
+    };
+    let [before, after] = ladder.totals;
+    let mut totals = format!(
+        "account totals before step 1: {}; after step 4: {}",
+        shown(before),
+        shown(after)
+    );
+    if let (Some((b0, q0)), Some((b1, q1))) = (before, after) {
+        totals.push_str(&format!("; difference {}, {}", b1 - b0, q1 - q0));
+    }
+    lines.push(totals);
+    let lamports = |k: usize| {
+        ladder
+            .reads
+            .get(k)
+            .and_then(|r| r.as_ref().ok())
+            .map(|r| r.lamports)
+    };
+    let shown = |l: Option<u64>| l.map_or("unknown".to_owned(), |l| format!("{l} lamports"));
+    let mut wallet = format!(
+        "wallet before step 1: {}; after step 4: {}",
+        shown(lamports(0)),
+        shown(lamports(4))
+    );
+    if let (Some(l0), Some(l4)) = (lamports(0), lamports(4)) {
+        wallet.push_str(&format!(
+            "; difference {} lamports",
+            i128::from(l4) - i128::from(l0)
+        ));
+    }
+    lines.push(wallet);
+    if !(failed && run.submitted) {
+        return lines;
+    }
+    match &ladder.left {
+        Some(Ok(read)) if read.orders.is_empty() => lines.push(
+            "the venue read after the clean-up holds no order of the wallet on the instrument"
+                .to_owned(),
+        ),
+        Some(Ok(read)) => {
+            for &(id, side, price, left) in &read.orders {
+                let vid = format!("{}-{id}", read.instr_id);
+                let side = side_name(side);
+                let command = remove_command_on(keypair, &vid, side).unwrap_or_default();
+                lines.push(format!(
+                    "venue order {vid} ({side}) {} {} rests after the clean-up; it is removed \
+                     with: {command}",
+                    nine(price),
+                    nine(left)
+                ));
+            }
+        }
+        _ => lines.push(
+            "what rests after the clean-up was not read; read what the wallet has resting with \
+             `drv-exec-live gate0`"
+                .to_owned(),
+        ),
+    }
+    lines
+}
+
 /// A resting command's order over the first quote, from what the node
 /// holds: `open` orders on the instrument, `free` the free balance of its
 /// quote currency. `QTY` at the best bid less `--below-bps` (`rest-cancel`,
@@ -1150,7 +2345,11 @@ fn plan_rest(
     let (below_bps, qty) = match rung {
         Rung::RestCancel { below_bps } | Rung::RestMassCancel { below_bps } => (below_bps, QTY),
         Rung::RestTouch { qty, .. } => (0, qty),
-        Rung::IocNomatch | Rung::IocFill | Rung::PostOnly | Rung::RestReplace { .. } => {
+        Rung::IocNomatch
+        | Rung::IocFill
+        | Rung::PostOnly
+        | Rung::RestReplace { .. }
+        | Rung::RestLadder => {
             return Err(format!("{rung:?} is no single resting order: not sent"));
         }
     };
@@ -1425,6 +2624,7 @@ fn verdict(rung: Rung, run: &Run) -> Result<(), String> {
             return verdict_rest(rung, run)
         }
         Rung::RestReplace { .. } => return verdict_replace(run),
+        Rung::RestLadder => return verdict_ladder(run),
     };
     if ok {
         Ok(())
@@ -1447,6 +2647,15 @@ async fn run(rung: Rung, cli: &CliArgs) -> anyhow::Result<(Run, anyhow::Result<(
     .with_endpoint(&endpoint);
     eprintln!("data {}", data_config.endpoints()?);
     eprintln!("exec {}", exec_config.endpoints()?);
+    // `rest-ladder`: its ladders, and its reads of the venue beside the node.
+    let (ladders, reader) = match rung {
+        Rung::RestLadder => {
+            let ladders = read_ladders(cli)?;
+            let reader = VenueReader::new(&exec_config, cli.required("--keypair")?).await?;
+            (ladders, Some(reader))
+        }
+        _ => (Default::default(), None),
+    };
 
     // Every engine at its default config.
     let mut node = LiveNode::builder(TraderId::from("DRV-NODE-001"), Environment::Live)?
@@ -1481,6 +2690,15 @@ async fn run(rung: Rung, cli: &CliArgs) -> anyhow::Result<(Run, anyhow::Result<(
             seen: 0,
             run: seen.clone(),
         })?,
+        Rung::RestLadder => node.add_strategy(Ladderer {
+            core,
+            instrument_id,
+            ladders,
+            lists: None,
+            quote: None,
+            stage: None,
+            run: seen.clone(),
+        })?,
         _ => node.add_strategy(OneOrder {
             core,
             rung,
@@ -1498,7 +2716,13 @@ async fn run(rung: Rung, cli: &CliArgs) -> anyhow::Result<(Run, anyhow::Result<(
         while !watch.borrow().done
             && (watch.borrow().submitted || tokio::time::Instant::now() < deadline)
         {
+            if let Some(reader) = &reader {
+                reader.serve(&watch).await;
+            }
             tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        if let Some(reader) = &reader {
+            reader.last(&watch).await;
         }
         handle.stop();
     };
@@ -1515,7 +2739,8 @@ async fn run(rung: Rung, cli: &CliArgs) -> anyhow::Result<(Run, anyhow::Result<(
 }
 
 /// The command line and the rung it names; `--below-bps`, `--wait-secs` and
-/// `--qty` each its own commands', within its range.
+/// `--qty` each its own commands', within its range; `--ladder-a` and
+/// `--ladder-b` both `rest-ladder`'s, and only its.
 fn parse(argv: &[String]) -> anyhow::Result<(CliArgs, Rung)> {
     let cli = CliArgs::parse(argv, SUBCOMMANDS, VALUE_FLAGS, &[])?;
     let (below_bps, wait_secs) = (cli.u32("--below-bps"), cli.u64("--wait-secs"));
@@ -1561,8 +2786,20 @@ fn parse(argv: &[String]) -> anyhow::Result<(CliArgs, Rung)> {
                 qty: q,
             }
         }
+        "rest-ladder" => {
+            anyhow::ensure!(
+                cli.value("--ladder-a").is_some() && cli.value("--ladder-b").is_some(),
+                "rest-ladder takes --ladder-a <file> and --ladder-b <file>"
+            );
+            Rung::RestLadder
+        }
         other => unreachable!("{other}: not a subcommand CliArgs::parse admits"),
     };
+    let ladders = cli.value("--ladder-a").is_some() || cli.value("--ladder-b").is_some();
+    anyhow::ensure!(
+        !ladders || rung == Rung::RestLadder,
+        "--ladder-a and --ladder-b are accepted by rest-ladder only"
+    );
     anyhow::ensure!(
         below_bps.is_none()
             || matches!(
@@ -1618,6 +2855,12 @@ async fn main() -> ExitCode {
     if let Rung::RestReplace { .. } = rung {
         let keypair = cli.value("--keypair").unwrap_or_default();
         for line in replace_run_lines(&seen, keypair, !why.is_empty()) {
+            println!("{line}");
+        }
+    }
+    if let Rung::RestLadder = rung {
+        let keypair = cli.value("--keypair").unwrap_or_default();
+        for line in ladder_run_lines(&seen, keypair, !why.is_empty()) {
             println!("{line}");
         }
     }
@@ -1889,6 +3132,7 @@ mod tests {
             problems: Vec::new(),
             planned: None,
             cached_orders: 0,
+            ladder: LadderRun::default(),
         }
     }
 
@@ -2406,5 +3650,368 @@ mod tests {
             ]
         );
         assert_eq!(replace_run_lines(&failed, "/w/key.json", false).len(), 2);
+    }
+
+    const LADDER: Rung = Rung::RestLadder;
+
+    #[test]
+    fn rest_ladder_takes_its_two_files_and_no_other_flag() {
+        let both = [
+            "rest-ladder",
+            "--ladder-a",
+            "/w/a.txt",
+            "--ladder-b",
+            "/w/b.txt",
+        ];
+        assert_eq!(keyed_rung(&both).expect("both files"), LADDER);
+        let mut refused: Vec<Vec<&str>> = vec![
+            vec!["rest-ladder"],
+            vec!["rest-ladder", "--ladder-a", "/w/a.txt"],
+            vec!["rest-ladder", "--ladder-b", "/w/b.txt"],
+            vec![
+                "rest-replace",
+                "--ladder-a",
+                "/w/a.txt",
+                "--ladder-b",
+                "/w/b.txt",
+            ],
+            vec!["rest-cancel", "--ladder-a", "/w/a.txt"],
+            vec!["post-only", "--ladder-b", "/w/b.txt"],
+        ];
+        for flag in [
+            ["--below-bps", "500"],
+            ["--qty", "0.02"],
+            ["--wait-secs", "30"],
+        ] {
+            refused.push([&both[..], &flag[..]].concat());
+        }
+        for line in &refused {
+            assert!(keyed_rung(line).is_err(), "{line:?}");
+        }
+    }
+
+    fn lq(side: u8, price_raw: i64, qty_raw: i64) -> LadderQuote {
+        LadderQuote {
+            side,
+            price_raw,
+            qty_raw,
+        }
+    }
+
+    #[test]
+    fn a_ladder_file_is_one_quote_a_line_and_its_comments() {
+        let text = "# drawn\nbid 54.555000000 0.020000000\n\n  ask 55.665 0.03\n\
+                    # dropped ask 55.005000000 0.010000000\n";
+        assert_eq!(
+            ladder_quotes(text),
+            Ok(vec![
+                lq(0, 54_555_000_000, 20_000_000),
+                lq(1, 55_665_000_000, 30_000_000)
+            ])
+        );
+        assert_eq!(ladder_quotes("# nothing\n"), Ok(vec![]));
+        for (bad, line) in [
+            ("buy 54.555 0.02", "line 1"),
+            ("bid 54.555", "line 1"),
+            ("bid 54.555 0.02 x", "line 1"),
+            ("# a\nbid 54.5550000001 0.02", "line 2"),
+            ("bid -54.555 0.02", "line 1"),
+            ("bid 0 0.02", "line 1"),
+            ("bid 54.555 0.000000000", "line 1"),
+            ("bid 54,555 0.02", "line 1"),
+            ("bid .5 0.02", "line 1"),
+            ("bid 54.555 1e-2", "line 1"),
+        ] {
+            let why = ladder_quotes(bad).expect_err(bad);
+            assert!(why.starts_with(&format!("{line}:")), "{bad}: {why}");
+        }
+    }
+
+    /// Two ladders over a best bid of 76.0 and a best ask of 76.1: bids at
+    /// or under 74.48, asks at or over 77.622, on the 0.005 step.
+    fn ladders() -> [Vec<LadderQuote>; 2] {
+        [
+            vec![
+                lq(0, 74_480_000_000, 20_000_000),
+                lq(0, 74_000_000_000, 30_000_000),
+                lq(1, 77_625_000_000, 20_000_000),
+            ],
+            vec![
+                lq(1, 78_000_000_000, 20_000_000),
+                lq(0, 73_000_000_000, 20_000_000),
+                lq(0, 72_500_000_000, 25_000_000),
+            ],
+        ]
+    }
+
+    #[test]
+    fn rest_ladder_plans_its_lists_in_file_order_and_c_a_short_bid_at_b_s_lowest() {
+        let q = quote("76.000000000", "76.100000000");
+        let [a, b, c] = plan_ladder(&ladders(), &q, 0).expect("planned");
+        let order = |side, qty: &str, px: &str| (side, Quantity::from(qty), Price::from(px));
+        assert_eq!(
+            a,
+            [
+                order(OrderSide::Buy, "0.020000000", "74.480000000"),
+                order(OrderSide::Buy, "0.030000000", "74.000000000"),
+                order(OrderSide::Sell, "0.020000000", "77.625000000"),
+            ]
+        );
+        assert_eq!(b[0], order(OrderSide::Sell, "0.020000000", "78.000000000"));
+        assert_eq!(b.len(), 3);
+        assert_eq!(c, [order(OrderSide::Buy, "0.010000000", "72.500000000")]);
+    }
+
+    #[test]
+    fn rest_ladder_refuses_before_anything_is_sent() {
+        let q = quote("76.000000000", "76.100000000");
+        let refusal = |ladders: [Vec<LadderQuote>; 2], open: usize| {
+            let why = plan_ladder(&ladders, &q, open).expect_err("a refusal");
+            assert!(why.ends_with("not sent"), "{why}");
+            why
+        };
+        let with = |at: usize, quote: LadderQuote| {
+            let mut ladders = ladders();
+            ladders[0][at] = quote;
+            ladders
+        };
+        assert!(refusal(ladders(), 1).contains("open order"));
+        // A quantity of 0.02 to 0.03.
+        for qty in [19_999_999, 30_000_001, SHORT_QTY_RAW] {
+            let why = refusal(with(0, lq(0, 74_480_000_000, qty)), 0);
+            assert!(why.contains("a quantity outside 0.02 to 0.03"), "{why}");
+        }
+        // A price off the venue's step of 0.005 at 74.
+        let why = refusal(with(0, lq(0, 74_472_000_000, 20_000_000)), 0);
+        assert!(
+            why.contains("not a multiple of the venue's step 0.005"),
+            "{why}"
+        );
+        // 200 bps or more behind the touch of its side.
+        let why = refusal(with(0, lq(0, 74_485_000_000, 20_000_000)), 0);
+        assert!(
+            why.contains("less than 200 bps behind the best bid"),
+            "{why}"
+        );
+        let why = refusal(with(2, lq(1, 77_620_000_000, 20_000_000)), 0);
+        assert!(
+            why.contains("less than 200 bps behind the best ask"),
+            "{why}"
+        );
+        // No quote, more than 32.
+        let mut none = ladders();
+        none[0].clear();
+        assert!(refusal(none, 0).contains("ladder A holds no quote"));
+        let mut many = ladders();
+        many[1] = (0..33)
+            .map(|i| lq(0, 70_000_000_000 - i * 5_000_000, 20_000_000))
+            .collect();
+        assert!(refusal(many, 0).contains("ladder B holds 33 quotes, more than 32"));
+        // Ladder B with no bid: step 3 has no price.
+        let mut asks = ladders();
+        asks[1].retain(|q| q.side == 1);
+        assert!(refusal(asks, 0).contains("ladder B holds no bid"));
+        // A bid at or above an ask, on a crossed book.
+        let crossed = check_ladder(
+            "A",
+            &[
+                lq(0, 58_800_000_000, 20_000_000),
+                lq(1, 51_000_000_000, 20_000_000),
+            ],
+            (60_000_000_000, 50_000_000_000),
+        );
+        assert!(crossed
+            .expect_err("crossed")
+            .contains("a bid 58.800000000 at or above an ask 51.000000000"));
+    }
+
+    fn venue(orders: &[(i64, u8, i64, i64)], lamports: u64) -> Result<VenueRead, String> {
+        Ok(VenueRead {
+            instr_id: 0,
+            orders: orders.to_vec(),
+            lamports,
+        })
+    }
+
+    const RESTING_A: [(i64, u8, i64, i64); 2] = [
+        (801, 0, 74_480_000_000, 20_000_000),
+        (802, 1, 77_625_000_000, 20_000_000),
+    ];
+    const RESTING_B: [(i64, u8, i64, i64); 2] = [
+        (803, 0, 73_000_000_000, 20_000_000),
+        (804, 1, 78_000_000_000, 20_000_000),
+    ];
+
+    fn held(orders: &[(i64, u8, i64, i64)]) -> Vec<Held> {
+        let mut held: Vec<Held> = orders.iter().map(|&(_, s, p, l)| (s, p, l)).collect();
+        held.sort_unstable();
+        held
+    }
+
+    /// A `rest-ladder` run of one bid and one ask a ladder that met every
+    /// expectation.
+    fn laddered() -> Run {
+        let none = Quantity::from(NONE_FILLED);
+        let steps = [
+            "O-DRV-LA-01 Submitted",
+            "O-DRV-LA-02 Submitted",
+            "O-DRV-LA-01 Accepted 0-801",
+            "O-DRV-LA-02 Accepted 0-802",
+            "O-DRV-LB-01 Submitted",
+            "O-DRV-LB-02 Submitted",
+            "O-DRV-LA-01 Canceled 0-801",
+            "O-DRV-LA-02 Canceled 0-802",
+            "O-DRV-LB-01 Accepted 0-803",
+            "O-DRV-LB-02 Accepted 0-804",
+            "O-DRV-LC-01 Submitted",
+            "O-DRV-LC-01 Rejected(Transaction simulation failed: \
+             {\"InstructionError\":[2,{\"Custom\":130}]})",
+            "O-DRV-LB-01 Canceled 0-803",
+            "O-DRV-LB-02 Canceled 0-804",
+        ];
+        let orders = ["O-DRV-LA-01", "O-DRV-LA-02", "O-DRV-LB-01", "O-DRV-LB-02"]
+            .iter()
+            .map(|id| ((*id).to_owned(), OrderStatus::Canceled, none))
+            .chain([("O-DRV-LC-01".to_owned(), OrderStatus::Rejected, none)])
+            .collect();
+        Run {
+            steps: steps.iter().map(|s| (*s).to_owned()).collect(),
+            done: true,
+            submitted: true,
+            ladder: LadderRun {
+                sizes: [(1, 1), (1, 1)],
+                reads: vec![
+                    venue(&[], 1_000_000),
+                    venue(&RESTING_A, 999_990),
+                    venue(&RESTING_B, 999_980),
+                    venue(&RESTING_B, 999_980),
+                    venue(&[], 999_970),
+                ],
+                node: vec![held(&RESTING_A), held(&RESTING_B), held(&RESTING_B), vec![]],
+                orders,
+                ..LadderRun::default()
+            },
+            ..Run::default()
+        }
+    }
+
+    #[test]
+    fn rest_ladder_passes_on_each_step_s_answers_and_venue_reads() {
+        assert_eq!(verdict(LADDER, &laddered()), Ok(()));
+        // An order the venue placed at another price: its update is allowed.
+        let mut updated = laddered();
+        updated
+            .steps
+            .insert(4, "O-DRV-LA-02 Updated 0-802 77.630000000".to_owned());
+        assert_eq!(verdict(LADDER, &updated), Ok(()));
+
+        let fails = |run: &Run, why: &str| {
+            let got = verdict(LADDER, run).expect_err("a failure");
+            assert!(got.contains(why), "{got}");
+        };
+        let mut other = laddered();
+        other.steps[11] = "O-DRV-LC-01 Rejected(DERIVERSE_EXPIRED)".to_owned();
+        fails(&other, "O-DRV-LC-01 events");
+        let mut twice = laddered();
+        twice.steps.push("O-DRV-LB-01 Accepted 0-805".to_owned());
+        fails(&twice, "O-DRV-LB-01 events");
+        let mut open = laddered();
+        open.ladder.orders[3].1 = OrderStatus::Accepted;
+        fails(&open, "O-DRV-LB-02 ended ACCEPTED");
+        let mut apart = laddered();
+        apart.ladder.node[0] = Vec::new();
+        fails(&apart, "venue read 1 holds");
+        let mut fewer = laddered();
+        fewer.ladder.reads[2] = venue(&RESTING_B[..1], 999_980);
+        fails(&fewer, "venue read 2 holds (1, 0) bids and asks");
+        let mut moved = laddered();
+        moved.ladder.reads[3] = venue(&RESTING_A, 999_980);
+        fails(&moved, "venue read 3 differs from venue read 2");
+        let mut left = laddered();
+        left.ladder.reads[4] = venue(&RESTING_B, 999_970);
+        fails(&left, "venue read 4 holds 2 order(s)");
+        let mut short = laddered();
+        short.ladder.reads.truncate(3);
+        fails(&short, "3 of the 5 venue reads");
+        let mut failed_read = laddered();
+        failed_read.ladder.reads[1] = Err("timed out".to_owned());
+        fails(&failed_read, "venue read 1 failed: timed out");
+        let mut filled = laddered();
+        filled.fills.push(fill(
+            "0.010000000",
+            "73.000000000",
+            LiquiditySide::Maker,
+            false,
+        ));
+        fails(&filled, "fill");
+        let cleaned = Run {
+            cleanup: Some("no answer within 420s at ListB: cancel_all_orders sent".to_owned()),
+            ..laddered()
+        };
+        fails(&cleaned, "clean-up");
+        fails(&Run::default(), "nothing sent");
+        let refused = Run {
+            refused: Some("ladder A holds no quote: not sent".to_owned()),
+            ..Run::default()
+        };
+        assert_eq!(
+            verdict(LADDER, &refused),
+            Err("ladder A holds no quote: not sent".to_owned())
+        );
+    }
+
+    #[test]
+    fn rest_ladder_prints_each_read_and_on_failure_what_rests_with_its_removal() {
+        assert_eq!(
+            read_lines(1, &venue(&RESTING_A, 999_990)),
+            [
+                "venue read 1: 1 bid(s), 1 ask(s); wallet 999990 lamports",
+                "  venue bid 74.480000000 0.020000000 0-801",
+                "  venue ask 77.625000000 0.020000000 0-802",
+            ]
+        );
+        assert_eq!(
+            ladder_run_lines(&laddered(), "/w/key.json", false),
+            [
+                "list A: 2 CANCELED",
+                "list B: 2 CANCELED",
+                "list C: 1 REJECTED",
+                "account totals before step 1: unknown; after step 4: unknown",
+                "wallet before step 1: 1000000 lamports; after step 4: 999970 lamports; \
+                 difference -30 lamports",
+            ]
+        );
+        let mut totals = laddered();
+        let both = wsol(1.0).zip(usdc(5.0));
+        totals.ladder.totals = [both, both];
+        let lines = ladder_run_lines(&totals, "/w/key.json", false);
+        assert!(lines[3].contains("; difference "), "{lines:?}");
+
+        let mut failed = laddered();
+        failed.cleanup = Some("no answer within 420s at ListB: cancel_all_orders sent".to_owned());
+        failed.ladder.left = Some(venue(&RESTING_B[..1], 999_980));
+        let lines = ladder_run_lines(&failed, "/w/key.json", true);
+        assert_eq!(
+            lines.last().map(String::as_str),
+            Some(
+                "venue order 0-803 (bid) 73.000000000 0.020000000 rests after the clean-up; it \
+                 is removed with: drv-spot-order cancel --keypair /w/key.json --instr 0 --side \
+                 bid --order-id 803"
+            )
+        );
+        failed.ladder.left = Some(Err("timed out".to_owned()));
+        let lines = ladder_run_lines(&failed, "/w/key.json", true);
+        assert!(
+            lines
+                .last()
+                .is_some_and(|l| l.contains("drv-exec-live gate0")),
+            "{lines:?}"
+        );
+        failed.ladder.left = Some(venue(&[], 999_980));
+        let lines = ladder_run_lines(&failed, "/w/key.json", true);
+        assert!(
+            lines.last().is_some_and(|l| l.contains("holds no order")),
+            "{lines:?}"
+        );
     }
 }

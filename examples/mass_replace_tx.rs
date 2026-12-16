@@ -7,11 +7,12 @@
 //! and `getLatestBlockhash`.
 //!
 //!   cargo run --release --example drv-mass-replace-tx --
-//!       --wallet <base58 pubkey> [--instr <id>] [--rpc-url <url>] [--api-key-file <path>]
+//!       --wallet <base58 pubkey> [--rpc-url <url>] [--api-key-file <path>]
 //!
 //! `--wallet` is the fee payer and the client whose orders each mass replace
-//! takes off; `--instr` the instrument (default 0); `--rpc-url` and
-//! `--api-key-file` the endpoint and the file of its key, as for every tool.
+//! takes off; `--rpc-url` and `--api-key-file` the endpoint and the file of
+//! its key, as for every tool. The instrument is 0 (WSOL/USDC), the one whose
+//! minimum quantity is measured.
 //!
 //! A side of `n` quotes rests `f` behind the touch of its side, `f` equally
 //! spaced from 2 % to 8 % (2 % for one quote): a bid at `best bid × (1 − f)`
@@ -54,9 +55,12 @@ use deriverse_nt::rpc::SolanaRpc;
 use deriverse_nt::tx::accounts::{resolve_directory, resolve_instrument_lut, VenueContext};
 use deriverse_nt::tx::build::{PackedQuote, ResolvedLut, TxBuilder};
 
-const USAGE: &str = "drv-mass-replace-tx --wallet <base58 pubkey> [--instr <id>] \
+const USAGE: &str = "drv-mass-replace-tx --wallet <base58 pubkey> \
                      [--rpc-url <url>] [--api-key-file <path>]";
-const VALUE_FLAGS: &[(&str, Takes)] = &[("--wallet", Takes::Text), ("--instr", Takes::U32)];
+const VALUE_FLAGS: &[(&str, Takes)] = &[("--wallet", Takes::Text)];
+/// The instrument of every case: WSOL/USDC, whose minimum quantity
+/// `instr0_min_qty_raw` gives.
+const INSTR_ID: u32 = 0;
 /// The nearest and the farthest quote of a side, bps behind its touch.
 const NEAR_BPS: i64 = 200;
 const FAR_BPS: i64 = 800;
@@ -206,8 +210,8 @@ fn case_line(
     Ok(serde_json::to_string(&line)?)
 }
 
-/// The command line, the wallet and the instrument it names.
-fn parse(argv: &[String]) -> anyhow::Result<(CliArgs, Pubkey, u32)> {
+/// The command line and the wallet it names.
+fn parse(argv: &[String]) -> anyhow::Result<(CliArgs, Pubkey)> {
     let cli = CliArgs::parse(argv, &[], VALUE_FLAGS, &[])?;
     anyhow::ensure!(
         cli.value("--ws-url").is_none(),
@@ -215,8 +219,7 @@ fn parse(argv: &[String]) -> anyhow::Result<(CliArgs, Pubkey, u32)> {
     );
     let wallet = Pubkey::from_str(cli.required("--wallet")?)
         .map_err(|_| anyhow::anyhow!("--wallet is not a base58 public key"))?;
-    let instr_id = cli.u32("--instr").unwrap_or(0);
-    Ok((cli, wallet, instr_id))
+    Ok((cli, wallet))
 }
 
 /// The spot level-0 bid and ask `px` of the instrument, raw `DF` units, from
@@ -236,7 +239,8 @@ async fn touch<R: SolanaRpc + ?Sized>(
     Ok((bid.px, ask.px))
 }
 
-async fn run(cli: &CliArgs, wallet: Pubkey, instr_id: u32) -> anyhow::Result<()> {
+async fn run(cli: &CliArgs, wallet: Pubkey) -> anyhow::Result<()> {
+    let instr_id = INSTR_ID;
     // The execution client's config: its endpoint and its compute budget. No
     // keypair is configured, and none is read.
     let cfg = DeriverseExecClientConfig::default().with_endpoint(&cli.endpoint());
@@ -278,14 +282,14 @@ async fn run(cli: &CliArgs, wallet: Pubkey, instr_id: u32) -> anyhow::Result<()>
 #[tokio::main]
 async fn main() -> ExitCode {
     let argv: Vec<String> = std::env::args().collect();
-    let (cli, wallet, instr_id) = match parse(&argv) {
+    let (cli, wallet) = match parse(&argv) {
         Ok(parsed) => parsed,
         Err(e) => {
             eprintln!("{e:#}\n{USAGE}");
             return ExitCode::from(2);
         }
     };
-    match run(&cli, wallet, instr_id).await {
+    match run(&cli, wallet).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("{e:#}");
@@ -522,7 +526,7 @@ mod tests {
         assert!(line.is_err(), "an instrument outside the directory");
     }
 
-    fn line(args: &[&str]) -> anyhow::Result<(CliArgs, Pubkey, u32)> {
+    fn line(args: &[&str]) -> anyhow::Result<(CliArgs, Pubkey)> {
         let argv: Vec<String> = std::iter::once("drv-mass-replace-tx")
             .chain(args.iter().copied())
             .map(str::to_owned)
@@ -534,16 +538,16 @@ mod tests {
     fn the_command_line_takes_a_wallet_and_no_key() {
         let owned = key(9).to_string();
         let wallet = owned.as_str();
-        let (_, got, instr) = line(&["--wallet", wallet]).expect("a wallet");
-        assert_eq!((got, instr), (key(9), 0));
-        let (_, _, instr) = line(&["--wallet", wallet, "--instr", "3"]).expect("an instr");
-        assert_eq!(instr, 3);
+        let (_, got) = line(&["--wallet", wallet]).expect("a wallet");
+        assert_eq!(got, key(9));
         assert!(line(&["--wallet", wallet, "--rpc-url", "https://rpc.example"]).is_ok());
         for refused in [
             &[][..],
             &["--wallet", "not-a-key"],
             &["--wallet", wallet, "--keypair", "/w/key.json"],
             &["--wallet", wallet, "--ws-url", "wss://rpc.example"],
+            // The cases are instrument 0's: its minimum quantity sizes them.
+            &["--wallet", wallet, "--instr", "3"],
             &["send", "--wallet", wallet],
         ] {
             assert!(line(refused).is_err(), "{refused:?}");

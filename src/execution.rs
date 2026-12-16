@@ -158,9 +158,12 @@
 //! - Hint: the client's own websocket subscribes to the logs that mention
 //!   the venue program. A notification with `err = null` that holds a
 //!   tag-11 or tag-14 line of ours, whose signature is no ledger entry's,
-//!   names a signature: `getTransaction`, up to [`HINT_ATTEMPTS`] times
-//!   `signature_poll_interval_ms` apart while it returns nothing, then
-//!   Apply after the take-off wait (below), unless such a line of the reply
+//!   names a signature: a notified read ([`notified_read`]: `getTransaction`
+//!   at once, then up to [`WAKE_REREADS`] more times
+//!   [`WAKE_REREAD_MS`](crate::tx::send::WAKE_REREAD_MS) apart), then
+//!   `getTransaction` up to [`HINT_ATTEMPTS`] − 1 more times
+//!   `signature_poll_interval_ms` apart, while it returns nothing or fails,
+//!   then Apply after the take-off wait (below), unless such a line of the reply
 //!   names no entry: the transaction then stays unapplied, kept when the
 //!   instrument of each such line has an open placement, else left for the
 //!   scan. After each submit's or replace's outcome every kept transaction is handed
@@ -170,8 +173,8 @@
 //!   notification's own lines yield nothing. Every notification, whatever
 //!   its `err` and lines, first wakes the poll of its signature when one
 //!   runs in the session (spec §1.6 step 7): the poll's pause ends at once,
-//!   and nothing of the notification enters the outcome (spec Invariant 4,
-//!   §1.9 Apply).
+//!   the poll begins with a notified read of the signature, and nothing of
+//!   the notification enters the outcome (spec Invariant 4, §1.9 Apply).
 //! - Read: at `connect`, after its account-state read, then every
 //!   `order_state_interval_secs`, one [`read_order_state`] of each
 //!   directory instrument that has an entry, or a `SpotOrders` row in the
@@ -372,7 +375,10 @@ use crate::tx::build::{
     TxBuilder, VersionedTransaction, FIRST_VENUE_IX,
 };
 use crate::tx::keys::{load_signing_key, signer_pubkey};
-use crate::tx::send::{check_blockhash_read, SubmitOutcome, TxLedger, TxRecord, TxSender, Wakes};
+use crate::tx::send::{
+    check_blockhash_read, notified_read, SubmitOutcome, TxLedger, TxRecord, TxSender, Wakes,
+    WAKE_REREADS,
+};
 
 /// `mantissa · 10^-decs` in `currency`, checked: the composition NT's
 /// `Price`/`Quantity::from_mantissa_exponent_checked` make (`nautilus-model`
@@ -1872,8 +1878,9 @@ pub const ACCOUNT_STATE_ROUNDS: u32 = 3;
 /// Entries of one scan: one `getSignaturesForAddress` page (spec §1.9 Scan,
 /// §4).
 pub const HISTORY_SCAN_MAX: usize = 1_000;
-/// `getTransaction` reads of a hinted signature (spec §1.9 Hint, §4); and
-/// hand-overs of a transaction in a take-off wait (spec §1.9 Apply).
+/// A hinted signature's notified read and the `getTransaction` reads after
+/// it (spec §1.9 Hint, §4); and hand-overs of a transaction in a take-off
+/// wait (spec §1.9 Apply).
 pub const HINT_ATTEMPTS: u32 = 3;
 /// Transactions the hint keeps for a submit's outcome (spec §1.9 Hint, §4).
 pub const HINT_KEPT_MAX: usize = 64;
@@ -4175,53 +4182,55 @@ impl Runner {
                 .any(|(event, _)| ours(event, c).is_some())
     }
 
-    /// Read a hinted signature (spec §1.9 Hint): `getTransaction`, up to
-    /// [`HINT_ATTEMPTS`] times `signature_poll_interval_ms` apart while it
-    /// returns nothing, then the reply's hand-over to Apply
-    /// ([`Self::hand_over`]), and one spec §1.8 read when it gave an event.
-    /// A transaction not read by then is left to the scan. `hinted_slot` and
-    /// `arrived` are the notification's slot and when it arrived, for the
-    /// `[log:hint-read]` line alone.
+    /// Read a hinted signature (spec §1.9 Hint): a [`notified_read`], then
+    /// `getTransaction` up to [`HINT_ATTEMPTS`] − 1 more times
+    /// `signature_poll_interval_ms` apart while it returns nothing or fails,
+    /// then the reply's hand-over to Apply ([`Self::hand_over`]), and one
+    /// spec §1.8 read when it gave an event. A transaction not read by then
+    /// is left to the scan. `hinted_slot` and `arrived` are the
+    /// notification's slot and when it arrived, for the `[log:hint-read]`
+    /// line alone, which counts every read of the hint.
     async fn read_hint(&self, signature: &str, hinted_slot: u64, arrived: tokio::time::Instant) {
         let t = &self.transport;
         let wait = Duration::from_millis(t.sender.poll_interval_ms.max(1));
-        for attempt in 0..HINT_ATTEMPTS {
-            if attempt > 0 {
-                tokio::time::sleep(wait).await;
-            }
+        // The most reads a hint makes.
+        let reads = WAKE_REREADS + HINT_ATTEMPTS;
+        let mut read = notified_read(&*t.rpc, signature).await;
+        let mut attempt = 1 + WAKE_REREADS;
+        while read.is_none() && attempt < reads {
+            tokio::time::sleep(wait).await;
+            attempt += 1;
             match t.rpc.get_transaction(signature).await {
-                Ok(Some((slot, err, logs, venue_instructions))) => {
-                    // Window: release 0.5.0.
-                    log::info!(
-                        "deriverse: hinted tx {signature} at slot {hinted_slot}: read at attempt \
-                         {} of {HINT_ATTEMPTS}, {} ms after its notification [log:hint-read]",
-                        attempt + 1,
-                        arrived.elapsed().as_millis()
-                    );
-                    // A transaction is applied only with `err = null`.
-                    if err.is_none() {
-                        let ts = self.clock.get_time_ns();
-                        let tx = (signature, slot, &logs[..], venue_instructions);
-                        let applied = self.hand_over(tx, Feeder::Hint, ts).await;
-                        if applied.is_some_and(|a| !a.effects.is_empty()) {
-                            self.reader.read_and_emit_logged().await;
-                        }
-                    }
-                    return;
-                }
-                Ok(None) => {}
+                Ok(reply) => read = reply.map(|tx| (attempt, tx)),
                 Err(e) => log::warn!("deriverse: hinted tx {signature}: read failed ({e:#})"),
             }
         }
+        let Some((attempt, (slot, err, logs, venue_instructions))) = read else {
+            // Window: release 0.5.0.
+            log::info!(
+                "deriverse: hinted tx {signature} at slot {hinted_slot}: not read in {reads} \
+                 attempts [log:hint-read]"
+            );
+            log::warn!(
+                "deriverse: hinted tx {signature} not read in {reads} attempts: left to the scan"
+            );
+            return;
+        };
         // Window: release 0.5.0.
         log::info!(
-            "deriverse: hinted tx {signature} at slot {hinted_slot}: not read in {HINT_ATTEMPTS} \
-             attempts [log:hint-read]"
+            "deriverse: hinted tx {signature} at slot {hinted_slot}: read at attempt {attempt} of \
+             {reads}, {} ms after its notification [log:hint-read]",
+            arrived.elapsed().as_millis()
         );
-        log::warn!(
-            "deriverse: hinted tx {signature} not read in {HINT_ATTEMPTS} attempts: left to \
-             the scan"
-        );
+        // A transaction is applied only with `err = null`.
+        if err.is_none() {
+            let ts = self.clock.get_time_ns();
+            let tx = (signature, slot, &logs[..], venue_instructions);
+            let applied = self.hand_over(tx, Feeder::Hint, ts).await;
+            if applied.is_some_and(|a| !a.effects.is_empty()) {
+                self.reader.read_and_emit_logged().await;
+            }
+        }
     }
 
     /// [`Self::apply_tx`] of a transaction the scan handed over, at once;

@@ -82,7 +82,9 @@ use deriverse_nt::tx::accounts::{
 };
 use deriverse_nt::tx::build::{NewSpotOrderArgs, TxBuilder, VersionedTransaction};
 use deriverse_nt::tx::keys::signer_pubkey;
-use deriverse_nt::tx::send::{SubmitOutcome, TxSender, Wakes, ROOTING_MARGIN_SLOTS};
+use deriverse_nt::tx::send::{
+    SubmitOutcome, TxSender, Wakes, ROOTING_MARGIN_SLOTS, WAKE_REREADS, WAKE_REREAD_MS,
+};
 
 use bytemuck::Zeroable;
 use drv_models::instruction_data::{
@@ -7800,7 +7802,8 @@ async fn a_maker_fill_is_one_order_filled_by_its_hint() {
 /// notification with `err = null`, whose signature is no ledger entry's. A
 /// failed transaction, another client's fill, a cancel of ours, a line of
 /// ours another program emitted and a ledger entry's own transaction are
-/// not read. A revoke of ours is.
+/// not read by the hint; the last is read by its own poll, which the
+/// notification wakes (spec §1.6 step 7). A revoke of ours is.
 #[tokio::test]
 async fn a_notification_names_a_signature_only_by_a_fill_or_a_revoke_of_ours() {
     let spot = spot_id().await;
@@ -7843,9 +7846,23 @@ async fn a_notification_names_a_signature_only_by_a_fill_or_a_revoke_of_ours() {
         &ioc_buy("O-PEND", spot, Quantity::from("0.200000000")),
     );
     eventually(|| rpc.sent().len() == 1).await;
-    assert!(feed.notify(&tx_signature(&rpc.sent()[0]), 905, ours));
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    assert_eq!(rpc.transaction_calls(), Vec::<String>::new());
+    let pending = tx_signature(&rpc.sent()[0]);
+    assert!(feed.notify(&pending, 905, ours));
+    // Its woken poll's notified read returns nothing: `1 + WAKE_REREADS`
+    // reads, and the hint adds none of its own.
+    let woken = 1 + deriverse_nt::tx::send::WAKE_REREADS as usize;
+    eventually(|| reads_of(&rpc, &pending) >= woken).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let hint_reads = || -> Vec<String> {
+        let calls = rpc.transaction_calls();
+        calls.into_iter().filter(|s| *s != pending).collect()
+    };
+    assert_eq!(hint_reads(), Vec::<String>::new());
+    assert_eq!(
+        reads_of(&rpc, &pending),
+        woken,
+        "read by its woken poll alone"
+    );
     assert_eq!(shape(&drained_orders(&mut rx)), [("Submitted", None)]);
 
     // The program's revoke of our order.
@@ -7855,7 +7872,7 @@ async fn a_notification_names_a_signature_only_by_a_fill_or_a_revoke_of_ours() {
         shape(&events),
         [("Filled", vid(700)), ("Canceled", vid(700))]
     );
-    assert_eq!(rpc.transaction_calls(), ["REVOKE"]);
+    assert_eq!(hint_reads(), ["REVOKE"]);
     assert!(client.table().entries.is_empty());
 }
 
@@ -7878,34 +7895,41 @@ async fn no_notification_is_read_while_the_client_id_is_unknown() {
     assert!(drain(&mut rx).is_empty());
 }
 
-/// Spec §1.9 Hint, §4: a hinted signature is read up to `HINT_ATTEMPTS`
-/// times, `signature_poll_interval_ms` apart, while the read returns
-/// nothing. Readable at the third read it is applied; never readable, it is
-/// read three times and left to the scan.
+/// Spec §1.9 Hint, §4: a hinted signature gets a notified read, one read at
+/// once and up to `WAKE_REREADS` more `WAKE_REREAD_MS` apart, then up to
+/// `HINT_ATTEMPTS − 1` reads `signature_poll_interval_ms` apart, while the
+/// read returns nothing; the first reply that holds the transaction is
+/// handed over. Readable at the last read it is applied; never readable, it
+/// is read six times and left to the scan.
 #[tokio::test(start_paused = true)]
-async fn a_hinted_signature_is_read_up_to_hint_attempts_times() {
-    assert_eq!(HINT_ATTEMPTS, 3);
+async fn a_hinted_signature_gets_a_notified_read_then_up_to_hint_attempts_less_one_reads() {
+    assert_eq!((HINT_ATTEMPTS, WAKE_REREADS, WAKE_REREAD_MS), (3, 3, 20));
     let lines = swap_logs(700, 0, 10_000_000, 56, 5_000, false);
     for readable in [true, false] {
         let rpc = Arc::new(ScriptedRpc::mainnet());
         let (client, mut rx, _cache, feed) = hinted_with_an_order_on_chain(&rpc).await;
-        let third = readable.then(|| (905, None, lines.clone(), venue_invocations(&lines)));
-        rpc.set_transaction("SWAP", Seq::of([None, None, third, None]));
+        let last = readable.then(|| (905, None, lines.clone(), venue_invocations(&lines)));
+        rpc.set_transaction("SWAP", Seq::of([None, None, None, None, None, last, None]));
         assert!(feed.notify("SWAP", 905, lines.clone()));
+        let t0 = tokio::time::Instant::now();
 
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        assert_eq!(rpc.transaction_calls().len(), 1);
+        // The notified read: at once, then 20 ms after each empty reply.
+        for (at_ms, reads) in [(5, 1), (25, 2), (45, 3), (65, 4)] {
+            tokio::time::sleep_until(t0 + Duration::from_millis(at_ms)).await;
+            assert_eq!(rpc.transaction_calls().len(), reads, "at {at_ms} ms");
+        }
         assert_eq!(
             client.task_count(),
             HINTED_TASKS + 1,
             "the hint's read is a task"
         );
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        assert_eq!(rpc.transaction_calls().len(), 2, "500 ms apart");
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        assert_eq!(rpc.transaction_calls().len(), 3);
+        // Then 500 ms apart, from the notified read's last reply at 60 ms.
+        for (at_ms, reads) in [(555, 4), (565, 5), (1_055, 5), (1_065, 6)] {
+            tokio::time::sleep_until(t0 + Duration::from_millis(at_ms)).await;
+            assert_eq!(rpc.transaction_calls().len(), reads, "at {at_ms} ms");
+        }
         tokio::time::sleep(Duration::from_millis(2_000)).await;
-        assert_eq!(rpc.transaction_calls().len(), 3, "and no more");
+        assert_eq!(rpc.transaction_calls().len(), 6, "and no more");
         assert_eq!(client.task_count(), HINTED_TASKS);
         let fills = shape(&drained_orders(&mut rx));
         if readable {
@@ -8912,9 +8936,11 @@ async fn the_hint_tasks_stop_at_disconnect_and_connect_subscribes_again() {
     let rpc = Arc::new(ScriptedRpc::mainnet());
     let (mut client, mut rx, _cache, feed) = hinted_with_an_order_on_chain(&rpc).await;
     let lines = swap_logs(700, 0, 10_000_000, 56, 5_000, false);
-    // A hint whose transaction is not readable yet: its read waits.
+    // A hint whose transaction its notified read does not find: its next
+    // read waits a poll interval.
+    assert_eq!(WAKE_REREADS, 3);
     let read = (905, None, lines.clone(), venue_invocations(&lines));
-    rpc.set_transaction("SWAP", Seq::of([None, Some(read)]));
+    rpc.set_transaction("SWAP", Seq::of([None, None, None, None, Some(read)]));
     assert!(feed.notify("SWAP", 905, lines.clone()));
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(client.task_count(), HINTED_TASKS + 1);
@@ -8923,7 +8949,7 @@ async fn the_hint_tasks_stop_at_disconnect_and_connect_subscribes_again() {
     assert_eq!(client.task_count(), 0);
     eventually(|| !feed.open()).await;
     tokio::time::sleep(Duration::from_secs(5)).await;
-    assert_eq!(rpc.transaction_calls(), ["SWAP"], "the read was aborted");
+    assert_eq!(rpc.transaction_calls(), ["SWAP"; 4], "the read was aborted");
     assert!(drained_orders(&mut rx).is_empty());
 
     client.connect().await.expect("reconnect");
@@ -8961,10 +8987,13 @@ async fn ready_tasks_run() {
 }
 
 /// Spec §1.6 step 7, Pace: a notification of a sent transaction's signature
-/// ends its poll's pause at once: the next status read comes then, not 500
-/// ms after the read before it, and the pause after it is a whole one.
+/// ends its poll's pause at once: the poll's first read comes then, not 500
+/// ms after the read before it. It is a notified read, here empty:
+/// `1 + WAKE_REREADS` `getTransaction` reads `WAKE_REREAD_MS` apart, then
+/// the status read, and the pause after it is a whole one.
 #[tokio::test(start_paused = true)]
-async fn a_notification_of_a_sent_transaction_makes_its_next_status_read_at_once() {
+async fn a_notification_of_a_sent_transaction_makes_its_next_read_at_once() {
+    assert_eq!((WAKE_REREADS, WAKE_REREAD_MS), (3, 20));
     let spot = spot_id().await;
     let rpc = Arc::new(ScriptedRpc::mainnet());
     let order = ioc_buy("O-WAKE", spot, qty());
@@ -8973,15 +9002,22 @@ async fn a_notification_of_a_sent_transaction_makes_its_next_status_read_at_once
     let t0 = tokio::time::Instant::now();
     tokio::time::sleep_until(t0 + Duration::from_millis(100)).await;
     assert_eq!(rpc.status_calls(&signature), 1);
+    assert_eq!(reads_of(&rpc, &signature), 0);
     assert!(feed.notify(&signature, 905, Vec::new()));
     ready_tasks_run().await;
-    assert_eq!(rpc.status_calls(&signature), 2, "at once");
-    // The woken read was at t0 + 100 ms: the next is at t0 + 600 ms, not at
-    // t0 + 495 ms.
-    tokio::time::sleep_until(t0 + Duration::from_millis(595)).await;
+    assert_eq!(reads_of(&rpc, &signature), 1, "at once");
+    assert_eq!(rpc.status_calls(&signature), 1);
+    // The notified read's last read and the status read are at t0 + 160 ms.
+    tokio::time::sleep_until(t0 + Duration::from_millis(165)).await;
+    assert_eq!(reads_of(&rpc, &signature), 4);
+    assert_eq!(rpc.status_calls(&signature), 2);
+    // The next poll is at t0 + 660 ms, not at t0 + 495 ms, and no wake
+    // started it: its status read, and no transaction read.
+    tokio::time::sleep_until(t0 + Duration::from_millis(655)).await;
     assert_eq!(rpc.status_calls(&signature), 2, "a whole pause after it");
-    tokio::time::sleep_until(t0 + Duration::from_millis(605)).await;
+    tokio::time::sleep_until(t0 + Duration::from_millis(665)).await;
     assert_eq!(rpc.status_calls(&signature), 3);
+    assert_eq!(reads_of(&rpc, &signature), 4);
 }
 
 /// Spec §1.6 step 7, Pace: with no notification, the status reads of a sent
@@ -9008,10 +9044,12 @@ async fn with_no_notification_the_status_reads_are_a_pause_apart() {
 
 /// Spec §1.6 step 7, Invariant 4, §1.9 Apply: a notification wakes the poll
 /// whatever it holds, an error included, and nothing of it enters the
-/// outcome. Here the notification says venue error 131, `getTransaction`
-/// 133, and the woken status read 132: the order is rejected with 132.
+/// outcome. Here the notification says venue error 131, a status read
+/// would say 132, and `getTransaction` says 133: the woken poll's notified
+/// read returns the transaction, which is its outcome with no status read,
+/// and the order is rejected with 133.
 #[tokio::test(start_paused = true)]
-async fn a_notification_with_an_error_wakes_too_and_the_outcome_s_error_is_the_status_read_s() {
+async fn a_notification_with_an_error_wakes_too_and_the_outcome_s_error_is_the_notified_read_s() {
     let spot = spot_id().await;
     let rpc = Arc::new(ScriptedRpc::mainnet());
     let status_err = Some(instruction_error(2, 132));
@@ -9030,10 +9068,11 @@ async fn a_notification_with_an_error_wakes_too_and_the_outcome_s_error_is_the_s
         logs: Vec::new(),
     }));
     ready_tasks_run().await;
-    assert_eq!(rpc.status_calls(&signature), 2, "woken at once");
+    assert_eq!(reads_of(&rpc, &signature), 1, "woken at once");
+    assert_eq!(rpc.status_calls(&signature), 1, "and no status read");
     assert_eq!(
         rejected_reason(&drained_orders(&mut rx), order.client_order_id()),
-        format!(r#"{DERIVERSE_PROGRAM_ERROR}: {{"InstructionError":[2,{{"Custom":132}}]}}"#)
+        format!(r#"{DERIVERSE_PROGRAM_ERROR}: {{"InstructionError":[2,{{"Custom":133}}]}}"#)
     );
 }
 
@@ -9075,9 +9114,10 @@ async fn a_notification_of_a_signature_with_no_running_poll_reads_nothing() {
 /// `crossing_ioc_fixture_fills_by_position` and the resting GTC of
 /// `a_gtc_limit_order_rests_accepted_with_an_entry_and_no_terminal_event`,
 /// whose entry and `base` hold its slot. Each gives the same events and the
-/// same table whether that read came by a wake or after the pause, though
-/// the waking notification names another slot and holds other lines: a
-/// place of order 700 and a fill of 0.06 of it.
+/// same table whether its outcome came by a wake (the notified read's
+/// reply) or after the pause (the status read and its `getTransaction`),
+/// though the waking notification names another slot and holds other
+/// lines: a place of order 700 and a fill of 0.06 of it.
 #[tokio::test(start_paused = true)]
 async fn the_events_after_a_wake_are_those_after_a_pause() {
     let spot = spot_id().await;
@@ -9176,9 +9216,10 @@ async fn a_poll_restarted_at_connect_is_woken_by_a_notification() {
     let t0 = tokio::time::Instant::now();
     tokio::time::sleep_until(t0 + Duration::from_millis(100)).await;
     assert_eq!(rpc.status_calls(&signature), 2);
+    assert_eq!(reads_of(&rpc, &signature), 0);
     assert!(feed.notify(&signature, 905, Vec::new()));
     ready_tasks_run().await;
-    assert_eq!(rpc.status_calls(&signature), 3, "at once");
+    assert_eq!(reads_of(&rpc, &signature), 1, "at once");
     assert_eq!(rpc.calls(Method::SendTransaction), 1);
 }
 
@@ -9244,9 +9285,10 @@ fn infos_tagged(tag: &str) -> Vec<String> {
 }
 
 /// The two lines that measure the path, at `info`: a woken poll's, after
-/// the woken status read, with the notification's slot and what the read
-/// found; a hint's read, with its attempt and its time from the
-/// notification, or that it was not read.
+/// its notified read, with the notification's slot and the read at which
+/// the notified read found the transaction, or that it did not; a hint's
+/// read, with its attempt among every read of the hint and its time from
+/// the notification, or that it was not read.
 #[tokio::test(start_paused = true)]
 async fn the_wake_and_the_hint_read_are_logged_with_their_fields() {
     let spot = spot_id().await;
@@ -9257,20 +9299,36 @@ async fn the_wake_and_the_hint_read_are_logged_with_their_fields() {
         hinted_with_a_poll(&rpc, pending_script(), &order).await;
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(feed.notify(&signature, 905, Vec::new()));
-    ready_tasks_run().await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let mut script = pending_script();
+    script.transaction = Seq::of([None, Some((TX_SLOT, None, Vec::new(), Some(0)))]);
+    let order = ioc_buy("O-READ", spot, qty());
+    let ((_client, _rx, _cache, feed), found) = hinted_with_a_poll(&rpc, script, &order).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(feed.notify(&found, 906, Vec::new()));
+    tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(
         infos_tagged("[log:wake]"),
-        [format!(
-            "deriverse: poll of {signature} woken by its log notification at slot 905: the \
-             status read found no status [log:wake]"
-        )]
+        [
+            format!(
+                "deriverse: poll of {signature} woken by its log notification at slot 905: not \
+                 read in 4 attempts [log:wake]"
+            ),
+            format!(
+                "deriverse: poll of {found} woken by its log notification at slot 906: the \
+                 transaction read at attempt 2 of 4 [log:wake]"
+            ),
+        ]
     );
 
     let rpc = Arc::new(ScriptedRpc::mainnet());
     let (_client, _rx, _cache, feed) = hinted_with_an_order_on_chain(&rpc).await;
     let lines = swap_logs(700, 0, 10_000_000, 56, 5_000, false);
     let read = (905, None, lines.clone(), venue_invocations(&lines));
-    rpc.set_transaction("SWAP", Seq::of([None, Some(read)]));
+    // Read at the first read after the notified read.
+    rpc.set_transaction("SWAP", Seq::of([None, None, None, None, Some(read)]));
     rpc.set_transaction("LOST", Seq::of([None]));
     assert!(feed.notify("SWAP", 905, lines.clone()));
     assert!(feed.notify("LOST", 906, lines));
@@ -9278,9 +9336,9 @@ async fn the_wake_and_the_hint_read_are_logged_with_their_fields() {
     assert_eq!(
         infos_tagged("[log:hint-read]"),
         [
-            "deriverse: hinted tx SWAP at slot 905: read at attempt 2 of 3, 500 ms after its \
+            "deriverse: hinted tx SWAP at slot 905: read at attempt 5 of 6, 560 ms after its \
              notification [log:hint-read]",
-            "deriverse: hinted tx LOST at slot 906: not read in 3 attempts [log:hint-read]",
+            "deriverse: hinted tx LOST at slot 906: not read in 6 attempts [log:hint-read]",
         ]
     );
 }

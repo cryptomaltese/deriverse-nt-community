@@ -233,8 +233,10 @@ A hostile or faulty endpoint can:
 - **hurry the status reads.** A log notification on the websocket that names
   a pending transaction makes the client poll it at once, where it would wait
   `signature_poll_interval_ms`: one poll at most for each notification it
-  sends. It cannot change an outcome: nothing of the notification enters
-  it, and the poll's reads go to `rpc_url`'s endpoint.
+  sends, which reads the transaction first (`getTransaction`, up to four
+  times, 20 ms apart) and its status only when no read returned it. It
+  cannot change an outcome: nothing of the notification enters it, and the
+  poll's reads go to `rpc_url`'s endpoint.
 - **defeat the operator tools' spend caps.** `drv-setup`, `drv-spot-order`,
   `drv-exec-live` and `drv-node` each cap a run's spend in USD, and work the
   amount out with a price and token decimals read from the endpoint.
@@ -1069,8 +1071,10 @@ is simulated: "Point it at an RPC endpoint" above), `priority_fee_microlamports`
 `compute_unit_limit` (Solana fee/compute budget),
 `signature_poll_interval_ms` (how often a sent transaction's status is
 polled, unless a log notification on the client's websocket names the
-transaction: its poll then reads its status at once, and the poll's own reads
-still decide the outcome; how often a notified transaction is read again; and
+transaction: its poll then starts at once, with up to four reads of the
+transaction 20 ms apart before its status read, and the poll's own reads
+still decide the outcome; how often a notified transaction is read again
+after its first four reads, 20 ms apart; and
 how often a cancel that left less than the client held is checked again),
 `blockhash_refresh_ms` (0 by default: each transaction is signed against a
 `getLatestBlockhash` read made for it, one round trip before its send. From

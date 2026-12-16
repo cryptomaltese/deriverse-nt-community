@@ -371,8 +371,8 @@ use crate::tx::accounts::{
     InstrMeta, VenueContext, VenueDirectory,
 };
 use crate::tx::build::{
-    qty_to_raw, Instruction, NewSpotOrderArgs, QuoteArgs, ResolvedLut, SpotOrderCancelArgs,
-    TxBuilder, VersionedTransaction, FIRST_VENUE_IX,
+    qty_to_raw, quote_ticks, Instruction, NewSpotOrderArgs, PackedQuote, QuoteArgs, ResolvedLut,
+    SpotOrderCancelArgs, TxBuilder, VersionedTransaction, FIRST_VENUE_IX, MASS_REPLACE_MAX,
 };
 use crate::tx::keys::{load_signing_key, signer_pubkey};
 use crate::tx::send::{
@@ -2414,13 +2414,51 @@ impl fmt::Display for Replace {
     }
 }
 
+/// The `submit_order_list` parameter that makes a list one mass replace
+/// when it holds JSON `true` (spec §1.9 Mass replace).
+const MASS_REPLACE_PARAM: &str = "deriverse_mass_replace";
+
+/// `params` make a list one mass replace (spec §1.9 Mass replace).
+fn is_mass_replace(params: Option<&Params>) -> bool {
+    params.is_some_and(|p| p.get_bool(MASS_REPLACE_PARAM) == Some(true))
+}
+
+/// One order of a mass replace and its quote.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct Listed {
+    order: Ident,
+    quote: PackedQuote,
+}
+
+/// One mass replace transaction (spec §1.9 Mass replace) and the
+/// `SubmitOrderList` it answers.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct MassReplace {
+    command_id: UUID4,
+    instr_id: u32,
+    /// In quote order.
+    orders: Vec<Listed>,
+}
+
+impl fmt::Display for MassReplace {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "mass replace of {} orders on instrument {}",
+            self.orders.len(),
+            self.instr_id
+        )
+    }
+}
+
 /// One operation of the ledger, its key (spec Invariant 11): the submit of
-/// an order, one cancel or mass cancel, or one replace.
+/// an order, one cancel or mass cancel, one replace, or one mass replace.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum Operation {
     Submit(ClientOrderId),
     Cancel(Cancel),
     Replace(Replace),
+    MassReplace(MassReplace),
 }
 
 impl fmt::Display for Operation {
@@ -2430,6 +2468,7 @@ impl fmt::Display for Operation {
             Self::Submit(client_order_id) => write!(f, "{client_order_id}"),
             Self::Cancel(cancel) => write!(f, "{cancel}"),
             Self::Replace(replace) => write!(f, "{replace}"),
+            Self::MassReplace(replace) => write!(f, "{replace}"),
         }
     }
 }
@@ -2448,9 +2487,35 @@ fn open_replaces(
         .filter(|(op, _)| !anomalies.contains(op))
         .filter_map(|(op, _)| match op {
             Operation::Replace(replace) => Some(replace),
-            Operation::Submit(_) | Operation::Cancel(_) => None,
+            Operation::Submit(_) | Operation::Cancel(_) | Operation::MassReplace(_) => None,
         })
         .collect()
+}
+
+/// Instrument `instr_id` has an open placement (spec §1.9 Table): a
+/// submit, a replace or a mass replace entry of the ledger on it that a poll
+/// can still resolve, neither terminal, nor retained on the anomaly row, nor
+/// left unpolled at `connect` (spec Invariant 17). `submits` gives each
+/// submit's instrument.
+fn open_placement(
+    ledger: &TxLedger<Operation>,
+    anomalies: &Mutex<HashSet<Operation>>,
+    unpolled: &Mutex<HashSet<Operation>>,
+    submits: &HashMap<ClientOrderId, (u32, OrderAny)>,
+    instr_id: u32,
+) -> bool {
+    let entries = ledger.entries();
+    let anomalies = anomalies.lock().expect("anomalies lock");
+    let unpolled = unpolled.lock().expect("unpolled lock");
+    entries.iter().any(|(op, _)| {
+        let on = match op {
+            Operation::Submit(id) => submits.get(id).is_some_and(|s| s.0 == instr_id),
+            Operation::Replace(replace) => replace.instr_id == instr_id,
+            Operation::MassReplace(replace) => replace.instr_id == instr_id,
+            Operation::Cancel(_) => false,
+        };
+        on && !anomalies.contains(op) && !unpolled.contains(op)
+    })
 }
 
 /// The order a submit's place report named (spec §1.9 Table, the first
@@ -2563,6 +2628,11 @@ struct Resting {
     /// under this lock; the ledger entry cannot exist before the
     /// transaction's signature does.
     reserved: BTreeSet<OrderKey>,
+    /// The instruments a mass replace reserved and whose ledger entry is not
+    /// inserted yet (spec §1.9 Mass replace, the reservation): a list on one
+    /// is denied. The check and the reservation are one step under this
+    /// lock.
+    reserved_instruments: BTreeSet<u32>,
 }
 
 /// A replace the deny rows admit (spec §1.9 Replace): the replace, its
@@ -2576,32 +2646,41 @@ type Admitted = (
     Arc<Transport>,
 );
 
-/// A replace's reservation of its members' entries (spec §1.9 Replace),
-/// held by its task: released under the lock that inserts its ledger
-/// entry ([`Self::release`]), else when it is dropped, on every other way
-/// the task ends before that insert (a pre-send failure, an abort).
+/// A replace's reservation of its members' entries (spec §1.9 Replace), or
+/// a mass replace's of its instrument (spec §1.9 Mass replace), held by its
+/// task: released under the lock that inserts its ledger entry
+/// ([`Self::release`]), else when it is dropped, on every other way the
+/// task ends before that insert (a pre-send failure, an abort).
 struct Reservation {
     resting: Arc<Mutex<Resting>>,
     keys: Vec<OrderKey>,
+    instrument: Option<u32>,
 }
 
 impl Reservation {
-    /// Release the entries under the `resting` lock the caller holds.
+    /// Release the entries and the instrument under the `resting` lock the
+    /// caller holds.
     fn release(mut self, resting: &mut Resting) {
         for key in self.keys.drain(..) {
             resting.reserved.remove(&key);
+        }
+        if let Some(instr_id) = self.instrument.take() {
+            resting.reserved_instruments.remove(&instr_id);
         }
     }
 }
 
 impl Drop for Reservation {
     fn drop(&mut self) {
-        if self.keys.is_empty() {
+        if self.keys.is_empty() && self.instrument.is_none() {
             return;
         }
         if let Ok(mut resting) = self.resting.lock() {
             for key in &self.keys {
                 resting.reserved.remove(key);
+            }
+            if let Some(instr_id) = self.instrument {
+                resting.reserved_instruments.remove(&instr_id);
             }
         }
     }
@@ -3105,6 +3184,118 @@ impl Runner {
         }
     }
 
+    /// A mass replace's send path (spec §1.9 Mass replace): build its
+    /// `SpotQuotesReplaceV2` of its orders' quotes, in quote order, sign,
+    /// record, send, confirm, then the outcome's events. `reservation` ends
+    /// at its ledger insert, or before its events when the send fails before
+    /// that.
+    async fn run_mass_replace(self, replace: MassReplace, reservation: Reservation) {
+        let quotes: Vec<PackedQuote> = replace.orders.iter().map(|o| o.quote).collect();
+        let sent = match self
+            .builder()
+            .spot_mass_replace_ix(replace.instr_id, &quotes)
+        {
+            Ok(ix) => {
+                let op = Operation::MassReplace(replace.clone());
+                self.send(&op, ix, replace.instr_id, None, Some(reservation))
+                    .await
+            }
+            Err(e) => {
+                drop(reservation);
+                Err(submit_error(&e))
+            }
+        };
+        let ts = self.clock.get_time_ns();
+        match sent {
+            Ok((signature, outcome)) => {
+                self.resolve_mass_replace(&replace, &signature, outcome, ts)
+                    .await;
+            }
+            Err(reason) => self.reject_listed(&replace, &reason, ts),
+        }
+    }
+
+    /// [`Self::poll_submit`] of a sent mass replace.
+    async fn poll_mass_replace(&self, replace: &MassReplace, signature: &str, lvbh: u64) {
+        let outcome = self.transport.sender.poll_to_outcome(signature, lvbh).await;
+        let ts = self.clock.get_time_ns();
+        self.resolve_mass_replace(replace, signature, outcome.into(), ts)
+            .await;
+    }
+
+    /// The spec §1.9 Submit row of a sent mass replace's outcome (spec §1.9
+    /// Mass replace), its events per order, in quote order; landed with no
+    /// error, it is handed over to Apply after its take-off wait. A terminal
+    /// row marks its entry, a pruned row prunes it, before it emits. Then,
+    /// whatever the row, the hint hands over each kept transaction again.
+    async fn resolve_mass_replace(
+        &self,
+        replace: &MassReplace,
+        signature: &str,
+        outcome: SubmitOutcome,
+        ts: UnixNanos,
+    ) {
+        let op = Operation::MassReplace(replace.clone());
+        let confirmed = self.note_confirmed(&outcome);
+        match outcome {
+            SubmitOutcome::Rejected { err: Some(e), .. }
+            | SubmitOutcome::Confirmed { err: Some(e), .. }
+                if is_venue_error(&e, NO_TRADE_IOC) =>
+            {
+                self.ledger.mark_terminal(&op);
+                self.cancel_listed(replace, ts);
+            }
+            SubmitOutcome::Rejected { reason, .. } => {
+                self.ledger.mark_terminal(&op);
+                self.reject_listed(replace, &reason, ts);
+            }
+            SubmitOutcome::Expired => {
+                self.prune_expired(&op);
+                self.cancel_listed(replace, ts);
+            }
+            SubmitOutcome::Confirmed { err: Some(e), .. } => {
+                self.ledger.mark_terminal(&op);
+                self.reject_listed(replace, &program_error(&e), ts);
+            }
+            SubmitOutcome::Confirmed {
+                slot,
+                logs,
+                err: None,
+                venue_instructions,
+            } => {
+                let tx = (signature, slot, &logs[..], venue_instructions);
+                self.hand_over(tx, Feeder::Poll, ts).await;
+            }
+        }
+        let handed_over = self.hand_over_kept(ts);
+        if confirmed || handed_over {
+            self.reader.read_and_emit_logged().await;
+        }
+    }
+
+    /// One `OrderRejected(reason)` per order of a mass replace, in quote
+    /// order.
+    fn reject_listed(&self, replace: &MassReplace, reason: &str, ts: UnixNanos) {
+        for o in &replace.orders {
+            self.emitter.emit_order_rejected_event(
+                o.order.strategy_id,
+                o.order.instrument_id,
+                o.order.client_order_id,
+                reason,
+                ts,
+                false,
+            );
+        }
+    }
+
+    /// One `OrderCanceled`, with no venue order id, per order of a mass
+    /// replace, in quote order.
+    fn cancel_listed(&self, replace: &MassReplace, ts: UnixNanos) {
+        for o in &replace.orders {
+            self.emit_canceled(o.order, None, ts);
+        }
+    }
+
     fn builder(&self) -> TxBuilder<'_> {
         TxBuilder {
             ctx: &self.transport.ctx,
@@ -3261,7 +3452,9 @@ impl Runner {
         }
         let what = match op {
             Operation::Submit(client_order_id) => format!("client_order_id={client_order_id}"),
-            Operation::Cancel(_) | Operation::Replace(_) => op.to_string(),
+            Operation::Cancel(_) | Operation::Replace(_) | Operation::MassReplace(_) => {
+                op.to_string()
+            }
         };
         log::info!(
             "deriverse tx: {what} signature={signature} lvbh={lvbh} blockhash={hash} \
@@ -3559,27 +3752,19 @@ impl Runner {
         }
     }
 
-    /// Instrument `instr_id` has an open placement (spec §1.9 Table): a
-    /// submit or a replace entry of the ledger on it that a poll can still
-    /// resolve, neither terminal, nor retained on the anomaly row, nor left
-    /// unpolled at `connect` (spec Invariant 17). `submits` gives each
-    /// submit's instrument.
+    /// The free [`open_placement`] over this runner's ledger.
     fn open_placement(
         &self,
         submits: &HashMap<ClientOrderId, (u32, OrderAny)>,
         instr_id: u32,
     ) -> bool {
-        let entries = self.ledger.entries();
-        let anomalies = self.anomalies.lock().expect("anomalies lock");
-        let unpolled = self.unpolled.lock().expect("unpolled lock");
-        entries.iter().any(|(op, _)| {
-            let on = match op {
-                Operation::Submit(id) => submits.get(id).is_some_and(|s| s.0 == instr_id),
-                Operation::Replace(replace) => replace.instr_id == instr_id,
-                Operation::Cancel(_) => false,
-            };
-            on && !anomalies.contains(op) && !unpolled.contains(op)
-        })
+        open_placement(
+            &self.ledger,
+            &self.anomalies,
+            &self.unpolled,
+            submits,
+            instr_id,
+        )
     }
 
     /// Apply the landed transaction `(signature, slot, logs,
@@ -3825,7 +4010,7 @@ impl Runner {
                     );
                 }
                 (Effect::Canceled(Some(key)), _) if member(key).is_some() => {
-                    self.emit_canceled(members[key].0.order, *key, ts);
+                    self.emit_canceled(members[key].0.order, Some(*key), ts);
                 }
                 (Effect::CanceledShort(key, left), _) if member(key).is_some() => {
                     let order = Some(members[key].0.order);
@@ -4456,7 +4641,7 @@ impl Runner {
             return;
         };
         let Some(fill) = fill else {
-            self.emit_canceled(order, key, ts);
+            self.emit_canceled(order, Some(key), ts);
             return;
         };
         self.emit_filled(
@@ -4605,13 +4790,14 @@ impl Runner {
                      {e:#}; OrderCanceled in its place",
                     venue_order_id(key)
                 );
-                self.emit_canceled(cached.order, key, ts);
+                self.emit_canceled(cached.order, Some(key), ts);
             }
         }
     }
 
-    /// `OrderCanceled` of `order` under `key`'s venue order id.
-    fn emit_canceled(&self, order: Ident, key: OrderKey, ts: UnixNanos) {
+    /// `OrderCanceled` of `order` under `key`'s venue order id; with no
+    /// `key`, under none.
+    fn emit_canceled(&self, order: Ident, key: Option<OrderKey>, ts: UnixNanos) {
         self.emitter
             .send_order_event(OrderEventAny::Canceled(OrderCanceled::new(
                 self.emitter.trader_id(),
@@ -4622,7 +4808,7 @@ impl Runner {
                 ts,
                 self.clock.get_time_ns(),
                 false,
-                Some(venue_order_id(key)),
+                key.map(venue_order_id),
                 Some(self.emitter.account_id()),
                 None,
             )));
@@ -4738,6 +4924,7 @@ enum Repoll {
     Submit(Box<OrderAny>, String, u64),
     Cancel(Cancel, String, u64),
     Replace(Replace, String, u64),
+    MassReplace(MassReplace, String, u64),
 }
 
 /// A source of log notifications: one receiver per `connect`.
@@ -5214,6 +5401,10 @@ impl DeriverseExecutionClient {
                     polls.push(Repoll::Replace(replace, signature, lvbh));
                     continue;
                 }
+                Operation::MassReplace(replace) => {
+                    polls.push(Repoll::MassReplace(replace, signature, lvbh));
+                    continue;
+                }
             };
             let Some(order) = self.core.cache().order(&cid).map(|o| o.clone()) else {
                 log::error!(
@@ -5273,6 +5464,14 @@ impl DeriverseExecutionClient {
                         runner.poll_replace(&replace, &signature, lvbh).await;
                     });
                 }
+                Repoll::MassReplace(replace, signature, lvbh) => {
+                    log::info!(
+                        "deriverse: re-polling {replace}: signature={signature} lvbh={lvbh}"
+                    );
+                    self.tasks.spawn(async move {
+                        runner.poll_mass_replace(&replace, &signature, lvbh).await;
+                    });
+                }
             }
         }
         let inflight =
@@ -5282,11 +5481,15 @@ impl DeriverseExecutionClient {
         let entries = self.ledger.entries();
         for cid in inflight {
             // A ledger entry for the order: its submit, a cancel it is a
-            // target of, or a replace it is a member of.
+            // target of, a replace it is a member of, or a mass replace it is
+            // an order of.
             let named = self.ledger.get(&Operation::Submit(cid)).is_some()
                 || entries.iter().any(|(op, _)| match op {
                     Operation::Replace(r) => {
                         r.members.iter().any(|m| m.order.client_order_id == cid)
+                    }
+                    Operation::MassReplace(r) => {
+                        r.orders.iter().any(|o| o.order.client_order_id == cid)
                     }
                     Operation::Cancel(cancel) => cancel
                         .targets()
@@ -5643,6 +5846,7 @@ impl DeriverseExecutionClient {
         let reservation = Reservation {
             resting: Arc::clone(&self.resting),
             keys: reserved,
+            instrument: None,
         };
         let replace = Replace {
             command_id,
@@ -5658,6 +5862,177 @@ impl DeriverseExecutionClient {
             reservation,
             Arc::clone(transport),
         ))
+    }
+
+    /// A list as one mass replace (spec §1.9 Mass replace), of `orders` under
+    /// `cmd`. The deny rows, synchronous, nothing built or sent: one
+    /// `OrderDenied` per order. Else `OrderSubmitted` per order, in list
+    /// order, and the task of one mass replace transaction, one quote per
+    /// order: side 0 first, each side in list order. Rows 1 to 5 read the
+    /// orders and the directory; rows 6 and 7 and the reservation of the
+    /// instrument are one step under the `resting` lock.
+    fn mass_replace(&self, cmd: &SubmitOrderList, orders: Vec<OrderAny>) {
+        let deny = |reasons: Vec<String>| {
+            for (order, reason) in orders.iter().zip(reasons) {
+                self.emitter.emit_order_denied(order, &reason);
+            }
+        };
+        let list = |detail: &str| {
+            OrderDeniedReason::UnsupportedOrderList {
+                detail: detail.to_owned(),
+            }
+            .to_string()
+        };
+        let every = |reason: String| vec![reason; orders.len()];
+        if self.transport.is_none() {
+            let reason = OrderDeniedReason::SubmitFailed {
+                detail: "not connected".to_owned(),
+            };
+            return deny(every(reason.to_string()));
+        }
+        let instruments: HashSet<InstrumentId> = orders.iter().map(|o| o.instrument_id()).collect();
+        if instruments.len() > 1 {
+            return deny(every(list("orders on two instruments")));
+        }
+        if orders.len() > MASS_REPLACE_MAX {
+            return deny(every(list(&format!("more than {MASS_REPLACE_MAX} orders"))));
+        }
+        let mut reasons = Vec::new();
+        let mut admitted = Vec::new();
+        for order in &orders {
+            let reason = match self.admit(order) {
+                Err(reason) => Some(reason.to_string()),
+                Ok(_)
+                    if !(order.order_type() == OrderType::Limit
+                        && order.time_in_force() == TimeInForce::Gtc
+                        && order.is_post_only()) =>
+                {
+                    Some(list("not a post-only GTC limit order"))
+                }
+                Ok(_)
+                    if order.contingency_type().is_some() || order.parent_order_id().is_some() =>
+                {
+                    Some(list("contingent order"))
+                }
+                Ok((_, meta, wire_qty_raw)) => {
+                    admitted.push((order, meta.instr_id, wire_qty_raw));
+                    None
+                }
+            };
+            reasons.push(reason);
+        }
+        if reasons.iter().any(Option::is_some) {
+            let other = list("another order was denied");
+            return deny(
+                reasons
+                    .into_iter()
+                    .map(|r| r.unwrap_or_else(|| other.clone()))
+                    .collect(),
+            );
+        }
+        // Row 4 passes LIMIT orders alone, and a LIMIT order carries its price.
+        let quoted: anyhow::Result<Vec<(OrderAny, PackedQuote)>> = admitted
+            .iter()
+            .map(|(order, _, wire_qty_raw)| {
+                let price_raw = price_raw(order.price().expect("a LIMIT order's price"))?;
+                let quote = PackedQuote {
+                    side: venue_side(order.order_side()),
+                    price_raw,
+                    qty_raw: *wire_qty_raw,
+                };
+                Ok(((*order).clone(), quote))
+            })
+            .collect();
+        let carried = quoted.ok().filter(|quoted| {
+            let quotes: Vec<PackedQuote> = quoted.iter().map(|(_, q)| *q).collect();
+            quote_ticks(&quotes).is_some()
+        });
+        let Some(mut quoted) = carried else {
+            return deny(every(list("a price or a quantity the ticks cannot carry")));
+        };
+        // Quote order: side 0 first, each side in list order (a stable sort).
+        quoted.sort_by_key(|(_, q)| q.side);
+        let instr_id = admitted.first().map_or(0, |(_, instr_id, _)| *instr_id);
+        let verdict = {
+            let mut resting = self.resting.lock().expect("resting lock");
+            self.admit_mass_replace(&mut resting, cmd.command_id, instr_id, quoted)
+        };
+        match verdict {
+            Ok((replace, reservation, transport)) => {
+                for order in &orders {
+                    self.emitter.emit_order_submitted(order);
+                }
+                let runner = self.runner(transport);
+                self.tasks
+                    .spawn(runner.run_mass_replace(replace, reservation));
+            }
+            Err(reason) => deny(every(reason)),
+        }
+    }
+
+    /// Rows 6 and 7 of a mass replace's deny rows (spec §1.9 Mass replace)
+    /// on instrument `instr_id`, over `admitted`, its orders and their
+    /// quotes in quote order; read under the `resting` lock the caller
+    /// holds. `Ok`: the mass replace, the reservation of its instrument, made
+    /// here, and the transport. `Err`: the reason of every order.
+    fn admit_mass_replace(
+        &self,
+        resting: &mut Resting,
+        command_id: UUID4,
+        instr_id: u32,
+        admitted: Vec<(OrderAny, PackedQuote)>,
+    ) -> Result<(MassReplace, Reservation, Arc<Transport>), String> {
+        let list = |detail: &str| {
+            OrderDeniedReason::UnsupportedOrderList {
+                detail: detail.to_owned(),
+            }
+            .to_string()
+        };
+        let Some(transport) = &self.transport else {
+            let reason = OrderDeniedReason::SubmitFailed {
+                detail: "not connected".to_owned(),
+            };
+            return Err(reason.to_string());
+        };
+        let open = open_placement(
+            &self.ledger,
+            &self.anomalies,
+            &self.unpolled,
+            &resting.submits,
+            instr_id,
+        );
+        if open || resting.reserved_instruments.contains(&instr_id) {
+            return Err(list("a placement open on the instrument"));
+        }
+        let entries = resting
+            .table
+            .entries
+            .keys()
+            .filter(|(i, _)| *i == instr_id)
+            .count();
+        if entries > MASS_REPLACE_MAX {
+            return Err(list(&format!(
+                "more than {MASS_REPLACE_MAX} orders resting"
+            )));
+        }
+        resting.reserved_instruments.insert(instr_id);
+        let reservation = Reservation {
+            resting: Arc::clone(&self.resting),
+            keys: Vec::new(),
+            instrument: Some(instr_id),
+        };
+        let replace = MassReplace {
+            command_id,
+            instr_id,
+            orders: admitted
+                .iter()
+                .map(|(order, quote)| Listed {
+                    order: Ident::of(order),
+                    quote: *quote,
+                })
+                .collect(),
+        };
+        Ok((replace, reservation, Arc::clone(transport)))
     }
 
     /// Abort and drain the task registry, end the websocket client, empty
@@ -5888,14 +6263,21 @@ impl ExecutionClient for DeriverseExecutionClient {
         Ok(())
     }
 
+    /// A list whose `params` hold `deriverse_mass_replace` = `true`: one mass
+    /// replace (spec §1.9 Mass replace). Any other list:
     /// `OrderDenied(UNSUPPORTED_ORDER_LIST: …)` per order (spec §1.4).
     fn submit_order_list(&self, cmd: SubmitOrderList) -> anyhow::Result<()> {
         self.read_cache(None, &[]);
+        let orders = self.core.get_orders_for_list(&cmd.order_list)?;
+        if is_mass_replace(cmd.params.as_ref()) {
+            self.mass_replace(&cmd, orders);
+            return Ok(());
+        }
         let reason = OrderDeniedReason::UnsupportedOrderList {
             detail: "one order per transaction".to_owned(),
         }
         .to_string();
-        for order in self.core.get_orders_for_list(&cmd.order_list)? {
+        for order in orders {
             self.emitter.emit_order_denied(&order, &reason);
         }
         Ok(())

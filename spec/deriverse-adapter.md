@@ -111,6 +111,7 @@ order `{tag, version}`.
 | SpotOrderCancel | 13 | 10 | `SpotOrderCancelData { tag, side, instr_id, order_id }` |
 | SpotMassCancel | 15 | 13 | `SpotMassCancelData { tag, instr_id }`: every order of the client on the instrument, both sides |
 | SpotQuotesReplace | 34 | 14 | `SpotQuotesReplaceData { tag, bump, order_type, bail_on_order_not_found, mask: QuoteMask, padding_u16, instr_id, padding_u32 }` + 1–12 `QuoteOrder { new_price, new_qty, old_id }`, in quote order; `mask = n \| Σᵢ sideᵢ << (4 + i)`, `n` the number of quotes, `sideᵢ` quote `i`'s side (1 = ask); sent with `bump = 0`, `bail_on_order_not_found = 1` and `NewSpotOrder`'s accounts |
+| SpotQuotesReplaceV2 | 88 | 14 | `SpotQuotesReplaceDataV2 { tag, bump, order_type, config: QuotesConfig, quotes_sides: QuoteSides, instr_id, quotes_amount, padding_u8, padding_u16, price_tick, qty_tick }` + 1–32 `QuoteOrderPacked { price: u32, qty: u32 }`, in quote order; quote `i`'s price `= price · price_tick`, quantity `= qty · qty_tick`; `quotes_sides` bit `i` = quote `i`'s side (1 = ask); `config` bit 0 `MassCancel`, bit 1 `BailOnOrderNotFound`; no `old_id` follows a `MassCancel` instruction's quotes; sent with `bump = 0`, `order_type = 3`, `config = MassCancel` and `NewSpotOrder`'s accounts |
 | Deposit | 7 | 9 | `DepositData { tag, competition_id, deposit_all, padding_u8, token_id, amount, lut_slot, ref_id, custom_id }` |
 | NewPerpOrder | 19 | 21 | `NewPerpOrderData { tag, ioc, leverage, order_type, side, instr_id, price, amount, edge_price }` |
 | PerpOrderCancel | 30 | 20 | `PerpOrderCancelData { tag, side, instr_id, order_id }` |
@@ -150,6 +151,9 @@ simulated carried it (a step-6 send with `skip_preflight` true, a resend;
 | `SpotQuotesReplace`, each quote | its old order goes; a new order, of a new `order_id`, is placed as a `NewSpotOrder` with `ioc = 0` and the instruction's `order_type`; its tag-10 line carries `order_type = 0` whatever the instruction's |
 | `SpotQuotesReplace` whose least ask price is not above its greatest bid price | `CrossQuotesParams` (323, `errors.rs:838`); the instruction fails whole |
 | `SpotQuotesReplace`, its lines | one tag-13 line per quote, in quote order; then one group per quote: its tag-10 line; when it trades, its tag-11 lines and one tag-15 line after the last of them; a tag-12 line when some of it rests |
+| `SpotQuotesReplaceV2` with `MassCancel` | what `SpotMassCancel` takes off goes; then each quote is placed as a `SpotQuotesReplace` quote's new order |
+| `SpotQuotesReplaceV2` with `MassCancel` whose new orders the free balance does not cover, the orders it takes off freed first; whose least ask price is not above its greatest bid price; with a quote below the minimum quantity | 132, 323, 130; the instruction fails whole |
+| `SpotQuotesReplaceV2` with `MassCancel`, its lines | one tag-16 line; one tag-17 line per order taken off; then one group per quote, as `SpotQuotesReplace`'s |
 
 Quantities are `CappedI64`; scaling splits per instruction:
 order `amount`/`qty` fields scale by `10^asset_token_decs_count` (kit
@@ -160,8 +164,8 @@ order `amount`/`qty` fields scale by `10^asset_token_decs_count` (kit
 token's registry decimals keyed by `token_id` (`10^decs` via `tokenDec`,
 kit `instructions.ts:92,133`).
 
-NT order mapping (spot). An order of a `submit_order_list` is
-DENIED by that row, before any other; any other order is DENIED by the first
+NT order mapping (spot). An order of a `submit_order_list` that is no mass
+replace (§1.9) is DENIED by that row, before any other; any other order is DENIED by the first
 DENIED row it meets, in row order (Invariant 6); the reason is the rendered
 `OrderDeniedReason` (NT `model/src/events/order/denied_reason.rs`).
 
@@ -179,7 +183,7 @@ DENIED row it meets, in row order (Invariant 6); the reason is the rendered
 | `LIMIT` or `MARKET` + any other TIF | DENIED `UNSUPPORTED_TIME_IN_FORCE: <TIF>` |
 | any other order type | DENIED `UNSUPPORTED_ORDER_TYPE: <type>` |
 | an encodable order whose wire quantity ≤ 0 (Invariant 13) | DENIED `VALIDATION_FAILED: quantity rounds to zero at the asset token's decimals` |
-| each order of a `submit_order_list` | DENIED `UNSUPPORTED_ORDER_LIST: one order per transaction` |
+| each order of a `submit_order_list` that is no mass replace (§1.9) | DENIED `UNSUPPORTED_ORDER_LIST: one order per transaction` |
 
 `P_mkt`, integer arithmetic over the spot level-0 `bid`/`ask` `px` of a
 `get_account_info(instr, data_slice = (0, INSTR_SNAPSHOT_LEN))` read made for this
@@ -488,7 +492,7 @@ as the report's `seq_no`, the order, and what the report did to its entry
 (made it, took `qty` off its `remaining`, or took it off). A read settled
 (Settle, Re-base) drops the movements of `seq_no <` its head; a `connect`
 that takes a read as the table drops all of them. An open placement of an
-instrument is a submit or a replace entry of the ledger on it that a poll
+instrument is a submit, a replace or a mass replace entry of the ledger on it that a poll
 can still resolve: neither terminal, nor retained on the anomaly row, nor
 left unpolled at `connect` (Invariant 17); an open replace of an order, an
 open placement that is a replace with the order among its members. An
@@ -498,7 +502,7 @@ placement drops its `base`, its unsettled read and its journal, and
 unmarks it. For an instrument with no `base` the scan applies nothing
 and no line is below its head. An entry's
 order, whose `ClientOrderId` its events carry, is the first of: the order
-of the submit, or of the replace member, whose `P` carried the entry's
+of the submit, of the replace member, or of the mass replace, whose `P` carried the entry's
 `order_id`, whichever made the entry, Apply or a re-base for a placement
 retained on the anomaly row; the order the node registered under the entry's `VenueOrderId`
 (`register_external_order`, §2.4); the cache's order under that
@@ -610,6 +614,40 @@ A node's in-flight check rejects a modify it holds unacknowledged,
 `OrderModifyRejected(INFLIGHT_TIMEOUT)`, restoring the order's status
 (Invariant 5); the replace's outcome after it applies all the same.
 
+**Mass replace.** A `submit_order_list` whose `params` hold
+`deriverse_mass_replace` = JSON `true` is one mass replace: one transaction
+carrying one `SpotQuotesReplaceV2` (§1.4, `spot_mass_replace_ix`) through
+§1.6, of one quote per order in quote order (side 0 first, each side in list
+order): the order's side, wire price (§1.4) and wire quantity (Invariant 13).
+Its ledger entry holds the command's id, the instrument and the orders in
+quote order. The deny rows are read in this order; a list they deny is neither
+built nor sent, and each of its orders gets `OrderDenied` (Invariant 6). Rows
+1, 2 and 5 to 7, row 2's conditions in the order listed: the first met denies
+every order with its reason. Rows 3 and 4: an order's reason is the first its
+own condition meets; when an order meets one, every order that meets none is
+denied `UNSUPPORTED_ORDER_LIST: another order was denied`, and rows 5 to 7 are
+not read:
+
+| # | Condition | Of | Reason |
+|---|---|---|---|
+| 1 | client not connected | list | `SUBMIT_FAILED: not connected` |
+| 2 | orders on two instruments; more than `MASS_REPLACE_MAX` orders | list | `UNSUPPORTED_ORDER_LIST: orders on two instruments`, `…: more than 32 orders` |
+| 3 | a §1.4 DENIED row but the order-list row, the first in row order | order | that row's |
+| 4 | not `LIMIT` + `GTC` + post-only; a `contingency_type` other than none and `NO_CONTINGENCY`, or a parent order | order | `UNSUPPORTED_ORDER_LIST: not a post-only GTC limit order`, `…: contingent order` |
+| 5 | a price with no wire value (§1.4), or quotes `quote_ticks` (§2.3) does not carry | list | `UNSUPPORTED_ORDER_LIST: a price or a quantity the ticks cannot carry` |
+| 6 | an open placement on the instrument (Table), or the instrument reserved | list | `UNSUPPORTED_ORDER_LIST: a placement open on the instrument` |
+| 7 | more than `MASS_REPLACE_MAX` entries on the instrument | list | `UNSUPPORTED_ORDER_LIST: more than 32 orders resting` |
+
+A list the deny rows admit reserves its instrument and emits `OrderSubmitted`
+per order, in list order; the deny rows and the reservation are one step over
+one state of the table, the ledger and the reserved instruments, and the
+reservation ends as a replace's (Replace). Its outcomes are the Submit rows,
+each row's events emitted per order, in quote order; at `Confirmed{err:
+None}` the transaction is applied (Apply) after its take-off wait. The node's
+risk engine checks the list against the account's free balance (NT
+`risk/src/engine/mod.rs:2779–2900, 3123–3200`), which excludes what the
+entries the list takes off hold.
+
 **Apply.** Every event of a landed transaction comes from applying it: its
 signature, slot, log lines and venue instructions as `getTransaction`
 returned them (§1.6 step 7, §2.1), and its `err` as its feeder read it: the
@@ -636,7 +674,8 @@ line), `fees` = Σ tag-15 `fees`.
 One line may meet the first row and the fourth (an own order matched
 against an own entry). A transaction's events come in this order: the
 submit's `OrderAccepted`; each line's in log order (a replace member's at its
-`C_i`, `P_i`, `F_i` and `N_i`), a line's taker
+`C_i`, `P_i`, `F_i` and `N_i`; a mass replace order's at its `P_k`, `F_k` and
+`N_k`, its `OrderUpdated` or `OrderCanceled` after its group's last line), a line's taker
 `OrderFilled` before its maker one; then the submit's `OrderUpdated` or
 `OrderCanceled`, or the cancel's `OrderCancelRejected` of each target no
 line names. The fourth and fifth rows do not read a line with
@@ -682,8 +721,19 @@ by these rows and not the fifth. A member's `OrderUpdated`:
 carried_i + P_i.qty`, `price = P_i.price`, `causation_id` = its `ModifyOrder`'s id,
 `reconciliation = false`.
 
-Take-off wait: a transaction that the poll of a cancel, a mass cancel or a
-replace of the ledger, or the hint (Fill path), hands over, and whose apply
+In a mass replace of the ledger of orders `o_1…o_n`, in quote order, its
+tag-17 lines under its tag-16 line are a mass cancel's of the ledger (the
+exception above); the tag-10 lines, in log order, are the orders' sorted by
+side, side 0 first, each side in quote order: `P_k`, its group, `F_k`, `N_k`
+and `fees_k` as a replace's.
+
+| Lines | Effect |
+|---|---|
+| mass replace, whole: `n` tag-10 lines; each `P_k` with `ioc = 0` on `o_k`'s side; each group admitted by the submit's first row | per order, the submit's first row of `o_k` with `P_k`, `F_k`, `N_k`, `fees_k` and `o_k`'s wire price; for a held order, its held arm |
+| mass replace, any other logs: none (no line is read), not whole, any other group | per order with its `P_k`, the submit's anomaly row; an order without its `P_k`, no event; no entry; error logged; ledger retained |
+
+Take-off wait: a transaction that the poll of a cancel, a mass cancel, a
+replace or a mass replace of the ledger, or the hint (Fill path), hands over, and whose apply
 to the table at that hand-over gives a fifth-row line or a replace's `C_i`
 naming an entry with `0 ≤ qty <` its `remaining`, is not applied; it is handed over again
 `signature_poll_interval_ms` later, up to `HINT_ATTEMPTS` hand-overs in all,
@@ -708,7 +758,7 @@ poll of each ledger entry; the hint; the scan.
   wait) when each such line of it names an entry. Else it stays unapplied: kept, with its slot, log lines
   and venue instructions, when each such line that names no entry has an
   instrument (§1.5) with an open placement (Table); else left for the scan.
-  After each submit's and each replace's outcome (Submit, Replace) the hint
+  After each submit's, replace's and mass replace's outcome (Submit, Replace, Mass replace) the hint
   hands over each kept transaction again. A kept transaction leaves the kept ones when it is
   applied or left for the scan. They are `HINT_KEPT_MAX` at most: one more
   takes the place of the oldest, which is left for the scan. `stop`,
@@ -720,7 +770,7 @@ poll of each ledger entry; the hint; the scan.
   with an empty table takes the read as the table, the orders of an
   instrument with an open placement (Table) left out: per order of `R`,
   `quantity` = the first that is ≥ `remaining` of the `P.qty` of the submit
-  that placed it or `carried + P.qty` of the replace that did (Apply), and
+  or the mass replace that placed it or `carried + P.qty` of the replace that did (Apply), and
   the quantity of the cache's order under its `VenueOrderId` at the last
   cache read (Table); else `remaining`; `base = (s, head)`,
   for an instrument whose orders are left out too, and the instrument is
@@ -770,7 +820,8 @@ poll of each ledger entry; the hint; the scan.
     `seq_no ≥ head` and a fill the client did not read moves `remaining` by
     those journal fills once more;
   - an entry `R` does not hold: it goes, but an entry that is the old
-    order of a member of an open replace (Table) stays as it is. With `n ≥
+    order of a member of an open replace (Table), or that is on an
+    instrument with an open mass replace, stays as it is. With `n ≥
     1` entries that go, none that so stays, and `ahead = n`, each that goes
     was filled in full: one `OrderStatusReport` of it (below) with
     `remaining = 0`, `FILLED`, which the node books as one fill of what it
@@ -816,8 +867,8 @@ and every order the client's lines of it name an entry when it is read, it
 is one notification, a notified read and up to
 `HINT_ATTEMPTS − 1` `getTransaction` reads, `signature_poll_interval_ms` apart,
 after that slot, and `(HINT_ATTEMPTS − 1) · signature_poll_interval_ms` more
-in a take-off wait (Apply); kept instead (Hint), it is the first submit or replace
-outcome after which every such order is an entry, while it stays kept.
+in a take-off wait (Apply); kept instead (Hint), it is the first submit, replace or
+mass replace outcome after which every such order is an entry, while it stays kept.
 
 ```
 OrderFilled, taker, per F of a submit or of a replace member's group:
@@ -996,9 +1047,15 @@ pub fn price_to_raw(px: f64) -> i64;             // px · DF, rounded to the nea
 // toward zero to a multiple of max(qty_to_raw(size_step, decs), 1)
 pub fn snap_qty_to_step_raw(qty: f64, size_step: f64, decs: u32) -> anyhow::Result<i64>;
 pub struct QuoteArgs { pub side: u8, pub price_raw: i64, pub qty_raw: i64, pub old_id: i64 }
+pub struct PackedQuote { pub side: u8, pub price_raw: i64, pub qty_raw: i64 }
+pub fn quote_ticks(quotes: &[PackedQuote]) -> Option<(i64, i64)>;  // (price_tick, qty_tick)
 impl TxBuilder {
     pub fn spot_quotes_replace_ix(&self, instr_id: u32, order_type: u8,
                                   quotes: &[QuoteArgs]) -> anyhow::Result<Instruction>;
+    pub fn spot_mass_replace_ix(&self, instr_id: u32, quotes: &[PackedQuote])
+                                -> anyhow::Result<Instruction>;
+    pub fn build_unsigned_tx(&self, venue_ixs: &[Instruction], blockhash: &str,
+                             luts: &[ResolvedLut]) -> anyhow::Result<VersionedTransaction>;
 }
 pub enum TxOutcome {
     Confirmed { slot: u64, logs: Vec<String>, err: Option<String>,
@@ -1015,6 +1072,16 @@ order)`.
 `QuoteOrder` per quote, in order, `new_price = price_raw`, `new_qty =
 qty_raw`, `old_id` as given. `Err` for no quote, more than 12, a `side` other
 than 0 (bid) or 1 (ask), or an `instr_id` outside the directory.
+
+`quote_ticks`: the greatest common divisor of the quotes' `price_raw` and
+that of their `qty_raw`; `None` when either is 0 or a value's quotient by its
+tick is outside `[0, 2³²)`. `spot_mass_replace_ix` is §1.4's
+`SpotQuotesReplaceV2` of `instr_id`, its ticks `quote_ticks`, one
+`QuoteOrderPacked { price_raw / price_tick, qty_raw / qty_tick }` per quote,
+in order. `Err` for no quote, more than `MASS_REPLACE_MAX`, a `side` other
+than 0 or 1, quotes `quote_ticks` does not carry, or an `instr_id` outside the
+directory. `build_unsigned_tx`: the transaction `build_signed_tx` builds for
+the fee payer `ctx.signer`, its signature 64 zero bytes; no key is read.
 
 ### 2.4 Clients and factories
 
@@ -1045,7 +1112,7 @@ The data client's `FeedFreshness` handle holds, per instrument, `last_slot`
 | Method | Behaviour |
 |---|---|
 | `submit_order` | §1.4 mapping, §1.9 events |
-| `submit_order_list` | §1.4: the `UNSUPPORTED_ORDER_LIST` row, per order |
+| `submit_order_list` | §1.9 Mass replace; any other list: §1.4, the `UNSUPPORTED_ORDER_LIST` row, per order |
 | `modify_order`, `batch_modify_orders` | §1.9 Replace |
 | `cancel_order`, `batch_cancel_orders`, `cancel_all_orders` | §1.9 Cancel |
 | `register_external_order` | records the order the node registered under a `VenueOrderId` that names an entry (§1.9 Table); no event. The node calls it once it has created an external order: at its startup reconciliation (NT `live/src/node/mod.rs:1056–1075`) and for a report at run time (NT `execution/src/engine/mod.rs:1472–1525`) |
@@ -1059,8 +1126,8 @@ The data client's `FeedFreshness` handle holds, per instrument, `last_slot`
 | `provides_bulk_position_coverage` | `false` |
 
 Methods left at their `nautilus-common` 0.69.0 default
-(`clients/execution.rs:135–186, 305–310, 366–433`; `clients/data.rs:171, 393,
-574–705`; `factories/client.rs:100–105`):
+(`clients/execution.rs:135–186, 366–433`; `clients/data.rs:171, 393,
+574–705`):
 
 | Method | Default |
 |---|---|
@@ -1289,9 +1356,9 @@ the adapter authenticates the venue, not the Strategy.
     (`rpc_url`'s, `send_rpc_url`'s): a redirect to another origin ends the
     request.
 11. A client-local ledger entry, the `TxRecord` of one submit, one cancel,
-    one mass cancel or one replace, is inserted before send (`drv-spot-order
+    one mass cancel, one replace or one mass replace, is inserted before send (`drv-spot-order
     cancel` and `drv-spot-order replace` keep none); an order has one submit
-    entry at most, and is a member of one open replace at most. On a §1.9 row marked terminal it stays, terminal and
+    or mass replace entry at most, and is a member of one open replace at most. On a §1.9 row marked terminal it stays, terminal and
     never re-polled, until the ledger's block height is past its
     `last_valid_block_height`; on a row marked pruned it goes, after the
     ledger is shown its `last_valid_block_height + 1`; every other
@@ -1327,7 +1394,7 @@ the adapter authenticates the venue, not the Strategy.
     the cache and a submit entry whose instrument is not a spot instrument
     of the new directory, each logged at `error`. It then logs one `warn`
     per order the cache holds in flight that no ledger entry names: as its
-    submit, as a cancel's target, or as a replace's member.
+    submit, as a cancel's target, as a replace's member, or as a mass replace's order.
 18. The data client's `stop`, `disconnect`, `reset` and `dispose` end its
     session: every task it spawned stops at its next wait, and its socket, or
     its connect in progress, closes. Every wait of a session task polls the
@@ -1366,6 +1433,7 @@ the adapter authenticates the venue, not the Strategy.
 | `DEFAULT_RPC_WS_URL` | `wss://rpc-mainnet.deriverse.io` | |
 | `FALLBACK_RPC_HTTP_URL` | `https://api.mainnet-beta.solana.com` | an `rpc_url` value, never switched to by a client |
 | `MARKET_DEPTH` | 20 | kit `constants.ts` / `constants.rs` |
+| `MASS_REPLACE_MAX` | 32 | drv-models `quote_status_v2::MAX_QUOTE_ORDERS`: the orders of one mass replace, and the entries on its instrument, at the most (§1.9) |
 | `DF` (price decimal factor) | 1_000_000_000 | kit `constants.ts` |
 | `INSTR_HEADER_LEN` | 1064 bytes | kit `structure_models.ts` |
 | `INSTR_SNAPSHOT_LEN` | 2344 bytes (`INSTR_HEADER_LEN + 4·MARKET_DEPTH·16`) | derived |
@@ -1422,9 +1490,10 @@ In:
 - The transports, the decoders and the transaction pipeline (§2.1 to §2.3).
 - The data client: quotes of spot instruments.
 - The spot execution client: IOC orders and resting LIMIT orders, post-only
-  included, their cancel and mass cancel, and their replace (`modify_order`,
-  `batch_modify_orders` as `SpotQuotesReplace`) (§1.4, §1.9), with its
-  account-state and order-state reads.
+  included, their cancel and mass cancel, their replace (`modify_order`,
+  `batch_modify_orders` as `SpotQuotesReplace`) and their mass replace
+  (`submit_order_list` as `SpotQuotesReplaceV2` with `MassCancel`) (§1.4,
+  §1.9), with its account-state and order-state reads.
 - The operator binaries: `drv-probe`, `drv-capture`, `drv-setup`,
   `drv-spot-order`, `drv-exec-live`.
 - For perps, the instruction data of `NewPerpOrder`, `PerpOrderCancel` and
@@ -1455,6 +1524,8 @@ Out:
 - RB-tree book reconstruction; candles; LP/launchpad/swap/Kamino surfaces;
   liquidation (`PerpForcedClose`) as an action; seat resale strategy.
 - In a replace: `old_id = 0`; `bail_on_order_not_found = 0`; the second form
-  (88); a replace not of the ledger. `submit_order_list` as one placement;
-  a perp replace (42).
+  (88) without `MassCancel`; a replace not of the ledger. `submit_order_list`
+  as one placement but the mass replace; a mass replace of orders that may
+  trade, or admitted while a placement on its instrument is open; a perp
+  replace (42).
 - Wiring into a consuming strategy; the reduce-only conflict: §6.

@@ -1066,7 +1066,9 @@ A list the venue refuses at preflight is one `OrderRejected` per order, with the
 venue's reason, and the orders it was to take off stay: 132 when the free
 balance does not cover the new orders (the orders taken off are freed first),
 323 when a bid is at or above an ask, 130 when an order is under the venue's
-minimum (0.02 WSOL). With `skip_preflight` such a list lands and fails, its
+minimum quantity at its price (on WSOL/USDC, 0.02 at a price above 50 USDC
+and 0.05 at 50 or less, measured on 2026-12-16; the client checks neither).
+With `skip_preflight` such a list lands and fails, its
 network fee paid, and the reason is `DERIVERSE_PROGRAM_ERROR: …`. A list that
 never lands is one `OrderCanceled` per order, with no venue order id, once its
 expiry is proven; nothing is sent again and the old orders stay: send a new
@@ -1392,8 +1394,8 @@ instrument off too. A ladder file holds one quote per line, `bid|ask <price>
 The command refuses to start, sending nothing, when the node holds an open
 order on the instrument or a direct read of the venue shows one of the
 wallet's there, and when a ladder holds no quote or more than 32, a quote
-under 0.02 or over 0.03, a price that is not on the venue's price step at
-that price, a quote less than 200 bps behind the best price of its side, or a
+under the venue's minimum quantity at its price or over one and a half times
+it, a price that is not on the venue's price step at that price, a quote less than 200 bps behind the best price of its side, or a
 bid at or above an ask. It checks ladder B against the book again before
 sending it. After each step it reads the venue, up to three times 2 s apart,
 until the read holds what the step leaves: after the two lists, the node's

@@ -53,9 +53,10 @@
 //! ends once each of its orders is closed, whatever closed it.
 //!
 //! `rest-ladder` reads its two files before the node is built, and sends
-//! nothing when a ladder holds no quote or more than 32, a quote under 0.02
-//! or over 0.03, a price that is not a multiple of the venue's price step at
-//! that price, a quote less than `REST_BELOW_BPS_MIN` bps behind the best
+//! nothing when a ladder holds no quote or more than 32, a quote under the
+//! venue's minimum quantity at its price (0.02; 0.05 at 50 USDC or less) or
+//! over one and a half times it, a price that is not a multiple of the
+//! venue's price step at that price, a quote less than `REST_BELOW_BPS_MIN` bps behind the best
 //! price of its side, or a bid at or above an ask of its ladder; when ladder
 //! B holds no bid; when the node holds an open order on the instrument; and
 //! when the venue read before step 1 holds an order of the wallet there or
@@ -107,8 +108,8 @@ use solana_pubkey::Pubkey;
 
 use deriverse_nt::common::consts::{DF, PRICE_PRECISION};
 use deriverse_nt::common::resting::{
-    bid_below_raw, spot_price_step_raw, REST_BELOW_BPS, REST_BELOW_BPS_MAX, REST_BELOW_BPS_MIN,
-    TOUCH_WAIT_SECS, TOUCH_WAIT_SECS_MAX,
+    bid_below_raw, instr0_min_qty_raw, spot_price_step_raw, REST_BELOW_BPS, REST_BELOW_BPS_MAX,
+    REST_BELOW_BPS_MIN, TOUCH_WAIT_SECS, TOUCH_WAIT_SECS_MAX,
 };
 use deriverse_nt::config::{CliArgs, DeriverseDataClientConfig, DeriverseExecClientConfig, Takes};
 use deriverse_nt::data::instrument_from_meta;
@@ -172,10 +173,6 @@ const TICK_EVERY: DurationNanos = DurationNanos::from_millis(1_000);
 /// `rest-ladder`: the decimals of a ladder file's prices (`DF`) and
 /// quantities (WSOL's), and of the raw values they are read to.
 const LADDER_DECIMALS: u32 = 9;
-/// `rest-ladder`: the least and the most quantity of a ladder's quote, raw:
-/// 0.02 (the venue's minimum order) and 0.03.
-const LADDER_QTY_MIN_RAW: i64 = 20_000_000;
-const LADDER_QTY_MAX_RAW: i64 = 30_000_000;
 /// `rest-ladder` step 3: the quantity of list C's bid, raw: 0.01, under the
 /// venue's minimum (error 130).
 const SHORT_QTY_RAW: i64 = 10_000_000;
@@ -2037,9 +2034,10 @@ fn rests_behind_touch(side: u8, price_raw: i64, touch_raw: i64) -> bool {
 }
 
 /// Why ladder `name` is not sent against the touch `(best bid, best ask)`,
-/// raw: no quote, more than `MASS_REPLACE_MAX`; a quantity outside
-/// `LADDER_QTY_MIN_RAW..=LADDER_QTY_MAX_RAW`, a price that is not a multiple
-/// of the venue's price step at that price, a quote less than
+/// raw: no quote, more than `MASS_REPLACE_MAX`; a quantity under the venue's
+/// minimum at the quote's price (`instr0_min_qty_raw`) or over one and a half
+/// times it, a price that is not a multiple of the venue's price step at that
+/// price, a quote less than
 /// `REST_BELOW_BPS_MIN` bps behind the touch of its side; a bid at or above
 /// an ask.
 fn check_ladder(name: &str, quotes: &[LadderQuote], (bid, ask): (i64, i64)) -> Result<(), String> {
@@ -2059,8 +2057,14 @@ fn check_ladder(name: &str, quotes: &[LadderQuote], (bid, ask): (i64, i64)) -> R
             nine(q.price_raw),
             nine(q.qty_raw)
         );
-        if !(LADDER_QTY_MIN_RAW..=LADDER_QTY_MAX_RAW).contains(&q.qty_raw) {
-            return Err(format!("{shown}: a quantity outside 0.02 to 0.03"));
+        let least = instr0_min_qty_raw(q.price_raw);
+        let most = least / 2 * 3;
+        if !(least..=most).contains(&q.qty_raw) {
+            return Err(format!(
+                "{shown}: a quantity outside {} to {} at that price",
+                nine(least),
+                nine(most)
+            ));
         }
         let step = spot_price_step_raw(q.price_raw);
         if q.price_raw % step != 0 {
@@ -3913,10 +3917,35 @@ mod tests {
             ladders
         };
         assert!(refusal(ladders(), 1).contains("open order"));
-        // A quantity of 0.02 to 0.03.
+        // A quantity of 0.02 to 0.03 at a price above 50.
         for qty in [19_999_999, 30_000_001, SHORT_QTY_RAW] {
             let why = refusal(with(0, lq(0, 74_480_000_000, qty)), 0);
-            assert!(why.contains("a quantity outside 0.02 to 0.03"), "{why}");
+            assert!(
+                why.contains("a quantity outside 0.020000000 to 0.030000000"),
+                "{why}"
+            );
+        }
+        // At 50 or less the venue's minimum is 0.05: 0.05 to 0.075.
+        let touch = (51_000_000_000, 51_100_000_000);
+        for (price, qty, held) in [
+            (49_900_000_000, 20_000_000, false),
+            (49_900_000_000, 49_999_999, false),
+            (49_900_000_000, 50_000_000, true),
+            (49_900_000_000, 75_000_000, true),
+            (49_900_000_000, 75_000_001, false),
+            (49_980_000_000, 50_000_000, true),
+        ] {
+            let got = check_ladder("A", &[lq(0, price, qty)], touch);
+            match got {
+                Ok(()) => assert!(held, "{price} {qty}"),
+                Err(why) => {
+                    assert!(!held, "{price} {qty}: {why}");
+                    assert!(
+                        why.contains("a quantity outside 0.050000000 to 0.075000000"),
+                        "{why}"
+                    );
+                }
+            }
         }
         // A price off the venue's step of 0.005 at 74.
         let why = refusal(with(0, lq(0, 74_472_000_000, 20_000_000)), 0);

@@ -36,9 +36,17 @@
   as `drv-quoter draw` prints it) with one such list, replaces it with ladder B, sends a list of
   one bid under the venue's minimum, which the venue refuses, and cancels ladder B, printing each
   event and, after each step, the node's open orders and a direct read of the venue; it refuses a
-  ladder before sending anything (more than 32 quotes, a quote under 0.02 or over 0.03, a price off
-  the venue's step, a quote less than 200 bps behind its side's best price, a bid at or above an
-  ask) and when the wallet has an order resting on the instrument.
+  ladder before sending anything (more than 32 quotes, a quote under the venue's minimum quantity
+  at its price or over one and a half times it, a price off the venue's step, a quote less than
+  200 bps behind its side's best price, a bid at or above an ask) and when the wallet has an order
+  resting on the instrument.
+
+- **`common::resting::instr0_min_qty_raw`: the venue's minimum quantity of a WSOL/USDC order at
+  its price.** 0.05 at a price of 50 USDC or less, 0.02 above it, measured by unsigned simulation
+  on 2026-12-16 (0.05 at 49.900 and at 50.000, 0.02 at 50.005; an order under it fails
+  `InvalidQuantity`, 130, and a mass replace holding one fails whole). `drv-mass-replace-tx` sizes
+  each quote with it and `drv-node rest-ladder` takes a quote from it up to one and a half times
+  it. The execution client checks no minimum quantity, as before.
 
 - **`examples/quoter`: the config key `signature_poll_interval_ms`**, the adapter's execution-config
   key of that name, given to the execution client of `run`; absent, the adapter's default (500

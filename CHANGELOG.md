@@ -56,19 +56,30 @@
 
 ### Changed
 
-- **A sent transaction's poll reads its status at once when the client's log subscription notifies
-  its signature.** The status read that waited `signature_poll_interval_ms` after the one before
-  it now comes at once on such a notification, whatever the notification holds, for the poll after
-  a send and the poll restarted at `connect`; one that comes after a poll's status read was sent
-  ends the pause after that poll, and those that come before one status read is sent are one. With
-  no notification (the websocket down or late), the polls are spaced as before. Nothing of a
-  notification enters an outcome: the poll's own reads decide it, as before. A cancel's, a mass
-  cancel's or a replace's outcome is applied sooner after it lands, so its take-off wait (when a
-  fill's own event has not come) starts sooner. Two `info` lines measure the path, `[log:wake]`
-  (the woken status read and what it found) and `[log:hint-read]` (the attempt at which a hinted
-  transaction was read and its time from the notification, or that it was not read); they are
-  temporary. In the API: `TxSender` has a field `wakes`, the running polls a caller can wake
-  (`tx::send::Wakes`; `Wakes::default()` for a sender nothing wakes).
+- **A sent transaction's poll reads the transaction at once when the client's log subscription
+  notifies its signature.** The poll that waited `signature_poll_interval_ms` after the one before
+  it now starts at once on such a notification, whatever the notification holds, for the poll after
+  a send and the poll restarted at `connect`; one that comes after a poll's first read was sent
+  ends the pause after that poll, and those that come before one poll's first read is sent are one.
+  A poll a notification woke begins with a notified read of the signature: `getTransaction` at
+  once and, while it returns nothing or fails, again 20 ms after each reply
+  (`tx::send::WAKE_REREAD_MS`), 3 more times at the most (`tx::send::WAKE_REREADS`), since the
+  endpoint can send a notification before its own reads return the transaction
+  ([#82](https://github.com/cryptomaltese/deriverse-nt-community/issues/82)). A reply that holds
+  the transaction is the poll's outcome, `Confirmed` with the reply's `err`; with none the poll
+  reads the status as before. A poll no notification woke reads the status first, as before; the
+  resends and the expiry proof are unchanged. With no notification (the websocket down or late),
+  the polls are spaced as before. Nothing of a notification enters an outcome: the poll's own
+  reads decide it, as before. A hinted signature gets a notified read, then `getTransaction` up to
+  `execution::HINT_ATTEMPTS` − 1 more times `signature_poll_interval_ms` apart, where it was read
+  up to `HINT_ATTEMPTS` times that far apart. A cancel's, a mass cancel's or a replace's outcome is
+  applied sooner after it lands, so its take-off wait (when a fill's own event has not come)
+  starts sooner. Two `info` lines measure the path, `[log:wake]` (the read at which the woken
+  poll's notified read found the transaction, or that it did not) and `[log:hint-read]` (the read
+  at which a hinted transaction was read, of 6 at the most, and its time from the notification, or
+  that it was not read); they are temporary. In the API: `TxSender` has a field `wakes`, the
+  running polls a caller can wake (`tx::send::Wakes`; `Wakes::default()` for a sender nothing
+  wakes), and `tx::send::notified_read`.
 - **`examples/quoter` charges its books the network fee its config gives**, 5 000 lamports and
   the priority fee above per transaction, where it charged 5 400 whatever the client sent. The
   network fee, the result and the loss limits of a run at the defaults are unchanged. In the

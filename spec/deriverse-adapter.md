@@ -307,12 +307,16 @@ A transaction goes through, in order (reference:
    (§2.1; its `err`: §1.9 Apply); a poll that sees such a status and whose
    `getTransaction` returns nothing (at `commitment = finalized`, every poll
    until the transaction is finalized) ends in neither failure nor
-   `Expired`, loudly, and the next poll starts at the status read again.
+   `Expired`, loudly, and the next poll starts at its first read again.
    Pace: the first poll is at once, after the step-6 send or at the restart
    at `connect`; each next one follows the poll before it by a pause of
    `signature_poll_interval_ms`, which a wake (§1.9 Hint) ends at once. A
-   wake that comes after a poll's status read is sent ends the pause after
-   that poll; the wakes that come before one status read is sent are one.
+   wake that comes after a poll's first read is sent ends the pause after
+   that poll; the wakes that come before one poll's first read is sent are
+   one. A poll that a wake starts begins with a notified read of the
+   signature (§1.9 Hint): a reply that holds the transaction is that poll's
+   outcome, as after a `confirmed` status, with the reply's `err`; with no
+   such reply the poll goes on to its status read.
    Absent confirmation, expiry is proven when `getEpochInfo` (one atomic
    response) shows `blockHeight > last_valid_block_height` — its
    `absoluteSlot` recorded as `slot_A` — and then a ledger-backed
@@ -609,7 +613,8 @@ A node's in-flight check rejects a modify it holds unacknowledged,
 **Apply.** Every event of a landed transaction comes from applying it: its
 signature, slot, log lines and venue instructions as `getTransaction`
 returned them (§1.6 step 7, §2.1), and its `err` as its feeder read it: the
-poll's from its status read, the hint's and the scan's from `getTransaction`.
+poll's from its status read or, its outcome the reply of a notified read
+(§1.6 step 7), from that reply; the hint's and the scan's from `getTransaction`.
 A transaction is applied once, by signature, and only with
 `err = null`; an applied signature is kept while its slot is above the least
 `base.slot` of the instruments with a `base` or an entry. In a submit transaction of the ledger, of order `o`, among its lines
@@ -688,13 +693,17 @@ transaction and a submit's poll apply at their hand-over.
 **Fill path.** Three feeders hand transactions to Apply: the §1.6 step-7
 poll of each ledger entry; the hint; the scan.
 
-- Hint: the client's `logs_subscribe(program_id)` (§2.1). A notification
+- Hint: the client's `logs_subscribe(program_id)` (§2.1). A notified read
+  of a signature: `getTransaction` at once and, while it returns nothing or
+  fails, again `WAKE_REREAD_MS` after each reply, `WAKE_REREADS` more times
+  at the most. A notification
   of the signature of a ledger entry whose poll runs, whatever it holds, is
   a wake of that poll (§1.6 step 7). A notification
   with `err = null` that holds, among its lines (§1.5), a tag-11 or tag-14
   line with `client_id = c`, and whose signature is no ledger entry's and not
-  yet applied: `getTransaction`, up to `HINT_ATTEMPTS` times
-  `signature_poll_interval_ms` apart while it returns nothing or fails, then the hint hands over the reply when its `err` is
+  yet applied: a notified read, then `getTransaction` up to
+  `HINT_ATTEMPTS − 1` more times, `signature_poll_interval_ms` apart, while
+  it returns nothing or fails, then the hint hands over the reply when its `err` is
   null. A transaction the hint hands over is applied (Apply, the take-off
   wait) when each such line of it names an entry. Else it stays unapplied: kept, with its slot, log lines
   and venue instructions, when each such line that names no entry has an
@@ -804,8 +813,8 @@ resting no more at the reads after it and no such line applied, as the fill
 above. With the hint,
 a `getTransaction` of it that returns the transaction,
 and every order the client's lines of it name an entry when it is read, it
-is one notification and up to
-`HINT_ATTEMPTS` `getTransaction` reads, `signature_poll_interval_ms` apart,
+is one notification, a notified read and up to
+`HINT_ATTEMPTS − 1` `getTransaction` reads, `signature_poll_interval_ms` apart,
 after that slot, and `(HINT_ATTEMPTS − 1) · signature_poll_interval_ms` more
 in a take-off wait (Apply); kept instead (Hint), it is the first submit or replace
 outcome after which every such order is an entry, while it stays kept.
@@ -1382,7 +1391,9 @@ the adapter authenticates the venue, not the Strategy.
 | `ACCOUNT_STATE_INTERVAL_SECS` | 30 s | adapter default (§1.8) |
 | `ACCOUNT_STATE_ROUNDS` | 3 | `getMultipleAccounts` rounds of one account-state read at the most (§1.8) |
 | `order_state_interval_secs` default | 5 s | adapter default (§1.9 Read) |
-| `HINT_ATTEMPTS` | 3 | `getTransaction` reads of a hinted signature (§1.9 Hint); hand-overs of a transaction in a take-off wait (§1.9 Apply) |
+| `HINT_ATTEMPTS` | 3 | a hinted signature's notified read and the `getTransaction` reads after it (§1.9 Hint); hand-overs of a transaction in a take-off wait (§1.9 Apply) |
+| `WAKE_REREAD_MS` | 20 ms | pause from a reply of a notified read to its next `getTransaction` (§1.9 Hint) |
+| `WAKE_REREADS` | 3 | `getTransaction` reads of a notified read after its first (§1.9 Hint) |
 | `HINT_KEPT_MAX` | 64 | transactions the hint keeps (§1.9 Hint) |
 | `HISTORY_SCAN_MAX` | 1 000 | entries of one scan: one `getSignaturesForAddress` page (§1.9 Scan) |
 | `FILL_REPORTS_MAX` | 10 000 | `FillReport`s the fill record keeps (§1.9) |

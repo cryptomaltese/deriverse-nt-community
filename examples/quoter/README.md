@@ -351,8 +351,10 @@ ceiling (Constants). `rebalance` and `cancel-all` send at the adapter's
 defaults. `signature_poll_interval_ms` spaces the status reads of a sent
 transaction, which go on until its outcome is known; a log notification of the
 transaction ends the pause between two of them early. It also spaces the hint's
-`getTransaction` reads of a notified transaction and the hand-overs of the
-take-off wait: of these two, at most `execution::HINT_ATTEMPTS` each (the root
+`getTransaction` reads of a notified transaction after its first four, 20 ms
+apart, and the hand-overs of the take-off wait: at most
+`execution::HINT_ATTEMPTS` − 1 of the first and `execution::HINT_ATTEMPTS` of
+the second (the root
 README, "Other exec-config fields"; the module doc of
 [`src/execution.rs`](../../src/execution.rs), Fill path). A shorter interval lets `run` learn a transaction's outcome sooner
 after it is confirmed; it also gives a fill's own event less time to arrive

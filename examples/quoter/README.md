@@ -215,6 +215,33 @@ horizon not reached at the end is missing.
 timer re-armed every `tick_ms`. Phases: starting → (clearing) → warming →
 trading → exiting (or exit_failed) → done.
 
+**Ladder** (`ladder::draw`, printed by `draw`). Integer arithmetic in raw
+units: prices × `DF` (10⁹), sizes in the asset's raw unit, a bid side's
+budget in the quote currency's raw unit and an ask side's in the asset's.
+Inputs: a centre c; per side `near` and `far` (levels), a tilt t, a budget
+B and a count; the venue's price step s, size step z, minimum size, and
+the decimals d_a of its asset and d_c of its quote currency. F =
+`TILT_FLAT` (Constants).
+
+- Level k ≥ 1: a bid's (⌈c/s⌉ − k)·s, an ask's (⌊c/s⌋ + k)·s. Level 1 is
+  the nearest step price strictly beyond c.
+- A side's levels: none at count 0; `near` at count 1; else near +
+  ⌊(far − near)·j/(count − 1)⌋ for j = 0 … count − 1, equal neighbours
+  merged; nearest first. n = the levels kept.
+- Shares, i = 0 … n − 1 nearest first: B at n = 1; else
+  ⌊B·(t·(n − 1) + (2F − 2t)·i) / (F·n·(n − 1))⌋, the flat share B/n × t/F
+  at the nearest level and × (2 − t/F) at the farthest, linear between. For
+  B ≥ 0 each share is ≥ 0, Σ ≤ B and B − Σ < n.
+- Size: an ask's is its share; a bid's is ⌊share·10^d_a·`DF` /
+  (price·10^d_c)⌋, at most `i64::MAX`; then floored to a multiple of z.
+- A size ≤ 0 is no quote. A size > 0 under the minimum is dropped; every
+  other quote keeps its size.
+- Output: the quotes and the dropped quotes, each bids then asks, nearest
+  first. Every bid is below c and every ask above it.
+- Refused, in this order: the two counts' sum > `MAX_QUOTES`; t > 2F; a
+  side with count ≥ 1 and near = 0 or far < near; s ≤ 0 or z ≤ 0; a level
+  price outside 1 … `i64::MAX`.
+
 ## Interfaces
 
 ```
@@ -222,11 +249,14 @@ drv-quoter dry-run --config <toml>
 drv-quoter run --config <toml> --keypair <path> [--cancel-resting]
 drv-quoter rebalance --config <toml> --keypair <path>
 drv-quoter cancel-all --keypair <path>
+drv-quoter draw --centre <price> --bid <near>,<far>,<tilt>,<budget>,<count>
+    --ask <near>,<far>,<tilt>,<budget>,<count>
+    [--price-step <price>] [--min-size <qty>] [--size-step <qty>]
 ```
 
-Every command also takes `--rpc-url <url>`, `--ws-url <url>`,
+Every command but `draw` also takes `--rpc-url <url>`, `--ws-url <url>`,
 `--api-key-file <path>` (the Deriverse endpoints; the Hyperliquid client runs at
-its mainnet defaults), and is parsed by the adapter's `CliArgs` (the root
+its mainnet defaults). Every command is parsed by the adapter's `CliArgs` (the root
 README, "Operator tools"); a line it refuses exits 2. `run`, `rebalance` and
 `cancel-all` also take `--send-rpc-url <url>` and `--send-api-key-file
 <path>`: the execution client's `send_rpc_url` and `send_api_key_path` (the
@@ -242,6 +272,7 @@ when `--send-rpc-url` is given.
 | `run` | the same and the Deriverse execution client | refuses to start (`open_orders_at_start`, nothing sent) when the node's cache holds an open or in-flight order on the instrument; with `--cancel-resting`, mass cancels first, sent as the Exit sends them, and waited for `exit_wait_s` (an order still open then: `open_orders_at_start`) |
 | `rebalance` | the Deriverse data and execution clients | one MARKET IOC order of ⌊\|T − balance\| / inc⌋ · inc toward T (balance = the base currency's total); nothing under the venue minimum order; refused above `rebalance_max_sol`, or when the node holds an order on the instrument; prints each fill and the order's end |
 | `cancel-all` | the Deriverse data and execution clients | one mass cancel of the instrument, waited for the `cancel-all` wait (another for an order that rested after it, up to the mass cancels per exit) |
+| `draw` | none | the Ladder of `--centre` and the two sides, each `<near>,<far>,<tilt>,<budget>,<count>` (four whole numbers and a budget ≥ 0: the bid's in USDC, the ask's in SOL), at WSOL's and USDC's decimals (9, 6), on the price step `--price-step` (default step(centre)), the minimum size `--min-size` (default the venue minimum order) and the size step `--size-step` (default `draw`'s size step, Constants); prints one `bid\|ask <price> <qty>` line per quote, then one `# dropped bid\|ask <price> <qty>` line per dropped quote, at nine decimals; a ladder refused: `no ladder: <reason>` on stderr, exit 2; a centre ≤ 0 refuses the line; reads and sends nothing |
 
 `run`, `rebalance` and `cancel-all` end by printing each order outstanding on
 the instrument (as in the exit, for the command's strategy) with its status and
@@ -384,6 +415,16 @@ printed.
 - `trait QuoteGate`: `admit(&Proposal) -> Admit { bid, ask }` (Gate, above).
   Default: `AdmitAll`.
 
+**Ladder** (the library's module `ladder`, which uses neither the adapter nor
+NautilusTrader): `draw(centre, bid: Side, ask: Side, venue: Venue) ->
+Result<Drawn, DrawError>` (Ladder, above); `Side { near, far, tilt, budget,
+count }`; `Venue { price_step, size_step, min_size, asset_decs, crncy_decs }`;
+`Drawn { quotes, dropped }`, each a list of `Quote { side, price, size }`, side
+`BID` (0) or `ASK` (1), the venue's; `DrawError` `TooManyQuotes(sum)`,
+`Tilt(t)`, `Levels { near, far }`, `Step(step)`, `NoPrice`, the refusals in
+their order; `levels(near, far, count)`, `level_price(centre, side, level,
+step)` (held to `i64`'s bounds) and `shares(budget, n, tilt)`, its formulas.
+
 ## Invariants
 
 1. Nothing is sent before the start check passes but the mass cancels of
@@ -424,6 +465,7 @@ printed.
 | mass cancels per exit | 3 |
 | run log queue, writer wait at the end | 16 384 lines, 60 s |
 | `rebalance` order wait, `cancel-all` wait, their start wait | 480 s, 120 s, 120 s |
+| ladder: `MAX_QUOTES`, `TILT_FLAT`, `draw`'s size step | 32, 10 000, 0.000001 SOL |
 
 ## Acceptance
 
@@ -440,7 +482,7 @@ replace, cancel and mass cancel, fill reports, account state) is the root
 
 ## Scope
 
-In: the four commands above on mainnet `WSOL-USDC.DERIVERSE`. Out: other
+In: the five commands above on mainnet `WSOL-USDC.DERIVERSE`. Out: other
 instruments, perpetuals, deposits and withdrawals (a first deposit is
 `drv-setup init-deposit`), restart recovery of a run's state, any change to the
 adapter.

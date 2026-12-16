@@ -1524,6 +1524,11 @@ impl Ladderer {
             run.ladder.reads.push(read);
             run.ladder.node.push(node);
         }
+        if k == 4 {
+            // The totals after step 4, whatever its read holds.
+            let totals = self.totals();
+            self.run.borrow_mut().ladder.totals[1] = totals;
+        }
         if let Some(why) = failed {
             return self.clean_up(why);
         }
@@ -1548,12 +1553,7 @@ impl Ladderer {
                     self.clean_up(format!("cancel_all_orders: {e:#}"));
                 }
             }
-            _ => {
-                let totals = self.totals();
-                let mut run = self.run.borrow_mut();
-                run.ladder.totals[1] = totals;
-                run.done = true;
-            }
+            _ => self.run.borrow_mut().done = true,
         }
     }
 

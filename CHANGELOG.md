@@ -31,7 +31,14 @@
   `build_signed_tx` builds, for the context's signer, its signature 64 zero bytes; no key is read).
   `drv-mass-replace-tx` (example) prints, for a wallet given by its public key, the unsigned
   transactions of nine mass replaces (1 to 32 quotes, and two in one transaction), one JSON line
-  each, for an unsigned simulation; it takes no keypair and sends nothing.
+  each, for an unsigned simulation; it takes no keypair and sends nothing. `drv-node rest-ladder
+  --ladder-a <file> --ladder-b <file>` rests ladder A from a file (`bid|ask <price> <qty>` a line,
+  as `drv-quoter draw` prints it) with one such list, replaces it with ladder B, sends a list of
+  one bid under the venue's minimum, which the venue refuses, and cancels ladder B, printing each
+  event and, after each step, the node's open orders and a direct read of the venue; it refuses a
+  ladder before sending anything (more than 32 quotes, a quote under 0.02 or over 0.03, a price off
+  the venue's step, a quote less than 200 bps behind its side's best price, a bid at or above an
+  ask) and when the wallet has an order resting on the instrument.
 
 - **`examples/quoter`: the config key `signature_poll_interval_ms`**, the adapter's execution-config
   key of that name, given to the execution client of `run`; absent, the adapter's default (500

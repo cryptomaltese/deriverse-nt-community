@@ -1111,6 +1111,10 @@ What to know before quoting with it:
   every pre-trade check of the node), or size each list to at most half of
   each balance.
 
+[`drv-quoter draw`](examples/quoter/README.md) draws such a ladder, and
+`drv-node rest-ladder` ([Operator tools](#operator-tools)) runs two of them
+through a node.
+
 #### 4. Set up your wallet
 
 Deriverse is non-custodial, so "your account" is a Solana keypair you control
@@ -1359,7 +1363,7 @@ and safe to run against mainnet at any time:
 | `drv-setup` | Wallet onboarding — `keygen`, `check`, `init-deposit` (**sends transactions**) |
 | `drv-spot-order` | Attended spot order `place` / `cancel` / `replace`, bypassing Nautilus; each takes `--side bid\|ask`, since the venue's cancel names the side. `replace` sends the venue's quote replace (instruction 34) of one resting order, `--old <id> --side --price --qty`, or of two with `--old2 --side2 --price2 --qty2`; `--post-only` sends order type 3. It prints the outcome, the compute units and the transaction's report lines. The `ExecutionClient` sends the same instruction for `modify_order` and `modify_orders` (**sends transactions**) |
 | `drv-exec-live` | Attended harness that submits a spot IOC order through the `ExecutionClient` itself — the worked reference for driving it outside a strategy. Its `rest-cancel` and `rest-touch` commands rest an order and cancel it, and `sell-back --qty q` (0.02 to 0.08) sells as taker what a run bought (**sends transactions**) |
-| `drv-node` (example) | One `LiveNode` at its default config with both clients and a strategy that sends one order (two for `rest-replace`) on the first quote — the worked reference for running the adapter in a node. Its `rest-cancel` and `rest-touch` commands rest the order from the strategy and cancel it, as `drv-exec-live`'s do through the client; `rest-touch --qty q` rests 0.02 to 0.06, and `rest-mass-cancel` cancels the order with one mass cancel. `rest-replace` rests a bid and an ask, replaces both with one `modify_orders`, then the ask alone with `modify_order`, and cancels them, printing each event (**sends transactions**) |
+| `drv-node` (example) | One `LiveNode` at its default config with both clients and a strategy that sends one order (two for `rest-replace`, lists for `rest-ladder`) on the first quote — the worked reference for running the adapter in a node. Its `rest-cancel` and `rest-touch` commands rest the order from the strategy and cancel it, as `drv-exec-live`'s do through the client; `rest-touch --qty q` rests 0.02 to 0.06, and `rest-mass-cancel` cancels the order with one mass cancel. `rest-replace` rests a bid and an ask, replaces both with one `modify_orders`, then the ask alone with `modify_order`, and cancels them, printing each event. `rest-ladder --ladder-a <file> --ladder-b <file>` rests ladder A with one `submit_order_list` sent as a mass replace, replaces it with ladder B the same way, sends a list of one bid under the venue's minimum, which the venue refuses, and cancels ladder B with `cancel_all_orders`, printing each event and, after each step, the node's open orders and a direct read of what the wallet has resting (**sends transactions**) |
 
 ```sh
 cargo run --bin drv-probe -- version
@@ -1370,12 +1374,24 @@ cargo run --example drv-node -- rest-cancel --keypair <path> [--below-bps <b>]
 cargo run --example drv-node -- rest-mass-cancel --keypair <path> [--below-bps <b>]
 cargo run --example drv-node -- rest-touch --keypair <path> [--wait-secs <s>] [--qty <q>]
 cargo run --example drv-node -- rest-replace --keypair <path> [--below-bps <b>]
+cargo run --example drv-node -- rest-ladder --keypair <path> --ladder-a <file> --ladder-b <file>
 ```
 
 `rest-mass-cancel`'s mass cancel takes every order the wallet has resting on
 the instrument, not only the one the run placed. Like `rest-cancel` and
 `rest-touch`, it refuses to start, sending nothing, when the node already
 holds an open order on the instrument.
+
+`rest-ladder`'s lists take every order the wallet has resting on the
+instrument off too. A ladder file holds one quote per line, `bid|ask <price>
+<qty>`, as `drv-quoter draw` prints it; lines starting with `#` are skipped.
+The command refuses to start, sending nothing, when the node holds an open
+order on the instrument or a direct read of the venue shows one of the
+wallet's there, and when a ladder holds no quote or more than 32, a quote
+under 0.02 or over 0.03, a price that is not on the venue's price step at
+that price, a quote less than 200 bps behind the best price of its side, or a
+bid at or above an ask. It checks ladder B against the book again before
+sending it.
 
 ## Build and test
 

@@ -1,6 +1,7 @@
 //! The `drv-quoter` command line, run: `dry-run` and `run` (the quoter in a
-//! node), `rebalance` and `cancel-all` (the one-shot strategies). A binary
-//! calls [`run_cli`] with the [`Seams`] it quotes with.
+//! node), `rebalance` and `cancel-all` (the one-shot strategies), `draw` (a
+//! ladder printed, no node). A binary calls [`run_cli`] with the [`Seams`]
+//! it quotes with.
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -22,6 +23,7 @@ use crate::harness::{
     build_node, clean_end, drive, exec_config, outstanding_lines, outstanding_orders, say_err,
     say_out, ACCOUNT_ID, INSTRUMENT_ID,
 };
+use crate::ladder::{self, Drawn, Quote, BID};
 use crate::oneshot::{OneShot, Report, Task};
 use crate::quoter::{Outcome, Quoter, QuoterArgs};
 use crate::reference::{HyperliquidPerp, Reference};
@@ -308,6 +310,36 @@ fn last_line(
     line
 }
 
+/// What `draw` prints: one `bid|ask <price> <qty>` line per quote, then one
+/// `# dropped bid|ask <price> <qty>` line per dropped quote, each number at
+/// nine decimals.
+fn ladder_lines(drawn: &Drawn) -> Vec<String> {
+    let line = |q: &Quote| {
+        let side = if q.side == BID { "bid" } else { "ask" };
+        format!(
+            "{side} {} {}",
+            nine_decimals(q.price),
+            nine_decimals(q.size)
+        )
+    };
+    drawn
+        .quotes
+        .iter()
+        .map(line)
+        .chain(
+            drawn
+                .dropped
+                .iter()
+                .map(|q| format!("# dropped {}", line(q))),
+        )
+        .collect()
+}
+
+/// `raw` ≥ 0 over 10⁹, at nine decimals.
+fn nine_decimals(raw: i64) -> String {
+    format!("{}.{:09}", raw / 1_000_000_000, raw % 1_000_000_000)
+}
+
 /// Runs the command `argv` (as the process got it) names, with `seams`;
 /// the process's exit code. A command line it refuses: exit 2, with the
 /// usage.
@@ -357,6 +389,23 @@ pub async fn run_cli(argv: &[String], seams: Seams) -> ExitCode {
         Command::CancelAll { keypair } => {
             oneshot(Task::CancelAll, &keypair, &endpoint, &send).await
         }
+        Command::Draw {
+            centre,
+            bid,
+            ask,
+            venue,
+        } => match ladder::draw(centre, bid, ask, venue) {
+            Ok(drawn) => {
+                for line in ladder_lines(&drawn) {
+                    say_out(&line);
+                }
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("no ladder: {e:?}");
+                ExitCode::from(2)
+            }
+        },
     }
 }
 
@@ -377,6 +426,47 @@ mod tests {
         assert_eq!(
             last_line("duration", 0.0, 0, 3, false),
             "QUOTER duration pnl_usd=0.000000 fills=0 log_dropped=3 summary=unwritten"
+        );
+    }
+
+    /// Around 55.002 (step 0.005): one bid of 1.1 USDC at level 2, and 0.06
+    /// SOL over ask levels 1 to 3 at a tilt of 0.5 (0.01, 0.02, 0.03), the
+    /// first under the minimum of 0.02.
+    #[test]
+    fn draw_prints_each_quote_then_each_dropped_quote() {
+        let argv: Vec<String> = [
+            "drv-quoter",
+            "draw",
+            "--centre",
+            "55.002",
+            "--bid",
+            "2,2,10000,1.1,1",
+            "--ask",
+            "1,3,5000,0.06,3",
+        ]
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
+        let Command::Draw {
+            centre,
+            bid,
+            ask,
+            venue,
+        } = cli::parse(&argv).expect("parses").command
+        else {
+            panic!("not draw");
+        };
+        let drawn = ladder::draw(centre, bid, ask, venue).expect("drawn");
+        // The bid: ⌊1.1 / 54.995 at nine decimals⌋ = 0.020001818, floored to
+        // the size step 0.000001.
+        assert_eq!(
+            ladder_lines(&drawn),
+            [
+                "bid 54.995000000 0.020001000",
+                "ask 55.010000000 0.020000000",
+                "ask 55.015000000 0.030000000",
+                "# dropped ask 55.005000000 0.010000000",
+            ]
         );
     }
 }

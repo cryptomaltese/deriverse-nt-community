@@ -165,7 +165,8 @@ token's registry decimals keyed by `token_id` (`10^decs` via `tokenDec`,
 kit `instructions.ts:92,133`).
 
 NT order mapping (spot). An order of a `submit_order_list` that is no mass
-replace (§1.9) is DENIED by that row, before any other; any other order is DENIED by the first
+replace (§1.9) is DENIED by that row, before any other; an order of a mass
+replace, by §1.9's deny rows; any other order is DENIED by the first
 DENIED row it meets, in row order (Invariant 6); the reason is the rendered
 `OrderDeniedReason` (NT `model/src/events/order/denied_reason.rs`).
 
@@ -319,7 +320,7 @@ A transaction goes through, in order (reference:
    that poll; the wakes that come before one poll's first read is sent are
    one. A poll that a wake starts begins with a notified read of the
    signature (§1.9 Hint): a reply that holds the transaction is that poll's
-   outcome, as after a `confirmed` status, with the reply's `err`; with no
+   outcome, as after a `confirmed` status; with no
    such reply the poll goes on to its status read.
    Absent confirmation, expiry is proven when `getEpochInfo` (one atomic
    response) shows `blockHeight > last_valid_block_height` — its
@@ -722,7 +723,8 @@ carried_i + P_i.qty`, `price = P_i.price`, `causation_id` = its `ModifyOrder`'s 
 `reconciliation = false`.
 
 In a mass replace of the ledger of orders `o_1…o_n`, in quote order, its
-tag-17 lines under its tag-16 line are a mass cancel's of the ledger (the
+entry is terminal before its lines are read (it is then no open placement);
+its tag-17 lines under its tag-16 line are a mass cancel's of the ledger (the
 exception above); the tag-10 lines, in log order, are the orders' sorted by
 side, side 0 first, each side in quote order: `P_k`, its group, `F_k`, `N_k`
 and `fees_k` as a replace's.
@@ -758,8 +760,9 @@ poll of each ledger entry; the hint; the scan.
   wait) when each such line of it names an entry. Else it stays unapplied: kept, with its slot, log lines
   and venue instructions, when each such line that names no entry has an
   instrument (§1.5) with an open placement (Table); else left for the scan.
-  After each submit's, replace's and mass replace's outcome (Submit, Replace, Mass replace) the hint
-  hands over each kept transaction again. A kept transaction leaves the kept ones when it is
+  After each submit's, replace's and mass replace's outcome but a pre-send
+  failure (Submit, Replace, Mass replace) the hint hands over each kept
+  transaction again. A kept transaction leaves the kept ones when it is
   applied or left for the scan. They are `HINT_KEPT_MAX` at most: one more
   takes the place of the oldest, which is left for the scan. `stop`,
   `disconnect` and `dispose` empty them.

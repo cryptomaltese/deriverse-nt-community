@@ -81,6 +81,12 @@ path = "examples/node.rs"
 # `cargo test` runs its unit tests.
 test = true
 
+[[example]]
+name = "drv-mass-replace-tx"
+path = "examples/mass_replace_tx.rs"
+# `cargo test` runs its unit tests.
+test = true
+
 [[bin]]
 name = "drv-capture"
 path = "bin/capture.rs"

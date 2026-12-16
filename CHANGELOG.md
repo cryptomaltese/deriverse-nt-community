@@ -29,6 +29,9 @@
   `tx::build::MASS_REPLACE_MAX` (32), `TxBuilder::spot_mass_replace_ix` (the instruction, of 1 to
   32 quotes, bump 0, order type 3) and `TxBuilder::build_unsigned_tx` (the transaction
   `build_signed_tx` builds, for the context's signer, its signature 64 zero bytes; no key is read).
+  `drv-mass-replace-tx` (example) prints, for a wallet given by its public key, the unsigned
+  transactions of nine mass replaces (1 to 32 quotes, and two in one transaction), one JSON line
+  each, for an unsigned simulation; it takes no keypair and sends nothing.
 
 - **`examples/quoter`: the config key `signature_poll_interval_ms`**, the adapter's execution-config
   key of that name, given to the execution client of `run`; absent, the adapter's default (500

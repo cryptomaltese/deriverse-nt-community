@@ -1346,7 +1346,7 @@ Measured on mainnet, in basis points of the volume traded:
 
 ## Operator tools
 
-Five binaries and one example ship with the crate. The first two are read-only
+Five binaries and two examples ship with the crate. The first three are read-only
 and safe to run against mainnet at any time:
 
 | Binary | What it does |
@@ -1355,6 +1355,7 @@ and safe to run against mainnet at any time:
 | `drv-probe account --instr 0` | Fetches and decodes an instrument, prints top of book |
 | `drv-probe soak --minutes N` | Runs the real data client for N minutes and verifies quote monotonicity and reconciliation |
 | `drv-capture` | Saves an instrument account snapshot into `tests/fixtures/` |
+| `drv-mass-replace-tx` (example) | Prints the unsigned transactions of nine mass replaces (instruction 88, 1 to 32 quotes, and two in one transaction) as the execution client builds them for the wallet `--wallet <public key>`, one JSON line each, for an unsigned simulation (`simulateTransaction` with `sigVerify` false). It takes no keypair and sends nothing: it reads the venue directory, the instrument's lookup table, its best bid and ask, and a blockhash |
 | `drv-setup` | Wallet onboarding — `keygen`, `check`, `init-deposit` (**sends transactions**) |
 | `drv-spot-order` | Attended spot order `place` / `cancel` / `replace`, bypassing Nautilus; each takes `--side bid\|ask`, since the venue's cancel names the side. `replace` sends the venue's quote replace (instruction 34) of one resting order, `--old <id> --side --price --qty`, or of two with `--old2 --side2 --price2 --qty2`; `--post-only` sends order type 3. It prints the outcome, the compute units and the transaction's report lines. The `ExecutionClient` sends the same instruction for `modify_order` and `modify_orders` (**sends transactions**) |
 | `drv-exec-live` | Attended harness that submits a spot IOC order through the `ExecutionClient` itself — the worked reference for driving it outside a strategy. Its `rest-cancel` and `rest-touch` commands rest an order and cancel it, and `sell-back --qty q` (0.02 to 0.08) sells as taker what a run bought (**sends transactions**) |
@@ -1363,6 +1364,7 @@ and safe to run against mainnet at any time:
 ```sh
 cargo run --bin drv-probe -- version
 cargo run --bin drv-probe -- account --instr 0
+cargo run --example drv-mass-replace-tx -- --wallet <public key> [--instr <id>]
 cargo run --example drv-node -- post-only --keypair <path>
 cargo run --example drv-node -- rest-cancel --keypair <path> [--below-bps <b>]
 cargo run --example drv-node -- rest-mass-cancel --keypair <path> [--below-bps <b>]

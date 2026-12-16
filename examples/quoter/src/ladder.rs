@@ -1,6 +1,6 @@
 //! A ladder drawn from numbers: a centre price and, per side, a near and a
-//! far level, a tilt, a budget and a count give the quotes on the venue's
-//! price grid. Raw integer units: prices × `DF`, sizes in the asset's raw
+//! far level, a tilt, a budget and a count give the quotes on a price grid
+//! of one step. Raw integer units: prices × `DF`, sizes in the asset's raw
 //! unit, a bid's budget in the quote currency's raw unit and an ask's in the
 //! asset's. Integer arithmetic only; it uses neither the adapter nor the
 //! node. README, "Ladder".

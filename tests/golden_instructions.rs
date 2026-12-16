@@ -8,8 +8,8 @@ use solana_pubkey::Pubkey;
 use deriverse_nt::common::symbol::ticker_for_mint;
 use deriverse_nt::tx::accounts::{InstrMeta, VenueContext, VenueDirectory, VenueToken};
 use deriverse_nt::tx::build::{
-    price_to_raw, qty_to_raw, DepositArgs, NewSpotOrderArgs, QuoteArgs, SpotOrderCancelArgs,
-    TxBuilder,
+    price_to_raw, qty_to_raw, quote_ticks, DepositArgs, NewSpotOrderArgs, PackedQuote, QuoteArgs,
+    SpotOrderCancelArgs, TxBuilder, MASS_REPLACE_MAX,
 };
 
 fn goldens() -> serde_json::Value {
@@ -394,6 +394,193 @@ fn spot_quotes_replace_accounts_are_new_spot_order_s() {
     assert_eq!(replace.program_id, order.program_id);
     assert_eq!(replace.accounts.len(), 14);
     assert_eq!(replace.accounts, order.accounts);
+}
+
+fn packed(side: u8, price_raw: i64, qty_raw: i64) -> PackedQuote {
+    PackedQuote {
+        side,
+        price_raw,
+        qty_raw,
+    }
+}
+
+/// Two bids then two asks on instrument 0, 0.02 each.
+fn four_quotes() -> Vec<PackedQuote> {
+    vec![
+        packed(0, 54_555_000_000, 20_000_000),
+        packed(0, 54_445_000_000, 20_000_000),
+        packed(1, 55_665_000_000, 20_000_000),
+        packed(1, 55_775_000_000, 20_000_000),
+    ]
+}
+
+/// The bytes the venue accepted by unsigned simulation: ticks 5_000_000 and
+/// 20_000_000, sides bits 2 and 3.
+#[test]
+fn spot_mass_replace_equals_the_bytes_a_simulation_sent() {
+    let g = goldens();
+    let ctx = fixture_ctx(&g);
+    let ix = builder(&ctx)
+        .spot_mass_replace_ix(0, &four_quotes())
+        .unwrap();
+    assert_eq!(ix.data.len(), 64);
+    assert_eq!(
+        hex::encode(&ix.data),
+        "580003010c0000000000000004000000404b4c0000000000002d3101000000009f2a000001000000892a0000010000007d2b000001000000932b000001000000"
+    );
+}
+
+#[test]
+fn spot_mass_replace_one_ask_packs_one_and_one() {
+    let g = goldens();
+    let ctx = fixture_ctx(&g);
+    let ix = builder(&ctx)
+        .spot_mass_replace_ix(0, &[packed(1, 55_665_000_000, 660_398_400)])
+        .unwrap();
+    assert_eq!(ix.data.len(), 40);
+    assert_eq!(
+        hex::encode(&ix.data),
+        "58000301010000000000000001000000407ee4f50c00000040e15c27000000000100000001000000"
+    );
+}
+
+/// 32 quotes, 20 bids then 12 asks, read back through drv-models' own
+/// types: the head (`SpotQuotesReplaceDataV2`), its flags and sides, one
+/// `QuoteOrderPacked` per quote, each times its tick equal to the input.
+#[test]
+fn spot_mass_replace_bytes_read_back_through_the_drv_models_layout() {
+    use drv_models::instruction_data::SpotQuotesReplaceDataV2;
+    use drv_models::state::types::quote_status_v2::{QuoteOrderPacked, QuotesFlag};
+    use drv_models::state::types::OrderSide;
+    let g = goldens();
+    let ctx = fixture_ctx(&g);
+    let quotes: Vec<PackedQuote> = (0..32i64)
+        .map(|i| {
+            let side = u8::from(i >= 20);
+            packed(side, 50_000_000_000 + i * 5_000_000, (i + 1) * 10_000_000)
+        })
+        .collect();
+    assert_eq!(quotes.len(), MASS_REPLACE_MAX);
+    let ix = builder(&ctx).spot_mass_replace_ix(0, &quotes).unwrap();
+    assert_eq!(ix.data.len(), 32 + 8 * 32);
+    let head: SpotQuotesReplaceDataV2 = bytemuck::pod_read_unaligned(&ix.data[..32]);
+    assert_eq!(
+        (
+            head.tag,
+            head.bump,
+            head.order_type,
+            head.instr_id.0,
+            head.quotes_amount,
+            head.padding_u8,
+            head.padding_u16
+        ),
+        (88, 0, 3, 0, 32, 0, 0)
+    );
+    assert!(head.config.get_flag(QuotesFlag::MassCancel));
+    assert!(!head.config.get_flag(QuotesFlag::BailOnOrderNotFound));
+    let sides: Vec<OrderSide> = head.quote_sides_iter().map(|e| e.quote_side).collect();
+    let want: Vec<OrderSide> = quotes
+        .iter()
+        .map(|q| {
+            if q.side == 1 {
+                OrderSide::Ask
+            } else {
+                OrderSide::Bid
+            }
+        })
+        .collect();
+    assert_eq!(sides, want);
+    for (i, q) in quotes.iter().enumerate() {
+        let order: QuoteOrderPacked =
+            bytemuck::pod_read_unaligned(&ix.data[32 + 8 * i..32 + 8 * (i + 1)]);
+        assert_eq!(
+            (
+                i64::from(order.price) * head.price_tick,
+                i64::from(order.qty) * head.qty_tick
+            ),
+            (q.price_raw, q.qty_raw),
+            "quote {i}"
+        );
+    }
+}
+
+#[test]
+fn spot_mass_replace_takes_1_to_32_quotes_of_side_0_or_1() {
+    let g = goldens();
+    let ctx = fixture_ctx(&g);
+    let b = builder(&ctx);
+    let alternating = |n: i64| -> Vec<PackedQuote> {
+        (0..n)
+            .map(|i| packed((i % 2) as u8, 55_000_000_000, 20_000_000))
+            .collect()
+    };
+    assert!(b.spot_mass_replace_ix(0, &[]).is_err());
+    assert!(b.spot_mass_replace_ix(0, &alternating(33)).is_err());
+    assert!(b
+        .spot_mass_replace_ix(0, &[packed(2, 55_000_000_000, 20_000_000)])
+        .is_err());
+    assert!(b.spot_mass_replace_ix(7, &alternating(1)).is_err());
+    assert!(b.spot_mass_replace_ix(0, &alternating(1)).is_ok());
+    let thirty_two = b.spot_mass_replace_ix(0, &alternating(32)).unwrap();
+    assert_eq!(thirty_two.data.len(), 32 + 8 * 32);
+}
+
+#[test]
+fn spot_mass_replace_accounts_are_new_spot_order_s() {
+    let g = goldens();
+    let ctx = fixture_ctx(&g);
+    let b = builder(&ctx);
+    let replace = b.spot_mass_replace_ix(0, &four_quotes()).unwrap();
+    let order = b
+        .new_spot_order_ix_raw(
+            &NewSpotOrderArgs {
+                instr_id: 0,
+                side: 0,
+                ioc: 0,
+                order_type: 0,
+                price: 150.0,
+                qty: 0.02,
+                edge_price: 0.0,
+            },
+            price_to_raw(150.0),
+            qty_to_raw(0.02, 9),
+        )
+        .unwrap();
+    assert_eq!(replace.program_id, order.program_id);
+    assert_eq!(replace.accounts.len(), 14);
+    assert_eq!(replace.accounts, order.accounts);
+}
+
+#[test]
+fn quote_ticks_are_the_gcds_and_carry_each_quotient_in_u32() {
+    assert_eq!(quote_ticks(&four_quotes()), Some((5_000_000, 20_000_000)));
+    assert_eq!(
+        quote_ticks(&[packed(1, 55_665_000_000, 660_398_400)]),
+        Some((55_665_000_000, 660_398_400))
+    );
+    // gcd 1: the quotient 54_875_000_001 does not fit in u32.
+    assert_eq!(
+        quote_ticks(&[
+            packed(0, 54_875_000_001, 20_000_000),
+            packed(0, 54_875_000_000, 20_000_000)
+        ]),
+        None
+    );
+    assert_eq!(
+        quote_ticks(&[packed(0, 0, 20_000_000), packed(1, 0, 20_000_000)]),
+        None
+    );
+    assert_eq!(
+        quote_ticks(&[
+            packed(0, -5_000_000, 20_000_000),
+            packed(1, 5_000_000, 20_000_000)
+        ]),
+        None
+    );
+    let mut odd_qty = four_quotes();
+    odd_qty[0].qty_raw = 20_000_001;
+    assert_eq!(quote_ticks(&odd_qty), Some((5_000_000, 1)));
+    assert_eq!(quote_ticks(&[]), None);
 }
 
 #[test]

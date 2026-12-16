@@ -11,7 +11,7 @@ use deriverse_nt::common::consts::{MEMO_PROGRAM_ID, MEMO_TEXT};
 use deriverse_nt::common::symbol::ticker_for_mint;
 use deriverse_nt::tx::accounts::{InstrMeta, VenueContext, VenueDirectory, VenueToken};
 use deriverse_nt::tx::build::{
-    DepositArgs, NewSpotOrderArgs, ResolvedLut, SpotOrderCancelArgs, TxBuilder,
+    DepositArgs, NewSpotOrderArgs, PackedQuote, ResolvedLut, SpotOrderCancelArgs, TxBuilder,
 };
 
 // goldens() / pk() / fixture_ctx(): copied VERBATIM from
@@ -330,4 +330,47 @@ fn signed_first_deposit_matches_kit_no_lut() {
         .build_signed_tx(&[ix], &dummy_key(&g), g["blockhash"].as_str().unwrap(), &[])
         .unwrap();
     assert_signed_matches(&tx, &g["signed_txs"]["deposit_first"]);
+}
+
+/// `build_unsigned_tx` compiles the message `build_signed_tx` signs, for
+/// the context signer, and carries 64 zero bytes as its signature.
+#[test]
+fn the_unsigned_transaction_is_the_signed_one_but_its_signature() {
+    let g = goldens();
+    let ctx = fixture_ctx(&g);
+    for memo_tag in [false, true] {
+        let b = TxBuilder {
+            ctx: &ctx,
+            compute_unit_limit: g["compute_unit_limit"].as_u64().unwrap() as u32,
+            compute_unit_price_microlamports: g["compute_unit_price_microlamports"]
+                .as_u64()
+                .unwrap(),
+            memo_tag,
+        };
+        let ix = b
+            .spot_mass_replace_ix(
+                0,
+                &[
+                    PackedQuote {
+                        side: 0,
+                        price_raw: 54_555_000_000,
+                        qty_raw: 20_000_000,
+                    },
+                    PackedQuote {
+                        side: 1,
+                        price_raw: 55_665_000_000,
+                        qty_raw: 20_000_000,
+                    },
+                ],
+            )
+            .unwrap();
+        let blockhash = g["blockhash"].as_str().unwrap();
+        let luts = [fixture_lut(&g)];
+        let signed = b
+            .build_signed_tx(std::slice::from_ref(&ix), &dummy_key(&g), blockhash, &luts)
+            .unwrap();
+        let unsigned = b.build_unsigned_tx(&[ix], blockhash, &luts).unwrap();
+        assert_eq!(unsigned.message, signed.message, "memo_tag {memo_tag}");
+        assert_eq!(unsigned.signatures, vec![[0u8; 64]], "memo_tag {memo_tag}");
+    }
 }

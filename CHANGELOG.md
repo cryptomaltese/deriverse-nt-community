@@ -4,6 +4,32 @@
 
 ### Added
 
+- **`submit_order_list` with the parameter `deriverse_mass_replace = true` replaces every order the
+  wallet has resting on an instrument by a list of up to 32 post-only orders, in one
+  transaction.** The execution client sends the list as one venue instruction 88
+  (`SpotQuotesReplaceV2`) with its `MassCancel` flag: every order of the wallet on the
+  instrument goes, on both sides, orders the node did not place included, then each order of the
+  list is placed, bids first, each side in list order. Each order gets `OrderSubmitted`, in list
+  order; at the landing each order taken off gets `OrderCanceled` and each order of the list
+  `OrderAccepted`, then `OrderUpdated` when the venue placed it at another price (a price off its
+  step, or a post-only price that would trade). A list the venue refuses is one `OrderRejected` per
+  order, with the old orders left; one that never lands is one `OrderCanceled` per order, with no
+  venue order id, and is not sent again. A list is denied locally, every order, with nothing sent
+  (`OrderDenied`): the client not connected (`SUBMIT_FAILED: not connected`); orders on two
+  instruments, or more than 32; an order `submit_order` denies (its own reason), an order that is
+  not a post-only GTC LIMIT order, or a contingent order (the others `another order was denied`);
+  prices or quantities the instruction's ticks cannot carry (every price, and every quantity, is
+  sent as a 32-bit multiple of the greatest common divisor of the list's); an order, a replace or a
+  list on the instrument not resolved yet; more than 32 orders resting on the instrument
+  (`UNSUPPORTED_ORDER_LIST: <detail>`). Without the parameter, or with any value but JSON `true`,
+  a list is denied as before. The node's risk engine checks a list against the account's free
+  balance, which excludes what the orders it replaces hold: a second list larger than what the
+  first left free is denied by the node. The README's "Replacing a ladder" says what a strategy
+  using it should know. In the API: `tx::build::PackedQuote`, `tx::build::quote_ticks`,
+  `tx::build::MASS_REPLACE_MAX` (32), `TxBuilder::spot_mass_replace_ix` (the instruction, of 1 to
+  32 quotes, bump 0, order type 3) and `TxBuilder::build_unsigned_tx` (the transaction
+  `build_signed_tx` builds, for the context's signer, its signature 64 zero bytes; no key is read).
+
 - **`examples/quoter`: the config key `signature_poll_interval_ms`**, the adapter's execution-config
   key of that name, given to the execution client of `run`; absent, the adapter's default (500
   ms); a value under 100 refuses the config. `rebalance` and `cancel-all` poll at the adapter's
@@ -74,6 +100,9 @@
 
 ### Changed
 
+- **`execution::Role` gains `MassReplace(Vec<(u8, i64)>)` and `execution::Effect` gains
+  `Listed { order, key, qty }`**, a mass replace's orders and the placing of one of them. Code
+  that matches either enum exhaustively needs a change.
 - **A sent transaction's poll reads the transaction at once when the client's log subscription
   notifies its signature.** The poll that waited `signature_poll_interval_ms` after the one before
   it now starts at once on such a notification, whatever the notification holds, for the poll after

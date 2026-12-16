@@ -162,6 +162,7 @@ Because Deriverse has no gateway, this adapter speaks Solana directly:
 | Order execution **through Nautilus**, spot IOC orders | **Live-proven on Solana mainnet**. See [Execution](#execution) below |
 | Resting orders (GTC LIMIT, post-only), their cancel and mass cancel | **Run on Solana mainnet, through the client and inside a node.** The order is sent and rests, a cancel is a transaction, a fill by another trader's order is reported to the node, the order status reports state the client's table of resting orders, and a client that connects reads the orders the wallet has resting. See [Execution](#execution) below for what ran and what did not |
 | Replace of resting orders (`modify_order`, `modify_orders`) | **Run on Solana mainnet, through a tool and inside a node.** One transaction, the venue's quote replace, for up to 12 resting orders of one instrument, all or none. On 2026-12-11 the instruction ran through `drv-spot-order replace` (one and two quotes, an ask before a bid, post-only, a quantity up and down, a bid locking the whole balance, and its refusals: 175, 132 and 323 at preflight), a strategy moved a bid and an ask through `drv-node rest-replace`, and two four-hour runs of two-sided quoting moved orders 6,718 times in 5,167 replace transactions. A replace of more than two orders has not run on mainnet. See [Replacing quotes](#replacing-quotes) below |
+| Replace of every resting order by a list (`submit_order_list` with `deriverse_mass_replace`) | **Tested against the scripted RPC; not yet run on mainnet.** One transaction, the venue's mass replace (instruction 88), takes off every order the wallet has resting on the instrument and places a list of up to 32 post-only orders. See [Replacing a ladder](#replacing-a-ladder) below |
 | Reduce-only | **Not implemented** — denied locally, nothing sent |
 | Dropping a quote subscription (`unsubscribe_quotes`) | **Not implemented** — a subscription stays fed, and is fed again after every reconnect, until the client is reset |
 | Perpetual futures | Fixture-proven, waiting on the venue's perp launch |
@@ -1014,6 +1015,101 @@ What to know before quoting with it:
   nothing for it and logs a warning
   ([#66](https://github.com/cryptomaltese/deriverse-nt-community/issues/66)).
   No replace of the mainnet runs was read that way.
+
+#### Replacing a ladder
+
+`submit_order_list` with the parameter `deriverse_mass_replace` set to `true`
+replaces every order the wallet has resting on one instrument by a list of up
+to 32 post-only orders, in one transaction: the venue's mass replace
+(instruction 88, with the flag that takes every order off first). It takes off
+every order of the wallet on the instrument, on both sides, orders the node did
+not place included, then places the list. A ladder is one call:
+
+```rust
+// LIMIT orders, time in force GTC, post-only, on one instrument.
+let params = serde_json::from_value(serde_json::json!({"deriverse_mass_replace": true}))?;
+self.submit_order_list(orders, None, None, Some(params))?;
+```
+
+Each order gets `OrderSubmitted`, in list order. When the transaction lands,
+each order it took off gets `OrderCanceled`, then each order of the list gets
+`OrderAccepted` under its own venue order id, bids first, each side in list
+order: the venue places the bids before the asks whatever the list's order, and
+the client names each new order by its side and its rank on that side. Without
+the parameter, or with it set to anything but JSON `true`, every order of a
+list is denied `UNSUPPORTED_ORDER_LIST: one order per transaction`, as before.
+
+A list is denied locally, every order with one `OrderDenied` and nothing sent,
+for the first of these it meets:
+
+- the client is not connected: `SUBMIT_FAILED: not connected`;
+- orders on two instruments, or more than 32 orders:
+  `UNSUPPORTED_ORDER_LIST: orders on two instruments`, `…: more than 32 orders`;
+- an order `submit_order` would deny (reduce-only, an instrument outside the
+  directory, …), an order that is not a post-only GTC LIMIT order, or a
+  contingent order (OTO, OCO, OUO, or one with a parent): that order gets its
+  own reason (`…: not a post-only GTC limit order` and `…: contingent order` for
+  the last two), every other order `…: another order was denied`;
+- prices or quantities the instruction cannot carry: it sends every price, and
+  every quantity, as a 32-bit multiple of one tick for the whole list, the
+  greatest common divisor of the list's prices, and of its quantities, so a
+  price of 54.875 beside one of 54.875000001 is refused: `…: a price or a
+  quantity the ticks cannot carry`;
+- an order, a replace or a list on the instrument whose transaction is not
+  resolved yet: `…: a placement open on the instrument`;
+- more than 32 orders of the client resting on the instrument: `…: more than 32
+  orders resting`.
+
+A list the venue refuses at preflight is one `OrderRejected` per order, with the
+venue's reason, and the orders it was to take off stay: 132 when the free
+balance does not cover the new orders (the orders taken off are freed first),
+323 when a bid is at or above an ask, 130 when an order is under the venue's
+minimum (0.02 WSOL). With `skip_preflight` such a list lands and fails, its
+network fee paid, and the reason is `DERIVERSE_PROGRAM_ERROR: …`. A list that
+never lands is one `OrderCanceled` per order, with no venue order id, once its
+expiry is proven; nothing is sent again and the old orders stay: send a new
+list. A list that lands with logs the client cannot read whole (cut by the
+runtime, or missing) gives `OrderAccepted` to the orders whose line it read and
+no event to the others, and the client logs an error; the next order-state read
+reports what rests, and an order whose line was not read comes back to the node
+as an external order. The instrument is then free for the next list.
+
+What to know before quoting with it:
+
+- **It takes off every order of the wallet on the instrument**, on both sides,
+  orders the node did not place included (another process's on the same
+  wallet, one found at `connect`). A list keeps no order: the ladder is
+  replaced whole.
+- **One list at a time per instrument.** A list sent while an order, a replace
+  or another list on the instrument is not resolved is denied (`…: a placement
+  open on the instrument`): wait for the previous list's `OrderAccepted`s, or
+  its rejection, before the next one.
+- **A list does not hold back a single order or a modify.** A `submit_order`,
+  `modify_order` or `modify_orders` sent in the same instant as a list is not
+  denied by it, and may land before the list, which then takes its order off,
+  or after it, and rest beside the list.
+- **A cancel can race the list.** A `cancel_order` of an order the list takes
+  off, sent before the list is resolved, gets `OrderCancelRejected` as well as
+  the order's `OrderCanceled` when the list lands first.
+- **Prices are sent as given.** The venue's price step changes with the price
+  (on `WSOL-USDC.DERIVERSE`: 0.002 up to 50 USDC, 0.005 above 50 and up to 100,
+  0.01 above 100 and up to 200). The client sends each price as it is given;
+  the venue moves a price that is off its step (a bid down to it, an ask up to
+  it), or a post-only price that would trade, and the order's `OrderUpdated`,
+  after its `OrderAccepted`, carries the price it rests at.
+- **A fill can race the list.** A fill of an old order that lands just before
+  the list reaches the node as the order's `OrderFilled`, before its
+  `OrderCanceled`, or, when the client has not read the fill by then, as the
+  order's `CANCELED` status report carrying the fill, which the node books (the
+  wait described under [Execution](#execution)).
+- **The node's risk engine checks the list against the free balance**, which
+  excludes what the orders the list takes off hold, although the venue frees
+  them before it places the list. A second list larger than what the first
+  left free is denied by the node (`CUMULATIVE_NOTIONAL_EXCEEDS_FREE_BALANCE`
+  or `NOTIONAL_EXCEEDS_FREE_BALANCE`), with nothing sent. Either turn the
+  node's checks off (`bypass` in its `LiveRiskEngineConfig`, which turns off
+  every pre-trade check of the node), or size each list to at most half of
+  each balance.
 
 #### 4. Set up your wallet
 

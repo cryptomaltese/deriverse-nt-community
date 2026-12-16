@@ -14,13 +14,16 @@ use solana_pubkey::Pubkey;
 
 use drv_models::instruction_data::{
     DepositData, NewPerpOrderData, NewSpotOrderData, PerpMassCancelData, PerpOrderCancelData,
-    SpotMassCancelData, SpotOrderCancelData, SpotQuotesReplaceData,
+    SpotMassCancelData, SpotOrderCancelData, SpotQuotesReplaceData, SpotQuotesReplaceDataV2,
 };
 use drv_models::new_types::instrument::InstrId;
 // At the pinned tag v0.2.84 AccountType lives under
 // the `account_type` submodule (types.rs:77/:118); CappedI64 is top-level.
 use drv_models::state::types::account_type::AccountType;
 use drv_models::state::types::quote_status::{QuoteMask, QuoteOrder, MAX_QUOTE_ORDERS};
+use drv_models::state::types::quote_status_v2::{
+    QuoteOrderPacked, QuoteSides, QuotesConfig, QuotesFlag, MAX_QUOTE_ORDERS as MAX_QUOTE_ORDERS_V2,
+};
 use drv_models::state::types::CappedI64;
 
 use crate::common::consts::{
@@ -144,6 +147,45 @@ pub struct QuoteArgs {
     pub price_raw: i64,
     pub qty_raw: i64,
     pub old_id: i64,
+}
+
+/// The quotes of one `SpotQuotesReplaceV2` at the most (drv-models
+/// `quote_status_v2::MAX_QUOTE_ORDERS`).
+pub const MASS_REPLACE_MAX: usize = MAX_QUOTE_ORDERS_V2 as usize;
+
+/// One quote of a `SpotQuotesReplaceV2`: `side` 0 = bid, 1 = ask;
+/// `price_raw` and `qty_raw` are the new order's wire price and quantity,
+/// sent as their quotients by the instruction's ticks ([`quote_ticks`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct PackedQuote {
+    pub side: u8,
+    pub price_raw: i64,
+    pub qty_raw: i64,
+}
+
+/// `(price_tick, qty_tick)`: the greatest common divisor of the quotes'
+/// `price_raw` and that of their `qty_raw`. `None` when a tick is 0 (no
+/// quote, or every value 0), is past `i64::MAX`, or leaves a value's
+/// quotient outside `0..=u32::MAX` (a negative value, or a gcd too small).
+#[must_use]
+pub fn quote_ticks(quotes: &[PackedQuote]) -> Option<(i64, i64)> {
+    fn gcd(mut a: u64, mut b: u64) -> u64 {
+        while b != 0 {
+            (a, b) = (b, a % b);
+        }
+        a
+    }
+    let tick = |value: fn(&PackedQuote) -> i64| -> Option<i64> {
+        let g = quotes
+            .iter()
+            .fold(0u64, |g, q| gcd(g, value(q).unsigned_abs()));
+        let tick = i64::try_from(g).ok().filter(|t| *t > 0)?;
+        quotes
+            .iter()
+            .all(|q| u32::try_from(value(q) / tick).is_ok())
+            .then_some(tick)
+    };
+    Some((tick(|q| q.price_raw)?, tick(|q| q.qty_raw)?))
 }
 
 #[derive(Clone, Debug)]
@@ -347,6 +389,58 @@ impl TxBuilder<'_> {
                 new_price: q.price_raw,
                 new_qty: CappedI64 { value: q.qty_raw },
                 old_id: q.old_id,
+            }));
+        }
+        Ok(Instruction {
+            program_id: self.ctx.dir.program_id,
+            accounts: self.spot_order_metas(instr_id)?,
+            data,
+        })
+    }
+
+    /// `SpotQuotesReplaceV2` (88) with `MassCancel`: every order of the
+    /// client on `instr_id` goes, then each quote is placed. Head with
+    /// `bump` 0, `order_type` 3, `quotes_sides` bit `i` = quote `i`'s side,
+    /// the ticks of [`quote_ticks`]; then one `QuoteOrderPacked` per quote,
+    /// in the given order. `NewSpotOrder`'s accounts.
+    pub fn spot_mass_replace_ix(
+        &self,
+        instr_id: u32,
+        quotes: &[PackedQuote],
+    ) -> anyhow::Result<Instruction> {
+        anyhow::ensure!(
+            (1..=MASS_REPLACE_MAX).contains(&quotes.len()),
+            "a mass replace of {} quotes: it takes 1 to {MASS_REPLACE_MAX}",
+            quotes.len()
+        );
+        let mut sides = QuoteSides::default();
+        for (i, q) in quotes.iter().enumerate() {
+            // A side past 1 would set the next quote's bit.
+            anyhow::ensure!(q.side <= 1, "quote {i}: side {} is not 0 or 1", q.side);
+            sides.0 |= u32::from(q.side) << i;
+        }
+        let (price_tick, qty_tick) = quote_ticks(quotes)
+            .context("no tick carries each quote's price and quantity in a u32")?;
+        let mut config = QuotesConfig::default();
+        config.set_flag(QuotesFlag::MassCancel);
+        let head = SpotQuotesReplaceDataV2 {
+            tag: 88,
+            bump: 0,
+            order_type: 3,
+            config,
+            quotes_sides: sides,
+            instr_id: InstrId(instr_id),
+            quotes_amount: u8::try_from(quotes.len())?,
+            padding_u8: 0,
+            padding_u16: 0,
+            price_tick,
+            qty_tick,
+        };
+        let mut data = bytemuck::bytes_of(&head).to_vec();
+        for q in quotes {
+            data.extend_from_slice(bytemuck::bytes_of(&QuoteOrderPacked {
+                price: u32::try_from(q.price_raw / price_tick)?,
+                qty: u32::try_from(q.qty_raw / qty_tick)?,
             }));
         }
         Ok(Instruction {
@@ -585,28 +679,55 @@ impl TxBuilder<'_> {
         blockhash: &str,
         luts: &[ResolvedLut],
     ) -> anyhow::Result<VersionedTransaction> {
+        let fee_payer = Pubkey::new_from_array(signing_key.verifying_key().to_bytes());
+        anyhow::ensure!(
+            fee_payer == self.ctx.signer,
+            "signing key pubkey != context signer (fee payer = hot wallet, §1.6)"
+        );
+        let message = self.message(venue_ixs, fee_payer, blockhash, luts)?;
+        let signature = signing_key.sign(&message).to_bytes();
+        Ok(VersionedTransaction {
+            signatures: vec![signature],
+            message,
+        })
+    }
+
+    /// The transaction [`Self::build_signed_tx`] builds for the fee payer
+    /// `ctx.signer`, its signature 64 zero bytes; no key is read.
+    pub fn build_unsigned_tx(
+        &self,
+        venue_ixs: &[Instruction],
+        blockhash: &str,
+        luts: &[ResolvedLut],
+    ) -> anyhow::Result<VersionedTransaction> {
+        let message = self.message(venue_ixs, self.ctx.signer, blockhash, luts)?;
+        Ok(VersionedTransaction {
+            signatures: vec![[0u8; 64]],
+            message,
+        })
+    }
+
+    /// §1.6 steps 1–4: ComputeBudget, the venue instructions, the memo when
+    /// `memo_tag` is set; the v0 message for `fee_payer`.
+    fn message(
+        &self,
+        venue_ixs: &[Instruction],
+        fee_payer: Pubkey,
+        blockhash: &str,
+        luts: &[ResolvedLut],
+    ) -> anyhow::Result<Vec<u8>> {
         let [cu_limit, cu_price] = self.compute_budget_ixs()?;
         let mut ixs = vec![cu_limit, cu_price];
         ixs.extend(venue_ixs.iter().cloned());
         if self.memo_tag {
             ixs.push(Self::memo_ix()?);
         }
-        let fee_payer = Pubkey::new_from_array(signing_key.verifying_key().to_bytes());
-        anyhow::ensure!(
-            fee_payer == self.ctx.signer,
-            "signing key pubkey != context signer (fee payer = hot wallet, §1.6)"
-        );
         let blockhash32: [u8; 32] = bs58::decode(blockhash)
             .into_vec()
             .context("blockhash base58")?
             .try_into()
             .map_err(|_| anyhow::anyhow!("blockhash not 32 bytes"))?;
-        let message = compile_v0_message(fee_payer, &ixs, blockhash32, luts)?;
-        let signature = signing_key.sign(&message).to_bytes();
-        Ok(VersionedTransaction {
-            signatures: vec![signature],
-            message,
-        })
+        compile_v0_message(fee_payer, &ixs, blockhash32, luts)
     }
 }
 

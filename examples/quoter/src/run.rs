@@ -499,10 +499,11 @@ mod tests {
         draw_output(centre, bid, ask, venue)
     }
 
-    /// The venue's step is 0.002 up to 50 and 0.005 above it. Each level off
-    /// the venue's grid at its price is moved onto it (a bid down, an ask
-    /// up), levels landing on one price are one quote of their summed shares,
-    /// and each move is printed after the quotes and the dropped quotes.
+    /// The venue's step is 0.002 above 20 and up to 50, and 0.005 above 50
+    /// and up to 100. Each level off the venue's grid at its price is moved
+    /// onto it (a bid down, an ask up), levels landing on one price are one
+    /// quote of their summed shares, and each move is printed after the
+    /// quotes and the dropped quotes.
     #[test]
     fn draw_moves_each_level_onto_the_venue_s_grid_and_prints_each_move() {
         let printed = |lines: &[&str]| -> Result<Vec<String>, String> {

@@ -71,8 +71,9 @@ use drv_models::new_types::client::ClientId as VenueClientId;
 use drv_models::new_types::instrument::InstrId;
 
 use common::{
-    account_id, confirmed_status, instr0_pubkey, program_data_lines, script_order_state_holding,
-    signing_key, trader_id, HintFeed, Method, Resting, ScriptedRpc, SendScript, Seq,
+    account_id, confirmed_status, instr0_pubkey, mass_replace_lines, program_data_lines,
+    script_order_state_holding, signing_key, trader_id, HintFeed, Method, Resting, ScriptedRpc,
+    SendScript, Seq,
 };
 
 use common::node::{
@@ -531,6 +532,93 @@ impl DataActor for Requoter {
     }
 }
 
+/// The first ladder a `Lister` sends, then the second: `(client order id,
+/// side, price)` each, a post-only LIMIT GTC of `QTY_LIST`.
+type Ladder = [(&'static str, OrderSide, &'static str); 4];
+
+const LADDER_A: Ladder = [
+    ("LA-B1", OrderSide::Buy, "54.555000000"),
+    ("LA-B2", OrderSide::Buy, "54.445000000"),
+    ("LA-A1", OrderSide::Sell, "55.665000000"),
+    ("LA-A2", OrderSide::Sell, "55.775000000"),
+];
+
+const LADDER_B: Ladder = [
+    ("LB-B1", OrderSide::Buy, "54.550000000"),
+    ("LB-B2", OrderSide::Buy, "54.440000000"),
+    ("LB-A1", OrderSide::Sell, "55.660000000"),
+    ("LB-A2", OrderSide::Sell, "55.770000000"),
+];
+
+const QTY_LIST: &str = "0.020000000";
+const QTY_LIST_RAW: i64 = 20_000_000;
+
+/// A strategy that rests `LADDER_A` with one mass replace, then, once its
+/// four orders are accepted, replaces it with `LADDER_B` the same way
+/// (spec §1.9 Mass replace).
+struct Lister {
+    core: StrategyCore,
+    instrument_id: InstrumentId,
+    accepted: usize,
+    notes: Notes,
+}
+
+impl Lister {
+    fn list(&mut self, ladder: &Ladder) -> anyhow::Result<()> {
+        let orders: Vec<OrderAny> = ladder
+            .iter()
+            .map(|(cid, side, px)| {
+                self.order().limit(
+                    self.instrument_id,
+                    *side,
+                    Quantity::from(QTY_LIST),
+                    Price::from(*px),
+                    Some(TimeInForce::Gtc),
+                    None,
+                    Some(true),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(ClientOrderId::from(*cid)),
+                )
+            })
+            .collect();
+        let params = serde_json::from_value(serde_json::json!({"deriverse_mass_replace": true}))?;
+        self.submit_order_list(orders, None, None, Some(params))
+    }
+}
+
+nautilus_strategy!(Lister, {
+    fn on_order_accepted(&mut self, _event: OrderAccepted) {
+        self.accepted += 1;
+        if self.accepted == LADDER_A.len() {
+            if let Err(e) = self.list(&LADDER_B) {
+                self.notes.borrow_mut().push(format!("list: {e:#}"));
+            }
+        }
+    }
+});
+
+impl fmt::Debug for Lister {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Lister")
+            .field("accepted", &self.accepted)
+            .finish_non_exhaustive()
+    }
+}
+
+impl DataActor for Lister {
+    fn on_start(&mut self) -> anyhow::Result<()> {
+        self.notes.borrow_mut().push("started".to_owned());
+        self.list(&LADDER_A)
+    }
+}
+
 /// What a test builds its node from.
 struct Setup {
     exec_engine: LiveExecutionEngineConfig,
@@ -547,6 +635,8 @@ struct Setup {
     restored: Option<i64>,
     /// A `Requoter` in the `Rester`'s place.
     requote: Option<Requote>,
+    /// A `Lister` in the `Rester`'s place.
+    lister: bool,
     /// The tokens of the wallet's orders row on instrument 0 when the node
     /// starts (the row kept), in place of none.
     holding: Option<common::RowTokens>,
@@ -562,6 +652,7 @@ impl Default for Setup {
             slow_peer: None,
             restored: None,
             requote: None,
+            lister: false,
             holding: None,
         }
     }
@@ -643,6 +734,12 @@ async fn stage(setup: Setup) -> Staged {
         ..Default::default()
     });
     match setup.requote {
+        _ if setup.lister => node.add_strategy(Lister {
+            core,
+            instrument_id,
+            accepted: 0,
+            notes: notes.clone(),
+        }),
         Some(plan) => node.add_strategy(Requoter {
             core,
             instrument_id,
@@ -2799,6 +2896,96 @@ async fn a_quoter_s_loop_of_two_requotes_and_a_mass_cancel_keeps_each_order_its_
     }
     assert_eq!(*notes.borrow(), ["started"]);
     assert_eq!(venue.rpc.sent().len(), 5);
+    ran.expect("node run");
+    node.dispose();
+}
+
+// ── Spec §1.9 Mass replace: a ladder replaced by a ladder ──
+
+/// Spec §1.9 Mass replace, at the node: a strategy rests two bids and two
+/// asks with one `submit_order_list` (`deriverse_mass_replace`), then
+/// replaces them with four others the same way; the second transaction's
+/// tag-17 lines take the first ladder off. The node holds the first
+/// ladder's orders `CANCELED` and the second's `ACCEPTED`, each under its
+/// one venue order id; no fill, no position. The wallet holds base and
+/// quote for both ladders: the risk engine checks the second against the
+/// free balance.
+#[tokio::test(start_paused = true)]
+async fn a_ladder_replaced_by_a_ladder_leaves_the_node_holding_the_second() {
+    let _one_node = ONE_NODE.lock().await;
+    let q = QTY_LIST_RAW;
+    let a = [
+        (801, 0, q, 54_555_000_000),
+        (802, 0, q, 54_445_000_000),
+        (803, 1, q, 55_665_000_000),
+        (804, 1, q, 55_775_000_000),
+    ];
+    let b = [
+        (811, 0, q, 54_550_000_000),
+        (812, 0, q, 54_440_000_000),
+        (813, 1, q, 55_660_000_000),
+        (814, 1, q, 55_770_000_000),
+    ];
+    let taken_off: Vec<(i64, u8, i64)> = a
+        .iter()
+        .map(|(id, side, qty, _)| (*id, *side, *qty))
+        .collect();
+    let setup = Setup {
+        lister: true,
+        holding: Some([1_000_000_000, 100_000_000, 0, 0]),
+        sends: vec![
+            SendScript::confirmed(905, mass_replace_lines(65, 0, &[], &a, 5_001)),
+            SendScript::confirmed(915, mass_replace_lines(65, 0, &taken_off, &b, 5_010)),
+        ],
+        ..Default::default()
+    };
+    let Staged {
+        mut node,
+        venue,
+        seen,
+        notes,
+        cache,
+    } = stage(setup).await;
+    let ran = play(&mut node, async {
+        until(|| kinds(&seen, "LB-A2").contains(&"Accepted")).await;
+        venue.rests(920, 5_023, &b);
+        tokio::time::sleep(TWO_PASSES).await;
+    })
+    .await;
+
+    assert!(started(&notes), "{:?}", notes.borrow());
+    assert_eq!(notes.borrow().len(), 1, "{:?}", notes.borrow());
+    let mut want: Vec<Held> = Vec::new();
+    for ((cid, ..), (order_id, ..)) in LADDER_A.iter().zip(&a) {
+        want.push(held_as(
+            cid,
+            STRATEGY,
+            *order_id,
+            OrderStatus::Canceled,
+            QTY_LIST,
+            "0.000000000",
+        ));
+    }
+    for ((cid, ..), (order_id, ..)) in LADDER_B.iter().zip(&b) {
+        want.push(held_as(
+            cid,
+            STRATEGY,
+            *order_id,
+            OrderStatus::Accepted,
+            QTY_LIST,
+            "0.000000000",
+        ));
+    }
+    want.sort();
+    assert_eq!(held(&cache), want);
+    for (cid, ..) in LADDER_B {
+        assert_eq!(
+            kinds(&seen, cid),
+            ["Initialized", "Submitted", "Accepted"],
+            "{cid}"
+        );
+    }
+    assert!(positions(&cache).is_empty());
     ran.expect("node run");
     node.dispose();
 }

@@ -33,6 +33,21 @@ pub fn spot_price_step_raw(price_raw: i64) -> i64 {
         .map_or(rung(35), rung)
 }
 
+/// The venue's minimum quantity of an order on instrument 0 (WSOL/USDC) at
+/// `price_raw`, raw: 0.05 at a price of 50 USDC or less, 0.02 above it. An
+/// order under it fails `InvalidQuantity` (130), and a mass replace holding
+/// one fails whole. Measured on mainnet by unsigned simulation on 2026-12-16:
+/// 0.05 at 49.900 and at 50.000, 0.02 at 50.005. The minimum at 20 USDC or
+/// less and above 100 USDC is not measured.
+#[must_use]
+pub fn instr0_min_qty_raw(price_raw: i64) -> i64 {
+    if price_raw <= 50_000_000_000 {
+        50_000_000
+    } else {
+        20_000_000
+    }
+}
+
 /// The price a bid sent at `price_raw` rests at: floored to its step (spec
 /// §1.4).
 #[must_use]
@@ -80,6 +95,18 @@ mod tests {
         assert_eq!(bid_on_step(100_123_456_789), 100_120_000_000);
         assert_eq!(bid_on_step(76_717_442_637), 76_715_000_000);
         assert_eq!(bid_on_step(76_715_000_000), 76_715_000_000);
+    }
+
+    #[test]
+    fn the_minimum_quantity_of_instrument_0_is_0_05_up_to_50_and_0_02_above() {
+        for (price, min) in [
+            (49_900_000_000, 50_000_000),
+            (50_000_000_000, 50_000_000),
+            (50_005_000_000, 20_000_000),
+            (53_715_000_000, 20_000_000),
+        ] {
+            assert_eq!(instr0_min_qty_raw(price), min, "{price}");
+        }
     }
 
     #[test]

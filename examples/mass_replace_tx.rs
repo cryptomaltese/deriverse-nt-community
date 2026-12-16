@@ -13,11 +13,12 @@
 //! takes off; `--instr` the instrument (default 0); `--rpc-url` and
 //! `--api-key-file` the endpoint and the file of its key, as for every tool.
 //!
-//! Every quote is 0.02 of the asset. A side of `n` quotes rests `f` behind
-//! the touch of its side, `f` equally spaced from 2 % to 8 % (2 % for one
-//! quote): a bid at `best bid × (1 − f)` floored to the venue's price step,
-//! an ask at `best ask × (1 + f)` raised to it. Each instruction lists its
-//! bids first, nearest first.
+//! A side of `n` quotes rests `f` behind the touch of its side, `f` equally
+//! spaced from 2 % to 8 % (2 % for one quote): a bid at `best bid × (1 − f)`
+//! floored to the venue's price step, an ask at `best ask × (1 + f)` raised
+//! to it. Every quote is of the venue's minimum quantity of instrument 0 at
+//! its own price (`common::resting::instr0_min_qty_raw`: 0.05 at 50 USDC or
+//! less, 0.02 above). Each instruction lists its bids first, nearest first.
 //!
 //! | Case | Venue instructions; bids + asks of each |
 //! |---|---|
@@ -46,18 +47,16 @@ use anyhow::Context;
 use solana_pubkey::Pubkey;
 
 use deriverse_nt::common::consts::{DF, INSTR_SNAPSHOT_LEN};
-use deriverse_nt::common::resting::{bid_on_step, spot_price_step_raw};
+use deriverse_nt::common::resting::{bid_on_step, instr0_min_qty_raw, spot_price_step_raw};
 use deriverse_nt::config::{CliArgs, DeriverseExecClientConfig, Takes};
 use deriverse_nt::decode::instr::decode_instr_account;
 use deriverse_nt::rpc::SolanaRpc;
 use deriverse_nt::tx::accounts::{resolve_directory, resolve_instrument_lut, VenueContext};
-use deriverse_nt::tx::build::{qty_to_raw, PackedQuote, ResolvedLut, TxBuilder};
+use deriverse_nt::tx::build::{PackedQuote, ResolvedLut, TxBuilder};
 
 const USAGE: &str = "drv-mass-replace-tx --wallet <base58 pubkey> [--instr <id>] \
                      [--rpc-url <url>] [--api-key-file <path>]";
 const VALUE_FLAGS: &[(&str, Takes)] = &[("--wallet", Takes::Text), ("--instr", Takes::U32)];
-/// Each quote's quantity, in the asset.
-const QTY: f64 = 0.02;
 /// The nearest and the farthest quote of a side, bps behind its touch.
 const NEAR_BPS: i64 = 200;
 const FAR_BPS: i64 = 800;
@@ -102,52 +101,55 @@ fn behind(side: u8, touch: i64, bps: i64) -> i64 {
 }
 
 /// `n` quotes of `side`, nearest first, `NEAR_BPS` to `FAR_BPS` behind
-/// `touch`, equally spaced (`NEAR_BPS` for one), of `qty_raw` each.
-fn side_quotes(side: u8, touch: i64, n: usize, qty_raw: i64) -> Vec<PackedQuote> {
+/// `touch`, equally spaced (`NEAR_BPS` for one), each of the venue's minimum
+/// quantity at its price.
+fn side_quotes(side: u8, touch: i64, n: usize) -> Vec<PackedQuote> {
     (0..n)
         .map(|i| {
             let bps = match n {
                 1 => NEAR_BPS,
                 _ => NEAR_BPS + (FAR_BPS - NEAR_BPS) * i as i64 / (n as i64 - 1),
             };
+            let price_raw = behind(side, touch, bps);
             PackedQuote {
                 side,
-                price_raw: behind(side, touch, bps),
-                qty_raw,
+                price_raw,
+                qty_raw: instr0_min_qty_raw(price_raw),
             }
         })
         .collect()
 }
 
 /// `bids` bids under `best_bid`, then `asks` asks over `best_ask`.
-fn ladder(
-    (best_bid, best_ask): (i64, i64),
-    (bids, asks): (usize, usize),
-    qty_raw: i64,
-) -> Vec<PackedQuote> {
-    let mut quotes = side_quotes(0, best_bid, bids, qty_raw);
-    quotes.extend(side_quotes(1, best_ask, asks, qty_raw));
+fn ladder((best_bid, best_ask): (i64, i64), (bids, asks): (usize, usize)) -> Vec<PackedQuote> {
+    let mut quotes = side_quotes(0, best_bid, bids);
+    quotes.extend(side_quotes(1, best_ask, asks));
     quotes
 }
 
 /// Each quote one step of the venue's price grid further from the touch: a
-/// bid one step lower, an ask one step higher.
+/// bid one step lower, an ask one step higher, of the venue's minimum
+/// quantity at its new price.
 fn further_out(quotes: &[PackedQuote]) -> Vec<PackedQuote> {
     quotes
         .iter()
-        .map(|q| PackedQuote {
-            price_raw: if q.side == 0 {
+        .map(|q| {
+            let price_raw = if q.side == 0 {
                 bid_on_step(q.price_raw - 1)
             } else {
                 ask_on_step(q.price_raw + 1)
-            },
-            ..*q
+            };
+            PackedQuote {
+                side: q.side,
+                price_raw,
+                qty_raw: instr0_min_qty_raw(price_raw),
+            }
         })
         .collect()
 }
 
 /// The nine cases (module doc) over the touch `(best_bid, best_ask)`.
-fn cases(touch: (i64, i64), qty_raw: i64) -> Vec<Case> {
+fn cases(touch: (i64, i64)) -> Vec<Case> {
     let one = [
         ("n1", (1, 0)),
         ("n4", (2, 2)),
@@ -160,12 +162,12 @@ fn cases(touch: (i64, i64), qty_raw: i64) -> Vec<Case> {
     .into_iter()
     .map(|(name, sides)| Case {
         name,
-        instructions: vec![ladder(touch, sides, qty_raw)],
+        instructions: vec![ladder(touch, sides)],
     });
     let two = [("rep16", (8, 8)), ("rep32", (16, 16))]
         .into_iter()
         .map(|(name, sides)| {
-            let first = ladder(touch, sides, qty_raw);
+            let first = ladder(touch, sides);
             let second = further_out(&first);
             Case {
                 name,
@@ -264,8 +266,7 @@ async fn run(cli: &CliArgs, wallet: Pubkey, instr_id: u32) -> anyhow::Result<()>
         compute_unit_price_microlamports: cfg.priority_fee_microlamports,
         memo_tag: cfg.memo_tag,
     };
-    let qty_raw = qty_to_raw(QTY, meta.asset_decs);
-    for case in cases((best_bid, best_ask), qty_raw) {
+    for case in cases((best_bid, best_ask)) {
         println!(
             "{}",
             case_line(&builder, instr_id, &case, &blockhash, &luts)?
@@ -314,7 +315,7 @@ mod tests {
 
     #[test]
     fn the_cases_are_nine_each_instruction_bids_first() {
-        let got: Vec<(&str, Vec<(usize, usize)>)> = cases(TOUCH, QTY_RAW)
+        let got: Vec<(&str, Vec<(usize, usize)>)> = cases(TOUCH)
             .iter()
             .map(|c| (c.name, c.instructions.iter().map(|q| sides(q)).collect()))
             .collect();
@@ -332,13 +333,14 @@ mod tests {
                 ("rep32", vec![(16, 16), (16, 16)]),
             ]
         );
-        for case in cases(TOUCH, QTY_RAW) {
+        for case in cases(TOUCH) {
             for quotes in &case.instructions {
                 assert!(quotes.len() <= MASS_REPLACE_MAX, "{}", case.name);
                 let first_ask = quotes.iter().position(|q| q.side == 1);
                 if let Some(at) = first_ask {
                     assert!(quotes[at..].iter().all(|q| q.side == 1), "{}", case.name);
                 }
+                // 8 % under 54.875 is 50.485: every price is above 50.
                 assert!(quotes.iter().all(|q| q.qty_raw == QTY_RAW), "{}", case.name);
             }
         }
@@ -348,7 +350,7 @@ mod tests {
     /// step; bids falling, asks rising, every bid under every ask.
     #[test]
     fn each_side_rests_2_to_8_percent_behind_its_touch_on_the_venue_s_step() {
-        let n32 = &cases(TOUCH, QTY_RAW)[3];
+        let n32 = &cases(TOUCH)[3];
         assert_eq!(n32.name, "n32");
         let quotes = &n32.instructions[0];
         let px = |i: usize| quotes[i].price_raw;
@@ -356,7 +358,7 @@ mod tests {
         assert_eq!((px(0), px(15)), (53_775_000_000, 50_485_000_000));
         // 54.885 × 1.02 = 55.9827, raised; × 1.08 = 59.2758, raised.
         assert_eq!((px(16), px(31)), (55_985_000_000, 59_280_000_000));
-        for case in cases(TOUCH, QTY_RAW) {
+        for case in cases(TOUCH) {
             for quotes in &case.instructions {
                 let bids: Vec<i64> = quotes
                     .iter()
@@ -382,14 +384,18 @@ mod tests {
     }
 
     /// A best bid of 51: 8 % under is 46.92, where the step is 0.002; every
-    /// price is on the step of its own price, and the ticks carry them.
+    /// price is on the step of its own price, every quote is of the venue's
+    /// minimum quantity at its price, and the ticks carry them.
     #[test]
-    fn a_side_across_50_puts_each_price_on_its_own_step() {
+    fn a_side_across_50_puts_each_price_on_its_own_step_at_its_own_minimum() {
         let touch = (51_000_000_000, 51_010_000_000);
-        let n32 = &cases(touch, QTY_RAW)[3].instructions[0];
+        let n32 = &cases(touch)[3].instructions[0];
         let bids: Vec<i64> = n32[..16].iter().map(|q| q.price_raw).collect();
         assert_eq!(bids[0], 49_980_000_000);
         assert_eq!(bids[15], 46_920_000_000);
+        // Every bid is under 50 (0.05), every ask above it (0.02).
+        assert!(n32[..16].iter().all(|q| q.qty_raw == 50_000_000));
+        assert!(n32[16..].iter().all(|q| q.qty_raw == QTY_RAW));
         assert!(n32
             .iter()
             .all(|q| q.price_raw % spot_price_step_raw(q.price_raw) == 0));
@@ -398,7 +404,7 @@ mod tests {
 
     #[test]
     fn the_second_instruction_of_a_rep_case_is_one_step_further_out() {
-        for case in cases(TOUCH, QTY_RAW)
+        for case in cases(TOUCH)
             .into_iter()
             .filter(|c| c.name.starts_with("rep"))
         {
@@ -412,28 +418,29 @@ mod tests {
                 assert_eq!((b.side, b.qty_raw), (a.side, a.qty_raw));
             }
         }
-        // Across 50, where the step goes from 0.002 to 0.005.
+        // Across 50, where the step goes from 0.002 to 0.005 and the minimum
+        // quantity from 0.05 to 0.02.
         let q = |side, price_raw| PackedQuote {
             side,
             price_raw,
             qty_raw: QTY_RAW,
         };
-        let out: Vec<i64> = further_out(&[
+        let out: Vec<(i64, i64)> = further_out(&[
             q(0, 50_000_000_000),
             q(0, 50_005_000_000),
             q(1, 49_998_000_000),
             q(1, 50_000_000_000),
         ])
         .iter()
-        .map(|q| q.price_raw)
+        .map(|q| (q.price_raw, q.qty_raw))
         .collect();
         assert_eq!(
             out,
             [
-                49_998_000_000,
-                50_000_000_000,
-                50_000_000_000,
-                50_005_000_000
+                (49_998_000_000, 50_000_000),
+                (50_000_000_000, 50_000_000),
+                (50_000_000_000, 50_000_000),
+                (50_005_000_000, 20_000_000)
             ]
         );
     }
@@ -478,7 +485,7 @@ mod tests {
             memo_tag: false,
         };
         let blockhash = bs58::encode([8u8; 32]).into_string();
-        for case in cases(TOUCH, QTY_RAW) {
+        for case in cases(TOUCH) {
             let line = case_line(&builder, 0, &case, &blockhash, &[]).expect("a line");
             let got: serde_json::Value = serde_json::from_str(&line).expect("json");
             let ixs: Vec<_> = case
@@ -511,7 +518,7 @@ mod tests {
                 );
             }
         }
-        let line = case_line(&builder, 3, &cases(TOUCH, QTY_RAW)[0], &blockhash, &[]);
+        let line = case_line(&builder, 3, &cases(TOUCH)[0], &blockhash, &[]);
         assert!(line.is_err(), "an instrument outside the directory");
     }
 

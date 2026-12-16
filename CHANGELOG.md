@@ -20,7 +20,9 @@
   ≤ 0, a level with no price (`DrawError`). The module uses neither the adapter nor
   NautilusTrader. `drv-quoter draw --centre <price> --bid <near>,<far>,<tilt>,<budget>,<count>
   --ask … [--price-step] [--min-size] [--size-step]` prints one `bid|ask <price> <qty>` line per
-  quote and one `# dropped …` line per dropped quote; it reads and sends nothing.
+  quote and one `# dropped …` line per dropped quote; it refuses a ladder with a level whose price
+  is off the venue's price grid at that price (`draw` prices every level on the one step it is
+  given, and the venue's step changes with the price); it reads and sends nothing.
 
 - **`send_rpc_url`, `send_api_key_path` and `skip_preflight`, execution-config keys: transactions
   sent through an endpoint of their own, and a first send that skips the endpoint's

@@ -11,6 +11,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Duration;
 
+use deriverse_nt::common::resting::spot_price_step_raw;
 use deriverse_nt::config::EndpointArgs;
 use nautilus_model::identifiers::{AccountId, InstrumentId, StrategyId};
 use nautilus_trading::strategy::{StrategyConfig, StrategyCore};
@@ -23,7 +24,7 @@ use crate::harness::{
     build_node, clean_end, drive, exec_config, outstanding_lines, outstanding_orders, say_err,
     say_out, ACCOUNT_ID, INSTRUMENT_ID,
 };
-use crate::ladder::{self, Drawn, Quote, BID};
+use crate::ladder::{self, Drawn, Quote, Side, Venue, BID};
 use crate::oneshot::{OneShot, Report, Task};
 use crate::quoter::{Outcome, Quoter, QuoterArgs};
 use crate::reference::{HyperliquidPerp, Reference};
@@ -335,6 +336,26 @@ fn ladder_lines(drawn: &Drawn) -> Vec<String> {
         .collect()
 }
 
+/// What `draw` prints for its ladder: the lines of [`ladder_lines`] on
+/// stdout, or one line on stderr: `ladder::draw`'s refusal, or the first
+/// level, in output order, whose price is not a multiple of the venue's
+/// step at that price.
+fn draw_output(centre: i64, bid: Side, ask: Side, venue: Venue) -> Result<Vec<String>, String> {
+    let drawn = ladder::draw(centre, bid, ask, venue).map_err(|e| format!("no ladder: {e:?}"))?;
+    let off_grid = drawn
+        .quotes
+        .iter()
+        .chain(&drawn.dropped)
+        .find(|q| q.price % spot_price_step_raw(q.price) != 0);
+    if let Some(q) = off_grid {
+        return Err(format!(
+            "no ladder: a level off the venue's price grid at {}",
+            nine_decimals(q.price)
+        ));
+    }
+    Ok(ladder_lines(&drawn))
+}
+
 /// `raw` ≥ 0 over 10⁹, at nine decimals.
 fn nine_decimals(raw: i64) -> String {
     format!("{}.{:09}", raw / 1_000_000_000, raw % 1_000_000_000)
@@ -394,15 +415,15 @@ pub async fn run_cli(argv: &[String], seams: Seams) -> ExitCode {
             bid,
             ask,
             venue,
-        } => match ladder::draw(centre, bid, ask, venue) {
-            Ok(drawn) => {
-                for line in ladder_lines(&drawn) {
+        } => match draw_output(centre, bid, ask, venue) {
+            Ok(lines) => {
+                for line in lines {
                     say_out(&line);
                 }
                 ExitCode::SUCCESS
             }
-            Err(e) => {
-                eprintln!("no ladder: {e:?}");
+            Err(refusal) => {
+                eprintln!("{refusal}");
                 ExitCode::from(2)
             }
         },
@@ -468,5 +489,117 @@ mod tests {
                 "# dropped ask 55.005000000 0.010000000",
             ]
         );
+    }
+
+    /// [`draw_output`] of the command line `drv-quoter draw <args>`.
+    fn draw_line(args: &[&str]) -> Result<Vec<String>, String> {
+        let argv: Vec<String> = ["drv-quoter", "draw"]
+            .iter()
+            .chain(args)
+            .map(|s| (*s).to_owned())
+            .collect();
+        let Command::Draw {
+            centre,
+            bid,
+            ask,
+            venue,
+        } = cli::parse(&argv).expect("parses").command
+        else {
+            panic!("not draw");
+        };
+        draw_output(centre, bid, ask, venue)
+    }
+
+    /// The venue's step is 0.002 up to 50 and 0.005 above it. A ladder with a
+    /// level, quote or dropped quote, off the venue's grid at its price is
+    /// refused at the first such level, whether the step was defaulted or
+    /// given; a ladder inside one band prints.
+    #[test]
+    fn draw_refuses_a_level_off_the_venue_s_price_grid() {
+        let off = |price: &str| {
+            Err(format!(
+                "no ladder: a level off the venue's price grid at {price}"
+            ))
+        };
+        // Step 0.002: ask levels 6 to 9 are 50.002 to 50.008.
+        assert_eq!(
+            draw_line(&[
+                "--centre",
+                "49.99",
+                "--bid",
+                "1,1,10000,1,1",
+                "--ask",
+                "1,10,10000,0.2,10"
+            ]),
+            off("50.002000000")
+        );
+        // Step 0.005: bid level 3 is 49.995.
+        assert_eq!(
+            draw_line(&[
+                "--centre",
+                "50.01",
+                "--bid",
+                "1,3,10000,3.3,3",
+                "--ask",
+                "1,1,10000,0.02,1"
+            ]),
+            off("49.995000000")
+        );
+        // A dropped quote: 0.01 SOL at 50.002.
+        assert_eq!(
+            draw_line(&[
+                "--centre",
+                "49.99",
+                "--bid",
+                "1,1,10000,1,1",
+                "--ask",
+                "6,6,10000,0.01,1"
+            ]),
+            off("50.002000000")
+        );
+        // A step given: 0.002 around 55.002, where the venue's is 0.005; the
+        // bid at 55.000 is on both, the ask at 55.004 on the given one only.
+        assert_eq!(
+            draw_line(&[
+                "--centre",
+                "55.002",
+                "--price-step",
+                "0.002",
+                "--bid",
+                "1,1,10000,1.1,1",
+                "--ask",
+                "1,1,10000,0.02,1"
+            ]),
+            off("55.004000000")
+        );
+        // Up to 50, which is on the step below it.
+        let lines = [
+            "bid 49.988000000 0.020004000",
+            "ask 49.992000000 0.020000000",
+            "ask 49.994000000 0.020000000",
+            "ask 49.996000000 0.020000000",
+            "ask 49.998000000 0.020000000",
+            "ask 50.000000000 0.020000000",
+        ];
+        assert_eq!(
+            draw_line(&[
+                "--centre",
+                "49.99",
+                "--bid",
+                "1,1,10000,1,1",
+                "--ask",
+                "1,5,10000,0.1,5"
+            ]),
+            Ok(lines.map(String::from).to_vec())
+        );
+        assert!(draw_line(&[
+            "--centre",
+            "55.002",
+            "--bid",
+            "2,2,10000,1.1,1",
+            "--ask",
+            "1,3,5000,0.06,3"
+        ])
+        .is_ok());
     }
 }

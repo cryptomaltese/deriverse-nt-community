@@ -75,8 +75,9 @@ pub enum DrawError {
 /// The ladder of `bid` and `ask` around `centre` on `venue`: per side, a
 /// quote at each of its [`levels`], priced by [`level_price`], sized from its
 /// [`shares`] (an ask's share is its size; a bid's size is its share over its
-/// own price), each size floored to a multiple of the size step. A size ≤ 0
-/// is no quote; a size under the minimum is dropped.
+/// own price). A size ≤ 0 is no quote; any other is floored to a multiple of
+/// the size step, and is no quote when that leaves 0; a size under the
+/// minimum is dropped. Every level is priced on the one step given.
 pub fn draw(centre: i64, bid: Side, ask: Side, venue: Venue) -> Result<Drawn, DrawError> {
     let total = bid.count.saturating_add(ask.count);
     if total > MAX_QUOTES as u32 {
@@ -111,8 +112,11 @@ pub fn draw(centre: i64, bid: Side, ask: Side, venue: Venue) -> Result<Drawn, Dr
             } else {
                 share
             };
-            let size = size.div_euclid(venue.size_step) * venue.size_step;
             if size <= 0 {
+                continue;
+            }
+            let size = size / venue.size_step * venue.size_step;
+            if size == 0 {
                 continue;
             }
             let quote = Quote { side, price, size };
@@ -475,6 +479,60 @@ mod tests {
                 }
             ),
             Err(DrawError::NoPrice)
+        );
+    }
+
+    /// The count, then per side, the bid's before the ask's, its tilt then
+    /// its levels, then the steps.
+    #[test]
+    fn the_refusals_run_per_side_bid_then_ask_tilt_then_levels() {
+        let v = venue(MIN, 1);
+        let c = 55_000_000_000;
+        let ok = side(1, 4, TILT_FLAT, 1, 4);
+        assert_eq!(
+            draw(c, side(0, 29, 20_001, 1, 29), ok, v),
+            Err(DrawError::TooManyQuotes(33))
+        );
+        // The bid's levels before the ask's tilt.
+        assert_eq!(
+            draw(c, side(0, 4, TILT_FLAT, 1, 4), side(1, 4, 20_001, 1, 4), v),
+            Err(DrawError::Levels { near: 0, far: 4 })
+        );
+        // The bid's tilt before the ask's levels.
+        assert_eq!(
+            draw(c, side(1, 4, 20_001, 1, 4), side(0, 4, TILT_FLAT, 1, 4), v),
+            Err(DrawError::Tilt(20_001))
+        );
+        // A side's tilt before its levels.
+        assert_eq!(
+            draw(c, NONE, side(0, 4, 20_001, 1, 4), v),
+            Err(DrawError::Tilt(20_001))
+        );
+        // Levels before steps.
+        assert_eq!(
+            draw(
+                c,
+                ok,
+                side(5, 4, TILT_FLAT, 1, 1),
+                Venue { size_step: 0, ..v }
+            ),
+            Err(DrawError::Levels { near: 5, far: 4 })
+        );
+    }
+
+    /// A budget of `i64::MIN`: every size is ≤ 0 before its floor to the size
+    /// step.
+    #[test]
+    fn a_negative_budget_draws_no_quote() {
+        let negative = side(1, 1, TILT_FLAT, i64::MIN, 1);
+        let v = venue(MIN, 1_000);
+        assert_eq!(
+            draw(55_000_000_000, NONE, negative, v),
+            Ok(Drawn::default())
+        );
+        assert_eq!(
+            draw(55_000_000_000, negative, NONE, v),
+            Ok(Drawn::default())
         );
     }
 }

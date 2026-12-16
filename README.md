@@ -1032,12 +1032,14 @@ self.submit_order_list(orders, None, None, Some(params))?;
 ```
 
 Each order gets `OrderSubmitted`, in list order. When the transaction lands,
-each order it took off gets `OrderCanceled`, then each order of the list gets
-`OrderAccepted` under its own venue order id, bids first, each side in list
-order: the venue places the bids before the asks whatever the list's order, and
-the client names each new order by its side and its rank on that side. Without
-the parameter, or with it set to anything but JSON `true`, every order of a
-list is denied `UNSUPPORTED_ORDER_LIST: one order per transaction`, as before.
+each order of the node that it took off gets `OrderCanceled`, and an order the
+node does not know gets no event and the client logs an error; then each order
+of the list gets `OrderAccepted` under its own venue order id, bids first, each
+side in list order: the venue places the bids before the asks whatever the
+list's order, and the client names each new order by its side and its rank on
+that side. Without the parameter, or with it set to anything but JSON `true`,
+every order of a list is denied `UNSUPPORTED_ORDER_LIST: one order per
+transaction`, as before.
 
 A list is denied locally, every order with one `OrderDenied` and nothing sent,
 for the first of these it meets:
@@ -1079,7 +1081,9 @@ What to know before quoting with it:
 - **It takes off every order of the wallet on the instrument**, on both sides,
   orders the node did not place included (another process's on the same
   wallet, one found at `connect`). A list keeps no order: the ladder is
-  replaced whole.
+  replaced whole. An order the node does not know, such as one another
+  process placed on the wallet after the client's last order-state read,
+  goes with no event, and the client logs an error.
 - **One list at a time per instrument.** A list sent while an order, a replace
   or another list on the instrument is not resolved is denied (`…: a placement
   open on the instrument`): wait for the previous list's `OrderAccepted`s, or
@@ -1092,11 +1096,11 @@ What to know before quoting with it:
   off, sent before the list is resolved, gets `OrderCancelRejected` as well as
   the order's `OrderCanceled` when the list lands first.
 - **Prices are sent as given.** The venue's price step changes with the price
-  (on `WSOL-USDC.DERIVERSE`: 0.002 up to 50 USDC, 0.005 above 50 and up to 100,
-  0.01 above 100 and up to 200). The client sends each price as it is given;
-  the venue moves a price that is off its step (a bid down to it, an ask up to
-  it), or a post-only price that would trade, and the order's `OrderUpdated`,
-  after its `OrderAccepted`, carries the price it rests at.
+  (on `WSOL-USDC.DERIVERSE`: 0.002 USDC above 20 and up to 50, 0.005 above 50
+  and up to 100, 0.01 above 100 and up to 200). The client sends each price as
+  it is given; the venue moves a price that is off its step (a bid down to it,
+  an ask up to it), or a post-only price that would trade, and the order's
+  `OrderUpdated`, after its `OrderAccepted`, carries the price it rests at.
 - **A fill can race the list.** A fill of an old order that lands just before
   the list reaches the node as the order's `OrderFilled`, before its
   `OrderCanceled`, or, when the client has not read the fill by then, as the
@@ -1391,7 +1395,11 @@ wallet's there, and when a ladder holds no quote or more than 32, a quote
 under 0.02 or over 0.03, a price that is not on the venue's price step at
 that price, a quote less than 200 bps behind the best price of its side, or a
 bid at or above an ask. It checks ladder B against the book again before
-sending it.
+sending it. After each step it reads the venue, up to three times 2 s apart,
+until the read holds what the step leaves: after the two lists, the node's
+open orders and no other, each under the venue order id the node holds it by;
+after the refused list, the read before it; after the cancel, no order.
+Otherwise it cleans up, sends no further step, and fails.
 
 ## Build and test
 

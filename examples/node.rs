@@ -20,7 +20,7 @@
 //! | `rest-mass-cancel` | the order of `rest-cancel`, under the same `--below-bps b`; on its `OrderAccepted`, one `cancel_all_orders` of the instrument with no side, which the client sends as one `SpotMassCancel` and which cancels every order the wallet has resting on the instrument | as `rest-cancel` |
 //! | `rest-replace` | two orders, LIMIT GTC post-only, `QTY` each: a BUY `--below-bps b` under the best bid (default 500, `200 ≤ b ≤ 600`) and a SELL `b` over the best ask, each on the venue's price step. Once both are accepted, one `modify_orders` of both, each 100 bps further from the touch (one quote replace); once both are updated, one `modify_order` of the SELL, 200 bps further than its first price; once it is updated, `cancel_order` of the BUY; once that is canceled, one `cancel_all_orders` of the instrument with no side. Each event is printed as it comes | BUY: `Submitted`, `Accepted`, `Updated`, `Canceled`; SELL: `Submitted`, `Accepted`, `Updated`, `Updated`, `Canceled`; each `OrderUpdated` under a new venue order id, at the price planned for that order and step; each `OrderCanceled` under the order's last venue order id; the node's cache resolving every venue order id each order had to it, and holding these two orders on the instrument and no other; nothing filled |
 //! | `rest-touch` | LIMIT GTC post-only BUY `--qty q` (default 0.02, `0.02 ≤ q ≤ 0.06`) at the best bid, floored to the price step; a fill is waited for `--wait-secs s` (default 120, `1 ≤ s ≤ 3600`) from its `OrderAccepted`, then what is left is cancelled, after a partial fill too | `Submitted`, `Accepted`, (`Updated`), then `Filled`, `Canceled`, `CancelRejected`, `CancelDenied` only; each `OrderFilled` a maker fill at the order's price; the order `FILLED` or `CANCELED`, its fills summing to its `filled_qty`; a refused cancel only on an order that ends `FILLED`, or `CANCELED` when each refusal is `DERIVERSE_NOT_RESTING` |
-//! | `rest-ladder` | the ladders of `--ladder-a` and `--ladder-b`, each a file of 1 to 32 quotes, one per line, `bid\|ask <price> <qty>` at up to nine decimals (`#` lines ignored; `drv-quoter draw` prints one), each quote a LIMIT GTC post-only order. Step 1: list A, one `submit_order_list` with `deriverse_mass_replace`, which the client sends as one mass replace (instruction 88), taking every order the wallet has resting on the instrument off first; step 2: list B, the same way; step 3: list C, one bid of 0.01 at B's lowest bid price, under the venue's minimum; step 4: one `cancel_all_orders` of the instrument with no side. Each step is sent once the step before has its answers and its venue read. Before step 1, and after each step once its answers are in, the node's open orders on the instrument are printed, then a direct read of the venue (the wallet's orders there, side, price and remaining, and the wallet's lamports), 2 s after. Each event is printed as it comes | step 1: every order of A `Accepted` (`Updated` allowed); step 2: every order of A `Canceled`, every order of B `Accepted` (`Updated` allowed); step 3: the order of C `Rejected` with a reason holding `"Custom":130`; step 4: every order of B `Canceled`. The venue read after steps 1 and 2 holding as many bids and asks as the list, at the price and remaining of the node's open orders; after step 3 equal to the read after step 2; after step 4 holding no order. Nothing filled |
+//! | `rest-ladder` | the ladders of `--ladder-a` and `--ladder-b`, each a file of 1 to 32 quotes, one per line, `bid\|ask <price> <qty>` at up to nine decimals (`#` lines ignored; `drv-quoter draw` prints one), each quote a LIMIT GTC post-only order. Step 1: list A, one `submit_order_list` with `deriverse_mass_replace`, which the client sends as one mass replace (instruction 88), taking every order the wallet has resting on the instrument off first; step 2: list B, the same way; step 3: list C, one bid of 0.01 at B's lowest bid price, under the venue's minimum; step 4: one `cancel_all_orders` of the instrument with no side. Each step is sent once the step before has its answers and a venue read that holds what it leaves. Before step 1, a direct read of the venue (the wallet's orders on the instrument and its lamports) is printed. After each step, once its answers are in, the node's open orders on the instrument are printed, then a direct read of the venue (the wallet's orders there, under their venue order ids, with side, price and remaining, and the wallet's lamports), 2 s after; while a read does not hold what the step leaves, both are printed again 2 s later, three reads in all. Each event is printed as it comes | step 1: every order of A `Accepted` (`Updated` allowed); step 2: every order of A `Canceled`, every order of B `Accepted` (`Updated` allowed); step 3: the order of C `Rejected` with a reason holding `"Custom":130`; step 4: every order of B `Canceled`. The venue read after steps 1 and 2 holding the node's open orders and no other, each under the venue order id the node holds it by, with the node's side, price and remaining, as many bids and asks as the list; the venue order ids list A was accepted under being those the read after step 1 holds, none of them in the read after step 2; the read after step 3 equal to the read after step 2; after step 4 holding no order. Nothing filled |
 //!
 //! Each step is recorded in the strategy callback of its name. The run
 //! prints `drv-node <command>: <steps>`, whatever the node's end, then `PASS`
@@ -61,18 +61,22 @@
 //! when the venue read before step 1 holds an order of the wallet there or
 //! fails. Before step 2 it checks ladder B against the latest quote again.
 //! Each step's answers, and each venue read, are waited for `ANSWER_WAIT`; a
-//! wait that ends, an event no step waits for, a fill, or a refusal of ladder
-//! B before step 2 sends one `cancel_all_orders` of the instrument and waits
+//! wait that ends, an event no step waits for, a fill, a refusal of ladder B
+//! before step 2, or a step whose `READS_PER_STEP`-th venue read still does
+//! not hold what the step leaves (a failed read holds nothing) sends one
+//! `cancel_all_orders` of the instrument, sends no further step, and waits
 //! `CLEANUP_WAIT` for the lists' orders to close; the run then fails. Before
 //! its steps line it prints how each list's orders ended, the totals of the
 //! base and quote currencies in the node's account before step 1 and after
 //! step 4 and the wallet's lamports at the venue reads before step 1 and
 //! after step 4, each with its difference, and, on a failed run that sent a
-//! list, what a venue read after the clean-up holds, each order with the
+//! list, what a venue read 2 s after the clean-up holds, each order with the
 //! `drv-spot-order cancel` command that removes it.
 
 use std::cell::RefCell;
+use std::collections::BTreeSet;
 use std::fmt;
+use std::future::Future;
 use std::path::Path;
 use std::process::ExitCode;
 use std::rc::Rc;
@@ -180,8 +184,12 @@ const LIST_A: &str = "O-DRV-LA-";
 const LIST_B: &str = "O-DRV-LB-";
 const LIST_C: &str = "O-DRV-LC-";
 /// `rest-ladder`: from a step's last answer to the venue read, which the
-/// endpoint serves a few slots after the transaction the answers came from.
+/// endpoint serves a few slots after the transaction the answers came from;
+/// and between two reads of a step, and from a clean-up to its read.
 const VENUE_READ_DELAY: Duration = Duration::from_secs(2);
+/// `rest-ladder`: the venue reads after a step, at the most, until one holds
+/// what the step leaves.
+const READS_PER_STEP: usize = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Rung {
@@ -1233,9 +1241,10 @@ struct LadderQuote {
 /// A list's orders as Nautilus holds them, in list order.
 type NtList = Vec<(OrderSide, Quantity, Price)>;
 
-/// An order a venue read or the node holds: side (0 bid, 1 ask), price and
-/// what is left of it, raw.
-type Held = (u8, i64, i64);
+/// An order a venue read or the node holds: its venue order id
+/// (`<instrument id>-<order id>`), side (0 bid, 1 ask), price and what is
+/// left of it, raw.
+type Held = (String, u8, i64, i64);
 
 /// One direct read of the venue: the wallet's resting orders on the
 /// instrument, `(order id, side, price, remaining)` raw, by order id, and
@@ -1248,15 +1257,20 @@ struct VenueRead {
 }
 
 impl VenueRead {
-    /// Its orders, sorted.
+    /// Its orders under their venue order ids, sorted.
     fn held(&self) -> Vec<Held> {
         let mut held: Vec<Held> = self
             .orders
             .iter()
-            .map(|&(_, side, price, left)| (side, price, left))
+            .map(|&(id, side, price, left)| (format!("{}-{id}", self.instr_id), side, price, left))
             .collect();
         held.sort_unstable();
         held
+    }
+
+    /// The venue order ids of its orders.
+    fn ids(&self) -> BTreeSet<String> {
+        self.held().into_iter().map(|(id, ..)| id).collect()
     }
 
     /// Its bids and its asks.
@@ -1271,12 +1285,15 @@ impl VenueRead {
 struct LadderRun {
     /// The bids and the asks of ladders A and B.
     sizes: [(usize, usize); 2],
-    /// The venue read the strategy waits for: its number.
-    read_due: Option<usize>,
-    /// The venue reads, in order: before step 1, then after each step.
+    /// A venue read is asked for, and not made yet.
+    read_due: bool,
+    /// The venue read made for the last ask, until the strategy takes it.
+    fresh: Option<Result<VenueRead, String>>,
+    /// The venue reads, in order: before step 1, then the last of each
+    /// step's.
     reads: Vec<Result<VenueRead, String>>,
-    /// The node's open orders on the instrument, sorted, at each step's
-    /// venue read, in step order.
+    /// The node's open orders on the instrument, sorted, at the last venue
+    /// read of each step, in step order.
     node: Vec<Vec<Held>>,
     /// Each order of the lists the node's cache holds: its status and
     /// filled quantity after the last event.
@@ -1292,8 +1309,8 @@ struct LadderRun {
 /// clean-up.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LadderStage {
-    /// The venue read of this number: 0 before step 1, else that step's.
-    Read(usize),
+    /// The venue read of step `.0` (0 before step 1), the `.1`-th of it.
+    Read(usize, usize),
     /// Step 1: every order of A `ACCEPTED`.
     ListA,
     /// Step 2: every order of A `CANCELED`, every order of B `ACCEPTED`.
@@ -1407,7 +1424,7 @@ impl Ladderer {
             run.ladder.sizes = [sides_of(&self.ladders[0]), sides_of(&self.ladders[1])];
             run.ladder.totals[0] = totals;
         }
-        self.ask_read(0);
+        self.ask_read(0, 1);
     }
 
     /// The totals of the instrument's base and quote currencies in the
@@ -1421,66 +1438,97 @@ impl Ladderer {
         Some((total(base)?, total(quote)?))
     }
 
-    /// The node's open orders on the instrument: client order id, side,
-    /// price and what is left, raw.
+    /// The node's open orders on the instrument: client order id, then
+    /// venue order id (empty when it has none), side, price and what is
+    /// left, raw.
     fn node_open(&self) -> Vec<(String, Held)> {
         let cache = self.cache();
         let open = cache.orders_open(None, Some(&self.instrument_id), None, None, None);
         open.iter()
             .map(|o| {
+                let id = o
+                    .venue_order_id()
+                    .map_or_else(String::new, |v| v.to_string());
                 let side = u8::from(o.order_side() == OrderSide::Sell);
                 let price = o.price().map_or(0, |p| price_to_raw(p.as_f64()));
                 let left = qty_to_raw(o.leaves_qty().as_f64(), LADDER_DECIMALS);
-                (o.client_order_id().to_string(), (side, price, left))
+                (o.client_order_id().to_string(), (id, side, price, left))
             })
             .collect()
     }
 
-    /// Ask for the venue read `k`, and wait for it.
-    fn ask_read(&mut self, k: usize) {
-        self.run.borrow_mut().ladder.read_due = Some(k);
-        self.enter(LadderStage::Read(k), ANSWER_WAIT);
+    /// Ask for venue read `attempt` of step `k`, and wait for it.
+    fn ask_read(&mut self, k: usize, attempt: usize) {
+        self.run.borrow_mut().ladder.read_due = true;
+        self.enter(LadderStage::Read(k, attempt), ANSWER_WAIT);
     }
 
-    /// The venue read `k` is in: the node's open orders and the read are
-    /// printed, then the next step is sent, or the run ends.
-    fn after_read(&mut self, k: usize, read: Result<VenueRead, String>) {
-        if k > 0 {
-            let open = self.node_open();
-            println!(
-                "node after step {k}: {} open order(s) on {INSTRUMENT_ID}",
-                open.len()
-            );
-            for (cid, (side, price, left)) in &open {
-                println!(
-                    "  node {} {} {} {cid}",
-                    side_name(*side),
-                    nine(*price),
-                    nine(*left)
-                );
+    /// Venue read `attempt` of step `k` is in. Read 0: the refusals, else
+    /// step 1. After a step: the node's open orders and the read are
+    /// printed, then [`read_outcome`]: the next step is sent (after step 4,
+    /// the run ends), or another read is asked for, or the run cleans up.
+    fn after_read(&mut self, k: usize, attempt: usize, read: Result<VenueRead, String>) {
+        if k == 0 {
+            for line in read_lines(0, attempt, &read) {
+                println!("{line}");
             }
-            let mut held: Vec<Held> = open.into_iter().map(|(_, held)| held).collect();
-            held.sort_unstable();
-            self.run.borrow_mut().ladder.node.push(held);
+            self.run.borrow_mut().ladder.reads.push(read.clone());
+            return match read {
+                Err(e) => self.refuse(format!(
+                    "the venue read before step 1 failed ({e}): not sent"
+                )),
+                Ok(r) if !r.orders.is_empty() => self.refuse(format!(
+                    "the wallet has {} order(s) resting on {INSTRUMENT_ID}: not sent",
+                    r.orders.len()
+                )),
+                Ok(_) => self.send(List::A, LadderStage::ListA),
+            };
         }
-        if k == 4 {
-            let totals = self.totals();
-            self.run.borrow_mut().ladder.totals[1] = totals;
+        let open = self.node_open();
+        println!(
+            "node after step {k}, read {attempt} of {READS_PER_STEP}: {} open order(s) on \
+             {INSTRUMENT_ID}",
+            open.len()
+        );
+        for (cid, (id, side, price, left)) in &open {
+            println!(
+                "  node {} {} {} {id} {cid}",
+                side_name(*side),
+                nine(*price),
+                nine(*left)
+            );
         }
-        for line in read_lines(k, &read) {
+        let mut node: Vec<Held> = open.into_iter().map(|(_, held)| held).collect();
+        node.sort_unstable();
+        for line in read_lines(k, attempt, &read) {
             println!("{line}");
         }
-        match (k, read) {
-            (0, Err(e)) => self.refuse(format!(
-                "the venue read before step 1 failed ({e}): not sent"
-            )),
-            (0, Ok(r)) if !r.orders.is_empty() => self.refuse(format!(
-                "the wallet has {} order(s) resting on {INSTRUMENT_ID}: not sent",
-                r.orders.len()
-            )),
-            (_, Err(e)) => self.clean_up(format!("venue read {k} failed: {e}")),
-            (0, Ok(_)) => self.send(List::A, LadderStage::ListA),
-            (1, Ok(_)) => {
+        let read_2 = self
+            .run
+            .borrow()
+            .ladder
+            .reads
+            .get(2)
+            .and_then(|r| r.as_ref().ok())
+            .cloned();
+        let failed = match read_outcome(k, attempt, &read, &node, read_2.as_ref()) {
+            ReadOutcome::Next => None,
+            ReadOutcome::ReadAgain(why) => {
+                println!("{why}: read again in {VENUE_READ_DELAY:?}");
+                return self.ask_read(k, attempt + 1);
+            }
+            ReadOutcome::CleanUp(why) => Some(why),
+        };
+        {
+            let mut run = self.run.borrow_mut();
+            run.ladder.reads.push(read);
+            run.ladder.node.push(node);
+        }
+        if let Some(why) = failed {
+            return self.clean_up(why);
+        }
+        match k {
+            1 => {
                 // Ladder B lands on the book as it is now.
                 let checked = self
                     .quote
@@ -1492,15 +1540,20 @@ impl Ladderer {
                     None => self.clean_up("no quote: ladder B not sent".to_owned()),
                 }
             }
-            (2, Ok(_)) => self.send(List::C, LadderStage::ListC),
-            (3, Ok(_)) => {
+            2 => self.send(List::C, LadderStage::ListC),
+            3 => {
                 let sent = self.cancel_all_orders(self.instrument_id, None, None, false, None);
                 self.enter(LadderStage::CancelAll, ANSWER_WAIT);
                 if let Err(e) = sent {
                     self.clean_up(format!("cancel_all_orders: {e:#}"));
                 }
             }
-            (_, Ok(_)) => self.run.borrow_mut().done = true,
+            _ => {
+                let totals = self.totals();
+                let mut run = self.run.borrow_mut();
+                run.ladder.totals[1] = totals;
+                run.done = true;
+            }
         }
     }
 
@@ -1573,10 +1626,10 @@ impl Ladderer {
             (_, Some(CleanUp)) => return self.end_clean_up(),
             // An order the venue placed at another price: its `OrderUpdated`
             // follows its `OrderAccepted`, after the step's last one too.
-            (Answer::Accepted, Some(ListA)) | (Answer::Updated, Some(ListA | Read(1))) => {
+            (Answer::Accepted, Some(ListA)) | (Answer::Updated, Some(ListA | Read(1, _))) => {
                 of(List::A)
             }
-            (Answer::Accepted, Some(ListB)) | (Answer::Updated, Some(ListB | Read(2))) => {
+            (Answer::Accepted, Some(ListB)) | (Answer::Updated, Some(ListB | Read(2, _))) => {
                 of(List::B)
             }
             (Answer::Canceled, Some(ListB)) => of(List::A),
@@ -1615,7 +1668,7 @@ impl Ladderer {
             LadderStage::CancelAll if all(List::B, OrderStatus::Canceled) => 4,
             _ => return,
         };
-        self.ask_read(k);
+        self.ask_read(k, 1);
     }
 
     /// An event no step waits for.
@@ -1661,10 +1714,10 @@ impl Ladderer {
         if self.run.borrow().done {
             return;
         }
-        if let LadderStage::Read(k) = stage {
-            let read = self.run.borrow().ladder.reads.get(k).cloned();
+        if let LadderStage::Read(k, attempt) = stage {
+            let read = self.run.borrow_mut().ladder.fresh.take();
             if let Some(read) = read {
-                return self.after_read(k, read);
+                return self.after_read(k, attempt, read);
             }
         }
         if self.clock().timestamp_ns().as_u64() < ends {
@@ -1672,7 +1725,7 @@ impl Ladderer {
         }
         match stage {
             LadderStage::CleanUp => self.run.borrow_mut().done = true,
-            LadderStage::Read(0) => {
+            LadderStage::Read(0, _) => {
                 self.refuse(format!("no venue read within {ANSWER_WAIT:?}: not sent"));
             }
             _ => self.clean_up(format!("no answer within {ANSWER_WAIT:?} at {stage:?}")),
@@ -1853,35 +1906,38 @@ impl VenueReader {
             lamports,
         })
     }
+}
 
-    /// The venue read the strategy waits for, `VENUE_READ_DELAY` after it
-    /// asked.
-    async fn serve(&self, run: &RefCell<Run>) {
-        let due = {
-            let run = run.borrow();
-            run.ladder.read_due.filter(|k| *k == run.ladder.reads.len())
-        };
-        if due.is_none() {
-            return;
-        }
-        tokio::time::sleep(VENUE_READ_DELAY).await;
-        let read = self.read().await;
-        let mut run = run.borrow_mut();
-        run.ladder.reads.push(read);
-        run.ladder.read_due = None;
+/// The venue read the strategy asked for, made by `read`
+/// `VENUE_READ_DELAY` after the ask, for the strategy to take.
+async fn serve_read<F>(run: &RefCell<Run>, read: impl FnOnce() -> F)
+where
+    F: Future<Output = Result<VenueRead, String>>,
+{
+    if !run.borrow().ladder.read_due {
+        return;
     }
+    tokio::time::sleep(VENUE_READ_DELAY).await;
+    let read = read().await;
+    let mut run = run.borrow_mut();
+    run.ladder.fresh = Some(read);
+    run.ladder.read_due = false;
+}
 
-    /// A failed run that sent a list: what the venue holds after its
-    /// clean-up.
-    async fn last(&self, run: &RefCell<Run>) {
-        let failed = {
-            let run = run.borrow();
-            run.submitted && (run.cleanup.is_some() || !run.problems.is_empty())
-        };
-        if failed {
-            let read = self.read().await;
-            run.borrow_mut().ladder.left = Some(read);
-        }
+/// A failed run that sent a list: what the venue holds after its
+/// clean-up, made by `read` `VENUE_READ_DELAY` after the run's end.
+async fn read_left<F>(run: &RefCell<Run>, read: impl FnOnce() -> F)
+where
+    F: Future<Output = Result<VenueRead, String>>,
+{
+    let failed = {
+        let run = run.borrow();
+        run.submitted && (run.cleanup.is_some() || !run.problems.is_empty())
+    };
+    if failed {
+        tokio::time::sleep(VENUE_READ_DELAY).await;
+        let read = read().await;
+        run.borrow_mut().ladder.left = Some(read);
     }
 }
 
@@ -2093,15 +2149,20 @@ fn plan_ladder(
     }
 }
 
-/// What a venue read prints: its orders and the wallet's lamports.
-fn read_lines(k: usize, read: &Result<VenueRead, String>) -> Vec<String> {
+/// What venue read `attempt` of step `k` prints: its orders and the
+/// wallet's lamports.
+fn read_lines(k: usize, attempt: usize, read: &Result<VenueRead, String>) -> Vec<String> {
+    let name = match k {
+        0 => "venue read 0".to_owned(),
+        _ => format!("venue read {k}, {attempt} of {READS_PER_STEP}"),
+    };
     let read = match read {
         Ok(read) => read,
-        Err(e) => return vec![format!("venue read {k} failed: {e}")],
+        Err(e) => return vec![format!("{name} failed: {e}")],
     };
     let (bids, asks) = read.sides();
     let head = format!(
-        "venue read {k}: {bids} bid(s), {asks} ask(s); wallet {} lamports",
+        "{name}: {bids} bid(s), {asks} ask(s); wallet {} lamports",
         read.lamports
     );
     std::iter::once(head)
@@ -2114,6 +2175,82 @@ fn read_lines(k: usize, read: &Result<VenueRead, String>) -> Vec<String> {
                 read.instr_id
             )
         }))
+        .collect()
+}
+
+/// Whether venue read `k` (1 to 4) holds what step `k` leaves. Reads 1
+/// and 2: the node's open orders `node` and no other, each under the venue
+/// order id the node holds it by, with the node's side, price and
+/// remaining; read 3: the orders of `read_2`, step 2's read; read 4: no
+/// order. `Err`: a failed read, or what each side holds.
+fn read_holds(
+    k: usize,
+    read: &Result<VenueRead, String>,
+    node: &[Held],
+    read_2: Option<&VenueRead>,
+) -> Result<(), String> {
+    let read = read
+        .as_ref()
+        .map_err(|e| format!("venue read {k} failed: {e}"))?;
+    let venue = read.held();
+    let (holds, other) = match k {
+        1 | 2 => (venue == node, format!("the node's open orders {node:?}")),
+        3 => (
+            read_2.is_some_and(|two| two.orders == read.orders),
+            format!("venue read 2 {:?}", read_2.map(VenueRead::held)),
+        ),
+        _ => (venue.is_empty(), "no order".to_owned()),
+    };
+    if holds {
+        Ok(())
+    } else {
+        Err(format!("venue read {k} holds {venue:?}, not {other}"))
+    }
+}
+
+/// What follows venue read `attempt` of step `k`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ReadOutcome {
+    /// It holds what the step leaves: the next step is sent, or, after step
+    /// 4, the run ends.
+    Next,
+    /// It does not, and fewer than `READS_PER_STEP` reads were made: another
+    /// read, `VENUE_READ_DELAY` later. Why.
+    ReadAgain(String),
+    /// It does not, and it is the last: the clean-up, no further step. Why.
+    CleanUp(String),
+}
+
+/// [`ReadOutcome`] of venue read `attempt` of step `k`, by [`read_holds`]; a
+/// failed read holds nothing.
+fn read_outcome(
+    k: usize,
+    attempt: usize,
+    read: &Result<VenueRead, String>,
+    node: &[Held],
+    read_2: Option<&VenueRead>,
+) -> ReadOutcome {
+    match read_holds(k, read, node, read_2) {
+        Ok(()) => ReadOutcome::Next,
+        Err(why) if attempt < READS_PER_STEP => {
+            ReadOutcome::ReadAgain(format!("{why} ({attempt} of {READS_PER_STEP})"))
+        }
+        Err(why) => ReadOutcome::CleanUp(format!("{why} ({attempt} of {READS_PER_STEP})")),
+    }
+}
+
+/// The venue order ids the orders of `list` were accepted under, as their
+/// steps name them.
+fn accepted_ids(steps: &[String], list: List) -> BTreeSet<String> {
+    steps
+        .iter()
+        .filter(|s| s.starts_with(list.prefix()))
+        .filter_map(|s| {
+            let mut words = s.split(' ').skip(1);
+            (words.next() == Some("Accepted"))
+                .then(|| words.next().map(str::to_owned))
+                .flatten()
+        })
         .collect()
 }
 
@@ -2179,11 +2316,6 @@ fn verdict_ladder(run: &Run) -> Result<(), String> {
             a + b + 1
         ));
     }
-    for (k, read) in ladder.reads.iter().enumerate() {
-        if let Err(e) = read {
-            why.push(format!("venue read {k} failed: {e}"));
-        }
-    }
     if ladder.reads.len() < 5 {
         why.push(format!(
             "{} of the 5 venue reads were made",
@@ -2191,6 +2323,11 @@ fn verdict_ladder(run: &Run) -> Result<(), String> {
         ));
     }
     let read = |k: usize| ladder.reads.get(k).and_then(|r| r.as_ref().ok());
+    for (k, (read_k, node)) in ladder.reads.iter().skip(1).zip(&ladder.node).enumerate() {
+        if let Err(e) = read_holds(k + 1, read_k, node, read(2)) {
+            why.push(e);
+        }
+    }
     for (k, sizes) in [(1, ladder.sizes[0]), (2, ladder.sizes[1])] {
         let Some(read) = read(k) else {
             continue;
@@ -2201,22 +2338,22 @@ fn verdict_ladder(run: &Run) -> Result<(), String> {
                 read.sides()
             ));
         }
-        if ladder.node.get(k - 1) != Some(&read.held()) {
+    }
+    // The node names each order of A by the venue order id the venue gave it.
+    let a_ids = accepted_ids(&run.steps, List::A);
+    if let Some(one) = read(1) {
+        if one.ids() != a_ids {
             why.push(format!(
-                "venue read {k} holds {:?}, the node's open orders {:?}",
-                read.held(),
-                ladder.node.get(k - 1)
+                "list A was accepted under {a_ids:?}, venue read 1 holds {:?}",
+                one.ids()
             ));
         }
     }
-    if let (Some(two), Some(three)) = (read(2), read(3)) {
-        if two.orders != three.orders {
-            why.push("venue read 3 differs from venue read 2".to_owned());
-        }
-    }
-    if let Some(four) = read(4) {
-        if !four.orders.is_empty() {
-            why.push(format!("venue read 4 holds {} order(s)", four.orders.len()));
+    if let Some(two) = read(2) {
+        let ids = two.ids();
+        let kept: Vec<&String> = ids.intersection(&a_ids).collect();
+        if !kept.is_empty() {
+            why.push(format!("venue read 2 still holds list A's {kept:?}"));
         }
     }
     if !run.fills.is_empty() {
@@ -2717,12 +2854,12 @@ async fn run(rung: Rung, cli: &CliArgs) -> anyhow::Result<(Run, anyhow::Result<(
             && (watch.borrow().submitted || tokio::time::Instant::now() < deadline)
         {
             if let Some(reader) = &reader {
-                reader.serve(&watch).await;
+                serve_read(&watch, || reader.read()).await;
             }
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
         if let Some(reader) = &reader {
-            reader.last(&watch).await;
+            read_left(&watch, || reader.read()).await;
         }
         handle.stop();
     };
@@ -3841,9 +3978,18 @@ mod tests {
         (803, 0, 73_000_000_000, 20_000_000),
         (804, 1, 78_000_000_000, 20_000_000),
     ];
+    /// `RESTING_A`'s sides, prices and remainings under other order ids.
+    const RENAMED_A: [(i64, u8, i64, i64); 2] = [
+        (901, 0, 74_480_000_000, 20_000_000),
+        (902, 1, 77_625_000_000, 20_000_000),
+    ];
 
+    /// `orders` of instrument 0 as `node_open` gives the node's.
     fn held(orders: &[(i64, u8, i64, i64)]) -> Vec<Held> {
-        let mut held: Vec<Held> = orders.iter().map(|&(_, s, p, l)| (s, p, l)).collect();
+        let mut held: Vec<Held> = orders
+            .iter()
+            .map(|&(id, s, p, l)| (format!("0-{id}"), s, p, l))
+            .collect();
         held.sort_unstable();
         held
     }
@@ -3926,10 +4072,22 @@ mod tests {
         fails(&fewer, "venue read 2 holds (1, 0) bids and asks");
         let mut moved = laddered();
         moved.ladder.reads[3] = venue(&RESTING_A, 999_980);
-        fails(&moved, "venue read 3 differs from venue read 2");
+        fails(&moved, "venue read 3 holds");
         let mut left = laddered();
         left.ladder.reads[4] = venue(&RESTING_B, 999_970);
-        fails(&left, "venue read 4 holds 2 order(s)");
+        fails(&left, "venue read 4 holds");
+        // List A's orders at the venue under other ids than the node's.
+        let mut renamed = laddered();
+        renamed.ladder.reads[1] = venue(&RENAMED_A, 999_990);
+        fails(&renamed, "venue read 1 holds");
+        fails(&renamed, "list A was accepted under");
+        // Read 2 still holds an order of list A, the node too.
+        let mut kept = laddered();
+        let with_a = [RESTING_B[0], RESTING_B[1], RESTING_A[0]];
+        kept.ladder.reads[2] = venue(&with_a, 999_980);
+        kept.ladder.reads[3] = venue(&with_a, 999_980);
+        kept.ladder.node[1] = held(&with_a);
+        fails(&kept, "venue read 2 still holds list A's [\"0-801\"]");
         let mut short = laddered();
         short.ladder.reads.truncate(3);
         fails(&short, "3 of the 5 venue reads");
@@ -3963,9 +4121,9 @@ mod tests {
     #[test]
     fn rest_ladder_prints_each_read_and_on_failure_what_rests_with_its_removal() {
         assert_eq!(
-            read_lines(1, &venue(&RESTING_A, 999_990)),
+            read_lines(1, 2, &venue(&RESTING_A, 999_990)),
             [
-                "venue read 1: 1 bid(s), 1 ask(s); wallet 999990 lamports",
+                "venue read 1, 2 of 3: 1 bid(s), 1 ask(s); wallet 999990 lamports",
                 "  venue bid 74.480000000 0.020000000 0-801",
                 "  venue ask 77.625000000 0.020000000 0-802",
             ]
@@ -4013,5 +4171,128 @@ mod tests {
             lines.last().is_some_and(|l| l.contains("holds no order")),
             "{lines:?}"
         );
+    }
+
+    #[test]
+    fn a_read_holds_the_node_s_orders_under_the_venue_order_ids_the_node_holds_them_by() {
+        let node = held(&RESTING_A);
+        assert_eq!(read_holds(1, &venue(&RESTING_A, 1), &node, None), Ok(()));
+        // The node's sides, prices and remainings under other venue order ids.
+        let why = read_holds(1, &venue(&RENAMED_A, 1), &node, None).expect_err("other ids");
+        assert!(why.contains("0-901") && why.contains("0-801"), "{why}");
+        // One order fewer, one more.
+        assert!(read_holds(2, &venue(&RESTING_A[..1], 1), &node, None).is_err());
+        let more = [RESTING_A[0], RESTING_A[1], RESTING_B[0]];
+        assert!(read_holds(2, &venue(&more, 1), &node, None).is_err());
+        // An order of the node with no venue order id matches none.
+        let mut unnamed = node.clone();
+        unnamed[0].0 = String::new();
+        assert!(read_holds(1, &venue(&RESTING_A, 1), &unnamed, None).is_err());
+        // Read 3: read 2's orders; read 4: none.
+        let two = venue(&RESTING_B, 1).expect("a read");
+        assert_eq!(
+            read_holds(3, &venue(&RESTING_B, 2), &[], Some(&two)),
+            Ok(())
+        );
+        assert!(read_holds(3, &venue(&RESTING_B[..1], 2), &[], Some(&two)).is_err());
+        assert!(read_holds(3, &venue(&RESTING_B, 2), &[], None).is_err());
+        assert_eq!(read_holds(4, &venue(&[], 3), &[], Some(&two)), Ok(()));
+        assert!(read_holds(4, &venue(&RESTING_B[..1], 3), &[], Some(&two)).is_err());
+        // A failed read holds nothing.
+        assert_eq!(
+            read_holds(1, &Err("timed out".to_owned()), &node, None),
+            Err("venue read 1 failed: timed out".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_step_s_read_is_read_again_until_it_holds_what_the_step_leaves_then_cleans_up() {
+        let node = held(&RESTING_A);
+        let right = venue(&RESTING_A, 1);
+        // The venue not showing list A yet.
+        let stale = venue(&[], 1);
+        // A read that holds it at the second try: the next step is sent.
+        assert!(matches!(
+            read_outcome(1, 1, &stale, &node, None),
+            ReadOutcome::ReadAgain(_)
+        ));
+        assert_eq!(read_outcome(1, 2, &right, &node, None), ReadOutcome::Next);
+        // Three reads that do not: the clean-up, naming both sides.
+        assert!(matches!(
+            read_outcome(1, 2, &stale, &node, None),
+            ReadOutcome::ReadAgain(_)
+        ));
+        let ReadOutcome::CleanUp(why) = read_outcome(1, READS_PER_STEP, &stale, &node, None) else {
+            panic!("the clean-up");
+        };
+        assert!(
+            why.contains("venue read 1 holds []")
+                && why.contains("0-801")
+                && why.contains("3 of 3"),
+            "{why}"
+        );
+        // Other venue order ids do not hold it either.
+        assert!(matches!(
+            read_outcome(1, 3, &venue(&RENAMED_A, 1), &node, None),
+            ReadOutcome::CleanUp(_)
+        ));
+        // A failed read counts as one that does not hold it.
+        let failed = Err("timed out".to_owned());
+        assert!(matches!(
+            read_outcome(4, 1, &failed, &[], None),
+            ReadOutcome::ReadAgain(_)
+        ));
+        assert!(matches!(
+            read_outcome(4, 3, &failed, &[], None),
+            ReadOutcome::CleanUp(_)
+        ));
+        assert_eq!(
+            read_outcome(4, 1, &venue(&[], 1), &[], None),
+            ReadOutcome::Next
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn every_venue_read_is_made_venue_read_delay_after_it_is_due() {
+        let start = tokio::time::Instant::now();
+        let called = std::cell::Cell::new(None);
+        let read = || {
+            called.set(Some(start.elapsed()));
+            std::future::ready(venue(&RESTING_B, 1))
+        };
+        // After the clean-up of a run that sent a list.
+        let run = RefCell::new(Run {
+            submitted: true,
+            cleanup: Some("no answer within 420s at ListB: cancel_all_orders sent".to_owned()),
+            ..Run::default()
+        });
+        read_left(&run, read).await;
+        assert!(
+            called.get().is_some_and(|t| t >= VENUE_READ_DELAY),
+            "{:?}",
+            called.get()
+        );
+        assert_eq!(run.borrow().ladder.left, Some(venue(&RESTING_B, 1)));
+        // A read the strategy asked for.
+        called.set(None);
+        let start = tokio::time::Instant::now();
+        run.borrow_mut().ladder.read_due = true;
+        serve_read(&run, || {
+            called.set(Some(start.elapsed()));
+            std::future::ready(venue(&[], 2))
+        })
+        .await;
+        assert!(
+            called.get().is_some_and(|t| t >= VENUE_READ_DELAY),
+            "{:?}",
+            called.get()
+        );
+        assert_eq!(run.borrow().ladder.fresh, Some(venue(&[], 2)));
+        assert!(!run.borrow().ladder.read_due);
+        // No read asked for, and a run that passed: no read.
+        called.set(None);
+        serve_read(&run, read).await;
+        read_left(&RefCell::new(Run::default()), read).await;
+        assert_eq!(called.get(), None);
     }
 }

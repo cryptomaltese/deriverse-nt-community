@@ -1,6 +1,7 @@
 //! A ladder drawn from numbers: a centre price and, per side, a near and a
-//! far level, a tilt, a budget and a count give the quotes on a price grid
-//! of one step. Raw integer units: prices × `DF`, sizes in the asset's raw
+//! far level, a tilt, a budget and a count give the quotes: levels counted on
+//! one step, moved onto the venue's grid at their prices (a step function
+//! given). Raw integer units: prices × `DF`, sizes in the asset's raw
 //! unit, a bid's budget in the quote currency's raw unit and an ask's in the
 //! asset's. Integer arithmetic only; it uses neither the adapter nor the
 //! node. README, "Ladder".
@@ -49,12 +50,22 @@ pub struct Quote {
     pub size: i64,
 }
 
-/// A drawn ladder: the quotes, and those under the minimum size, each
-/// bids then asks, nearest first.
+/// A level's price moved onto the venue's grid: from its price on the
+/// ladder's step to its grid price.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Moved {
+    pub side: u8,
+    pub from: i64,
+    pub to: i64,
+}
+
+/// A drawn ladder: the quotes, those under the minimum size, and the levels
+/// moved onto the venue's grid, each bids then asks, nearest first.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Drawn {
     pub quotes: Vec<Quote>,
     pub dropped: Vec<Quote>,
+    pub moved: Vec<Moved>,
 }
 
 /// Why no ladder is drawn.
@@ -66,19 +77,29 @@ pub enum DrawError {
     Tilt(u32),
     /// A side with a count of at least 1 and `near` 0 or `far` < `near`.
     Levels { near: u32, far: u32 },
-    /// A price step or a size step ≤ 0.
+    /// A price step or a size step ≤ 0, or the venue's step ≤ 0 at a level's
+    /// price.
     Step(i64),
-    /// A level whose price is outside 1..=`i64::MAX`.
+    /// A level whose price, or grid price, is outside 1..=`i64::MAX`.
     NoPrice,
 }
 
-/// The ladder of `bid` and `ask` around `centre` on `venue`: per side, a
-/// quote at each of its [`levels`], priced by [`level_price`], sized from its
-/// [`shares`] (an ask's share is its size; a bid's size is its share over its
-/// own price). A size ≤ 0 is no quote; any other is floored to a multiple of
-/// the size step, and is no quote when that leaves 0; a size under the
-/// minimum is dropped. Every level is priced on the one step given.
-pub fn draw(centre: i64, bid: Side, ask: Side, venue: Venue) -> Result<Drawn, DrawError> {
+/// The ladder of `bid` and `ask` around `centre` on `venue`: per side, its
+/// [`levels`], priced by [`level_price`] on the venue's price step, each
+/// moved onto the venue's grid at its price (`step_at`: a bid's price floored
+/// to a multiple of `step_at(price)`, an ask's raised) and reported in
+/// `moved` when it moves; the levels that land on one grid price are one
+/// quote of their summed [`shares`] (an ask's share is its size; a bid's size
+/// is its share over its grid price). A size ≤ 0 is no quote; any other is
+/// floored to a multiple of the size step, and is no quote when that leaves
+/// 0; a size under the minimum is dropped.
+pub fn draw(
+    centre: i64,
+    bid: Side,
+    ask: Side,
+    venue: Venue,
+    step_at: &dyn Fn(i64) -> i64,
+) -> Result<Drawn, DrawError> {
     let total = bid.count.saturating_add(ask.count);
     if total > MAX_QUOTES as u32 {
         return Err(DrawError::TooManyQuotes(total));
@@ -102,11 +123,28 @@ pub fn draw(centre: i64, bid: Side, ask: Side, venue: Venue) -> Result<Drawn, Dr
     let mut drawn = Drawn::default();
     for (side, s) in [(BID, bid), (ASK, ask)] {
         let at = levels(s.near, s.far, s.count);
+        // Each grid price and the summed shares of its levels, nearest first.
+        let mut grid: Vec<(i64, i64)> = Vec::new();
         for (level, share) in at.iter().zip(shares(s.budget, at.len(), s.tilt)) {
-            let price = i64::try_from(price_at(centre, side, *level, venue.price_step))
-                .ok()
-                .filter(|p| *p > 0)
-                .ok_or(DrawError::NoPrice)?;
+            let price = in_range(price_at(centre, side, *level, venue.price_step))?;
+            let step = step_at(price);
+            if step <= 0 {
+                return Err(DrawError::Step(step));
+            }
+            let to = in_range(on_grid(side, price, step))?;
+            if to != price {
+                drawn.moved.push(Moved {
+                    side,
+                    from: price,
+                    to,
+                });
+            }
+            match grid.iter_mut().find(|(g, _)| *g == to) {
+                Some((_, sum)) => *sum = sum.saturating_add(share),
+                None => grid.push((to, share)),
+            }
+        }
+        for (price, share) in grid {
             let size = if side == BID {
                 bid_size(share, price, venue)
             } else {
@@ -196,6 +234,31 @@ fn price_at(centre: i64, side: u8, level: u32, step: i64) -> i128 {
     }
 }
 
+/// `price` on the venue's grid of `step` (> 0) at it: a bid's floored to a
+/// multiple of `step`, an ask's raised to one (the adapter's `bid_on_step`
+/// and the crate's `price::ask_on_step`, on `step`).
+fn on_grid(side: u8, price: i64, step: i64) -> i128 {
+    let (p, s) = (i128::from(price), i128::from(step));
+    if side == BID {
+        p / s * s
+    } else {
+        let floor = p.div_euclid(s) * s;
+        if floor == p {
+            p
+        } else {
+            floor + s
+        }
+    }
+}
+
+/// `price` when it is in 1..=`i64::MAX`, else `NoPrice`.
+fn in_range(price: i128) -> Result<i64, DrawError> {
+    i64::try_from(price)
+        .ok()
+        .filter(|p| *p > 0)
+        .ok_or(DrawError::NoPrice)
+}
+
 /// A bid's size for `share` (quote-currency units) at `price` (> 0):
 /// `⌊share·10^asset_decs·DF / (price·10^crncy_decs)⌋`, held to `i64`.
 fn bid_size(share: i64, price: i64, venue: Venue) -> i64 {
@@ -251,6 +314,29 @@ mod tests {
 
     fn quote(side: u8, price: i64, size: i64) -> Quote {
         Quote { side, price, size }
+    }
+
+    fn moved(side: u8, from: i64, to: i64) -> Moved {
+        Moved { side, from, to }
+    }
+
+    /// [`draw`] with the venue's step at every price the ladder's own step:
+    /// every level is on the grid and none moves.
+    fn on_one_step(centre: i64, bid: Side, ask: Side, venue: Venue) -> Result<Drawn, DrawError> {
+        draw(centre, bid, ask, venue, &|_| venue.price_step)
+    }
+
+    /// The venue's step at a price in three bands: 0.002 up to 50, 0.005 up
+    /// to 100, 0.01 above. Each bound is a multiple of the steps on both its
+    /// sides.
+    fn bands(price: i64) -> i64 {
+        if price <= 50_000_000_000 {
+            2_000_000
+        } else if price <= 100_000_000_000 {
+            5_000_000
+        } else {
+            10_000_000
+        }
     }
 
     #[test]
@@ -323,7 +409,7 @@ mod tests {
     #[test]
     fn a_bid_s_size_is_its_share_over_its_own_price() {
         // 17.5 USDC at 53.9: 0.324675324 SOL. Bid level 1 of 53.902 is 53.9.
-        let drawn = draw(
+        let drawn = on_one_step(
             53_902_000_000,
             side(1, 1, TILT_FLAT, 17_500_000, 1),
             NONE,
@@ -334,6 +420,7 @@ mod tests {
             Ok(Drawn {
                 quotes: vec![quote(BID, 53_900_000_000, 324_675_324)],
                 dropped: vec![],
+                moved: vec![],
             })
         );
     }
@@ -341,7 +428,7 @@ mod tests {
     #[test]
     fn a_quote_under_the_minimum_is_dropped_and_the_others_keep_their_sizes() {
         // Shares 0, 16_666_666, 33_333_333, 50_000_000 at levels 1 to 4.
-        let drawn = draw(
+        let drawn = on_one_step(
             55_000_000_000,
             NONE,
             side(1, 4, 0, 100_000_000, 4),
@@ -355,13 +442,14 @@ mod tests {
                     quote(ASK, 55_020_000_000, 50_000_000),
                 ],
                 dropped: vec![quote(ASK, 55_010_000_000, 16_666_666)],
+                moved: vec![],
             })
         );
     }
 
     #[test]
     fn sizes_are_multiples_of_the_size_step() {
-        let drawn = draw(
+        let drawn = on_one_step(
             55_000_000_000,
             NONE,
             side(1, 4, 0, 100_000_000, 4),
@@ -375,11 +463,12 @@ mod tests {
                     quote(ASK, 55_020_000_000, 50_000_000),
                 ],
                 dropped: vec![quote(ASK, 55_010_000_000, 16_000_000)],
+                moved: vec![],
             })
         );
         // A bid's size too: 17.5 USDC at 53.9 is 0.324675324 SOL, 0.324675 at
         // a step of 0.000001.
-        let drawn = draw(
+        let drawn = on_one_step(
             53_902_000_000,
             side(1, 1, TILT_FLAT, 17_500_000, 1),
             NONE,
@@ -394,7 +483,7 @@ mod tests {
     #[test]
     fn the_sides_never_cross_and_never_exceed_32() {
         assert_eq!(
-            draw(
+            on_one_step(
                 55_000_000_000,
                 side(1, 16, TILT_FLAT, 40_000_000, 16),
                 side(1, 17, TILT_FLAT, 340_000_000, 17),
@@ -404,7 +493,7 @@ mod tests {
         );
         // On the step and off it.
         for centre in [55_000_000_000, 55_002_000_000, 55_004_999_999] {
-            let drawn = draw(
+            let drawn = on_one_step(
                 centre,
                 side(1, 16, TILT_FLAT, 40_000_000, 16),
                 side(1, 16, TILT_FLAT, 320_000_000, 16),
@@ -430,46 +519,46 @@ mod tests {
         let c = 55_000_000_000;
         let ok = side(1, 4, TILT_FLAT, 100_000_000, 4);
         assert_eq!(
-            draw(c, side(1, 4, 20_001, 1, 4), NONE, v),
+            on_one_step(c, side(1, 4, 20_001, 1, 4), NONE, v),
             Err(DrawError::Tilt(20_001))
         );
         assert_eq!(
-            draw(c, NONE, side(1, 4, 20_001, 1, 4), v),
+            on_one_step(c, NONE, side(1, 4, 20_001, 1, 4), v),
             Err(DrawError::Tilt(20_001))
         );
-        assert!(draw(c, side(1, 4, 20_000, 1, 4), NONE, v).is_ok());
+        assert!(on_one_step(c, side(1, 4, 20_000, 1, 4), NONE, v).is_ok());
         assert_eq!(
-            draw(c, side(0, 4, TILT_FLAT, 1, 4), NONE, v),
+            on_one_step(c, side(0, 4, TILT_FLAT, 1, 4), NONE, v),
             Err(DrawError::Levels { near: 0, far: 4 })
         );
         assert_eq!(
-            draw(c, NONE, side(5, 4, TILT_FLAT, 1, 1), v),
+            on_one_step(c, NONE, side(5, 4, TILT_FLAT, 1, 1), v),
             Err(DrawError::Levels { near: 5, far: 4 })
         );
         // A side with no quote has no level to check.
-        assert!(draw(c, side(0, 0, TILT_FLAT, 0, 0), ok, v).is_ok());
+        assert!(on_one_step(c, side(0, 0, TILT_FLAT, 0, 0), ok, v).is_ok());
         assert_eq!(
-            draw(c, ok, ok, Venue { price_step: 0, ..v }),
+            on_one_step(c, ok, ok, Venue { price_step: 0, ..v }),
             Err(DrawError::Step(0))
         );
         assert_eq!(
-            draw(c, ok, ok, Venue { size_step: -1, ..v }),
+            on_one_step(c, ok, ok, Venue { size_step: -1, ..v }),
             Err(DrawError::Step(-1))
         );
         // 0.01 on a step of 0.005: bid level 1 is 0.005, level 2 is 0, level
         // 3 is below it.
-        assert!(draw(10_000_000, side(1, 1, TILT_FLAT, 1, 1), NONE, v).is_ok());
+        assert!(on_one_step(10_000_000, side(1, 1, TILT_FLAT, 1, 1), NONE, v).is_ok());
         assert_eq!(
-            draw(10_000_000, side(1, 2, TILT_FLAT, 1, 2), NONE, v),
+            on_one_step(10_000_000, side(1, 2, TILT_FLAT, 1, 2), NONE, v),
             Err(DrawError::NoPrice)
         );
         assert_eq!(
-            draw(10_000_000, side(3, 3, TILT_FLAT, 1, 1), NONE, v),
+            on_one_step(10_000_000, side(3, 3, TILT_FLAT, 1, 1), NONE, v),
             Err(DrawError::NoPrice)
         );
         // An ask past the largest price.
         assert_eq!(
-            draw(
+            on_one_step(
                 c,
                 NONE,
                 side(u32::MAX, u32::MAX, TILT_FLAT, 1, 1),
@@ -490,27 +579,27 @@ mod tests {
         let c = 55_000_000_000;
         let ok = side(1, 4, TILT_FLAT, 1, 4);
         assert_eq!(
-            draw(c, side(0, 29, 20_001, 1, 29), ok, v),
+            on_one_step(c, side(0, 29, 20_001, 1, 29), ok, v),
             Err(DrawError::TooManyQuotes(33))
         );
         // The bid's levels before the ask's tilt.
         assert_eq!(
-            draw(c, side(0, 4, TILT_FLAT, 1, 4), side(1, 4, 20_001, 1, 4), v),
+            on_one_step(c, side(0, 4, TILT_FLAT, 1, 4), side(1, 4, 20_001, 1, 4), v),
             Err(DrawError::Levels { near: 0, far: 4 })
         );
         // The bid's tilt before the ask's levels.
         assert_eq!(
-            draw(c, side(1, 4, 20_001, 1, 4), side(0, 4, TILT_FLAT, 1, 4), v),
+            on_one_step(c, side(1, 4, 20_001, 1, 4), side(0, 4, TILT_FLAT, 1, 4), v),
             Err(DrawError::Tilt(20_001))
         );
         // A side's tilt before its levels.
         assert_eq!(
-            draw(c, NONE, side(0, 4, 20_001, 1, 4), v),
+            on_one_step(c, NONE, side(0, 4, 20_001, 1, 4), v),
             Err(DrawError::Tilt(20_001))
         );
         // Levels before steps.
         assert_eq!(
-            draw(
+            on_one_step(
                 c,
                 ok,
                 side(5, 4, TILT_FLAT, 1, 1),
@@ -527,12 +616,148 @@ mod tests {
         let negative = side(1, 1, TILT_FLAT, i64::MIN, 1);
         let v = venue(MIN, 1_000);
         assert_eq!(
-            draw(55_000_000_000, NONE, negative, v),
+            on_one_step(55_000_000_000, NONE, negative, v),
             Ok(Drawn::default())
         );
         assert_eq!(
-            draw(55_000_000_000, negative, NONE, v),
+            on_one_step(55_000_000_000, negative, NONE, v),
             Ok(Drawn::default())
+        );
+    }
+
+    /// Around 49.99 on a step of 0.002: ask levels 6 to 9 (50.002 to 50.008)
+    /// are raised onto the step 0.005 above 50; levels 6 and 7 land on
+    /// 50.005, levels 8 to 10 on 50.010, each group one quote of its summed
+    /// shares. Around 50.01 on a step of 0.001: bid levels 1 and 2 (50.009,
+    /// 50.008) are floored onto 50.005, one bid of their summed 2.2 USDC over
+    /// 50.005.
+    #[test]
+    fn levels_that_land_on_one_grid_price_are_one_quote() {
+        let v = Venue {
+            price_step: 2_000_000,
+            ..venue(MIN, 1)
+        };
+        let ask = side(1, 10, TILT_FLAT, 200_000_000, 10);
+        assert_eq!(
+            draw(49_990_000_000, NONE, ask, v, &bands),
+            Ok(Drawn {
+                quotes: vec![
+                    quote(ASK, 49_992_000_000, 20_000_000),
+                    quote(ASK, 49_994_000_000, 20_000_000),
+                    quote(ASK, 49_996_000_000, 20_000_000),
+                    quote(ASK, 49_998_000_000, 20_000_000),
+                    quote(ASK, 50_000_000_000, 20_000_000),
+                    quote(ASK, 50_005_000_000, 40_000_000),
+                    quote(ASK, 50_010_000_000, 60_000_000),
+                ],
+                dropped: vec![],
+                moved: vec![
+                    moved(ASK, 50_002_000_000, 50_005_000_000),
+                    moved(ASK, 50_004_000_000, 50_005_000_000),
+                    moved(ASK, 50_006_000_000, 50_010_000_000),
+                    moved(ASK, 50_008_000_000, 50_010_000_000),
+                ],
+            })
+        );
+        let v = Venue {
+            price_step: 1_000_000,
+            ..venue(MIN, 1)
+        };
+        let bid = side(1, 2, TILT_FLAT, 2_200_000, 2);
+        assert_eq!(
+            draw(50_010_000_000, bid, NONE, v, &bands),
+            Ok(Drawn {
+                quotes: vec![quote(BID, 50_005_000_000, 43_995_600)],
+                dropped: vec![],
+                moved: vec![
+                    moved(BID, 50_009_000_000, 50_005_000_000),
+                    moved(BID, 50_008_000_000, 50_005_000_000),
+                ],
+            })
+        );
+    }
+
+    /// On a grid of three bands, around centres on, near and between its
+    /// bounds, on ladder steps finer and coarser than the grid: every price
+    /// is a multiple of the venue's step at it, every bid below the centre
+    /// and every ask above it, at most 32 quotes, an ask side's sizes within
+    /// its budget and a bid side's sizes × prices within its budget.
+    #[test]
+    fn every_drawn_price_is_on_the_venue_s_grid_at_it() {
+        let mut moves = 0;
+        for centre in [
+            49_900_000_000,
+            49_990_000_000,
+            50_000_000_000,
+            50_010_000_000,
+            99_970_000_000,
+            100_000_000_000,
+            100_030_000_000,
+        ] {
+            for price_step in [1_000_000, 2_000_000, 5_000_000, 10_000_000] {
+                for tilt in [0, TILT_FLAT, 2 * TILT_FLAT] {
+                    let bid = side(1, 40, tilt, 40_000_000, 16);
+                    let ask = side(1, 40, tilt, 640_000_000, 16);
+                    let v = Venue {
+                        price_step,
+                        ..venue(MIN, 1_000)
+                    };
+                    let at = format!("centre {centre}, step {price_step}, tilt {tilt}");
+                    let drawn = draw(centre, bid, ask, v, &bands).expect(&at);
+                    assert!(drawn.quotes.len() <= MAX_QUOTES, "{at}");
+                    let all: Vec<&Quote> = drawn.quotes.iter().chain(&drawn.dropped).collect();
+                    for q in &all {
+                        assert_eq!(q.price % bands(q.price), 0, "{at}: {q:?}");
+                        if q.side == BID {
+                            assert!(q.price < centre, "{at}: {q:?}");
+                        } else {
+                            assert!(q.price > centre, "{at}: {q:?}");
+                        }
+                    }
+                    let asks: i64 = all.iter().filter(|q| q.side == ASK).map(|q| q.size).sum();
+                    assert!(asks <= ask.budget, "{at}");
+                    // A bid's size × its price is in raw quote-currency units
+                    // × 10^(9 − 6)·DF.
+                    let bids: i128 = all
+                        .iter()
+                        .filter(|q| q.side == BID)
+                        .map(|q| i128::from(q.size) * i128::from(q.price))
+                        .sum();
+                    assert!(bids <= i128::from(bid.budget) * 1_000 * DF, "{at}");
+                    for m in &drawn.moved {
+                        assert_ne!(m.from, m.to, "{at}: {m:?}");
+                        assert_eq!(m.to % bands(m.from), 0, "{at}: {m:?}");
+                    }
+                    moves += drawn.moved.len();
+                }
+            }
+        }
+        assert!(moves > 0);
+    }
+
+    /// The venue's step at a level's price ≤ 0 is `Step`; a grid price
+    /// outside 1..=`i64::MAX` is `NoPrice`.
+    #[test]
+    fn the_venue_s_step_and_the_grid_price_are_checked() {
+        let ok = side(1, 4, TILT_FLAT, 100_000_000, 4);
+        let v = venue(MIN, 1);
+        assert_eq!(
+            draw(55_000_000_000, ok, NONE, v, &|_| 0),
+            Err(DrawError::Step(0))
+        );
+        assert_eq!(
+            draw(55_000_000_000, NONE, ok, v, &|_| -5),
+            Err(DrawError::Step(-5))
+        );
+        // On a step of 1: bid level 1 of 3 is 2, floored to 0 on a step of 5.
+        let one = Venue { price_step: 1, ..v };
+        let first = side(1, 1, TILT_FLAT, 1, 1);
+        assert_eq!(draw(3, first, NONE, one, &|_| 5), Err(DrawError::NoPrice));
+        // Ask level 1 of i64::MAX − 2 is i64::MAX − 1, raised past i64::MAX
+        // on a step of 4.
+        assert_eq!(
+            draw(i64::MAX - 2, NONE, first, one, &|_| 4),
+            Err(DrawError::NoPrice)
         );
     }
 }

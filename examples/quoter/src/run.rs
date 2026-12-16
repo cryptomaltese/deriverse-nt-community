@@ -24,7 +24,7 @@ use crate::harness::{
     build_node, clean_end, drive, exec_config, outstanding_lines, outstanding_orders, say_err,
     say_out, ACCOUNT_ID, INSTRUMENT_ID,
 };
-use crate::ladder::{self, Drawn, Quote, Side, Venue, BID};
+use crate::ladder::{self, Drawn, Moved, Quote, Side, Venue, BID};
 use crate::oneshot::{OneShot, Report, Task};
 use crate::quoter::{Outcome, Quoter, QuoterArgs};
 use crate::reference::{HyperliquidPerp, Reference};
@@ -312,15 +312,25 @@ fn last_line(
 }
 
 /// What `draw` prints: one `bid|ask <price> <qty>` line per quote, then one
-/// `# dropped bid|ask <price> <qty>` line per dropped quote, each number at
+/// `# dropped bid|ask <price> <qty>` line per dropped quote, then one
+/// `# moved bid|ask <from> -> <to>` line per moved level, each number at
 /// nine decimals.
 fn ladder_lines(drawn: &Drawn) -> Vec<String> {
+    let name = |side: u8| if side == BID { "bid" } else { "ask" };
     let line = |q: &Quote| {
-        let side = if q.side == BID { "bid" } else { "ask" };
         format!(
-            "{side} {} {}",
+            "{} {} {}",
+            name(q.side),
             nine_decimals(q.price),
             nine_decimals(q.size)
+        )
+    };
+    let moved = |m: &Moved| {
+        format!(
+            "# moved {} {} -> {}",
+            name(m.side),
+            nine_decimals(m.from),
+            nine_decimals(m.to)
         )
     };
     drawn
@@ -333,26 +343,16 @@ fn ladder_lines(drawn: &Drawn) -> Vec<String> {
                 .iter()
                 .map(|q| format!("# dropped {}", line(q))),
         )
+        .chain(drawn.moved.iter().map(moved))
         .collect()
 }
 
-/// What `draw` prints for its ladder: the lines of [`ladder_lines`] on
-/// stdout, or one line on stderr: `ladder::draw`'s refusal, or the first
-/// level, in output order, whose price is not a multiple of the venue's
-/// step at that price.
+/// What `draw` prints for its ladder, drawn on the venue's step function:
+/// the lines of [`ladder_lines`] on stdout, or one line on stderr,
+/// `ladder::draw`'s refusal.
 fn draw_output(centre: i64, bid: Side, ask: Side, venue: Venue) -> Result<Vec<String>, String> {
-    let drawn = ladder::draw(centre, bid, ask, venue).map_err(|e| format!("no ladder: {e:?}"))?;
-    let off_grid = drawn
-        .quotes
-        .iter()
-        .chain(&drawn.dropped)
-        .find(|q| q.price % spot_price_step_raw(q.price) != 0);
-    if let Some(q) = off_grid {
-        return Err(format!(
-            "no ladder: a level off the venue's price grid at {}",
-            nine_decimals(q.price)
-        ));
-    }
+    let drawn = ladder::draw(centre, bid, ask, venue, &spot_price_step_raw)
+        .map_err(|e| format!("no ladder: {e:?}"))?;
     Ok(ladder_lines(&drawn))
 }
 
@@ -432,7 +432,10 @@ pub async fn run_cli(argv: &[String], seams: Seams) -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    use deriverse_nt::common::resting::bid_on_step;
+
     use super::*;
+    use crate::price::ask_on_step;
 
     #[test]
     fn the_last_line_says_a_dropped_line_and_a_summary_not_written() {
@@ -450,44 +453,30 @@ mod tests {
         );
     }
 
-    /// Around 55.002 (step 0.005): one bid of 1.1 USDC at level 2, and 0.06
-    /// SOL over ask levels 1 to 3 at a tilt of 0.5 (0.01, 0.02, 0.03), the
-    /// first under the minimum of 0.02.
+    /// Around 55.002 (step 0.005, the venue's from 50 to 100): one bid of 1.1
+    /// USDC at level 2, and 0.06 SOL over ask levels 1 to 3 at a tilt of 0.5
+    /// (0.01, 0.02, 0.03), the first under the minimum of 0.02; no level
+    /// moves.
     #[test]
     fn draw_prints_each_quote_then_each_dropped_quote() {
-        let argv: Vec<String> = [
-            "drv-quoter",
-            "draw",
-            "--centre",
-            "55.002",
-            "--bid",
-            "2,2,10000,1.1,1",
-            "--ask",
-            "1,3,5000,0.06,3",
-        ]
-        .iter()
-        .map(|s| (*s).to_owned())
-        .collect();
-        let Command::Draw {
-            centre,
-            bid,
-            ask,
-            venue,
-        } = cli::parse(&argv).expect("parses").command
-        else {
-            panic!("not draw");
-        };
-        let drawn = ladder::draw(centre, bid, ask, venue).expect("drawn");
         // The bid: ⌊1.1 / 54.995 at nine decimals⌋ = 0.020001818, floored to
         // the size step 0.000001.
+        let lines = [
+            "bid 54.995000000 0.020001000",
+            "ask 55.010000000 0.020000000",
+            "ask 55.015000000 0.030000000",
+            "# dropped ask 55.005000000 0.010000000",
+        ];
         assert_eq!(
-            ladder_lines(&drawn),
-            [
-                "bid 54.995000000 0.020001000",
-                "ask 55.010000000 0.020000000",
-                "ask 55.015000000 0.030000000",
-                "# dropped ask 55.005000000 0.010000000",
-            ]
+            draw_line(&[
+                "--centre",
+                "55.002",
+                "--bid",
+                "2,2,10000,1.1,1",
+                "--ask",
+                "1,3,5000,0.06,3"
+            ]),
+            Ok(lines.map(String::from).to_vec())
         );
     }
 
@@ -510,18 +499,17 @@ mod tests {
         draw_output(centre, bid, ask, venue)
     }
 
-    /// The venue's step is 0.002 up to 50 and 0.005 above it. A ladder with a
-    /// level, quote or dropped quote, off the venue's grid at its price is
-    /// refused at the first such level, whether the step was defaulted or
-    /// given; a ladder inside one band prints.
+    /// The venue's step is 0.002 up to 50 and 0.005 above it. Each level off
+    /// the venue's grid at its price is moved onto it (a bid down, an ask
+    /// up), levels landing on one price are one quote of their summed shares,
+    /// and each move is printed after the quotes and the dropped quotes.
     #[test]
-    fn draw_refuses_a_level_off_the_venue_s_price_grid() {
-        let off = |price: &str| {
-            Err(format!(
-                "no ladder: a level off the venue's price grid at {price}"
-            ))
+    fn draw_moves_each_level_onto_the_venue_s_grid_and_prints_each_move() {
+        let printed = |lines: &[&str]| -> Result<Vec<String>, String> {
+            Ok(lines.iter().map(|l| (*l).to_owned()).collect())
         };
-        // Step 0.002: ask levels 6 to 9 are 50.002 to 50.008.
+        // Step 0.002: ask levels 6 and 7 (50.002, 50.004) land on 50.005, 8
+        // and 9 (50.006, 50.008) on 50.010, where level 10 is.
         assert_eq!(
             draw_line(&[
                 "--centre",
@@ -531,9 +519,23 @@ mod tests {
                 "--ask",
                 "1,10,10000,0.2,10"
             ]),
-            off("50.002000000")
+            printed(&[
+                "bid 49.988000000 0.020004000",
+                "ask 49.992000000 0.020000000",
+                "ask 49.994000000 0.020000000",
+                "ask 49.996000000 0.020000000",
+                "ask 49.998000000 0.020000000",
+                "ask 50.000000000 0.020000000",
+                "ask 50.005000000 0.040000000",
+                "ask 50.010000000 0.060000000",
+                "# moved ask 50.002000000 -> 50.005000000",
+                "# moved ask 50.004000000 -> 50.005000000",
+                "# moved ask 50.006000000 -> 50.010000000",
+                "# moved ask 50.008000000 -> 50.010000000",
+            ])
         );
-        // Step 0.005: bid level 3 is 49.995.
+        // Step 0.005: bid level 3 (49.995) lands on 49.994, its 1.1 USDC over
+        // 49.994.
         assert_eq!(
             draw_line(&[
                 "--centre",
@@ -543,9 +545,15 @@ mod tests {
                 "--ask",
                 "1,1,10000,0.02,1"
             ]),
-            off("49.995000000")
+            printed(&[
+                "bid 50.005000000 0.021997000",
+                "bid 50.000000000 0.022000000",
+                "bid 49.994000000 0.022002000",
+                "ask 50.015000000 0.020000000",
+                "# moved bid 49.995000000 -> 49.994000000",
+            ])
         );
-        // A dropped quote: 0.01 SOL at 50.002.
+        // A dropped quote moved: 0.01 SOL from 50.002 to 50.005.
         assert_eq!(
             draw_line(&[
                 "--centre",
@@ -555,10 +563,15 @@ mod tests {
                 "--ask",
                 "6,6,10000,0.01,1"
             ]),
-            off("50.002000000")
+            printed(&[
+                "bid 49.988000000 0.020004000",
+                "# dropped ask 50.005000000 0.010000000",
+                "# moved ask 50.002000000 -> 50.005000000",
+            ])
         );
-        // A step given: 0.002 around 55.002, where the venue's is 0.005; the
-        // bid at 55.000 is on both, the ask at 55.004 on the given one only.
+        // A step given: the levels are counted on 0.002 around 55.002, where
+        // the venue's step is 0.005; the bid at 55.000 is on both, the ask
+        // at 55.004 moves to 55.005.
         assert_eq!(
             draw_line(&[
                 "--centre",
@@ -570,9 +583,13 @@ mod tests {
                 "--ask",
                 "1,1,10000,0.02,1"
             ]),
-            off("55.004000000")
+            printed(&[
+                "bid 55.000000000 0.020000000",
+                "ask 55.005000000 0.020000000",
+                "# moved ask 55.004000000 -> 55.005000000",
+            ])
         );
-        // Up to 50, which is on the step below it.
+        // Up to 50, which is on the step below it: no level moves.
         let lines = [
             "bid 49.988000000 0.020004000",
             "ask 49.992000000 0.020000000",
@@ -592,14 +609,56 @@ mod tests {
             ]),
             Ok(lines.map(String::from).to_vec())
         );
-        assert!(draw_line(&[
-            "--centre",
-            "55.002",
-            "--bid",
-            "2,2,10000,1.1,1",
-            "--ask",
-            "1,3,5000,0.06,3"
-        ])
-        .is_ok());
+    }
+
+    /// A drawn price is the price the venue rests its level's order at: the
+    /// adapter's `bid_on_step` of a bid level's price, `price::ask_on_step` of
+    /// an ask level's, on ladders counted on 0.001 across the steps' bounds at
+    /// 50 and 100.
+    #[test]
+    fn a_drawn_price_is_the_on_step_price_of_its_level() {
+        let side = |budget| Side {
+            near: 1,
+            far: 40,
+            tilt: ladder::TILT_FLAT,
+            budget,
+            count: 16,
+        };
+        let venue = Venue {
+            price_step: 1_000_000,
+            size_step: 1_000,
+            min_size: 20_000_000,
+            asset_decs: 9,
+            crncy_decs: 6,
+        };
+        let on_step = |side: u8, price: i64| {
+            if side == BID {
+                bid_on_step(price)
+            } else {
+                ask_on_step(price)
+            }
+        };
+        for centre in [
+            49_990_000_000,
+            50_010_000_000,
+            99_990_000_000,
+            100_020_000_000,
+        ] {
+            let drawn = ladder::draw(
+                centre,
+                side(40_000_000),
+                side(640_000_000),
+                venue,
+                &spot_price_step_raw,
+            )
+            .expect("drawn");
+            assert!(!drawn.moved.is_empty(), "{centre}");
+            for m in &drawn.moved {
+                assert_eq!(m.to, on_step(m.side, m.from), "{centre}: {m:?}");
+            }
+            for q in drawn.quotes.iter().chain(&drawn.dropped) {
+                assert_eq!(q.price, on_step(q.side, q.price), "{centre}: {q:?}");
+            }
+        }
     }
 }

@@ -219,13 +219,16 @@ trading → exiting (or exit_failed) → done.
 units: prices × `DF` (10⁹), sizes in the asset's raw unit, a bid side's
 budget in the quote currency's raw unit and an ask side's in the asset's.
 Inputs: a centre c; per side `near` and `far` (levels), a tilt t, a budget
-B and a count; the venue's price step s, size step z, minimum size, and
-the decimals d_a of its asset and d_c of its quote currency. F =
+B and a count; the price step s the levels are counted on, the size step
+z, the minimum size, and the decimals d_a of the asset and d_c of the quote
+currency (`Venue`); the venue's price step at a price p, σ(p). F =
 `TILT_FLAT` (Constants).
 
-- Level k ≥ 1: a bid's (⌈c/s⌉ − k)·s, an ask's (⌊c/s⌋ + k)·s. Level 1 is
-  the nearest step price strictly beyond c. Every level is priced on the one
-  step s given, whatever the venue's step at its price.
+- Level k ≥ 1: its price p, a bid's (⌈c/s⌉ − k)·s, an ask's (⌊c/s⌋ + k)·s.
+  Level 1 is the nearest step price strictly beyond c.
+- Its grid price g: a bid's ⌊p/σ(p)⌋·σ(p), an ask's ⌈p/σ(p)⌉·σ(p) (the
+  adapter's `bid_on_step` and `price::ask_on_step`, with σ for the venue's
+  step). A level with g ≠ p is moved: (side, p, g).
 - A side's levels: none at count 0; `near` at count 1; else near +
   ⌊(far − near)·j/(count − 1)⌋ for j = 0 … count − 1, equal neighbours
   merged; nearest first. n = the levels kept.
@@ -233,15 +236,19 @@ the decimals d_a of its asset and d_c of its quote currency. F =
   ⌊B·(t·(n − 1) + (2F − 2t)·i) / (F·n·(n − 1))⌋, the flat share B/n × t/F
   at the nearest level and × (2 − t/F) at the farthest, linear between. For
   B ≥ 0 each share is ≥ 0, Σ ≤ B and B − Σ < n.
+- The levels of a side with one grid price g are one quote at g; its share
+  is the sum of theirs; the quotes keep the order of their first levels.
 - Size: an ask's is its share; a bid's is ⌊share·10^d_a·`DF` /
-  (price·10^d_c)⌋, at most `i64::MAX`. A size ≤ 0 is no quote; any other is
+  (g·10^d_c)⌋, at most `i64::MAX`. A size ≤ 0 is no quote; any other is
   floored to a multiple of z, and is no quote when that leaves 0.
 - A size under the minimum is dropped; every other quote keeps its size.
-- Output: the quotes and the dropped quotes, each bids then asks, nearest
-  first. Every bid is below c and every ask above it.
+- Output: the quotes, the dropped quotes and the moved levels (`moved`),
+  each bids then asks, nearest first. Every bid is below c and every ask
+  above it. With σ the venue's step, every price is a multiple of σ at it.
 - Refused, in this order: the two counts' sum > `MAX_QUOTES`; per side, the
   bid's before the ask's, t > 2F, then count ≥ 1 with near = 0 or far <
-  near; s ≤ 0 or z ≤ 0; a level price outside 1 … `i64::MAX`.
+  near; s ≤ 0 or z ≤ 0; then per level, bids then asks, nearest first: p
+  outside 1 … `i64::MAX`, σ(p) ≤ 0, g outside 1 … `i64::MAX`.
 
 ## Interfaces
 
@@ -273,7 +280,7 @@ when `--send-rpc-url` is given.
 | `run` | the same and the Deriverse execution client | refuses to start (`open_orders_at_start`, nothing sent) when the node's cache holds an open or in-flight order on the instrument; with `--cancel-resting`, mass cancels first, sent as the Exit sends them, and waited for `exit_wait_s` (an order still open then: `open_orders_at_start`) |
 | `rebalance` | the Deriverse data and execution clients | one MARKET IOC order of ⌊\|T − balance\| / inc⌋ · inc toward T (balance = the base currency's total); nothing under the venue minimum order; refused above `rebalance_max_sol`, or when the node holds an order on the instrument; prints each fill and the order's end |
 | `cancel-all` | the Deriverse data and execution clients | one mass cancel of the instrument, waited for the `cancel-all` wait (another for an order that rested after it, up to the mass cancels per exit) |
-| `draw` | none | the Ladder of `--centre` and the two sides, each `<near>,<far>,<tilt>,<budget>,<count>` (four whole numbers and a budget ≥ 0: the bid's in USDC, the ask's in SOL), at WSOL's and USDC's decimals (9, 6), on the price step `--price-step` (default step(centre)), the minimum size `--min-size` (default the venue minimum order) and the size step `--size-step` (default `draw`'s size step, Constants); prints one `bid\|ask <price> <qty>` line per quote, then one `# dropped bid\|ask <price> <qty>` line per dropped quote, at nine decimals; a ladder refused: `no ladder: <reason>` on stderr, exit 2, nothing on stdout; a ladder with a quote or a dropped quote whose price is not a multiple of step(price) is refused so, with `no ladder: a level off the venue's price grid at <price>` (the first such in output order, at nine decimals), whether the price step was given or defaulted; a centre ≤ 0 refuses the line; reads and sends nothing |
+| `draw` | none | the Ladder of `--centre` and the two sides, each `<near>,<far>,<tilt>,<budget>,<count>` (four whole numbers and a budget ≥ 0: the bid's in USDC, the ask's in SOL), at WSOL's and USDC's decimals (9, 6), its levels counted on the price step `--price-step` (default step(centre)), with σ = step, the minimum size `--min-size` (default the venue minimum order) and the size step `--size-step` (default `draw`'s size step, Constants); prints one `bid\|ask <price> <qty>` line per quote, then one `# dropped bid\|ask <price> <qty>` line per dropped quote, then one `# moved bid\|ask <from> -> <to>` line per moved level, at nine decimals, exit 0; a ladder refused: `no ladder: <reason>` on stderr, exit 2, nothing on stdout; a centre ≤ 0 refuses the line; reads and sends nothing |
 
 `run`, `rebalance` and `cancel-all` end by printing each order outstanding on
 the instrument (as in the exit, for the command's strategy) with its status and
@@ -417,14 +424,16 @@ printed.
   Default: `AdmitAll`.
 
 **Ladder** (the library's module `ladder`, which uses neither the adapter nor
-NautilusTrader): `draw(centre, bid: Side, ask: Side, venue: Venue) ->
-Result<Drawn, DrawError>` (Ladder, above); `Side { near, far, tilt, budget,
-count }`; `Venue { price_step, size_step, min_size, asset_decs, crncy_decs }`;
-`Drawn { quotes, dropped }`, each a list of `Quote { side, price, size }`, side
-`BID` (0) or `ASK` (1), the venue's; `DrawError` `TooManyQuotes(sum)`,
-`Tilt(t)`, `Levels { near, far }`, `Step(step)`, `NoPrice`, the refusals of
-Ladder; `levels(near, far, count)`, `level_price(centre, side, level,
-step)` (held to `i64`'s bounds) and `shares(budget, n, tilt)`, its formulas.
+NautilusTrader): `draw(centre, bid: Side, ask: Side, venue: Venue, step_at:
+&dyn Fn(i64) -> i64) -> Result<Drawn, DrawError>` (Ladder, above; `step_at`
+is σ); `Side { near, far, tilt, budget, count }`; `Venue { price_step,
+size_step, min_size, asset_decs, crncy_decs }`; `Drawn { quotes, dropped,
+moved }`, `quotes` and `dropped` each a list of `Quote { side, price, size }`,
+`moved` a list of `Moved { side, from, to }`, side `BID` (0) or `ASK` (1), the
+venue's; `DrawError` `TooManyQuotes(sum)`, `Tilt(t)`, `Levels { near, far }`,
+`Step(step)`, `NoPrice`, the refusals of Ladder; `levels(near, far, count)`,
+`level_price(centre, side, level, step)` (held to `i64`'s bounds) and
+`shares(budget, n, tilt)`, its formulas.
 
 ## Invariants
 

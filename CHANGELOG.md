@@ -10,19 +10,22 @@
   default.
 
 - **`examples/quoter`: a ladder drawn from numbers, the module `ladder` and the command
-  `drv-quoter draw`.** `ladder::draw(centre, bid, ask, venue)` gives, per side, `count` levels
-  equally spaced from `near` to `far` (level 1 the nearest step price strictly beyond the
-  centre; equal levels merged), sizes linear from `tilt` to 2 − `tilt` times the flat share of
-  the side's budget (an ask's budget in the asset, a bid's in the quote currency, each bid sized
-  at its own price), floored to the size step; a size under the minimum comes back in
-  `dropped`; bids then asks, nearest first, at most 32 quotes (`MAX_QUOTES`), in raw integer
-  units. Refused: more than 32, a tilt above 2·`TILT_FLAT`, a side's levels out of order, a step
-  ≤ 0, a level with no price (`DrawError`). The module uses neither the adapter nor
-  NautilusTrader. `drv-quoter draw --centre <price> --bid <near>,<far>,<tilt>,<budget>,<count>
-  --ask … [--price-step] [--min-size] [--size-step]` prints one `bid|ask <price> <qty>` line per
-  quote and one `# dropped …` line per dropped quote; it refuses a ladder with a quote or a dropped
-  quote whose price is off the venue's price grid at that price (`draw` prices every level on the one step it is
-  given, and the venue's step changes with the price); it reads and sends nothing.
+  `drv-quoter draw`.** `ladder::draw(centre, bid, ask, venue, step_at)` gives, per side,
+  `count` levels equally spaced from `near` to `far` on the ladder's price step (level 1 the
+  nearest step price strictly beyond the centre; equal levels merged), each moved onto the
+  venue's grid at its price as the venue moves an order's price (a bid floored, an ask raised,
+  to a multiple of `step_at(price)`), every move reported in `moved`; levels of a side that land
+  on one price are one quote of their summed shares. Sizes are linear from `tilt` to 2 − `tilt`
+  times the flat share of the side's budget (an ask's budget in the asset, a bid's in the quote
+  currency, each bid sized at its own grid price), floored to the size step; a size under the
+  minimum comes back in `dropped`; bids then asks, nearest first, at most 32 quotes
+  (`MAX_QUOTES`), in raw integer units. Refused: more than 32, a tilt above 2·`TILT_FLAT`, a
+  side's levels out of order, a step ≤ 0, a level with no price (`DrawError`). The module uses
+  neither the adapter nor NautilusTrader. `drv-quoter draw --centre <price> --bid
+  <near>,<far>,<tilt>,<budget>,<count> --ask … [--price-step] [--min-size] [--size-step]`, on
+  the venue's step function, prints one `bid|ask <price> <qty>` line per quote, one `# dropped …`
+  line per dropped quote and one `# moved bid|ask <from> -> <to>` line per moved level; it reads
+  and sends nothing.
 
 - **`send_rpc_url`, `send_api_key_path` and `skip_preflight`, execution-config keys: transactions
   sent through an endpoint of their own, and a first send that skips the endpoint's

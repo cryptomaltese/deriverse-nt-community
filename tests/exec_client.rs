@@ -35,10 +35,10 @@ use nautilus_common::messages::execution::{
     ModifyOrder, QueryAccount, QueryOrder, SubmitOrder, SubmitOrderList,
 };
 use nautilus_common::messages::{ExecutionEvent, ExecutionReport};
-use nautilus_core::{UnixNanos, UUID4};
+use nautilus_core::{Params, UnixNanos, UUID4};
 use nautilus_model::enums::{
-    AccountType, AssetClass, LiquiditySide, OmsType, OrderSide, OrderStatus, TimeInForce,
-    TriggerType,
+    AccountType, AssetClass, ContingencyType, LiquiditySide, OmsType, OrderSide, OrderStatus,
+    TimeInForce, TriggerType,
 };
 use nautilus_model::events::{
     AccountState, OrderAccepted, OrderCanceled, OrderEventAny, OrderPendingCancel,
@@ -88,7 +88,7 @@ use deriverse_nt::tx::send::{
 
 use bytemuck::Zeroable;
 use drv_models::instruction_data::{
-    SpotMassCancelData, SpotOrderCancelData, SpotQuotesReplaceData,
+    SpotMassCancelData, SpotOrderCancelData, SpotQuotesReplaceData, SpotQuotesReplaceDataV2,
 };
 use drv_models::log::{
     log_type, PlaceSwapOrderReport, SpotFeesReport, SpotFillOrderReport, SpotMassCancelReport,
@@ -101,6 +101,8 @@ use drv_models::state::instrument::InstrAccountHeader;
 use drv_models::state::spots::spot_infos::SpotClientInfo;
 use drv_models::state::types::account_type::AccountType as DrvAccountType;
 use drv_models::state::types::quote_status::QuoteOrder;
+use drv_models::state::types::quote_status_v2::QuoteOrderPacked;
+use drv_models::state::types::OrderSide as DrvSide;
 use drv_models::state::types::{AssetRecord, AssetType, CappedI64};
 
 use common::{
@@ -12993,4 +12995,727 @@ async fn a_quantity_at_or_below_the_filled_one_and_a_batch_while_disconnected_ar
             ),
         ]
     );
+}
+
+// ── Client: a mass replace (spec §1.9 Mass replace) ──
+
+/// 0.02, raw: each ladder order's quantity.
+const LADDER_QTY_RAW: i64 = 20_000_000;
+
+/// A preflight refusal of quotes that cross (323).
+const CROSSED: &str = "Transaction simulation failed: custom program error: 0x143";
+
+fn crossed_refusal() -> SendError {
+    SendError::Definitive {
+        reason: CROSSED.to_string(),
+        err: Some(instruction_error(2, 323)),
+    }
+}
+
+/// A post-only GTC limit order of 0.02 at `px`.
+fn ladder_order(id: &str, spot: InstrumentId, side: OrderSide, px: &str) -> OrderAny {
+    let post_only = Flags {
+        post_only: true,
+        ..NO_FLAGS
+    };
+    limit_at(
+        id,
+        spot,
+        side,
+        Quantity::from("0.020000000"),
+        Price::from(px),
+        TimeInForce::Gtc,
+        post_only,
+    )
+}
+
+/// Ask A1 55.665, bid B1 54.555, ask A2 55.775, bid B2 54.445, their ids
+/// `{prefix}-A1` and so on: quote order B1, B2, A1, A2.
+fn interleaved_ladder(prefix: &str, spot: InstrumentId) -> [OrderAny; 4] {
+    [
+        ladder_order(&format!("{prefix}-A1"), spot, OrderSide::Sell, "55.665"),
+        ladder_order(&format!("{prefix}-B1"), spot, OrderSide::Buy, "54.555"),
+        ladder_order(&format!("{prefix}-A2"), spot, OrderSide::Sell, "55.775"),
+        ladder_order(&format!("{prefix}-B2"), spot, OrderSide::Buy, "54.445"),
+    ]
+}
+
+/// The params of a mass replace.
+fn mass_params() -> Option<Params> {
+    let params = serde_json::json!({"deriverse_mass_replace": true});
+    Some(serde_json::from_value(params).expect("params"))
+}
+
+/// Cache `orders`, then submit them as one list with `params`.
+fn submit_list(
+    client: &DeriverseExecutionClient,
+    cache: &Rc<RefCell<Cache>>,
+    orders: &[OrderAny],
+    params: Option<Params>,
+) {
+    for order in orders {
+        cache
+            .borrow_mut()
+            .add_order(order.clone(), None, Some(exec_client_id()), false)
+            .expect("cache order");
+    }
+    let list = OrderList::new(
+        OrderListId::from("OL-1"),
+        orders[0].instrument_id(),
+        strategy_id(),
+        orders.iter().map(Order::client_order_id).collect(),
+        UnixNanos::default(),
+    );
+    client
+        .submit_order_list(SubmitOrderList::new(
+            trader_id(),
+            Some(exec_client_id()),
+            strategy_id(),
+            list,
+            orders.iter().map(|o| o.init_event().clone()).collect(),
+            None,
+            None,
+            params,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+        ))
+        .expect("submit_order_list is Ok");
+}
+
+/// The `SpotQuotesReplaceV2` of sent transaction `index`: its head, and each
+/// quote's `(side, price, quantity)`, raw: the packed values times their
+/// ticks.
+fn sent_mass_replace(
+    rpc: &ScriptedRpc,
+    index: usize,
+) -> (SpotQuotesReplaceDataV2, Vec<(u8, i64, i64)>) {
+    let data = sent_venue_data(rpc, index);
+    let head: SpotQuotesReplaceDataV2 = bytemuck::pod_read_unaligned(&data[..32]);
+    assert_eq!(data.len(), 32 + 8 * usize::from(head.quotes_amount));
+    let quotes = head
+        .quote_sides_iter()
+        .zip(data[32..].chunks(8))
+        .map(|(entry, q)| {
+            let q: QuoteOrderPacked = bytemuck::pod_read_unaligned(q);
+            (
+                u8::from(entry.quote_side == DrvSide::Ask),
+                i64::from(q.price) * head.price_tick,
+                i64::from(q.qty) * head.qty_tick,
+            )
+        })
+        .collect();
+    (head, quotes)
+}
+
+/// `(kind, client_order_id)` per event.
+fn named(events: &[OrderEventAny]) -> Vec<(&'static str, String)> {
+    shape(events)
+        .into_iter()
+        .zip(events)
+        .map(|((kind, _), e)| (kind, e.client_order_id().to_string()))
+        .collect()
+}
+
+/// `(kind, id)` of `kind` per id in `ids`.
+fn each(kind: &'static str, ids: &[&str]) -> Vec<(&'static str, String)> {
+    ids.iter().map(|id| (kind, (*id).to_string())).collect()
+}
+
+/// The reason of each `OrderRejected` in `events`.
+fn rejected_reasons(events: &[OrderEventAny]) -> Vec<String> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            OrderEventAny::Rejected(r) => Some(r.reason.to_string()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Submit `orders` as one mass replace: each is denied with its reason in
+/// `reasons`, and nothing else is emitted, read, signed, sent or recorded.
+async fn assert_list_denied(
+    client: &DeriverseExecutionClient,
+    rx: &mut UnboundedReceiver<ExecutionEvent>,
+    cache: &Rc<RefCell<Cache>>,
+    rpc: &ScriptedRpc,
+    orders: &[OrderAny],
+    reasons: &[&str],
+) {
+    let calls = |rpc: &ScriptedRpc| {
+        (
+            rpc.calls(Method::GetLatestBlockhash),
+            rpc.calls(Method::SendTransaction),
+            rpc.account_calls().len(),
+        )
+    };
+    let (before, in_flight) = (calls(rpc), client.in_flight());
+    submit_list(client, cache, orders, mass_params());
+    let events = order_events(rx, orders.len()).await;
+    assert_eq!(events.len(), orders.len(), "{events:?}");
+    assert_eq!(reasons.len(), orders.len());
+    for ((one, order), reason) in events.chunks(1).zip(orders).zip(reasons) {
+        assert_eq!(
+            denied_reason(one, order.client_order_id()),
+            *reason,
+            "{}",
+            order.client_order_id()
+        );
+    }
+    assert_eq!(calls(rpc), before, "nothing read, signed or sent");
+    assert_eq!(client.in_flight(), in_flight, "no ledger entry");
+}
+
+/// Spec §1.4 and §1.9 Mass replace: a list whose `deriverse_mass_replace`
+/// is not JSON `true` is no mass replace: each order is denied as before.
+#[tokio::test]
+async fn a_list_with_the_parameter_not_true_is_denied_as_one_order_per_transaction() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let (client, mut rx, cache) = connected(rpc.clone()).await;
+    for (n, value) in [serde_json::json!("true"), serde_json::json!(false)]
+        .into_iter()
+        .enumerate()
+    {
+        let params: Params =
+            serde_json::from_value(serde_json::json!({"deriverse_mass_replace": value}))
+                .expect("params");
+        let orders = [
+            ladder_order(&format!("L{n}-B1"), spot, OrderSide::Buy, "54.555"),
+            ladder_order(&format!("L{n}-A1"), spot, OrderSide::Sell, "55.665"),
+        ];
+        submit_list(&client, &cache, &orders, Some(params));
+        let events = order_events(&mut rx, 2).await;
+        assert_eq!(events.len(), 2, "{events:?}");
+        for (one, order) in events.chunks(1).zip(&orders) {
+            assert_eq!(
+                denied_reason(one, order.client_order_id()),
+                "UNSUPPORTED_ORDER_LIST: one order per transaction"
+            );
+        }
+    }
+    assert_nothing_sent(&rpc);
+    assert_eq!(client.in_flight(), 0);
+}
+
+/// Spec §1.9 Mass replace, the deny rows: each denies the whole list, with
+/// the reasons of its row, before any RPC call.
+#[tokio::test]
+async fn every_mass_replace_deny_row_denies_the_whole_list_with_no_rpc() {
+    let spot = spot_id().await;
+    let unknown = InstrumentId::from("BONK-USDC.DERIVERSE");
+    let list = "UNSUPPORTED_ORDER_LIST";
+    let other = format!("{list}: another order was denied");
+
+    // Row 1: not connected.
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let (offline, mut rx, cache) = test_client(rpc.clone());
+    let orders = [
+        ladder_order("R1-B1", spot, OrderSide::Buy, "54.555"),
+        ladder_order("R1-A1", spot, OrderSide::Sell, "55.665"),
+    ];
+    let not_connected = "SUBMIT_FAILED: not connected";
+    assert_list_denied(
+        &offline,
+        &mut rx,
+        &cache,
+        &rpc,
+        &orders,
+        &[not_connected; 2],
+    )
+    .await;
+    assert_eq!(offline.task_count(), 0);
+
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let (client, mut rx, cache) = connected(rpc.clone()).await;
+    // Row 2: more than 32 orders; orders on two instruments.
+    let many: Vec<OrderAny> = (0..33)
+        .map(|i| ladder_order(&format!("R2-{i}"), spot, OrderSide::Buy, "54.555"))
+        .collect();
+    let more = format!("{list}: more than 32 orders");
+    let reasons = vec![more.as_str(); 33];
+    assert_list_denied(&client, &mut rx, &cache, &rpc, &many, &reasons).await;
+    let two = [
+        ladder_order("R2-X", unknown, OrderSide::Buy, "54.555"),
+        ladder_order("R2-S", spot, OrderSide::Sell, "55.665"),
+    ];
+    let instruments = format!("{list}: orders on two instruments");
+    assert_list_denied(
+        &client,
+        &mut rx,
+        &cache,
+        &rpc,
+        &two,
+        &[instruments.as_str(); 2],
+    )
+    .await;
+    // Row 3: an order a §1.4 row denies; the others are denied with it.
+    let reduce = Flags {
+        post_only: true,
+        reduce_only: true,
+        ..NO_FLAGS
+    };
+    let four = [
+        ladder_order("R3-B1", spot, OrderSide::Buy, "54.555"),
+        limit_at(
+            "R3-A1",
+            spot,
+            OrderSide::Sell,
+            Quantity::from("0.020000000"),
+            Price::from("55.665"),
+            TimeInForce::Gtc,
+            reduce,
+        ),
+        ladder_order("R3-B2", spot, OrderSide::Buy, "54.445"),
+        ladder_order("R3-A2", spot, OrderSide::Sell, "55.775"),
+    ];
+    let reasons = [
+        other.as_str(),
+        "UNSUPPORTED_REDUCE_ONLY",
+        other.as_str(),
+        other.as_str(),
+    ];
+    assert_list_denied(&client, &mut rx, &cache, &rpc, &four, &reasons).await;
+    // Row 4: not post-only; contingent.
+    let plain = [
+        gtc("R4-B1", spot, OrderSide::Buy),
+        ladder_order("R4-A1", spot, OrderSide::Sell, "55.665"),
+    ];
+    let not_post_only = format!("{list}: not a post-only GTC limit order");
+    assert_list_denied(
+        &client,
+        &mut rx,
+        &cache,
+        &rpc,
+        &plain,
+        &[not_post_only.as_str(), other.as_str()],
+    )
+    .await;
+    let oto = OrderAny::Limit(LimitOrder::new(
+        trader_id(),
+        strategy_id(),
+        spot,
+        ClientOrderId::from("R4-OTO"),
+        OrderSide::Buy,
+        Quantity::from("0.020000000"),
+        Price::from("54.555"),
+        TimeInForce::Gtc,
+        None,
+        true,
+        false,
+        false,
+        None,
+        None,
+        None,
+        Some(ContingencyType::Oto),
+        None,
+        Some(vec![ClientOrderId::from("R4-CHILD")]),
+        None,
+        None,
+        None,
+        None,
+        None,
+        UUID4::new(),
+        UnixNanos::default(),
+    ));
+    let contingent = [oto, ladder_order("R4-A2", spot, OrderSide::Sell, "55.665")];
+    let reason = format!("{list}: contingent order");
+    assert_list_denied(
+        &client,
+        &mut rx,
+        &cache,
+        &rpc,
+        &contingent,
+        &[reason.as_str(), other.as_str()],
+    )
+    .await;
+    // Row 5: no tick carries both prices in a u32.
+    let fine = [
+        ladder_order("R5-B1", spot, OrderSide::Buy, "54.875000001"),
+        ladder_order("R5-B2", spot, OrderSide::Buy, "54.875"),
+    ];
+    let ticks = format!("{list}: a price or a quantity the ticks cannot carry");
+    assert_list_denied(&client, &mut rx, &cache, &rpc, &fine, &[ticks.as_str(); 2]).await;
+    assert_nothing_sent(&rpc);
+
+    // Row 6: a submit on the instrument, sent and not landed.
+    let pending = SendScript {
+        status: Seq::of([None]),
+        transaction: Seq::of([None]),
+        epoch: Seq::of([(SLOT_A, BLOCKHASH_LVBH)]),
+        searched: Seq::of([(SLOT_A, None)]),
+    };
+    rpc.set_send_scripts(vec![pending]);
+    submit(&client, &cache, &gtc("R6-SUBMIT", spot, OrderSide::Buy));
+    eventually(|| client.in_flight() == 1).await;
+    drained_orders(&mut rx);
+    let open = format!("{list}: a placement open on the instrument");
+    let orders = [
+        ladder_order("R6-B1", spot, OrderSide::Buy, "54.555"),
+        ladder_order("R6-A1", spot, OrderSide::Sell, "55.665"),
+    ];
+    assert_list_denied(&client, &mut rx, &cache, &rpc, &orders, &[open.as_str(); 2]).await;
+
+    // Row 7: 33 entries on the instrument, taken at `connect`.
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let resting: Vec<(i64, u8, i64, i64)> = (0..33)
+        .map(|i| {
+            let side = u8::from(i % 2 == 1);
+            let price = if side == 0 {
+                54_000_000_000
+            } else {
+                56_000_000_000
+            };
+            (800 + i, side, LADDER_QTY_RAW, price - i * 5_000_000)
+        })
+        .collect();
+    script_order_state(&rpc, &primary_address().await, 900, 5_000, &resting);
+    let (client, mut rx, cache) = connected(rpc.clone()).await;
+    assert_eq!(client.table().entries.len(), 33);
+    let orders = [
+        ladder_order("R7-B1", spot, OrderSide::Buy, "54.555"),
+        ladder_order("R7-A1", spot, OrderSide::Sell, "55.665"),
+    ];
+    let resting_33 = format!("{list}: more than 32 orders resting");
+    assert_list_denied(
+        &client,
+        &mut rx,
+        &cache,
+        &rpc,
+        &orders,
+        &[resting_33.as_str(); 2],
+    )
+    .await;
+    assert_nothing_sent(&rpc);
+}
+
+/// Spec §1.9 Mass replace: an admitted list emits `OrderSubmitted` per
+/// order in list order, and is one transaction carrying one
+/// `SpotQuotesReplaceV2` with `MassCancel`, order type 3, its quotes bids
+/// first, each side in list order. Refused at preflight here: each order's
+/// `OrderRejected`, in quote order.
+#[tokio::test]
+async fn an_admitted_list_is_one_instruction_88_bids_first_in_list_order() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let (client, mut rx, cache) = connected(rpc.clone()).await;
+    rpc.push_send(Err(crossed_refusal()));
+    submit_list(
+        &client,
+        &cache,
+        &interleaved_ladder("L", spot),
+        mass_params(),
+    );
+    assert_eq!(
+        named(&drained_orders(&mut rx)),
+        each("Submitted", &["L-A1", "L-B1", "L-A2", "L-B2"])
+    );
+    let events = settled(&client, &mut rx).await;
+    assert_eq!(
+        named(&events),
+        each("Rejected", &["L-B1", "L-B2", "L-A1", "L-A2"])
+    );
+    assert_eq!(rejected_reasons(&events), [CROSSED; 4]);
+    assert_eq!(rpc.sent().len(), 1);
+    let (head, quotes) = sent_mass_replace(&rpc, 0);
+    assert_eq!(
+        (
+            head.tag,
+            head.bump,
+            head.order_type,
+            head.config.0,
+            head.quotes_amount,
+            head.instr_id.0
+        ),
+        (88, 0, 3, 1, 4, 0)
+    );
+    assert_eq!(
+        quotes,
+        [
+            (0, 54_555_000_000, LADDER_QTY_RAW),
+            (0, 54_445_000_000, LADDER_QTY_RAW),
+            (1, 55_665_000_000, LADDER_QTY_RAW),
+            (1, 55_775_000_000, LADDER_QTY_RAW),
+        ]
+    );
+    assert_eq!(
+        hex::encode(sent_venue_data(&rpc, 0)),
+        "580003010c0000000000000004000000404b4c0000000000002d3101000000009f2a000001000000892a0000010000007d2b000001000000932b000001000000"
+    );
+}
+
+/// Spec §1.9 Mass replace, the Submit rows: a preflight refusal rejects each
+/// order, in quote order, with the endpoint's reason; the table is as it
+/// was, and the next list is admitted and sent.
+#[tokio::test]
+async fn a_refused_mass_replace_rejects_every_order_and_leaves_the_table() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let (client, mut rx, cache) = with_two_resting_orders(&rpc, vec![]).await;
+    let table = client.table().entries;
+    rpc.push_send(Err(crossed_refusal()));
+    submit_list(
+        &client,
+        &cache,
+        &interleaved_ladder("L", spot),
+        mass_params(),
+    );
+    let events = settled(&client, &mut rx).await;
+    let mut want = each("Submitted", &["L-A1", "L-B1", "L-A2", "L-B2"]);
+    want.extend(each("Rejected", &["L-B1", "L-B2", "L-A1", "L-A2"]));
+    assert_eq!(named(&events), want);
+    assert_eq!(rejected_reasons(&events), [CROSSED; 4]);
+    assert_eq!(client.table().entries, table);
+    assert_eq!(client.in_flight(), 0, "terminal");
+
+    rpc.push_send(Err(crossed_refusal()));
+    let next = [
+        ladder_order("M-B1", spot, OrderSide::Buy, "54.550"),
+        ladder_order("M-A1", spot, OrderSide::Sell, "55.660"),
+    ];
+    submit_list(&client, &cache, &next, mass_params());
+    let events = settled(&client, &mut rx).await;
+    let mut want = each("Submitted", &["M-B1", "M-A1"]);
+    want.extend(each("Rejected", &["M-B1", "M-A1"]));
+    assert_eq!(named(&events), want);
+    assert_eq!(
+        rpc.sent().len(),
+        4,
+        "the two resting orders', the two lists'"
+    );
+}
+
+/// Spec §1.9 Mass replace, the Submit rows: landed with a program error,
+/// each order is `OrderRejected(DERIVERSE_PROGRAM_ERROR: <e>)`.
+#[tokio::test]
+async fn a_mass_replace_landing_with_a_program_error_rejects_every_order() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let on_chain = instruction_error(2, 132);
+    rpc.set_send_scripts(vec![SendScript::confirmed_err(
+        TX_SLOT + 1,
+        vec![],
+        Some(on_chain.clone()),
+    )]);
+    let (client, mut rx, cache) = connected(rpc.clone()).await;
+    let orders = [
+        ladder_order("L-B1", spot, OrderSide::Buy, "54.555"),
+        ladder_order("L-A1", spot, OrderSide::Sell, "55.665"),
+    ];
+    submit_list(&client, &cache, &orders, mass_params());
+    let events = settled(&client, &mut rx).await;
+    let mut want = each("Submitted", &["L-B1", "L-A1"]);
+    want.extend(each("Rejected", &["L-B1", "L-A1"]));
+    assert_eq!(named(&events), want);
+    let reason = format!("{DERIVERSE_PROGRAM_ERROR}: {on_chain}");
+    assert_eq!(rejected_reasons(&events), [reason.clone(), reason]);
+    assert_eq!(client.in_flight(), 0, "terminal");
+}
+
+/// Spec §1.9 Mass replace, the Submit rows: a transaction that never lands
+/// cancels each order with no venue order id, in quote order; its ledger
+/// entry is pruned.
+#[tokio::test(start_paused = true)]
+async fn an_expired_mass_replace_cancels_every_order_without_venue_id_and_is_pruned() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let mut script = SendScript::expires();
+    script.epoch = Seq::of([(SLOT_A, BLOCKHASH_LVBH), (SLOT_A, BLOCKHASH_LVBH + 1)]);
+    script.searched = Seq::of([
+        (SLOT_A + ROOTING_MARGIN_SLOTS - 1, None),
+        (SLOT_A + ROOTING_MARGIN_SLOTS, None),
+    ]);
+    rpc.set_send_scripts(vec![script]);
+    let (client, mut rx, cache) = connected(rpc.clone()).await;
+    let orders = [
+        ladder_order("L-A1", spot, OrderSide::Sell, "55.665"),
+        ladder_order("L-B1", spot, OrderSide::Buy, "54.555"),
+    ];
+    submit_list(&client, &cache, &orders, mass_params());
+    let events = settled(&client, &mut rx).await;
+    let mut want = each("Submitted", &["L-A1", "L-B1"]);
+    want.extend(each("Canceled", &["L-B1", "L-A1"]));
+    assert_eq!(named(&events), want);
+    assert!(
+        events.iter().all(|e| e.venue_order_id().is_none()),
+        "{events:?}"
+    );
+    assert_eq!(client.in_flight(), 0, "pruned");
+    assert_eq!(rpc.calls(Method::GetTransaction), 0);
+}
+
+/// Spec §1.9 Mass replace, the pre-send row: a blockhash error rejects each
+/// order with `DERIVERSE_SUBMIT_ERROR: <e>`, nothing is sent, and the
+/// instrument's reservation ends: the next list is sent.
+#[tokio::test]
+async fn a_mass_replace_that_cannot_be_signed_rejects_every_order_and_releases_its_instrument() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let (client, mut rx, cache) = connected(rpc.clone()).await;
+    rpc.fail_blockhash();
+    submit_list(
+        &client,
+        &cache,
+        &interleaved_ladder("L", spot),
+        mass_params(),
+    );
+    let events = settled(&client, &mut rx).await;
+    let mut want = each("Submitted", &["L-A1", "L-B1", "L-A2", "L-B2"]);
+    want.extend(each("Rejected", &["L-B1", "L-B2", "L-A1", "L-A2"]));
+    assert_eq!(named(&events), want);
+    for reason in rejected_reasons(&events) {
+        assert!(
+            reason.starts_with(&format!("{DERIVERSE_SUBMIT_ERROR}: ")),
+            "{reason}"
+        );
+    }
+    assert_eq!(rpc.calls(Method::SendTransaction), 0, "nothing sent");
+    assert_eq!(client.in_flight(), 0);
+
+    rpc.restore_blockhash();
+    rpc.push_send(Err(crossed_refusal()));
+    submit_list(
+        &client,
+        &cache,
+        &interleaved_ladder("M", spot),
+        mass_params(),
+    );
+    let events = settled(&client, &mut rx).await;
+    assert_eq!(rejected_reasons(&events), [CROSSED; 4]);
+    assert_eq!(rpc.sent().len(), 1);
+}
+
+/// Spec §1.9 Mass replace, the reservation: an admitted list reserves its
+/// instrument in the step that checks it. A second list, while the first
+/// waits for its blockhash before its ledger entry, is denied whole; the
+/// first is then sent, alone.
+#[tokio::test(start_paused = true)]
+async fn a_second_list_before_the_first_is_recorded_is_denied_open() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let (client, mut rx, cache) = connected(rpc.clone()).await;
+    rpc.push_send(Err(crossed_refusal()));
+    rpc.delay_blockhash_reads(Duration::from_millis(1_500));
+    let blockhashes = rpc.calls(Method::GetLatestBlockhash);
+    submit_list(
+        &client,
+        &cache,
+        &interleaved_ladder("L", spot),
+        mass_params(),
+    );
+    eventually(|| rpc.calls(Method::GetLatestBlockhash) == blockhashes + 1).await;
+    assert_eq!(client.in_flight(), 0, "no ledger entry yet");
+    assert_eq!(
+        named(&drained_orders(&mut rx)),
+        each("Submitted", &["L-A1", "L-B1", "L-A2", "L-B2"])
+    );
+    let open = "UNSUPPORTED_ORDER_LIST: a placement open on the instrument";
+    let second = interleaved_ladder("M", spot);
+    submit_list(&client, &cache, &second, mass_params());
+    let events = drained_orders(&mut rx);
+    assert_eq!(events.len(), 4, "{events:?}");
+    for (one, order) in events.chunks(1).zip(&second) {
+        assert_eq!(denied_reason(one, order.client_order_id()), open);
+    }
+    let events = settled(&client, &mut rx).await;
+    assert_eq!(
+        named(&events),
+        each("Rejected", &["L-B1", "L-B2", "L-A1", "L-A2"])
+    );
+    assert_eq!(rpc.sent().len(), 1, "the first list only");
+    assert_eq!(rpc.calls(Method::GetLatestBlockhash), blockhashes + 1);
+}
+
+/// Spec §1.9 Mass replace, the reservation ends when the list's task is
+/// dropped before its ledger entry: a disconnect right after the command
+/// aborts the task before it runs; its orders have their `OrderSubmitted`
+/// and nothing after. After the next `connect` a list on the instrument is
+/// sent.
+#[tokio::test]
+async fn a_mass_replace_task_aborted_before_its_ledger_entry_releases_its_instrument() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let (mut client, mut rx, cache) = connected(rpc.clone()).await;
+    let blockhashes = rpc.calls(Method::GetLatestBlockhash);
+    submit_list(
+        &client,
+        &cache,
+        &interleaved_ladder("L", spot),
+        mass_params(),
+    );
+    client.disconnect().await.unwrap();
+    // The runtime drops the aborted task's future when it next runs.
+    tokio::task::yield_now().await;
+    assert_eq!(
+        rpc.calls(Method::GetLatestBlockhash),
+        blockhashes,
+        "never ran"
+    );
+    assert_eq!(
+        named(&drained_orders(&mut rx)),
+        each("Submitted", &["L-A1", "L-B1", "L-A2", "L-B2"])
+    );
+    assert_eq!(client.in_flight(), 0);
+
+    client.connect().await.expect("reconnect");
+    drain(&mut rx);
+    rpc.push_send(Err(crossed_refusal()));
+    submit_list(
+        &client,
+        &cache,
+        &interleaved_ladder("M", spot),
+        mass_params(),
+    );
+    let events = settled(&client, &mut rx).await;
+    assert_eq!(rejected_reasons(&events), [CROSSED; 4]);
+    assert_eq!(rpc.sent().len(), 1);
+}
+
+/// Spec Invariant 17: a mass replace's retained ledger entry is re-polled at
+/// the next `connect` and resolves by its rows; its orders, in flight in the
+/// cache, are named by that entry: no warning of an order in flight with no
+/// ledger entry.
+#[tokio::test(start_paused = true)]
+async fn reconnect_repolls_a_retained_mass_replace_and_warns_of_no_order() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let (mut client, mut rx, cache) = connected(rpc.clone()).await;
+    let on_chain = instruction_error(2, 132);
+    let mut script = SendScript::confirmed_err(TX_SLOT + 1, vec![], Some(on_chain.clone()));
+    script.status = Seq::of([
+        None,
+        Some(confirmed_status(TX_SLOT + 1, Some(on_chain.clone()))),
+    ]);
+    rpc.set_send_scripts(vec![script]);
+    let orders = [
+        ladder_order("L-A1", spot, OrderSide::Sell, "55.665"),
+        ladder_order("L-B1", spot, OrderSide::Buy, "54.555"),
+    ];
+    submit_list(&client, &cache, &orders, mass_params());
+    // As a node does: the orders are in flight in the cache.
+    for e in drained_orders(&mut rx) {
+        cache.borrow_mut().update_order(&e).expect("cache event");
+    }
+    eventually(|| rpc.sent().len() == 1 && rpc.status_calls(&tx_signature(&rpc.sent()[0])) == 1)
+        .await;
+    client.disconnect().await.unwrap();
+    assert_eq!(client.in_flight(), 1, "retained across the teardown");
+    capture_logs();
+    client.connect().await.expect("reconnect");
+    let events = settled(&client, &mut rx).await;
+    assert_eq!(named(&events), each("Rejected", &["L-B1", "L-A1"]));
+    let reason = format!("{DERIVERSE_PROGRAM_ERROR}: {on_chain}");
+    assert_eq!(rejected_reasons(&events), [reason.clone(), reason]);
+    assert_eq!(
+        rpc.calls(Method::SendTransaction),
+        1,
+        "re-polled, never re-sent"
+    );
+    let warned: Vec<String> = captured_logs()
+        .into_iter()
+        .filter(|(_, msg)| msg.contains("[log:in-flight-no-ledger-entry]"))
+        .map(|(_, msg)| msg)
+        .collect();
+    assert!(warned.is_empty(), "{warned:?}");
 }

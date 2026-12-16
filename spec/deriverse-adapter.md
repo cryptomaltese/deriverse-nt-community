@@ -634,7 +634,7 @@ not read:
 | 1 | client not connected | list | `SUBMIT_FAILED: not connected` |
 | 2 | orders on two instruments; more than `MASS_REPLACE_MAX` orders | list | `UNSUPPORTED_ORDER_LIST: orders on two instruments`, `…: more than 32 orders` |
 | 3 | a §1.4 DENIED row but the order-list row, the first in row order | order | that row's |
-| 4 | not `LIMIT` + `GTC` + post-only; a `contingency_type` other than none and `NO_CONTINGENCY`, or a parent order | order | `UNSUPPORTED_ORDER_LIST: not a post-only GTC limit order`, `…: contingent order` |
+| 4 | not `LIMIT` + `GTC` + post-only; a `contingency_type`, or a parent order | order | `UNSUPPORTED_ORDER_LIST: not a post-only GTC limit order`, `…: contingent order` |
 | 5 | a price with no wire value (§1.4), or quotes `quote_ticks` (§2.3) does not carry | list | `UNSUPPORTED_ORDER_LIST: a price or a quantity the ticks cannot carry` |
 | 6 | an open placement on the instrument (Table), or the instrument reserved | list | `UNSUPPORTED_ORDER_LIST: a placement open on the instrument` |
 | 7 | more than `MASS_REPLACE_MAX` entries on the instrument | list | `UNSUPPORTED_ORDER_LIST: more than 32 orders resting` |

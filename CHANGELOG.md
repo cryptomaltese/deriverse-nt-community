@@ -10,7 +10,7 @@
   (`SpotQuotesReplaceV2`) with its `MassCancel` flag: every order of the wallet on the
   instrument goes, on both sides, orders the node did not place included, then each order of the
   list is placed, bids first, each side in list order. Each order gets `OrderSubmitted`, in list
-  order; at the landing each order taken off gets `OrderCanceled` and each order of the list
+  order; at the landing each order of the node taken off gets `OrderCanceled` and each order of the list
   `OrderAccepted`, then `OrderUpdated` when the venue placed it at another price (a price off its
   step, or a post-only price that would trade). A list the venue refuses is one `OrderRejected` per
   order, with the old orders left; one that never lands is one `OrderCanceled` per order, with no

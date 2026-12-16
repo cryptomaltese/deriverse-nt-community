@@ -339,7 +339,7 @@ use nautilus_model::enums::{
     LiquiditySide, OmsType, OrderSide, OrderStatus, OrderType, TimeInForce,
 };
 use nautilus_model::events::{
-    OrderCanceled, OrderDeniedReason, OrderEventAny, OrderFilled, OrderUpdated,
+    OrderAccepted, OrderCanceled, OrderDeniedReason, OrderEventAny, OrderFilled, OrderUpdated,
 };
 use nautilus_model::identifiers::{
     AccountId, ClientId, ClientOrderId, InstrumentId, StrategyId, TradeId, Venue, VenueOrderId,
@@ -462,6 +462,9 @@ pub enum Role {
     Cancel,
     /// A replace: the order each quote replaces, in quote order.
     Replace(Vec<OrderKey>),
+    /// A mass replace: each order's side and wire price, raw, in quote
+    /// order.
+    MassReplace(Vec<(u8, i64)>),
     /// No entry of the ledger.
     Other,
 }
@@ -483,11 +486,20 @@ pub struct Fill {
 /// `Accepted`, `Updated` and a submit's `Filled`, `Canceled` and
 /// `CanceledShort` are the submit's own order's; `Replaced`, and a replace's
 /// `Filled`, `Canceled` and `CanceledShort` under its `new`, a replace
-/// member's; the others an entry's.
+/// member's; `Listed`, and a mass replace's `Filled`, `Updated`, `Canceled`
+/// and `CanceledShort` under its `key`, a mass replace order's; the others
+/// an entry's.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Effect {
     /// `OrderAccepted(P.order_id)`.
     Accepted(OrderKey),
+    /// A mass replace's order `order` (its index in quote order) is placed
+    /// as venue order `key`, of `qty` (`P_k.qty`): its `OrderAccepted`.
+    Listed {
+        order: usize,
+        key: OrderKey,
+        qty: i64,
+    },
     /// A replace member's `OrderUpdated`: its order moves from venue order
     /// `old` to `new`, `P`'s, on `side` (`P.side`: its taker fills'), of
     /// whole quantity `quantity` (what `old` had filled, `carried`, plus
@@ -969,6 +981,13 @@ pub struct Applied {
 /// | a replace of old orders `o_1…o_n`, whole: each `C_i` names an entry; `n` tag-10 lines; each `P_i` with `ioc = 0` on `C_i`'s side; each `F_i` convertible; `N_i` iff `P_i.qty − Σ F_i.qty > 0`, with `N_i.qty` equal to it; `fees_i` convertible in a group with an `F_i` | per line, in log order: at `C_i` the entry `o_i` goes, with `TakenOffShort` when `C_i` left less than its `remaining`, one text in `errors` when more; at `P_i`, `Replaced` with `quantity = carried_i + P_i.qty`, `carried_i` = `o_i`'s `quantity − C_i.qty`; per `F_i`, `Filled` under `P_i`'s order (`fees_i` on the last); at `N_i`, the entry `{P_i.side, P_i.price, carried_i + P_i.qty, N_i.qty}`, or, for a held order, `Canceled` or `CanceledShort` in its place |
 /// | a replace, any other logs (null: no line is read) | `anomaly`: each `C_i` takes its entry off as above; each member with `P_i` on its side, `Replaced` (`carried_i` from its entry, `quantity − remaining`, without `C_i`) and one `Filled` per convertible `F_i`; no entry |
 ///
+/// | a mass replace of orders `o_1…o_n`, whole: `n` tag-10 lines, each `P_k` with `ioc = 0` on `o_k`'s side, each group admitted by the submit's first row | per order, `Listed` at `P_k`, `Filled` per `F_k`; after its group's last line, at `N_k` the entry `{P_k.side, P_k.price, P_k.qty, N_k.qty}` (a held order: `Canceled` or `CanceledShort` in its place) and `Updated` iff `P_k.price` is not `o_k`'s wire price; without `N_k`, `Canceled` iff `Σ F_k.qty < P_k.qty` |
+/// | a mass replace, any other logs (null: no line is read) | `anomaly`: `Listed` and one `Filled` per convertible `F_k` for each order with its `P_k`; no entry |
+///
+/// A mass replace's tag-17 lines under its tag-16 line are read as a
+/// cancel's of the ledger; its tag-10 lines in log order are its orders'
+/// sorted by side, side 0 first, each side in quote order.
+///
 /// A replace's lines: `C_i` = the tag-13 line naming `o_i`, read whatever
 /// its `client_id` and `seq_no`, never by the fifth row; the tag-10 lines in
 /// log order are the members' sorted by side, bids first, then in quote
@@ -1079,13 +1098,22 @@ pub fn apply(
 
     out.effects.extend(own_key.map(Effect::Accepted));
     out.placed = place.map(|p| ((p.instr_id.0, p.order_id), p.qty));
-    let of_ledger = role == Role::Cancel;
+    // A mass replace's tag-17 lines are a mass cancel's of the ledger.
+    let of_ledger = matches!(role, Role::Cancel | Role::MassReplace(_));
     // A replace's members, and whether its lines are its first row's.
     let mut quotes = match &role {
         Role::Replace(olds) => quotes(table, olds, &reports, ctxs, &mut anomalies),
         _ => Vec::new(),
     };
+    // A mass replace's orders (side, wire price) and their place groups.
+    let wire: &[(u8, i64)] = match &role {
+        Role::MassReplace(orders) => orders,
+        _ => &[],
+    };
+    let mut groups = listed(wire, &reports, ctxs, &mut anomalies);
     let whole = anomalies.is_empty();
+    // The mass replace order whose group the lines are in.
+    let mut open: Option<usize> = None;
     // The tag-16 line the lines below it are under: its client and instrument.
     let mut mass = None;
     for (i, (event, instr)) in reports.iter().enumerate() {
@@ -1107,6 +1135,24 @@ pub fn apply(
                         price: p.price,
                     });
                 }
+                let at = groups
+                    .iter()
+                    .position(|g| g.as_ref().is_some_and(|g| g.at == i));
+                if let Some(k) = at {
+                    // The group before this one has had its last line.
+                    if let Some(before) = open.replace(k).filter(|_| whole) {
+                        close_listed(table, &mut groups, before, wire, &reports, ctxs, &mut out);
+                    }
+                    if let Some(group) = groups[k].as_mut() {
+                        let key = group.new_order();
+                        group.held = table.canceled.remove(&key);
+                        out.effects.push(Effect::Listed {
+                            order: k,
+                            key,
+                            qty: p.qty,
+                        });
+                    }
+                }
             }
             DeriverseLogEvent::SwapOrder(_) => mass = None,
             DeriverseLogEvent::SpotFillOrder(f) => {
@@ -1122,6 +1168,13 @@ pub fn apply(
                 });
                 if let Some((new, fill)) = quoted {
                     out.effects.push(Effect::Filled(new, fill));
+                }
+                let listed_fill = groups.iter().flatten().find_map(|g| {
+                    let (_, fill) = g.fills.iter().find(|(at, _)| *at == i)?;
+                    Some((g.new_order(), fill.clone()?))
+                });
+                if let Some((key, fill)) = listed_fill {
+                    out.effects.push(Effect::Filled(key, fill));
                 }
                 if c == Some(f.client_id.0) {
                     maker_fill(table, f, *instr, ctxs, &mut out);
@@ -1176,6 +1229,9 @@ pub fn apply(
             _ => {}
         }
     }
+    if let Some(last) = open.filter(|_| whole) {
+        close_listed(table, &mut groups, last, wire, &reports, ctxs, &mut out);
+    }
 
     let Role::Submit { wire_price } = role else {
         // No submit: the cut or null logs, and a replace's other causes.
@@ -1199,26 +1255,7 @@ pub fn apply(
             };
             let entry = rest(table, key, rested, n.seq_no, held, &mut out);
             if entry && wire_price != Some(p.price) {
-                let update = ctxs
-                    .get(&key.0)
-                    .with_context(|| format!("instrument {} not in the venue directory", key.0))
-                    .and_then(|ctx| {
-                        let price = price_from_raw(p.price, PRICE_PRECISION)?;
-                        Ok((quantity(p.qty, ctx)?, price))
-                    });
-                match update {
-                    Ok((quantity, price)) => out.effects.push(Effect::Updated {
-                        key,
-                        quantity,
-                        price,
-                    }),
-                    Err(e) => out.errors.push(format!(
-                        "order {} rests at raw price {}, not the {wire_price:?} sent: no \
-                         OrderUpdated: {e:#}",
-                        venue_order_id(key),
-                        p.price
-                    )),
-                }
+                updated(key, &p, wire_price, ctxs, &mut out);
             }
         }
         (Some(p), None) if filled < i128::from(p.qty) => {
@@ -1228,6 +1265,38 @@ pub fn apply(
         (None, _) => out.effects.push(Effect::Canceled(None)),
     }
     out
+}
+
+/// The submit's first row's `Updated` of order `key`, which rests at
+/// `P.price` where `wire_price` was sent (spec §1.9 Apply): `P.qty` at
+/// `P.price`; one text in `errors` when they do not convert.
+fn updated(
+    key: OrderKey,
+    p: &SpotPlaceOrderReport,
+    wire_price: Option<i64>,
+    ctxs: &HashMap<u32, InstrCtx>,
+    out: &mut Applied,
+) {
+    let update = ctxs
+        .get(&key.0)
+        .with_context(|| format!("instrument {} not in the venue directory", key.0))
+        .and_then(|ctx| {
+            let price = price_from_raw(p.price, PRICE_PRECISION)?;
+            Ok((quantity(p.qty, ctx)?, price))
+        });
+    match update {
+        Ok((quantity, price)) => out.effects.push(Effect::Updated {
+            key,
+            quantity,
+            price,
+        }),
+        Err(e) => out.errors.push(format!(
+            "order {} rests at raw price {}, not the {wire_price:?} sent: no \
+             OrderUpdated: {e:#}",
+            venue_order_id(key),
+            p.price
+        )),
+    }
 }
 
 /// A placed order `key` rests as `rested`, its `N` at `n_seq_no` (spec §1.9
@@ -1441,6 +1510,145 @@ fn quotes(
         });
     }
     quotes
+}
+
+/// A mass replace's place groups (spec §1.9 Apply, the mass replace rows),
+/// one per order of `orders` (each order's side and wire price, in quote
+/// order): the tag-10 lines in log order are the orders' sorted by side,
+/// side 0 first, each side in quote order; a group runs to the next tag-10
+/// line. `None` for an order with no group on its side. Every reason the
+/// lines are not each order's first row goes to `anomalies`, in the texts
+/// of [`quotes`]. No order, no group and no text.
+fn listed(
+    orders: &[(u8, i64)],
+    reports: &[(DeriverseLogEvent, Option<u32>)],
+    ctxs: &HashMap<u32, InstrCtx>,
+    anomalies: &mut Vec<String>,
+) -> Vec<Option<Group>> {
+    let mut groups: Vec<Option<Group>> = orders.iter().map(|_| None).collect();
+    if orders.is_empty() {
+        return groups;
+    }
+    let places: Vec<usize> = (0..reports.len())
+        .filter(|&at| matches!(reports[at].0, DeriverseLogEvent::SpotPlaceOrder(_)))
+        .collect();
+    if places.len() != orders.len() {
+        anomalies.push(format!(
+            "{} SpotPlaceOrder line(s) for {} quotes",
+            places.len(),
+            orders.len()
+        ));
+    }
+    let mut by_side: Vec<usize> = (0..orders.len()).collect();
+    by_side.sort_by_key(|&k| orders[k].0);
+    for (g, (&at, &k)) in places.iter().zip(&by_side).enumerate() {
+        let DeriverseLogEvent::SpotPlaceOrder(p) = reports[at].0 else {
+            continue;
+        };
+        let new = venue_order_id((p.instr_id.0, p.order_id));
+        if p.side != orders[k].0 {
+            anomalies.push(format!(
+                "the group of {new} is on side {}: it is not its order's, quote {k} on side {}",
+                p.side, orders[k].0
+            ));
+            continue;
+        }
+        if p.ioc != 0 {
+            anomalies.push(format!("the place line of {new} has ioc = {}", p.ioc));
+        }
+        let span = (at + 1)..places.get(g + 1).copied().unwrap_or(reports.len());
+        let mut fill_at = Vec::new();
+        let mut lines = Vec::new();
+        let (mut fees, mut new_order) = (0_i128, None);
+        for j in span {
+            match reports[j].0 {
+                DeriverseLogEvent::SpotFillOrder(f) => {
+                    fill_at.push(j);
+                    lines.push(f);
+                }
+                DeriverseLogEvent::SpotNewOrder(n) if new_order.is_none() => {
+                    new_order = Some((j, n));
+                }
+                DeriverseLogEvent::SpotFees(f) => fees += i128::from(f.fees),
+                _ => {}
+            }
+        }
+        let fills = own_fills(&lines, fees, p.instr_id.0, ctxs, anomalies);
+        let left = i128::from(p.qty) - lines.iter().map(|f| i128::from(f.qty)).sum::<i128>();
+        let rests = match new_order {
+            Some((j, n)) if left > 0 && i128::from(n.qty) == left => Some(j),
+            Some((_, n)) => {
+                anomalies.push(format!(
+                    "SpotNewOrder for {} in the group of {new}: its quote admits one only for \
+                     the {left} it left",
+                    n.qty
+                ));
+                None
+            }
+            None if left > 0 => {
+                anomalies.push(format!("no SpotNewOrder for the {left} left of {new}"));
+                None
+            }
+            None => None,
+        };
+        groups[k] = Some(Group {
+            at,
+            place: p,
+            fills: fill_at.into_iter().zip(fills).collect(),
+            rests,
+            held: None,
+        });
+    }
+    groups
+}
+
+/// The effects of mass replace order `k`'s whole group after its last line
+/// (spec §1.9 Apply, the mass replace rows; the submit's first row): with
+/// `N`, the entry `{P.side, P.price, P.qty, N.qty}`, or, for a held order,
+/// its held arm, and `Updated` iff it made the entry and `P.price` is not
+/// the order's wire price; without, `Canceled` iff `Σ F.qty < P.qty`.
+fn close_listed(
+    table: &mut OrderTable,
+    groups: &mut [Option<Group>],
+    k: usize,
+    wire: &[(u8, i64)],
+    reports: &[(DeriverseLogEvent, Option<u32>)],
+    ctxs: &HashMap<u32, InstrCtx>,
+    out: &mut Applied,
+) {
+    let (Some(Some(group)), Some(&(_, wire_price))) = (groups.get_mut(k), wire.get(k)) else {
+        return;
+    };
+    let p = group.place;
+    let key = group.new_order();
+    let new = group.rests.and_then(|j| match reports[j].0 {
+        DeriverseLogEvent::SpotNewOrder(n) => Some(n),
+        _ => None,
+    });
+    let Some(n) = new else {
+        let filled: i128 = group
+            .fills
+            .iter()
+            .filter_map(|(at, _)| match reports[*at].0 {
+                DeriverseLogEvent::SpotFillOrder(f) => Some(i128::from(f.qty)),
+                _ => None,
+            })
+            .sum();
+        if filled < i128::from(p.qty) {
+            out.effects.push(Effect::Canceled(Some(key)));
+        }
+        return;
+    };
+    let rested = Entry {
+        side: p.side,
+        price: p.price,
+        quantity: p.qty,
+        remaining: n.qty,
+    };
+    let entry = rest(table, key, rested, n.seq_no, group.held.take(), out);
+    if entry && p.price != wire_price {
+        updated(key, &p, Some(wire_price), ctxs, out);
+    }
 }
 
 /// A replace's take-off line of `key` (spec §1.9 Apply, the replace rows):
@@ -2490,6 +2698,20 @@ fn open_replaces(
             Operation::Submit(_) | Operation::Cancel(_) | Operation::MassReplace(_) => None,
         })
         .collect()
+}
+
+/// Instrument `instr_id` has an open mass replace (spec §1.9 Re-base): a
+/// mass replace of the ledger on it that a poll can still resolve, neither
+/// terminal nor retained on the anomaly row.
+fn open_mass_replace(
+    ledger: &TxLedger<Operation>,
+    anomalies: &Mutex<HashSet<Operation>>,
+    instr_id: u32,
+) -> bool {
+    let anomalies = anomalies.lock().expect("anomalies lock");
+    ledger.entries().iter().any(|(op, _)| {
+        matches!(op, Operation::MassReplace(r) if r.instr_id == instr_id) && !anomalies.contains(op)
+    })
 }
 
 /// Instrument `instr_id` has an open placement (spec §1.9 Table): a
@@ -3881,7 +4103,14 @@ impl Runner {
             (Some(Operation::Replace(replace)), None) => {
                 Role::Replace(replace.members.iter().map(|m| m.old).collect())
             }
-            (Some(_), None) => Role::Cancel,
+            (Some(Operation::MassReplace(replace)), None) => Role::MassReplace(
+                replace
+                    .orders
+                    .iter()
+                    .map(|o| (o.quote.side, o.quote.price_raw))
+                    .collect(),
+            ),
+            (Some(Operation::Cancel(_) | Operation::Submit(_)), None) => Role::Cancel,
             (None, None) => Role::Other,
         };
         let at = match &op {
@@ -3979,6 +4208,34 @@ impl Runner {
                 }
             }
         }
+        // A mass replace order is the order of the venue order its `P`
+        // names: its events under that order are the order's, by its side.
+        let listed: HashMap<OrderKey, (Ident, u8)> = match &op {
+            Some(Operation::MassReplace(r)) => applied
+                .effects
+                .iter()
+                .filter_map(|e| match e {
+                    Effect::Listed { order, key, .. } => {
+                        let o = r.orders.get(*order)?;
+                        Some((*key, (o.order, o.quote.side)))
+                    }
+                    _ => None,
+                })
+                .collect(),
+            _ => HashMap::new(),
+        };
+        for e in &applied.effects {
+            if let Effect::Listed { key, qty, .. } = e {
+                if let Some((order, _)) = listed.get(key) {
+                    let placed = Placed {
+                        order: *order,
+                        quantity: *qty,
+                        anomaly: applied.anomaly.is_some(),
+                    };
+                    resting.placed.insert(*key, placed);
+                }
+            }
+        }
         // Held: no order to name, and a placement that may have placed it.
         let Resting {
             table,
@@ -4014,6 +4271,31 @@ impl Runner {
                 }
                 (Effect::CanceledShort(key, left), _) if member(key).is_some() => {
                     let order = Some(members[key].0.order);
+                    self.send_entry_report(*key, left, order, Stated::Canceled, ts);
+                }
+                (Effect::Listed { key, .. }, _) if listed.contains_key(key) => {
+                    self.emit_accepted(listed[key].0, *key, ts);
+                }
+                (Effect::Filled(key, fill), _) if listed.contains_key(key) => {
+                    let (order, side) = listed[key];
+                    let side = order_side(side);
+                    self.emit_filled(order, *key, side, fill, LiquiditySide::Taker, ts);
+                }
+                (
+                    Effect::Updated {
+                        key,
+                        quantity,
+                        price,
+                    },
+                    _,
+                ) if listed.contains_key(key) => {
+                    self.emit_updated(listed[key].0, *key, *quantity, *price, ts);
+                }
+                (Effect::Canceled(Some(key)), _) if listed.contains_key(key) => {
+                    self.emit_canceled(listed[key].0, Some(*key), ts);
+                }
+                (Effect::CanceledShort(key, left), _) if listed.contains_key(key) => {
+                    let order = Some(listed[key].0);
                     self.send_entry_report(*key, left, order, Stated::Canceled, ts);
                 }
                 (Effect::Accepted(key), Some(order)) => {
@@ -4063,6 +4345,11 @@ impl Runner {
                 }
                 (effect @ Effect::Replaced { .. }, _) => {
                     log::error!("{at}: no member to name: {effect:?} is not emitted");
+                }
+                (effect @ Effect::Listed { .. }, _) => {
+                    log::error!(
+                        "{at}: no order of a mass replace to name: {effect:?} is not emitted"
+                    );
                 }
                 (Effect::NoEntryCanceled(key, left), _) => {
                     let id = venue_order_id(*key);
@@ -4458,11 +4745,16 @@ impl Runner {
         let mut resting = self.reader.resting.lock().expect("resting lock");
         let open = self.open_placement(&resting.submits, instr_id);
         // The old orders of the open replaces: their own take-off lines
-        // take them off (spec §1.9 Re-base, the deferral).
-        let deferred: Vec<OrderKey> = open_replaces(&self.ledger, &self.anomalies)
+        // take them off (spec §1.9 Re-base, the deferral); every entry of an
+        // instrument with an open mass replace, whose tag-17 lines do.
+        let mut deferred: Vec<OrderKey> = open_replaces(&self.ledger, &self.anomalies)
             .into_iter()
             .flat_map(|r| r.members.into_iter().map(|m| m.old))
             .collect();
+        if open_mass_replace(&self.ledger, &self.anomalies, instr_id) {
+            let on = resting.table.entries.keys().filter(|key| key.0 == instr_id);
+            deferred.extend(on);
+        }
         let Resting {
             table,
             journal,
@@ -4793,6 +5085,55 @@ impl Runner {
                 self.emit_canceled(cached.order, Some(key), ts);
             }
         }
+    }
+
+    /// `OrderAccepted` of `order` under `key`'s venue order id;
+    /// `reconciliation = false`.
+    fn emit_accepted(&self, order: Ident, key: OrderKey, ts: UnixNanos) {
+        self.emitter
+            .send_order_event(OrderEventAny::Accepted(OrderAccepted::new(
+                self.emitter.trader_id(),
+                order.strategy_id,
+                order.instrument_id,
+                order.client_order_id,
+                venue_order_id(key),
+                self.emitter.account_id(),
+                UUID4::new(),
+                ts,
+                self.clock.get_time_ns(),
+                false,
+            )));
+    }
+
+    /// `OrderUpdated` of `order` under `key`'s venue order id, of `quantity`
+    /// at `price`; no causation, `reconciliation = false`.
+    fn emit_updated(
+        &self,
+        order: Ident,
+        key: OrderKey,
+        quantity: Quantity,
+        price: Price,
+        ts: UnixNanos,
+    ) {
+        let updated = OrderUpdated::new(
+            self.emitter.trader_id(),
+            order.strategy_id,
+            order.instrument_id,
+            order.client_order_id,
+            quantity,
+            UUID4::new(),
+            ts,
+            self.clock.get_time_ns(),
+            false,
+            Some(venue_order_id(key)),
+            Some(self.emitter.account_id()),
+            Some(price),
+            None,
+            None,
+            false,
+        );
+        self.emitter
+            .send_order_event(OrderEventAny::Updated(updated));
     }
 
     /// `OrderCanceled` of `order` under `key`'s venue order id; with no
@@ -6777,6 +7118,9 @@ mod tests {
             .iter()
             .map(|e| match e {
                 Effect::Accepted(k) => format!("Accepted {}", venue_order_id(*k)),
+                Effect::Listed { order, key, qty } => {
+                    format!("Listed {order} {} {qty}", venue_order_id(*key))
+                }
                 Effect::Replaced {
                     old,
                     new,

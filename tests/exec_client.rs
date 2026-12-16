@@ -107,7 +107,7 @@ use drv_models::state::types::{AssetRecord, AssetType, CappedI64};
 
 use common::{
     account_id, blockhash, capture_logs, captured_logs, client_primary_bytes, confirmed_status,
-    drain, eventually, fixture_logs, instr0_pubkey, instr_snapshot_with_tob,
+    drain, eventually, fixture_logs, instr0_pubkey, instr_snapshot_with_tob, mass_replace_lines,
     order_account_addresses, program_data_lines, script_order_state, script_order_state_row_kept,
     sent_blockhash, sent_instructions, sent_new_spot_order, signing_key, spot_client_infos_bytes,
     test_client, test_client_hinted, test_client_with, token_state_bytes, trader_id, tx_signature,
@@ -13718,4 +13718,584 @@ async fn reconnect_repolls_a_retained_mass_replace_and_warns_of_no_order() {
         .map(|(_, msg)| msg)
         .collect();
     assert!(warned.is_empty(), "{warned:?}");
+}
+
+// ── Client: applying a landed mass replace (spec §1.9 Apply) ──
+
+/// The bids-first ladder: B1 54.555, B2 54.445, A1 55.665, A2 55.775, ids
+/// `{prefix}-B1` and so on.
+fn bids_first_ladder(prefix: &str, spot: InstrumentId) -> [OrderAny; 4] {
+    [
+        ladder_order(&format!("{prefix}-B1"), spot, OrderSide::Buy, "54.555"),
+        ladder_order(&format!("{prefix}-B2"), spot, OrderSide::Buy, "54.445"),
+        ladder_order(&format!("{prefix}-A1"), spot, OrderSide::Sell, "55.665"),
+        ladder_order(&format!("{prefix}-A2"), spot, OrderSide::Sell, "55.775"),
+    ]
+}
+
+/// The venue's place of the ladder, in its log order: 801 and 802 the bids,
+/// 803 and 804 the asks, each resting whole.
+fn ladder_placed() -> [(i64, u8, i64, i64); 4] {
+    [
+        (801, 0, LADDER_QTY_RAW, 54_555_000_000),
+        (802, 0, LADDER_QTY_RAW, 54_445_000_000),
+        (803, 1, LADDER_QTY_RAW, 55_665_000_000),
+        (804, 1, LADDER_QTY_RAW, 55_775_000_000),
+    ]
+}
+
+/// The table's entries once the ladder rests whole.
+fn ladder_entries() -> BTreeMap<(u32, i64), Entry> {
+    ladder_placed()
+        .into_iter()
+        .map(|(id, side, qty, px)| ((0, id), entry(side, px, qty, qty)))
+        .collect()
+}
+
+/// `(kind, venue_order_id, client_order_id)` per event.
+fn named_at(events: &[OrderEventAny]) -> Vec<(&'static str, Option<VenueOrderId>, String)> {
+    shape(events)
+        .into_iter()
+        .zip(events)
+        .map(|((kind, v), e)| (kind, v, e.client_order_id().to_string()))
+        .collect()
+}
+
+/// Spec §1.9 Apply, the mass replace rows: landed whole, each tag-17 line
+/// takes the entry it names off (its order's `OrderCanceled`); then each
+/// order's group, bids first, is its `OrderAccepted` under the venue order
+/// its `P` names, and its entry.
+#[tokio::test]
+async fn a_mass_replace_lands_and_each_order_is_accepted_in_the_venue_s_order() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let removed = [(700, 0, QTY_RAW), (701, 1, QTY_RAW)];
+    let landed = mass_replace_lines(65, 0, &removed, &ladder_placed(), 30);
+    let scripts = vec![SendScript::confirmed(TX_SLOT + 1, landed)];
+    let (client, mut rx, cache) = with_two_resting_orders(&rpc, scripts).await;
+    submit_list(
+        &client,
+        &cache,
+        &bids_first_ladder("L", spot),
+        mass_params(),
+    );
+    let events = settled(&client, &mut rx).await;
+    let s = |v: Option<VenueOrderId>, c: &str| (v, c.to_string());
+    let shown: Vec<_> = named_at(&events)
+        .into_iter()
+        .skip(4)
+        .map(|(k, v, c)| (k, s(v, &c)))
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            ("Canceled", s(vid(700), "O-BUY")),
+            ("Canceled", s(vid(701), "O-SELL")),
+            ("Accepted", s(vid(801), "L-B1")),
+            ("Accepted", s(vid(802), "L-B2")),
+            ("Accepted", s(vid(803), "L-A1")),
+            ("Accepted", s(vid(804), "L-A2")),
+        ]
+    );
+    assert_eq!(
+        named(&events[..4]),
+        each("Submitted", &["L-B1", "L-B2", "L-A1", "L-A2"])
+    );
+    assert_eq!(client.table().entries, ladder_entries());
+    assert_eq!(client.in_flight(), 0, "terminal");
+}
+
+/// Spec §1.9 Apply, the mass replace rows: the venue logs the bids' groups
+/// first, each side in quote order, whatever the list's order: an
+/// interleaved list's orders are named by side and rank.
+#[tokio::test]
+async fn an_interleaved_list_names_each_order_by_side_and_rank() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let landed = mass_replace_lines(65, 0, &[], &ladder_placed(), 30);
+    rpc.set_send_scripts(vec![SendScript::confirmed(TX_SLOT, landed)]);
+    let (client, mut rx, cache) = connected(rpc.clone()).await;
+    submit_list(
+        &client,
+        &cache,
+        &interleaved_ladder("L", spot),
+        mass_params(),
+    );
+    let events = settled(&client, &mut rx).await;
+    assert_eq!(
+        named_at(&events[4..]),
+        [
+            ("Accepted", vid(801), "L-B1".to_string()),
+            ("Accepted", vid(802), "L-B2".to_string()),
+            ("Accepted", vid(803), "L-A1".to_string()),
+            ("Accepted", vid(804), "L-A2".to_string()),
+        ]
+    );
+    assert_eq!(client.table().entries, ladder_entries());
+}
+
+/// Spec §1.9 Apply, the submit's first row per order: an order the venue
+/// placed at another price than its wire price is `OrderAccepted`, then,
+/// after its group's last line, `OrderUpdated` at `P.price` and `P.qty`.
+#[tokio::test]
+async fn a_mass_replace_order_the_venue_placed_at_another_price_is_updated() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let mut placed = ladder_placed();
+    placed[2].3 = 55_660_000_000;
+    let landed = mass_replace_lines(65, 0, &[], &placed, 30);
+    rpc.set_send_scripts(vec![SendScript::confirmed(TX_SLOT, landed)]);
+    let (client, mut rx, cache) = connected(rpc.clone()).await;
+    submit_list(
+        &client,
+        &cache,
+        &bids_first_ladder("L", spot),
+        mass_params(),
+    );
+    let events = settled(&client, &mut rx).await;
+    assert_eq!(
+        named_at(&events[4..]),
+        [
+            ("Accepted", vid(801), "L-B1".to_string()),
+            ("Accepted", vid(802), "L-B2".to_string()),
+            ("Accepted", vid(803), "L-A1".to_string()),
+            ("Updated", vid(803), "L-A1".to_string()),
+            ("Accepted", vid(804), "L-A2".to_string()),
+        ]
+    );
+    let OrderEventAny::Updated(u) = &events[7] else {
+        panic!("{events:?}");
+    };
+    assert_eq!(
+        (
+            u.price.map(|p| p.to_string()),
+            u.quantity.to_string(),
+            u.causation_id
+        ),
+        (
+            Some("55.660000000".to_string()),
+            "0.020000000".to_string(),
+            None
+        )
+    );
+    assert_eq!(client.table().entries[&(0, 803)].price, 55_660_000_000);
+}
+
+/// Spec §1.9 Apply, the take-off wait, for a mass replace's poll: its
+/// tag-17 line left 0.05 of 700 where the table holds 0.06 (a fill of 0.01
+/// landed first). Hinted, the fill is applied during the wait: the old
+/// order's maker `OrderFilled`, then its `OrderCanceled`, then the list's
+/// orders. With no fill, the last hand-over applies it as it is: the old
+/// order's report, `CANCELED` with 0.05 filled of its 0.1, in place of its
+/// `OrderCanceled`.
+#[tokio::test(start_paused = true)]
+async fn a_short_tag_17_line_waits_then_reports_the_fill() {
+    let spot = spot_id().await;
+    let list = || {
+        [
+            ladder_order("L-B1", spot, OrderSide::Buy, "54.555"),
+            ladder_order("L-A1", spot, OrderSide::Sell, "55.665"),
+        ]
+    };
+    let placed = [
+        (801, 0, LADDER_QTY_RAW, 54_555_000_000),
+        (802, 1, LADDER_QTY_RAW, 55_665_000_000),
+    ];
+    let lines = mass_replace_lines(65, 0, &[(700, 0, 50_000_000)], &placed, 5_004);
+
+    // A hinted fill during the wait.
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let (client, mut rx, cache, feed) = hinted_with_an_order_on_chain(&rpc).await;
+    let fill = swap_logs(700, 0, 10_000_000, 56, 5_000, false);
+    landed(&rpc, "FILL", 905, fill.clone());
+    rpc.set_send_scripts(vec![SendScript::confirmed(907, lines.clone())]);
+    capture_logs();
+    submit_list(&client, &cache, &list(), mass_params());
+    eventually(|| rpc.calls(Method::GetTransaction) == 1).await;
+    let (reports, orders) = drained_reports(&mut rx);
+    assert!(reports.is_empty(), "{reports:?}");
+    assert_eq!(named(&orders), each("Submitted", &["L-B1", "L-A1"]));
+    assert_eq!(client.in_flight(), 1, "not applied yet");
+    assert!(feed.notify("FILL", 905, fill));
+    eventually(|| client.in_flight() == 0 && client.task_count() == HINTED_TASKS).await;
+    let (reports, orders) = drained_reports(&mut rx);
+    assert!(reports.is_empty(), "{reports:?}");
+    assert_eq!(
+        named_at(&orders),
+        [
+            ("Filled", vid(700), "O-REST".to_string()),
+            ("Canceled", vid(700), "O-REST".to_string()),
+            ("Accepted", vid(801), "L-B1".to_string()),
+            ("Accepted", vid(802), "L-A1".to_string()),
+        ]
+    );
+    assert_eq!(take_off_waits().len(), 2);
+
+    // No fill: the last hand-over.
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let (client, mut rx, cache) = with_a_cached_order_on_chain(&rpc).await;
+    rpc.set_send_scripts(vec![SendScript::confirmed(907, lines)]);
+    capture_logs();
+    let confirmed = tokio::time::Instant::now();
+    submit_list(&client, &cache, &list(), mass_params());
+    drained_orders(&mut rx);
+    let last = confirmed + hand_over_pause() * (HINT_ATTEMPTS - 1);
+    tokio::time::sleep_until(last - A_LITTLE).await;
+    let (reports, orders) = drained_reports(&mut rx);
+    assert!(
+        reports.is_empty() && orders.is_empty(),
+        "{reports:?} {orders:?}"
+    );
+    assert_eq!(client.in_flight(), 1, "not applied yet");
+    tokio::time::sleep_until(last + A_LITTLE).await;
+    assert_eq!(take_off_waits().len(), HINT_ATTEMPTS as usize);
+    eventually(|| client.in_flight() == 0 && client.task_count() == IDLE_TASKS).await;
+    let (reports, orders) = drained_reports(&mut rx);
+    let shown: Vec<_> = reports.iter().map(report_shown).collect();
+    assert_eq!(
+        shown,
+        [(
+            "0-700".to_string(),
+            Some("O-REST".to_string()),
+            OrderStatus::Canceled,
+            "0.100000000".to_string(),
+            "0.050000000".to_string()
+        )]
+    );
+    assert_eq!(
+        named_at(&orders),
+        [
+            ("Accepted", vid(801), "L-B1".to_string()),
+            ("Accepted", vid(802), "L-A1".to_string()),
+        ]
+    );
+}
+
+/// Spec §1.9 Apply and Re-base: an old order filled in full before the
+/// mass replace landed has no tag-17 line; after the apply it is still an
+/// entry, with no error. The next read lacks it and the venue counts one
+/// more filled order: it closes `FILLED` by its report.
+#[tokio::test(start_paused = true)]
+async fn an_old_order_filled_in_full_before_the_landing_closes_by_the_venue_s_count() {
+    let spot = spot_id().await;
+    let primary = primary_address().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let old = [(700, 0, QTY_RAW, PX_RAW), (701, 1, QTY_RAW, 78_000_000_000)];
+    common::script_order_state_counting(&rpc, &primary, 900, 5_000, &old, (7, 0));
+    let placed = [
+        (801, 0, LADDER_QTY_RAW, 54_555_000_000),
+        (802, 1, LADDER_QTY_RAW, 55_665_000_000),
+    ];
+    let landed = mass_replace_lines(65, 0, &[(700, 0, QTY_RAW)], &placed, 5_001);
+    rpc.set_send_scripts(vec![SendScript::confirmed(905, landed)]);
+    let (mut client, mut rx, cache) = test_client(rpc.clone());
+    cache_open(&cache, &gtc("O-OLD-B", spot, OrderSide::Buy), 700);
+    cache_open(&cache, &gtc("O-OLD-A", spot, OrderSide::Sell), 701);
+    client.connect().await.expect("connect");
+    drain(&mut rx);
+    capture_logs();
+    let list = [
+        ladder_order("L-B1", spot, OrderSide::Buy, "54.555"),
+        ladder_order("L-A1", spot, OrderSide::Sell, "55.665"),
+    ];
+    submit_list(&client, &cache, &list, mass_params());
+    let events = settled(&client, &mut rx).await;
+    assert_eq!(
+        named_at(&events[2..]),
+        [
+            ("Canceled", vid(700), "O-OLD-B".to_string()),
+            ("Accepted", vid(801), "L-B1".to_string()),
+            ("Accepted", vid(802), "L-A1".to_string()),
+        ]
+    );
+    let keys: Vec<i64> = client.table().entries.keys().map(|k| k.1).collect();
+    assert_eq!(keys, [701, 801, 802]);
+    assert!(captured_logs().iter().all(|(l, _)| *l != log::Level::Error));
+
+    let now = [
+        (801, 0, LADDER_QTY_RAW, 54_555_000_000),
+        (802, 1, LADDER_QTY_RAW, 55_665_000_000),
+    ];
+    common::script_order_state_counting(&rpc, &primary, 910, 5_007, &now, (7, 1));
+    tokio::time::sleep(3 * PASS).await;
+    let (reports, orders) = drained_reports(&mut rx);
+    assert!(orders.is_empty(), "{orders:?}");
+    let shown: Vec<_> = reports.iter().map(report_shown).collect();
+    assert_eq!(
+        shown,
+        [(
+            "0-701".to_string(),
+            Some("O-OLD-A".to_string()),
+            OrderStatus::Filled,
+            "0.100000000".to_string(),
+            "0.100000000".to_string()
+        )]
+    );
+    let keys: Vec<i64> = client.table().entries.keys().map(|k| k.1).collect();
+    assert_eq!(keys, [801, 802]);
+}
+
+/// Spec §1.9 Re-base, the deferral: reads taken after a mass replace
+/// landed and before it is applied keep the old entry, with no error, and
+/// leave the new orders out (an open placement); once the poll applies the
+/// mass replace, its events come and a later read settles.
+#[tokio::test(start_paused = true)]
+async fn a_read_between_a_mass_replace_landing_and_its_apply_keeps_the_old_entries() {
+    let spot = spot_id().await;
+    let primary = primary_address().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let (client, mut rx, cache) = with_a_cached_order_on_chain(&rpc).await;
+    let placed = [(801, 0, LADDER_QTY_RAW, 54_555_000_000)];
+    let mut late = SendScript::confirmed(
+        905,
+        mass_replace_lines(65, 0, &[(700, 0, 60_000_000)], &placed, 5_001),
+    );
+    let mut status = vec![None; 30];
+    status.push(Some(confirmed_status(905, None)));
+    late.status = Seq::of(status);
+    rpc.set_send_scripts(vec![late]);
+    capture_logs();
+    let list = [ladder_order("L-B1", spot, OrderSide::Buy, "54.555")];
+    submit_list(&client, &cache, &list, mass_params());
+    drained_orders(&mut rx);
+    script_order_state(&rpc, &primary, 910, 5_005, &placed);
+    tokio::time::sleep(2 * PASS + A_LITTLE).await;
+    assert!(drained_orders(&mut rx).is_empty());
+    let keys: Vec<i64> = client.table().entries.keys().map(|k| k.1).collect();
+    assert_eq!(
+        keys,
+        [700],
+        "the old entry stays; the new order is left out"
+    );
+    assert_eq!(client.table().base[&0], (910, 5_005));
+    assert_eq!(errors_holding("0-700"), Vec::<String>::new());
+    assert_eq!(drops_holding("0-700"), Vec::<String>::new());
+
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    assert_eq!(
+        named_at(&drained_orders(&mut rx)),
+        [
+            ("Canceled", vid(700), "O-REST".to_string()),
+            ("Accepted", vid(801), "L-B1".to_string()),
+        ]
+    );
+    let keys: Vec<i64> = client.table().entries.keys().map(|k| k.1).collect();
+    assert_eq!(keys, [801]);
+    assert!(client.table().base[&0].0 > 910, "a later read settled");
+    assert!(captured_logs().iter().all(|(l, _)| *l != log::Level::Error));
+}
+
+/// Spec §1.9 Apply, the mass replace's anomaly row: logs cut after the
+/// second group. The orders before the cut are `OrderAccepted`, the others
+/// get no event, no entry is made, one error names the cut, and the ledger
+/// entry is retained on the anomaly row: no open placement, so the next
+/// list is admitted and sent. A later read adopts the four resting orders,
+/// the first two under their client order ids.
+#[tokio::test(start_paused = true)]
+async fn a_mass_replace_whose_log_is_cut_accepts_the_orders_before_the_cut_and_frees_the_instrument(
+) {
+    let spot = spot_id().await;
+    let primary = primary_address().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let (client, mut rx, cache) = with_a_cached_order_on_chain(&rpc).await;
+    let whole = mass_replace_lines(65, 0, &[(700, 0, 60_000_000)], &ladder_placed(), 5_001);
+    // The invoke line, tag 16, tag 17, the first two groups; then the cut.
+    let mut cut = whole[..7].to_vec();
+    cut.push(LOG_TRUNCATED.to_string());
+    rpc.set_send_scripts(vec![SendScript::confirmed(905, cut)]);
+    capture_logs();
+    submit_list(
+        &client,
+        &cache,
+        &bids_first_ladder("L", spot),
+        mass_params(),
+    );
+    let events = settled(&client, &mut rx).await;
+    assert_eq!(
+        named_at(&events[4..]),
+        [
+            ("Canceled", vid(700), "O-REST".to_string()),
+            ("Accepted", vid(801), "L-B1".to_string()),
+            ("Accepted", vid(802), "L-B2".to_string()),
+        ]
+    );
+    assert!(client.table().entries.is_empty(), "no entry");
+    let signature = tx_signature(&rpc.sent()[0]);
+    let errors = errors_holding(&signature);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].contains("truncated"), "{errors:?}");
+    assert_eq!(client.in_flight(), 1, "retained");
+
+    rpc.push_send(Err(crossed_refusal()));
+    let next = [
+        ladder_order("M-B1", spot, OrderSide::Buy, "54.550"),
+        ladder_order("M-A1", spot, OrderSide::Sell, "55.660"),
+    ];
+    submit_list(&client, &cache, &next, mass_params());
+    let events = settled(&client, &mut rx).await;
+    assert_eq!(rejected_reasons(&events), [CROSSED; 2]);
+    assert_eq!(rpc.sent().len(), 2);
+
+    let resting: Vec<(i64, u8, i64, i64)> = ladder_placed().to_vec();
+    script_order_state(&rpc, &primary, 910, 5_010, &resting);
+    tokio::time::sleep(3 * PASS).await;
+    let (reports, _) = drained_reports(&mut rx);
+    let adopted: Vec<(String, Option<String>)> = reports
+        .iter()
+        .map(|r| {
+            let (v, c, ..) = report_shown(r);
+            (v, c)
+        })
+        .collect();
+    assert_eq!(
+        adopted,
+        [
+            ("0-801".to_string(), Some("L-B1".to_string())),
+            ("0-802".to_string(), Some("L-B2".to_string())),
+            ("0-803".to_string(), None),
+            ("0-804".to_string(), None),
+        ]
+    );
+}
+
+/// Spec §1.9 Apply: a mass replace that lands with null logs gives no
+/// event; its ledger entry is retained, one error, and the table stays.
+#[tokio::test]
+async fn a_mass_replace_with_null_logs_is_retained_with_no_event() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let scripts = vec![SendScript::confirmed(TX_SLOT + 1, vec![])];
+    let (client, mut rx, cache) = with_resting_order(&rpc, scripts).await;
+    capture_logs();
+    submit_list(
+        &client,
+        &cache,
+        &bids_first_ladder("L", spot),
+        mass_params(),
+    );
+    let events = settled(&client, &mut rx).await;
+    assert_eq!(
+        named(&events),
+        each("Submitted", &["L-B1", "L-B2", "L-A1", "L-A2"])
+    );
+    let signature = tx_signature(&rpc.sent()[1]);
+    assert_eq!(errors_holding(&signature).len(), 1);
+    assert_eq!(client.in_flight(), 1, "retained");
+    assert_eq!(client.table().entries, the_resting_entry());
+}
+
+/// Spec §1.9 Apply, a held order: a mass cancel of the ledger, applied
+/// before the mass replace whose order it took off, names no entry then;
+/// at the mass replace's apply that order is `OrderAccepted`, then
+/// `OrderCanceled`, and makes no entry. The mass cancel's own target, which
+/// the mass replace took off, has no line in it: its
+/// `OrderCancelRejected` (spec §1.9 Cancel).
+#[tokio::test(start_paused = true)]
+async fn a_list_order_a_mass_cancel_took_off_before_the_apply_is_canceled() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let placed = [(801, 0, LADDER_QTY_RAW, 54_555_000_000)];
+    let logs = mass_replace_lines(65, 0, &[(VID, 0, QTY_RAW)], &placed, 30);
+    let mut late = SendScript::confirmed(TX_SLOT + 1, Vec::new());
+    let count = venue_invocations(&logs);
+    late.transaction = Seq::of([None, Some((TX_SLOT + 1, None, logs, count))]);
+    let mass = SendScript::confirmed(TX_SLOT + 2, mass_cancel_logs(&[(801, LADDER_QTY_RAW)]));
+    let (client, mut rx, cache) = with_resting_order(&rpc, vec![late, mass]).await;
+    let list = [ladder_order("L-B1", spot, OrderSide::Buy, "54.555")];
+    submit_list(&client, &cache, &list, mass_params());
+    eventually(|| rpc.calls(Method::GetTransaction) == 2).await;
+    client.cancel_all_orders(cancel_all(spot, None)).unwrap();
+    let events = settled(&client, &mut rx).await;
+    assert_eq!(
+        named_at(&events),
+        [
+            ("Submitted", None, "L-B1".to_string()),
+            ("CancelRejected", vid(VID), "O-REST".to_string()),
+            ("Canceled", vid(VID), "O-REST".to_string()),
+            ("Accepted", vid(801), "L-B1".to_string()),
+            ("Canceled", vid(801), "L-B1".to_string()),
+        ]
+    );
+    assert!(client.table().entries.is_empty());
+    assert_eq!(client.in_flight(), 0, "terminal");
+}
+
+/// Spec §1.9 Scan: a read taken after a mass replace landed, while its poll
+/// has not seen it, differs from the table; the scan applies the mass
+/// replace as its ledger entry's role, and the read settles. The poll's
+/// later outcome applies nothing again.
+#[tokio::test(start_paused = true)]
+async fn the_scan_applies_a_mass_replace_before_its_poll_and_its_events_come_once() {
+    let spot = spot_id().await;
+    let primary = primary_address().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let (client, mut rx, cache) = with_a_cached_order_on_chain(&rpc).await;
+    let placed = [(801, 0, LADDER_QTY_RAW, 54_555_000_000)];
+    let mut late = SendScript::confirmed(
+        905,
+        mass_replace_lines(65, 0, &[(700, 0, 60_000_000)], &placed, 5_001),
+    );
+    let mut status = vec![None; 40];
+    status.push(Some(confirmed_status(905, None)));
+    late.status = Seq::of(status);
+    rpc.set_send_scripts(vec![late]);
+    capture_logs();
+    let list = [ladder_order("L-B1", spot, OrderSide::Buy, "54.555")];
+    submit_list(&client, &cache, &list, mass_params());
+    drained_orders(&mut rx);
+    eventually(|| rpc.sent().len() == 1).await;
+    let signature = tx_signature(&rpc.sent()[0]);
+    page(&rpc, &[(&signature, 905)]);
+    script_order_state(&rpc, &primary, 910, 5_005, &placed);
+    tokio::time::sleep(2 * PASS + A_LITTLE).await;
+    assert_eq!(
+        named_at(&drained_orders(&mut rx)),
+        [
+            ("Canceled", vid(700), "O-REST".to_string()),
+            ("Accepted", vid(801), "L-B1".to_string()),
+        ]
+    );
+    assert_eq!(scan_applies().len(), 1);
+    assert_eq!(client.table().base[&0], (910, 5_005));
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    assert_eq!(client.in_flight(), 0, "terminal");
+    assert!(drained_orders(&mut rx).is_empty(), "once");
+}
+
+/// Spec §1.9 Apply: a mass replace's tag-17 line naming an order the cache
+/// holds open and the table does not is that order's report, `CANCELED`,
+/// as a mass cancel's of the ledger.
+#[tokio::test]
+async fn a_tag_17_line_naming_a_cached_order_that_is_no_entry_sends_its_report() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let removed = [(700, 0, QTY_RAW), (701, 1, QTY_RAW), (705, 1, QTY_RAW)];
+    let placed = [(801, 0, LADDER_QTY_RAW, 54_555_000_000)];
+    let landed = mass_replace_lines(65, 0, &removed, &placed, 30);
+    let scripts = vec![SendScript::confirmed(TX_SLOT + 1, landed)];
+    let (client, mut rx, cache) = with_two_resting_orders(&rpc, scripts).await;
+    cache_open(&cache, &gtc("O-EXT", spot, OrderSide::Sell), 705);
+    let list = [ladder_order("L-B1", spot, OrderSide::Buy, "54.555")];
+    submit_list(&client, &cache, &list, mass_params());
+    eventually(|| rpc.sent().len() == 3 && client.task_count() == IDLE_TASKS).await;
+    let (reports, orders) = drained_reports(&mut rx);
+    assert_eq!(
+        named_at(&orders[1..]),
+        [
+            ("Canceled", vid(700), "O-BUY".to_string()),
+            ("Canceled", vid(701), "O-SELL".to_string()),
+            ("Accepted", vid(801), "L-B1".to_string()),
+        ]
+    );
+    let shown: Vec<_> = reports.iter().map(report_shown).collect();
+    assert_eq!(
+        shown,
+        [(
+            "0-705".to_string(),
+            Some("O-EXT".to_string()),
+            OrderStatus::Canceled,
+            "0.100000000".to_string(),
+            "0.000000000".to_string()
+        )]
+    );
 }

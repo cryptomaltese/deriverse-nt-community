@@ -20,7 +20,7 @@
 //! | `rest-mass-cancel` | the order of `rest-cancel`, under the same `--below-bps b`; on its `OrderAccepted`, one `cancel_all_orders` of the instrument with no side, which the client sends as one `SpotMassCancel` and which cancels every order the wallet has resting on the instrument | as `rest-cancel` |
 //! | `rest-replace` | two orders, LIMIT GTC post-only, `QTY` each: a BUY `--below-bps b` under the best bid (default 500, `200 ≤ b ≤ 600`) and a SELL `b` over the best ask, each on the venue's price step. Once both are accepted, one `modify_orders` of both, each 100 bps further from the touch (one quote replace); once both are updated, one `modify_order` of the SELL, 200 bps further than its first price; once it is updated, `cancel_order` of the BUY; once that is canceled, one `cancel_all_orders` of the instrument with no side. Each event is printed as it comes | BUY: `Submitted`, `Accepted`, `Updated`, `Canceled`; SELL: `Submitted`, `Accepted`, `Updated`, `Updated`, `Canceled`; each `OrderUpdated` under a new venue order id, at the price planned for that order and step; each `OrderCanceled` under the order's last venue order id; the node's cache resolving every venue order id each order had to it, and holding these two orders on the instrument and no other; nothing filled |
 //! | `rest-touch` | LIMIT GTC post-only BUY `--qty q` (default 0.02, `0.02 ≤ q ≤ 0.06`) at the best bid, floored to the price step; a fill is waited for `--wait-secs s` (default 120, `1 ≤ s ≤ 3600`) from its `OrderAccepted`, then what is left is cancelled, after a partial fill too | `Submitted`, `Accepted`, (`Updated`), then `Filled`, `Canceled`, `CancelRejected`, `CancelDenied` only; each `OrderFilled` a maker fill at the order's price; the order `FILLED` or `CANCELED`, its fills summing to its `filled_qty`; a refused cancel only on an order that ends `FILLED`, or `CANCELED` when each refusal is `DERIVERSE_NOT_RESTING` |
-//! | `rest-ladder` | the ladders of `--ladder-a` and `--ladder-b`, each a file of 1 to 32 quotes, one per line, `bid\|ask <price> <qty>` at up to nine decimals (`#` lines ignored; `drv-quoter draw` prints one), each quote a LIMIT GTC post-only order. Step 1: list A, one `submit_order_list` with `deriverse_mass_replace`, which the client sends as one mass replace (instruction 88), taking every order the wallet has resting on the instrument off first; step 2: list B, the same way; step 3: list C, one bid of 0.01 at B's lowest bid price, under the venue's minimum; step 4: one `cancel_all_orders` of the instrument with no side. Each step is sent once the step before has its answers and a venue read that holds what it leaves. Before step 1, a direct read of the venue (the wallet's orders on the instrument and its lamports) is printed. After each step, once its answers are in, the node's open orders on the instrument are printed, then a direct read of the venue (the wallet's orders there, under their venue order ids, with side, price and remaining, and the wallet's lamports), 2 s after; while a read does not hold what the step leaves, both are printed again 2 s later, three reads in all. Each event is printed as it comes | step 1: every order of A `Accepted` (`Updated` allowed); step 2: every order of A `Canceled`, every order of B `Accepted` (`Updated` allowed); step 3: the order of C `Rejected` with a reason holding `"Custom":130`; step 4: every order of B `Canceled`. The venue read after steps 1 and 2 holding the node's open orders and no other, each under the venue order id the node holds it by, with the node's side, price and remaining, as many bids and asks as the list; the venue order ids list A was accepted under being those the read after step 1 holds, none of them in the read after step 2; the read after step 3 equal to the read after step 2; after step 4 holding no order. Nothing filled |
+//! | `rest-ladder` | the ladders of `--ladder-a` and `--ladder-b`, each a file of 1 to 32 quotes, one per line, `bid\|ask <price> <qty>` at up to nine decimals (`#` lines ignored; `drv-quoter draw` prints one), each quote a LIMIT GTC post-only order. Step 1: list A, one `submit_order_list` with `deriverse_mass_replace`, which the client sends as one mass replace (instruction 88), taking every order the wallet has resting on the instrument off first; step 2: list B, the same way; step 3: list C, one bid of 0.01 at B's lowest bid price, under the venue's minimum; step 4: one `cancel_all_orders` of the instrument with no side. Each step is sent once the step before has its answers and a venue read that holds what it leaves. Before step 1, a direct read of the venue (the wallet's orders on the instrument and its lamports) is printed. After each step, once its answers are in, the node's open orders on the instrument are printed, then a direct read of the venue (the wallet's orders there, under their venue order ids, with side, price and remaining, and the wallet's lamports), 2 s after; while a read does not hold what the step leaves, both are printed again 2 s later, three reads in all. Each event is printed as it comes | step 1: every order of A `Accepted` (`Updated` allowed); step 2: every order of A `Canceled`, every order of B `Accepted` (`Updated` allowed); step 3: the order of C `Rejected` with a reason naming the venue's error 130 (`custom program error: 0x82` from the endpoint's preflight, `"Custom":130` in a landed transaction's error); step 4: every order of B `Canceled`. The venue read after steps 1 and 2 holding the node's open orders and no other, each under the venue order id the node holds it by, with the node's side, price and remaining, as many bids and asks as the list; the venue order ids list A was accepted under being those the read after step 1 holds, none of them in the read after step 2; the read after step 3 equal to the read after step 2; after step 4 holding no order. Nothing filled |
 //!
 //! Each step is recorded in the strategy callback of its name. The run
 //! prints `drv-node <command>: <steps>`, whatever the node's end, then `PASS`
@@ -1321,8 +1321,19 @@ enum LadderStage {
     CleanUp,
 }
 
+/// Whether a rejection's reason names the venue's error 130: a send the
+/// endpoint refuses at preflight reads `custom program error: 0x82`, a landed
+/// transaction's error `"Custom":130`.
+fn names_130(reason: &str) -> bool {
+    const PREFLIGHT: &str = "custom program error: 0x82";
+    let at_preflight = reason.match_indices(PREFLIGHT).any(|(at, _)| {
+        !reason[at + PREFLIGHT.len()..].starts_with(|c: char| c.is_ascii_hexdigit())
+    });
+    at_preflight || reason.contains("\"Custom\":130}")
+}
+
 /// An order event a step can wait for; `Rejected` carries whether its
-/// reason holds `"Custom":130`.
+/// reason names the venue's error 130 ([`names_130`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Answer {
     Accepted,
@@ -1767,7 +1778,7 @@ nautilus_strategy!(Ladderer, {
 
     fn on_order_rejected(&mut self, event: OrderRejected) {
         self.step(event.client_order_id, format!("Rejected({})", event.reason));
-        let code_130 = event.reason.as_str().contains("\"Custom\":130");
+        let code_130 = names_130(event.reason.as_str());
         self.answer(event.client_order_id, Answer::Rejected(code_130));
     }
 
@@ -2296,10 +2307,10 @@ fn verdict_ladder(run: &Run) -> Result<(), String> {
         let refused = matches!(&got[..], [submitted, rejected]
             if submitted == "Submitted"
                 && rejected.starts_with("Rejected(")
-                && rejected.contains("\"Custom\":130"));
+                && names_130(rejected));
         if !refused {
             why.push(format!(
-                "{cid} events {got:?}, expected Submitted, Rejected with \"Custom\":130"
+                "{cid} events {got:?}, expected Submitted, Rejected with the venue's error 130"
             ));
         }
     }
@@ -4039,8 +4050,8 @@ mod tests {
             "O-DRV-LB-01 Accepted 0-803",
             "O-DRV-LB-02 Accepted 0-804",
             "O-DRV-LC-01 Submitted",
-            "O-DRV-LC-01 Rejected(Transaction simulation failed: \
-             {\"InstructionError\":[2,{\"Custom\":130}]})",
+            "O-DRV-LC-01 Rejected(Transaction simulation failed: Error processing \
+             Instruction 2: custom program error: 0x82)",
             "O-DRV-LB-01 Canceled 0-803",
             "O-DRV-LB-02 Canceled 0-804",
         ];
@@ -4067,6 +4078,27 @@ mod tests {
                 ..LadderRun::default()
             },
             ..Run::default()
+        }
+    }
+
+    #[test]
+    fn a_rejection_names_error_130_in_the_preflight_s_words_or_a_landed_error_s() {
+        // The endpoint's reply to a list sent with preflight, as a mainnet run printed it.
+        assert!(names_130(
+            "Transaction simulation failed: Error processing Instruction 2: custom program \
+             error: 0x82\n  Program DRVSpZ2YUYYKgZP8XtLhAGtT1zYSCKzeHfb4DgRnrgqD failed: custom \
+             program error: 0x82"
+        ));
+        assert!(names_130("{\"InstructionError\":[2,{\"Custom\":130}]}"));
+        for other in [
+            "Transaction simulation failed: Error processing Instruction 2: custom program \
+             error: 0x84",
+            "Transaction simulation failed: Error processing Instruction 2: custom program \
+             error: 0x820",
+            "{\"InstructionError\":[2,{\"Custom\":132}]}",
+            "{\"InstructionError\":[2,{\"Custom\":1300}]}",
+        ] {
+            assert!(!names_130(other), "{other}");
         }
     }
 

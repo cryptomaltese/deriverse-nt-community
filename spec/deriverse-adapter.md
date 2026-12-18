@@ -313,15 +313,21 @@ A transaction goes through, in order (reference:
    `getTransaction` returns nothing (at `commitment = finalized`, every poll
    until the transaction is finalized) ends in neither failure nor
    `Expired`, loudly, and the next poll starts at its first read again.
-   Pace: the first poll is at once, after the step-6 send or at the restart
-   at `connect`; each next one follows the poll before it by a pause of
-   `signature_poll_interval_ms`, which a wake (§1.9 Hint) ends at once. A
-   wake that comes after a poll's first read is sent ends the pause after
-   that poll; the wakes that come before one poll's first read is sent are
-   one. A poll that a wake starts begins with a notified read of the
-   signature (§1.9 Hint): a reply that holds the transaction is that poll's
-   outcome, as after a `confirmed` status; with no
-   such reply the poll goes on to its status read.
+   The polls of a signature are registered for its log notifications (§1.9
+   Hint) from before its step-6 send, or from their restart at `connect`,
+   until their outcome. Pace: the first poll follows the step-6 send by a
+   pause of `signature_poll_interval_ms` and is at once at the restart at
+   `connect`; each next one follows the poll before it by such a pause. A
+   notification of the signature ends the pause it comes in at once, and the
+   next pause at its start when it comes outside one (during the step-6 send
+   or a poll). A poll begins by taking the
+   latest notification of the signature that no earlier poll took: one
+   that has a slot and an `err` that is not null, or that is full (§1.9
+   Hint), is the poll's outcome, `Confirmed` (§1.9 Apply); with any other
+   it begins with a notified read (§1.9 Hint),
+   and a reply that holds the transaction is its outcome, as after a
+   `confirmed` status. With no such notification or reply, the poll goes on
+   to its status read.
    Absent confirmation, expiry is proven when `getEpochInfo` (one atomic
    response) shows `blockHeight > last_valid_block_height` — its
    `absoluteSlot` recorded as `slot_A` — and then a ledger-backed
@@ -330,8 +336,9 @@ A transaction goes through, in order (reference:
    The proof compares that read's `context.slot` with `slot_A` only.
    `Expired` has this one proof, whatever an earlier poll saw.
    `getTransaction` and the proof's searched read are answered only by an
-   endpoint that serves transaction history: on any other, neither a
-   `confirmed` transaction nor an expired one resolves. The §4 expiry-proof
+   endpoint that serves transaction history: on any other, a `confirmed`
+   transaction resolves only by a notification that is its poll's outcome,
+   and an expired one does not resolve. The §4 expiry-proof
    bound is that of a transaction no poll sees `confirmed`.
    Resend: until `slot_A` is recorded, a poll whose latest answered status
    read, if any, returned no status sends the transaction's signed bytes
@@ -477,7 +484,8 @@ seen the account; while it is unknown no `client_id` equals it, and nothing
 below reads a line by `client_id = c`. `VenueOrderId` =
 `{instr_id}-{order_id}`.
 `ts_event` of every event below and of every §1.8 `AccountState` = wall-clock
-time (`UnixNanos`) at which the response resolving it arrives; for a pre-send
+time (`UnixNanos`) at which the response resolving it arrives, or at which
+its poll or the hint takes the log notification resolving it; for a pre-send
 failure, the failure's time; for a transaction applied at a later hand-over
 of a take-off wait (Apply), that hand-over's time. Prices and quantities of
 an event come from the logs, never the NT order, an entry's `quantity`
@@ -650,11 +658,11 @@ risk engine checks the list against the account's free balance (NT
 entries the list takes off hold.
 
 **Apply.** Every event of a landed transaction comes from applying it: its
-signature, slot, log lines and venue instructions as `getTransaction`
-returned them (§1.6 step 7, §2.1), and its `err` as its feeder read it: the
-poll's from its status read or, its outcome the reply of a notified read
-(§1.6 step 7), from that reply; the hint's and the scan's from `getTransaction`.
-A transaction is applied once, by signature, and only with
+signature, slot, log lines, venue instructions and `err` as its feeder took
+them: from a log notification, its slot, lines and `err`, and no venue
+instructions; from a `getTransaction` reply (§2.1), the reply's, but the
+`err` of a poll's outcome after a status read, which is that read's (§1.6
+step 7). A transaction is applied once, by signature, and only with
 `err = null`; an applied signature is kept while its slot is above the least
 `base.slot` of the instruments with a `base` or an entry. In a submit transaction of the ledger, of order `o`, among its lines
 (§1.5): `P` = the tag-10 line, `F` = the tag-11 lines after `P` (with no `P`:
@@ -745,17 +753,18 @@ transaction and a submit's poll apply at their hand-over.
 **Fill path.** Three feeders hand transactions to Apply: the §1.6 step-7
 poll of each ledger entry; the hint; the scan.
 
-- Hint: the client's `logs_subscribe(program_id)` (§2.1). A notified read
-  of a signature: `getTransaction` at once and, while it returns nothing or
+- Hint: the client's `logs_subscribe(program_id)` (§2.1). A notification
+  is full when it has a slot, lines and no cut (§1.5). A notified read of a
+  signature: `getTransaction` at once and, while it returns nothing or
   fails, again `WAKE_REREAD_MS` after each reply, `WAKE_REREADS` more times
-  at the most. A notification
-  of the signature of a ledger entry whose poll runs, whatever it holds, is
-  a wake of that poll (§1.6 step 7). A notification
+  at the most. A notification of a signature whose polls are registered
+  (§1.6 step 7), whatever it holds, goes to them. A notification
   with `err = null` that holds, among its lines (§1.5), a tag-11 or tag-14
   line with `client_id = c`, and whose signature is no ledger entry's and not
-  yet applied: a notified read, then `getTransaction` up to
-  `HINT_ATTEMPTS − 1` more times, `signature_poll_interval_ms` apart, while
-  it returns nothing or fails, then the hint hands over the reply when its `err` is
+  yet applied: full, the hint hands it over; else a notified read, then
+  `getTransaction` up to `HINT_ATTEMPTS − 1` more times,
+  `signature_poll_interval_ms` apart, while it returns nothing or fails,
+  then the hint hands over the reply when its `err` is
   null. A transaction the hint hands over is applied (Apply, the take-off
   wait) when each such line of it names an entry. Else it stays unapplied: kept, with its slot, log lines
   and venue instructions, when each such line that names no entry has an
@@ -865,11 +874,11 @@ fills in the journal past the read's head), which are in a later re-base's
 report or the report of a line that takes the entry off, or, the entry
 resting no more at the reads after it and no such line applied, as the fill
 above. With the hint,
-a `getTransaction` of it that returns the transaction,
-and every order the client's lines of it name an entry when it is read, it
-is one notification, a notified read and up to
-`HINT_ATTEMPTS − 1` `getTransaction` reads, `signature_poll_interval_ms` apart,
-after that slot, and `(HINT_ATTEMPTS − 1) · signature_poll_interval_ms` more
+and every order the client's lines of it name an entry when it is handed
+over, it is one notification after that slot, full, or not full and followed
+by a notified read and up to `HINT_ATTEMPTS − 1` `getTransaction` reads,
+`signature_poll_interval_ms` apart, one of which returns the transaction;
+then `(HINT_ATTEMPTS − 1) · signature_poll_interval_ms` more
 in a take-off wait (Apply); kept instead (Hint), it is the first submit, replace or
 mass replace outcome after which every such order is an entry, while it stays kept.
 
@@ -944,7 +953,7 @@ pub struct DeriverseRpcSubscriptionClient   // JSON-RPC over WS
 // account_subscribe(pubkey)
 //   -> stream of (slot, bytes)         [base64+zstd; full account per notification]
 // logs_subscribe(program_id)          [mentions: [program_id]]
-//   -> stream of (slot, signature, err, logs)
+//   -> stream of (slot, signature, err, logs)   [slot: the notification's context.slot, none when it has none]
 // slot_subscribe() -> stream of slot
 ```
 
@@ -1252,8 +1261,7 @@ with `--post-only`, else 0; a price is `price_to_raw(p)`, a quantity
 decimals, and `> 0`. Before send, it reads the instrument account once, and
 ends in error when either spot ladder has no level 0; a quote is refused when
 its quantity × price exceeds 6 USD without `--allow-large`, or, without
-`--marketable`, when its price is less than 200 bps
-(`common::resting::REST_BELOW_BPS_MIN`) behind that read's level-0 price of
+`--marketable`, when its price is less than 200 bps behind that read's level-0 price of
 its own side: a bid above `bid·(10 000 − 200) / 10 000`, an ask below
 `ask·(10 000 + 200) / 10 000`. It prints the signature, then the outcome:
 `Confirmed` with its slot and `err`, the venue
@@ -1320,10 +1328,10 @@ the adapter authenticates the venue, not the Strategy.
 
    A read that fails, or whose account does not decode, is logged, sets
    nothing and is not repeated.
-4. An order's truth is the order-state read. `logsSubscribe` never
-   creates an order event by itself: a notification names a signature to
-   read, or wakes its poll (§1.9 Hint). With no notification the table
-   settles to the order-state reads (§1.9 Settle).
+4. An order's truth is the order-state read. A log notification gives an
+   order event only as the outcome of the poll of its signature (§1.6 step
+   7) or as a transaction the hint hands over (§1.9 Hint). With no
+   notification the table settles to the order-state reads (§1.9 Settle).
 5. A sent transaction is `Pending` until `Confirmed` or expiry is proven
    per §1.6 step 7; no code path treats "not yet visible" as "not landed",
    and a node closes no unacknowledged order of this client
@@ -1387,7 +1395,8 @@ the adapter authenticates the venue, not the Strategy.
 16. `generate_order_status_report(s)` is `Err` while the client is not
     connected, never an empty answer.
 17. Every task the execution client spawns (each ledger entry's
-    confirm/expire poll, unbounded at the transport layer; each hint's read;
+    confirm/expire poll, unbounded at the transport layer; each hint's read
+    and hand-over;
     the account-state and order-state intervals; the blockhash refresh) is tracked; `stop`, `disconnect` and `dispose` abort and drain them
     idempotently, and a task spawned after that, before the next `connect`,
     does not run. An aborted poll's ledger entry is retained (Invariant 11).

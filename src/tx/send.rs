@@ -8,21 +8,25 @@
 //! The poll that follows a send resends the transaction's bytes while it
 //! sees no status, until slot_A is recorded.
 //!
-//! A poll pauses `poll_interval_ms` between two iterations. [`Wakes`] holds
-//! one registration per running poll, by signature, for as long as the poll
-//! runs: [`Wakes::wake`] ends the poll's pause at once; one that comes after
-//! an iteration's first read is sent ends the pause after that iteration;
-//! the wakes before one iteration's first read is sent are one (spec §1.6
-//! step 7). An iteration a wake started begins with a [`notified_read`] of
-//! the signature: a reply that holds the transaction is the outcome,
-//! `Confirmed` with the reply's `err`; with none, the iteration goes on to
-//! its status read. A wake carries nothing into the outcome (spec Invariant
-//! 4, §1.9 Apply).
+//! The polls of a signature are registered in [`Wakes`] from before its send,
+//! or from their restart at `connect` ([`TxSender::poll_to_outcome`]), until
+//! their outcome. The first poll follows the send by a pause of
+//! `poll_interval_ms` and is at once at the restart; each next one follows
+//! the poll before it by such a pause. [`Wakes::wake`] hands the
+//! registration a log notification of its signature: it ends the pause it
+//! comes in at once, and the next pause at its start when it comes during
+//! the send or a poll; the registration keeps the latest one no poll took.
+//! A poll begins by taking it (spec §1.6 step 7): the transaction it gives
+//! ([`notified_transaction`]: it has a slot, and an `err` that is not null
+//! or full lines) is the outcome, `Confirmed` with its slot, lines and `err`
+//! (spec §1.9 Apply, Invariant 4); any other starts a [`notified_read`] of
+//! the signature, whose reply is the outcome. With neither, the poll goes on
+//! to its status read.
 
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::hash::Hash;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -30,24 +34,28 @@ use futures_util::FutureExt;
 use tokio::sync::Notify;
 use tokio::time::Instant;
 
+use crate::decode::logs::logs_truncated;
+use crate::rpc::ws::LogsNotification;
 use crate::rpc::{SendError, SolanaRpc, TransactionRead};
 use crate::tx::build::VersionedTransaction;
 
 /// Terminal transport outcome for a sent transaction.
 ///
 /// `Confirmed` means LANDED on-chain, not success: `err` carries the
-/// on-chain transaction error (`getSignatureStatuses` `err`, or the `err`
-/// of the `getTransaction` reply that is a notified read's outcome,
-/// verbatim compact JSON) when the program failed. A failed transaction
-/// changes no program state (Solana txs are atomic); callers MUST branch on
-/// `err` before treating a confirmation as success.
+/// on-chain transaction error (`getSignatureStatuses` `err`, the `err` of
+/// the log notification that is the outcome, or that of the
+/// `getTransaction` reply that is a notified read's outcome, verbatim
+/// compact JSON) when the program failed. A failed transaction changes no
+/// program state (Solana txs are atomic); callers MUST branch on `err`
+/// before treating a confirmation as success.
 #[derive(Clone, Debug, PartialEq)]
 pub enum TxOutcome {
     Confirmed {
         slot: u64,
         logs: Vec<String>,
         err: Option<String>,
-        /// `getTransaction`'s count of venue instructions (spec §2.1).
+        /// `getTransaction`'s count of venue instructions (spec §2.1);
+        /// `None` from a log notification.
         venue_instructions: Option<u32>,
     },
     Expired,
@@ -390,19 +398,18 @@ const BLOCKHASH_NOT_FOUND: &str = "BlockhashNotFound";
 /// A notified read of `signature` (spec §1.9 Hint): `getTransaction` at
 /// once and, while it returns nothing or fails, again [`WAKE_REREAD_MS`]
 /// after each reply, [`WAKE_REREADS`] more times at the most. The first
-/// reply that holds the transaction, with the number of its read (1 for the
-/// first); `None` when no read did. A read that fails is logged and counts
-/// as one that returned nothing.
+/// reply that holds the transaction; `None` when no read did. A read that
+/// fails is logged and counts as one that returned nothing.
 pub async fn notified_read<R: SolanaRpc + ?Sized>(
     rpc: &R,
     signature: &str,
-) -> Option<(u32, TransactionRead)> {
+) -> Option<TransactionRead> {
     for attempt in 1..=1 + WAKE_REREADS {
         if attempt > 1 {
             tokio::time::sleep(Duration::from_millis(WAKE_REREAD_MS)).await;
         }
         match rpc.get_transaction(signature).await {
-            Ok(Some(read)) => return Some((attempt, read)),
+            Ok(Some(read)) => return Some(read),
             Ok(None) => {}
             Err(e) => {
                 log::warn!("deriverse: notified read of {signature}: getTransaction failed ({e:#})")
@@ -412,29 +419,54 @@ pub async fn notified_read<R: SolanaRpc + ?Sized>(
     None
 }
 
-/// The running polls a caller can wake, by signature (spec §1.6 step 7): one
-/// registration per poll, made when the poll starts and removed when it
-/// ends, its future dropped included. A clone is the same registry.
+/// The transaction a log notification gives (spec §1.6 step 7, §1.9 Apply,
+/// Hint): its slot, `err` and lines, and no venue instructions, when it has
+/// a slot and either an `err` that is not null or is full: it has lines, and
+/// none of them is [`LOG_TRUNCATED`](crate::decode::logs::LOG_TRUNCATED).
+/// `None`: the transaction is to be read.
+#[must_use]
+pub fn notified_transaction(notification: &LogsNotification) -> Option<TransactionRead> {
+    let slot = notification.slot?;
+    let full = !notification.logs.is_empty() && !logs_truncated(&notification.logs);
+    (notification.err.is_some() || full).then(|| {
+        (
+            slot,
+            notification.err.clone(),
+            notification.logs.clone(),
+            None,
+        )
+    })
+}
+
+/// The registered polls a caller hands log notifications to, by signature
+/// (spec §1.6 step 7): one registration per signature's polls, made before
+/// the send (or at the restart at `connect`) and removed at their outcome,
+/// their future dropped included. A clone is the same registry.
 #[derive(Clone, Default)]
 pub struct Wakes(Arc<Mutex<HashMap<String, Arc<Wake>>>>);
 
-/// One poll's wake: at most one stored permit, and the slot of the latest
-/// notification that woke it, which the poll's `[log:wake]` line alone
-/// reads.
+/// One registration's notifications: at most one stored permit, and the
+/// latest notification of its signature that no poll took.
 #[derive(Default)]
 struct Wake {
     permit: Notify,
-    slot: AtomicU64,
+    latest: Mutex<Option<LogsNotification>>,
 }
 
 impl Wakes {
-    /// The poll of `signature`, when one runs, ends its pause at once, or
-    /// its next pause when it is in an iteration; `slot` is the waking
-    /// notification's. With no poll of `signature`: nothing.
-    pub fn wake(&self, signature: &str, slot: u64) {
-        let wake = self.0.lock().expect("wakes lock").get(signature).cloned();
+    /// With a registration of `notification.signature`: the notification is
+    /// its latest, in place of any it held, and it ends the registration's
+    /// pause at once, or its next pause at its start when none runs. With no
+    /// registration of that signature: nothing.
+    pub fn wake(&self, notification: &LogsNotification) {
+        let wake = self
+            .0
+            .lock()
+            .expect("wakes lock")
+            .get(&notification.signature)
+            .cloned();
         if let Some(wake) = wake {
-            wake.slot.store(slot, Ordering::SeqCst);
+            *wake.latest.lock().expect("wake lock") = Some(notification.clone());
             wake.permit.notify_one();
         }
     }
@@ -445,7 +477,7 @@ impl Wakes {
         self.0.lock().expect("wakes lock").len()
     }
 
-    /// Register the poll of `signature` until the registration drops.
+    /// Register the polls of `signature` until the registration drops.
     fn register(&self, signature: &str) -> Registration<'_> {
         let wake = Arc::new(Wake::default());
         self.0
@@ -460,7 +492,7 @@ impl Wakes {
     }
 }
 
-/// A poll's registration in [`Wakes`]; dropped, it is removed.
+/// A signature's registration in [`Wakes`]; dropped, it is removed.
 struct Registration<'a> {
     wakes: &'a Wakes,
     signature: String,
@@ -468,19 +500,19 @@ struct Registration<'a> {
 }
 
 impl Registration<'_> {
-    /// Consumes a stored wake: the iteration's first read, about to be sent,
-    /// answers it.
-    fn take(&self) {
+    /// The latest notification that no earlier take took, spending a stored
+    /// permit: the poll about to begin takes it.
+    fn take(&self) -> Option<LogsNotification> {
         let _ = self.wake.permit.notified().now_or_never();
+        self.wake.latest.lock().expect("wake lock").take()
     }
 
-    /// A pause of `period`, ended at once by a wake. `Some(slot)`: a wake
-    /// ended it, `slot` the waking notification's.
-    async fn pause(&self, period: Duration) -> Option<u64> {
+    /// A pause of `period`, ended at once by a notification.
+    async fn pause(&self, period: Duration) {
         tokio::select! {
             biased;
-            () = self.wake.permit.notified() => Some(self.wake.slot.load(Ordering::SeqCst)),
-            () = tokio::time::sleep(period) => None,
+            () = self.wake.permit.notified() => {}
+            () = tokio::time::sleep(period) => {}
         }
     }
 }
@@ -511,8 +543,8 @@ struct Sent<'a> {
 }
 
 /// `send_rpc` takes the first send and every resend (spec §1.6 steps 6 and
-/// 7); `rpc` every read. Each poll is registered in `wakes` while it runs
-/// (`Wakes::default()`: a registry no caller wakes).
+/// 7); `rpc` every read. A signature's polls are registered in `wakes`
+/// (`Wakes::default()`: a registry no caller hands a notification).
 pub struct TxSender<R: SolanaRpc + ?Sized> {
     pub rpc: Arc<R>,
     pub send_rpc: Arc<R>,
@@ -522,8 +554,9 @@ pub struct TxSender<R: SolanaRpc + ?Sized> {
 
 impl<R: SolanaRpc + ?Sized> TxSender<R> {
     /// Send, then poll to a terminal outcome, resending the same bytes
-    /// while the poll sees no status (spec §1.6). The send's reply is
-    /// `send_rpc`'s. Error taxonomy:
+    /// while the poll sees no status (spec §1.6). The signature's polls are
+    /// registered in `wakes` before the send (module doc). The send's reply
+    /// is `send_rpc`'s. Error taxonomy:
     /// - a definitive RPC error response → `Rejected` (reason the
     ///   endpoint's text), but one whose `err` is `"BlockhashNotFound"`:
     ///   nothing was forwarded, and the poll resends at its first iteration,
@@ -539,6 +572,9 @@ impl<R: SolanaRpc + ?Sized> TxSender<R> {
     ) -> SubmitOutcome {
         let signature = tx.signature_base58();
         let bytes = tx.base64();
+        // Registered before the send: a notification that comes during it
+        // is the first poll's.
+        let registration = self.wakes.register(&signature);
         let first = Instant::now();
         let mut last = Some(first);
         match self.send_rpc.send_transaction(&bytes).await {
@@ -570,7 +606,7 @@ impl<R: SolanaRpc + ?Sized> TxSender<R> {
             last,
             resends: 0,
         };
-        self.poll(&signature, last_valid_block_height, Some(sent))
+        self.poll(registration, last_valid_block_height, Some(sent))
             .await
             .into()
     }
@@ -604,16 +640,22 @@ impl<R: SolanaRpc + ?Sized> TxSender<R> {
     /// `connect` (spec Invariant 17). This poll holds no bytes and sends
     /// nothing.
     ///
-    /// The first iteration is at once; each next one follows a pause of
-    /// `poll_interval_ms`, which a wake of `signature` in `wakes` ends at
-    /// once, and an iteration a wake started begins with a notified read
-    /// (module doc).
+    /// The polls are registered in `wakes` until the outcome. The first is
+    /// at once; each next one follows a pause of `poll_interval_ms`, which a
+    /// notification of `signature` ends at once, and a poll begins by taking
+    /// the latest notification no poll took: the transaction it gives is the
+    /// outcome, any other starts a notified read (module doc).
     pub async fn poll_to_outcome(
         &self,
         signature: &str,
         last_valid_block_height: u64,
     ) -> TxOutcome {
-        self.poll(signature, last_valid_block_height, None).await
+        self.poll(
+            self.wakes.register(signature),
+            last_valid_block_height,
+            None,
+        )
+        .await
     }
 
     /// [`Self::poll_to_outcome`], resending `sent`'s bytes (spec §1.6 step
@@ -622,32 +664,36 @@ impl<R: SolanaRpc + ?Sized> TxSender<R> {
     /// `REBROADCAST_INTERVAL_MS` or more after the last send (at once after
     /// a send that forwarded nothing), and no resend unanswered. A resend
     /// runs beside the poll, which never waits for it; its reply is logged
-    /// and read no further. The poll is registered in `wakes` until it
+    /// and read no further. With `sent`, the first iteration follows a
+    /// pause. `registration`, of the signature polled, is dropped when this
     /// returns or is dropped.
     async fn poll(
         &self,
-        signature: &str,
+        registration: Registration<'_>,
         last_valid_block_height: u64,
         mut sent: Option<Sent<'_>>,
     ) -> TxOutcome {
+        let signature = registration.signature.as_str();
         let bytes = sent.as_ref().map(|s| s.bytes);
         let unanswered = AtomicBool::new(false);
         let resend = Notify::new();
-        let registration = self.wakes.register(signature);
+        // 0 is read as 1 (spec §2.5), matching reconcile_interval_secs.
+        let period = Duration::from_millis(self.poll_interval_ms.max(1));
         let polls = async {
             let mut slot_a = None;
             let mut seen = false;
-            // The slot of the notification that ended the last pause.
-            let mut woken = None;
+            if sent.is_some() {
+                registration.pause(period).await;
+            }
             loop {
-                registration.take();
+                let notified = registration.take();
                 match self
                     .poll_once(
                         signature,
                         last_valid_block_height,
                         &mut slot_a,
                         &mut seen,
-                        woken,
+                        notified,
                     )
                     .await
                 {
@@ -675,9 +721,7 @@ impl<R: SolanaRpc + ?Sized> TxSender<R> {
                         resend.notify_one();
                     }
                 }
-                // 0 is read as 1 (spec §2.5), matching reconcile_interval_secs.
-                let period = Duration::from_millis(self.poll_interval_ms.max(1));
-                woken = registration.pause(period).await;
+                registration.pause(period).await;
             }
         };
         let resends = async {
@@ -716,32 +760,24 @@ impl<R: SolanaRpc + ?Sized> TxSender<R> {
     /// `slot_a` is `None` until the height proof; the iteration that makes
     /// it records slot_A there, and every later iteration reads it. `seen`
     /// is whether the latest answered status read returned a status.
-    /// `woken`: `Some(slot)` when a wake ended the pause before this
-    /// iteration, which then begins with a [`notified_read`]; `slot`, the
-    /// waking notification's, is for its `[log:wake]` line alone.
+    /// `notified`: the latest notification of `signature` that no earlier
+    /// iteration took. The transaction it gives ([`notified_transaction`])
+    /// is the outcome; one that gives none starts the iteration with a
+    /// [`notified_read`].
     async fn poll_once(
         &self,
         signature: &str,
         last_valid_block_height: u64,
         slot_a: &mut Option<u64>,
         seen: &mut bool,
-        woken: Option<u64>,
+        notified: Option<LogsNotification>,
     ) -> anyhow::Result<Option<TxOutcome>> {
-        if let Some(slot) = woken {
-            let read = notified_read(&*self.rpc, signature).await;
-            let reads = 1 + WAKE_REREADS;
-            let found = match &read {
-                Some((attempt, _)) => {
-                    format!("the transaction read at attempt {attempt} of {reads}")
-                }
-                None => format!("not read in {reads} attempts"),
+        if let Some(notification) = notified {
+            let read = match notified_transaction(&notification) {
+                Some(transaction) => Some(transaction),
+                None => notified_read(&*self.rpc, signature).await,
             };
-            // Window: release 0.5.0.
-            log::info!(
-                "deriverse: poll of {signature} woken by its log notification at slot {slot}: \
-                 {found} [log:wake]"
-            );
-            if let Some((_, (slot, err, logs, venue_instructions))) = read {
+            if let Some((slot, err, logs, venue_instructions)) = read {
                 return Ok(Some(TxOutcome::Confirmed {
                     slot,
                     logs,
@@ -1401,7 +1437,8 @@ mod tests {
     /// block height past `RESEND_LVBH` from `height_past` on, at
     /// `RESEND_SLOT_A`; the searched read answers one slot short of the
     /// rooting margin until `proof`, at it after, with no status. The first
-    /// send answers `send` (none: the signature); each resend the next of
+    /// send answers `send` (none: the signature), `send_delay` after it is
+    /// recorded; each resend the next of
     /// `resend_replies` (the signature when none is left), or never with
     /// `resends_held`. Every send and resend is recorded with its time, and
     /// every status read and `getTransaction` with the time it was asked; a
@@ -1416,11 +1453,13 @@ mod tests {
         height_past: Duration,
         proof: Duration,
         send: Mutex<Option<Result<String, SendError>>>,
+        send_delay: Duration,
         resend_replies: Mutex<std::collections::VecDeque<Result<String, SendError>>>,
         resends_held: bool,
         sends: Mutex<Vec<(Duration, String)>>,
         resends: Mutex<Vec<(Duration, String)>>,
         status_delay: Duration,
+        transaction_delay: Duration,
         transaction_failures: usize,
         reads: Mutex<Vec<(Duration, Read)>>,
     }
@@ -1442,11 +1481,13 @@ mod tests {
                 height_past: Duration::from_secs(3_600),
                 proof: Duration::from_secs(3_600),
                 send: Mutex::new(None),
+                send_delay: Duration::ZERO,
                 resend_replies: Mutex::new(std::collections::VecDeque::new()),
                 resends_held: false,
                 sends: Mutex::new(Vec::new()),
                 resends: Mutex::new(Vec::new()),
                 status_delay: Duration::ZERO,
+                transaction_delay: Duration::ZERO,
                 transaction_failures: 0,
                 reads: Mutex::new(Vec::new()),
             }
@@ -1542,6 +1583,9 @@ mod tests {
         }
         async fn send_transaction(&self, t: &str) -> Result<String, SendError> {
             self.sends.lock().unwrap().push((self.at(), t.to_string()));
+            if !self.send_delay.is_zero() {
+                tokio::time::sleep(self.send_delay).await;
+            }
             let reply = self.send.lock().unwrap().take();
             reply.unwrap_or_else(|| Ok(self.signature.clone()))
         }
@@ -1559,6 +1603,9 @@ mod tests {
         async fn get_transaction(&self, _s: &str) -> anyhow::Result<Option<TransactionRead>> {
             if self.read(T) <= self.transaction_failures {
                 anyhow::bail!("transient: connection reset by peer");
+            }
+            if !self.transaction_delay.is_zero() {
+                tokio::time::sleep(self.transaction_delay).await;
             }
             Ok(self
                 .status()
@@ -1665,7 +1712,8 @@ mod tests {
 
     /// A first send refused at preflight with `BlockhashNotFound` forwarded
     /// nothing: the transaction is pending, never rejected, and is sent
-    /// again at the first poll, then at the interval.
+    /// again at the first poll, one pause after the send, then at the
+    /// interval.
     #[tokio::test(start_paused = true)]
     async fn a_blockhash_not_found_reply_is_pending_and_sent_again_at_the_first_poll() {
         let rpc = ResendRpc::new(vec![(0, None), (3_000, status("confirmed"))]);
@@ -1676,7 +1724,7 @@ mod tests {
         let (rpc, outcome, at) = submit_polled(rpc).await;
         assert!(is_confirmed(&outcome), "{outcome:?}");
         assert_eq!(at, 3_000);
-        assert_eq!(rpc.resend_ms(), [0, 2_000]);
+        assert_eq!(rpc.resend_ms(), [500, 2_500]);
     }
 
     /// A resend's reply enters no outcome. A resend skips preflight, so the
@@ -1765,9 +1813,96 @@ mod tests {
         assert!(rpc.resends.lock().unwrap().is_empty());
     }
 
+    /// Spec §1.6 step 7: the polls of a signature are registered from before
+    /// its send, here answered 300 ms after it is sent, to their outcome,
+    /// the first poll one pause after the send's reply. A send rejected
+    /// leaves no registration.
+    #[tokio::test(start_paused = true)]
+    async fn a_poll_is_registered_from_before_its_send_to_its_outcome() {
+        let mut rpc = ResendRpc::new(vec![(0, None), (1_000, status("confirmed"))]);
+        rpc.send_delay = Duration::from_millis(300);
+        let rpc = Arc::new(rpc);
+        let sender = TxSender {
+            rpc: Arc::clone(&rpc),
+            send_rpc: Arc::clone(&rpc),
+            poll_interval_ms: 500,
+            wakes: Wakes::default(),
+        };
+        let probe = async {
+            tokio::time::sleep_until(rpc.start + Duration::from_millis(100)).await;
+            assert_eq!(rpc.sends.lock().unwrap().len(), 1, "sent, not answered");
+            sender.wakes.polls()
+        };
+        let tx = resend_tx();
+        let (outcome, during) = tokio::join!(sender.submit_and_confirm(&tx, RESEND_LVBH), probe);
+        assert_eq!(during, 1, "registered during the send");
+        assert!(is_confirmed(&outcome), "{outcome:?}");
+        assert_eq!(rpc.at().as_millis(), 1_300);
+        assert_eq!(sender.wakes.polls(), 0, "after the outcome");
+
+        let rpc = ResendRpc::new(vec![(0, None)]);
+        *rpc.send.lock().unwrap() = Some(Err(SendError::Definitive {
+            reason: "x".to_string(),
+            err: None,
+        }));
+        let rpc = Arc::new(rpc);
+        let sender = TxSender {
+            rpc: Arc::clone(&rpc),
+            send_rpc: Arc::clone(&rpc),
+            poll_interval_ms: 500,
+            wakes: Wakes::default(),
+        };
+        let outcome = sender.submit_and_confirm(&resend_tx(), RESEND_LVBH).await;
+        assert_eq!(
+            outcome,
+            SubmitOutcome::Rejected {
+                reason: "x".to_string(),
+                err: None
+            }
+        );
+        assert_eq!(sender.wakes.polls(), 0, "after the rejection");
+    }
+
+    /// Spec §1.6 step 7, Pace: with no notification, the first poll after a
+    /// send follows it by a pause of `poll_interval_ms`.
+    #[tokio::test(start_paused = true)]
+    async fn after_a_send_the_first_read_comes_one_interval_later() {
+        let (rpc, outcome, at) =
+            submit_polled(ResendRpc::new(vec![(0, status("confirmed"))])).await;
+        assert!(is_confirmed(&outcome), "{outcome:?}");
+        assert_eq!(at, 500);
+        assert_eq!(rpc.reads_ms(), [(500, S), (500, T)]);
+    }
+
+    /// A notification of [`resend_tx`]'s signature at slot 905, with `logs`
+    /// and `err`.
+    fn notification(logs: &[&str], err: Option<serde_json::Value>) -> LogsNotification {
+        LogsNotification {
+            slot: Some(905),
+            signature: resend_tx().signature_base58(),
+            err,
+            logs: logs.iter().map(ToString::to_string).collect(),
+        }
+    }
+
+    /// The lines of a full notification: some, and no cut.
+    const FULL: &[&str] = &["Program log: notified"];
+
+    /// `notification`'s outcome, `Confirmed` with its slot, lines and `err`
+    /// and no venue instructions.
+    fn notified(notification: &LogsNotification) -> TxOutcome {
+        TxOutcome::Confirmed {
+            slot: 905,
+            logs: notification.logs.clone(),
+            err: notification.err.as_ref().map(ToString::to_string),
+            venue_instructions: None,
+        }
+    }
+
     /// Two registrations of one signature in one registry: the first one's
-    /// drop leaves the second registered and woken by a wake of that
-    /// signature; the second one's drop leaves none.
+    /// drop leaves the second registered, its pause ended by a notification
+    /// of that signature, which it then takes; the second one's drop leaves
+    /// none.
     #[tokio::test(start_paused = true)]
     async fn a_dropped_registration_leaves_a_later_one_of_its_signature() {
         let wakes = Wakes::default();
@@ -1775,21 +1910,45 @@ mod tests {
         let second = wakes.register("sig111");
         drop(first);
         assert_eq!(wakes.polls(), 1);
-        wakes.wake("sig111", 7);
+        let mut seven = notification(&[], None);
+        (seven.signature, seven.slot) = ("sig111".to_string(), Some(7));
+        wakes.wake(&seven);
         let start = tokio::time::Instant::now();
-        assert_eq!(second.pause(Duration::from_secs(60)).await, Some(7));
+        second.pause(Duration::from_secs(60)).await;
         assert_eq!(start.elapsed(), Duration::ZERO, "the pause ended at once");
+        assert_eq!(second.take().and_then(|n| n.slot), Some(7));
         drop(second);
         assert_eq!(wakes.polls(), 0);
     }
 
-    /// A poll of [`resend_tx`] over `rpc` whose pause is 500 ms, woken at
-    /// each of `wakes_at` (ms, in order), up to 1 450 ms: its outcome and
+    /// Spec §1.6 step 7: a registration holds the latest notification of its
+    /// signature until a poll takes it, and two notifications before a pause
+    /// end it as one; taken, nothing is left.
+    #[tokio::test(start_paused = true)]
+    async fn a_registration_keeps_the_latest_notification_until_taken() {
+        let wakes = Wakes::default();
+        let registration = wakes.register("sig111");
+        for slot in [7, 8] {
+            let mut n = notification(FULL, None);
+            (n.signature, n.slot) = ("sig111".to_string(), Some(slot));
+            wakes.wake(&n);
+        }
+        let start = tokio::time::Instant::now();
+        registration.pause(Duration::from_secs(60)).await;
+        assert_eq!(start.elapsed(), Duration::ZERO, "the pause ended at once");
+        assert_eq!(registration.take().and_then(|n| n.slot), Some(8));
+        assert!(registration.take().is_none(), "taken once");
+        registration.pause(Duration::from_secs(60)).await;
+        assert_eq!(start.elapsed(), Duration::from_secs(60), "a whole pause");
+    }
+
+    /// A poll of [`resend_tx`] over `rpc` whose pause is 500 ms, handed each
+    /// of `wakes` at its time (ms, in order), up to 1 450 ms: its outcome and
     /// when it came (ms), when it came by then, and every read `rpc`
     /// answered.
     async fn woken_poll(
         rpc: ResendRpc,
-        wakes_at: &[u64],
+        wakes: &[(u64, LogsNotification)],
     ) -> (Option<(TxOutcome, u128)>, Vec<(u128, Read)>) {
         let rpc = Arc::new(rpc);
         let sender = TxSender {
@@ -1799,34 +1958,73 @@ mod tests {
             wakes: Wakes::default(),
         };
         let signature = resend_tx().signature_base58();
-        let wakes = async {
-            for at in wakes_at {
-                // Wakes at one time come back to back, with no await between.
-                let due = rpc.start + Duration::from_millis(*at);
-                if tokio::time::Instant::now() < due {
-                    tokio::time::sleep_until(due).await;
-                }
-                sender.wakes.wake(&signature, 905);
-            }
-            tokio::time::sleep_until(rpc.start + Duration::from_millis(1_450)).await;
-        };
         let outcome = tokio::select! {
             outcome = sender.poll_to_outcome(&signature, RESEND_LVBH) => {
                 Some((outcome, rpc.at().as_millis()))
             }
-            () = wakes => None,
+            () = notify(&rpc, &sender.wakes, wakes) => None,
         };
         (outcome, rpc.reads_ms())
     }
 
+    /// Hands `wakes` each of `notifications` at its time (ms from `rpc`'s
+    /// start, in order), then waits up to 1 450 ms.
+    async fn notify(rpc: &ResendRpc, wakes: &Wakes, notifications: &[(u64, LogsNotification)]) {
+        for (at, notification) in notifications {
+            // Notifications at one time come back to back, with no await
+            // between.
+            let due = rpc.start + Duration::from_millis(*at);
+            if tokio::time::Instant::now() < due {
+                tokio::time::sleep_until(due).await;
+            }
+            wakes.wake(notification);
+        }
+        tokio::time::sleep_until(rpc.start + Duration::from_millis(1_450)).await;
+    }
+
     /// [`woken_poll`] of a transaction never seen, whose status reads take
-    /// 100 ms each: its reads.
+    /// 100 ms each, handed an empty notification at each of `wakes_at`: its
+    /// reads.
     async fn woken_reads(wakes_at: &[u64]) -> Vec<(u128, Read)> {
         let mut rpc = ResendRpc::new(vec![(0, None)]);
         rpc.status_delay = Duration::from_millis(100);
-        let (outcome, reads) = woken_poll(rpc, wakes_at).await;
+        let wakes: Vec<_> = wakes_at
+            .iter()
+            .map(|at| (*at, notification(&[], None)))
+            .collect();
+        let (outcome, reads) = woken_poll(rpc, &wakes).await;
         assert_eq!(outcome, None, "an outcome of a transaction never seen");
         reads
+    }
+
+    /// `submit_and_confirm` of [`resend_tx`] over `rpc`, polled every
+    /// 500 ms, handed each of `wakes` at its time (ms), up to 1 450 ms: its
+    /// outcome and when it came (ms), when it came by then, and every read
+    /// `rpc` answered.
+    async fn notified_submit(
+        rpc: ResendRpc,
+        wakes: &[(u64, LogsNotification)],
+    ) -> (
+        Arc<ResendRpc>,
+        Option<(SubmitOutcome, u128)>,
+        Vec<(u128, Read)>,
+    ) {
+        let rpc = Arc::new(rpc);
+        let sender = TxSender {
+            rpc: Arc::clone(&rpc),
+            send_rpc: Arc::clone(&rpc),
+            poll_interval_ms: 500,
+            wakes: Wakes::default(),
+        };
+        let tx = resend_tx();
+        let outcome = tokio::select! {
+            outcome = sender.submit_and_confirm(&tx, RESEND_LVBH) => {
+                Some((outcome, rpc.at().as_millis()))
+            }
+            () = notify(&rpc, &sender.wakes, wakes) => None,
+        };
+        let reads = rpc.reads_ms();
+        (rpc, outcome, reads)
     }
 
     /// The outcome of [`ResendRpc`]'s transaction, landed with `err`.
@@ -1839,14 +2037,14 @@ mod tests {
         }
     }
 
-    /// Spec §1.6 step 7, Pace: a wake during a pause ends it at once, and
-    /// the poll it starts begins with a notified read, here empty: four
-    /// `getTransaction` reads 20 ms apart, then the status read. One after a
-    /// poll's first read is sent (during its 100 ms status read, or during
-    /// its notified read) ends the pause after that poll at once; the wakes
-    /// before one poll's first read is sent are one: two at once in a pause,
-    /// two or three during one read. With none, the polls are a status read
-    /// and a pause apart, and read no transaction.
+    /// Spec §1.6 step 7, Pace: an empty notification during a pause ends it
+    /// at once, and the poll after it takes it and begins with a notified
+    /// read, here empty: four `getTransaction` reads 20 ms apart, then the
+    /// status read. One that comes during a poll (during its 100 ms status
+    /// read, or during its notified read) ends the pause after that poll at
+    /// once; the notifications no poll took yet are one, the latest: two at
+    /// once in a pause, two or three during one read. With none, the polls
+    /// are a status read and a pause apart, and read no transaction.
     #[tokio::test(start_paused = true)]
     async fn a_wake_ends_a_pause_at_once_and_wakes_during_one_poll_are_one() {
         assert_eq!((WAKE_REREAD_MS, WAKE_REREADS), (20, 3));
@@ -1904,15 +2102,122 @@ mod tests {
         }
     }
 
-    /// Spec §1.6 step 7: a poll a wake starts begins with a notified read.
-    /// Its first `getTransaction` returns the transaction: that is the
-    /// outcome, at once, and the poll makes no status read.
+    /// Spec §1.6 step 7, §1.9 Hint: a poll that an empty notification starts
+    /// begins with a notified read. Its first `getTransaction` returns the
+    /// transaction: that is the outcome, at once, and the poll makes no
+    /// status read.
     #[tokio::test(start_paused = true)]
-    async fn a_woken_poll_whose_first_read_returns_the_transaction_confirms_with_no_status_read() {
+    async fn a_poll_an_empty_notification_starts_reads_the_transaction_first() {
         let rpc = ResendRpc::new(vec![(0, None), (100, status("confirmed"))]);
-        let (outcome, reads) = woken_poll(rpc, &[100]).await;
+        let (outcome, reads) = woken_poll(rpc, &[(100, notification(&[], None))]).await;
         assert_eq!(outcome, Some((landed(None), 100)));
         assert_eq!(reads, [(0, S), (100, T)]);
+    }
+
+    /// Spec §1.6 step 7, §1.9 Hint: a notification whose lines hold the cut
+    /// is not full; the poll it starts reads the transaction as after an
+    /// empty one, and the reply is the outcome.
+    #[tokio::test(start_paused = true)]
+    async fn a_poll_a_cut_notification_starts_reads_the_transaction_first() {
+        let rpc = ResendRpc::new(vec![(0, None), (100, status("confirmed"))]);
+        let cut = notification(&["Program log: notified", "Log truncated"], None);
+        let (outcome, reads) = woken_poll(rpc, &[(100, cut)]).await;
+        assert_eq!(outcome, Some((landed(None), 100)));
+        assert_eq!(reads, [(0, S), (100, T)]);
+    }
+
+    /// Spec §1.6 step 7, §1.9 Apply: a full notification that starts a poll
+    /// is its outcome, `Confirmed` with the notification's slot, lines and
+    /// `err` and no venue instructions, with no read.
+    #[tokio::test(start_paused = true)]
+    async fn a_poll_a_full_notification_starts_takes_it_as_the_outcome() {
+        let full = notification(FULL, None);
+        let (outcome, reads) = woken_poll(ResendRpc::new(vec![(0, None)]), &[(100, full)]).await;
+        assert_eq!(
+            outcome,
+            Some((
+                TxOutcome::Confirmed {
+                    slot: 905,
+                    logs: vec!["Program log: notified".to_string()],
+                    err: None,
+                    venue_instructions: None,
+                },
+                100
+            ))
+        );
+        assert_eq!(reads, [(0, S)]);
+    }
+
+    /// Spec §1.6 step 7, §1.9 Apply: a notification with an `err` that is
+    /// not null is the outcome of the poll it starts, whatever its lines (none,
+    /// full, cut): `Confirmed` with its slot, its lines and its `err`,
+    /// verbatim compact JSON, with no read.
+    #[tokio::test(start_paused = true)]
+    async fn a_notification_with_an_error_is_the_outcome_whatever_its_lines() {
+        let on_chain_err = serde_json::json!({"InstructionError": [2, {"Custom": 133}]});
+        let cut = &["Program log: notified", "Log truncated"][..];
+        for lines in [&[][..], FULL, cut] {
+            let failed = notification(lines, Some(on_chain_err.clone()));
+            let (outcome, reads) =
+                woken_poll(ResendRpc::new(vec![(0, None)]), &[(100, failed)]).await;
+            let want = TxOutcome::Confirmed {
+                slot: 905,
+                logs: lines.iter().map(ToString::to_string).collect(),
+                err: Some(r#"{"InstructionError":[2,{"Custom":133}]}"#.to_string()),
+                venue_instructions: None,
+            };
+            assert_eq!(outcome, Some((want, 100)), "{lines:?}");
+            assert_eq!(reads, [(0, S)], "{lines:?}");
+        }
+    }
+
+    /// Spec §1.6 step 7, §1.9 Hint, §2.1: a notification with no slot is not
+    /// full and never an outcome, whatever its `err`: full or failed, the
+    /// poll it starts reads the transaction (one `getTransaction`), and the
+    /// outcome is the reply's, at the reply's slot.
+    #[tokio::test(start_paused = true)]
+    async fn a_notification_without_a_slot_is_read_and_the_outcome_takes_the_reply_s_slot() {
+        let on_chain_err = serde_json::json!({"InstructionError": [2, {"Custom": 133}]});
+        for err in [None, Some(on_chain_err)] {
+            let landed_status = SignatureStatus {
+                slot: 42,
+                confirmation_status: "confirmed".to_string(),
+                err: err.clone(),
+            };
+            let rpc = ResendRpc::new(vec![(0, None), (100, Some(landed_status))]);
+            let mut slotless = notification(FULL, err.clone());
+            slotless.slot = None;
+            let (outcome, reads) = woken_poll(rpc, &[(100, slotless)]).await;
+            let want = landed(err.as_ref().map(ToString::to_string));
+            assert_eq!(outcome, Some((want, 100)), "{err:?}");
+            assert_eq!(reads, [(0, S), (100, T)], "{err:?}");
+        }
+    }
+
+    /// Spec §1.6 step 7, Pace: a full notification in the first pause after
+    /// a send ends it at once and is the outcome, with no read and no
+    /// resend.
+    #[tokio::test(start_paused = true)]
+    async fn a_notification_in_the_first_pause_after_a_send_is_the_outcome_with_no_read() {
+        let full = notification(FULL, None);
+        let (rpc, outcome, reads) =
+            notified_submit(ResendRpc::new(vec![(0, None)]), &[(200, full.clone())]).await;
+        assert_eq!(outcome, Some((notified(&full).into(), 200)));
+        assert_eq!(reads, []);
+        assert_eq!(rpc.resend_ms(), Vec::<u128>::new());
+    }
+
+    /// Spec §1.6 step 7: a full notification that comes during the send,
+    /// before its reply, is the first poll's: the pause after the reply ends
+    /// at its start, and the notification is the outcome, with no read.
+    #[tokio::test(start_paused = true)]
+    async fn a_notification_before_the_send_s_reply_is_the_outcome() {
+        let full = notification(FULL, None);
+        let mut rpc = ResendRpc::new(vec![(0, None)]);
+        rpc.send_delay = Duration::from_millis(300);
+        let (_rpc, outcome, reads) = notified_submit(rpc, &[(100, full.clone())]).await;
+        assert_eq!(outcome, Some((notified(&full).into(), 300)));
+        assert_eq!(reads, []);
     }
 
     /// Spec §1.9 Hint: an empty reply of a notified read is read again
@@ -1923,7 +2228,7 @@ mod tests {
     async fn a_woken_poll_reads_again_after_an_empty_reply_and_confirms_with_no_interval_pause() {
         assert_eq!(WAKE_REREAD_MS, 20);
         let rpc = ResendRpc::new(vec![(0, None), (110, status("confirmed"))]);
-        let (outcome, reads) = woken_poll(rpc, &[100]).await;
+        let (outcome, reads) = woken_poll(rpc, &[(100, notification(&[], None))]).await;
         assert_eq!(outcome, Some((landed(None), 120)));
         assert_eq!(reads, [(0, S), (100, T), (120, T)]);
     }
@@ -1935,7 +2240,8 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_woken_poll_whose_notified_read_stays_empty_reads_the_status_then_pauses() {
         assert_eq!((WAKE_REREAD_MS, WAKE_REREADS), (20, 3));
-        let (outcome, reads) = woken_poll(ResendRpc::new(vec![(0, None)]), &[100]).await;
+        let empty = [(100, notification(&[], None))];
+        let (outcome, reads) = woken_poll(ResendRpc::new(vec![(0, None)]), &empty).await;
         assert_eq!(outcome, None);
         let transaction_reads = reads.iter().filter(|(_, read)| *read == T).count();
         assert_eq!(transaction_reads, 1 + WAKE_REREADS as usize);
@@ -1954,8 +2260,8 @@ mod tests {
         );
     }
 
-    /// Spec §1.6 step 7: a poll no wake started reads the status first, and
-    /// `getTransaction` only after a `confirmed` status.
+    /// Spec §1.6 step 7: a poll no notification started reads the status
+    /// first, and `getTransaction` only after a `confirmed` status.
     #[tokio::test(start_paused = true)]
     async fn a_poll_no_wake_started_reads_the_status_before_the_transaction() {
         let rpc = ResendRpc::new(vec![(0, None), (1_000, status("confirmed"))]);
@@ -1964,9 +2270,59 @@ mod tests {
         assert_eq!(reads, [(0, S), (500, S), (1_000, S), (1_000, T)]);
     }
 
+    /// Spec §1.6 step 7: a full notification that comes while a poll's
+    /// status path is in flight (its status read said `confirmed`, its
+    /// `getTransaction`, 100 ms long, not answered) is no outcome of that
+    /// poll: the reply is the one outcome, and the notification goes with
+    /// the registration.
+    #[tokio::test(start_paused = true)]
+    async fn a_notification_during_the_status_path_leaves_the_reply_the_one_outcome() {
+        let mut rpc = ResendRpc::new(vec![(0, status("confirmed"))]);
+        rpc.transaction_delay = Duration::from_millis(100);
+        let (outcome, reads) = woken_poll(rpc, &[(50, notification(FULL, None))]).await;
+        assert_eq!(outcome, Some((landed(None), 100)));
+        assert_eq!(reads, [(0, S), (0, T)]);
+    }
+
+    /// Spec §1.6 step 7, §2.5: `poll_interval_ms = 0` is read as 1. After a
+    /// send the first status read comes 1 ms later, not at once, and the
+    /// next ones 1 ms apart, never two in one millisecond; a notification
+    /// ends the pause it comes in, and the poll after it takes it as its
+    /// outcome.
+    #[tokio::test(start_paused = true)]
+    async fn a_poll_interval_of_zero_after_a_send_is_one_ms_and_a_notification_ends_it() {
+        let rpc = Arc::new(ResendRpc::new(vec![(0, None)]));
+        let sender = TxSender {
+            rpc: Arc::clone(&rpc),
+            send_rpc: Arc::clone(&rpc),
+            poll_interval_ms: 0,
+            wakes: Wakes::default(),
+        };
+        let full = notification(FULL, None);
+        let wakes = [(10, full.clone())];
+        let tx = resend_tx();
+        let outcome = tokio::select! {
+            outcome = sender.submit_and_confirm(&tx, RESEND_LVBH) => {
+                Some((outcome, rpc.at().as_millis()))
+            }
+            () = notify(&rpc, &sender.wakes, &wakes) => None,
+        };
+        assert_eq!(outcome, Some((notified(&full).into(), 10)));
+        assert_eq!(sender.wakes.polls(), 0);
+        let reads = rpc.reads_ms();
+        assert!(reads.iter().all(|(_, read)| *read == S), "{reads:?}");
+        let at: Vec<u128> = reads.iter().map(|(at, _)| *at).collect();
+        // The poll at 10 ms reads the status or takes the notification,
+        // whichever of the two comes first there.
+        assert!((9..=10).contains(&at.len()), "{at:?}");
+        let every_ms: Vec<u128> = (1..=9).collect();
+        assert_eq!(at[..9], every_ms, "{at:?}");
+    }
+
     /// Spec §1.6 step 7, §1.9 Apply: a transaction that landed with an
-    /// error, read by a notified read, is `Confirmed` with the reply's
-    /// `err`, verbatim compact JSON, and no status read.
+    /// error, read by the notified read an empty notification starts, is
+    /// `Confirmed` with the reply's `err`, verbatim compact JSON, and no
+    /// status read.
     #[tokio::test(start_paused = true)]
     async fn a_notified_read_of_a_failed_transaction_confirms_with_the_reply_s_error() {
         let on_chain_err = serde_json::json!({"InstructionError": [2, {"Custom": 133}]});
@@ -1976,7 +2332,7 @@ mod tests {
             err: Some(on_chain_err.clone()),
         };
         let rpc = ResendRpc::new(vec![(0, None), (100, Some(failed))]);
-        let (outcome, reads) = woken_poll(rpc, &[100]).await;
+        let (outcome, reads) = woken_poll(rpc, &[(100, notification(&[], None))]).await;
         assert_eq!(outcome, Some((landed(Some(on_chain_err.to_string())), 100)));
         assert_eq!(reads, [(0, S), (100, T)]);
     }
@@ -1991,7 +2347,7 @@ mod tests {
         assert_eq!((WAKE_REREAD_MS, WAKE_REREADS), (20, 3));
         let mut rpc = ResendRpc::new(vec![(0, None), (100, status("confirmed"))]);
         rpc.transaction_failures = 1 + WAKE_REREADS as usize;
-        let (outcome, reads) = woken_poll(rpc, &[100]).await;
+        let (outcome, reads) = woken_poll(rpc, &[(100, notification(&[], None))]).await;
         assert_eq!(outcome, Some((landed(None), 160)));
         assert_eq!(
             reads,

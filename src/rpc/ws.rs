@@ -4,9 +4,11 @@
 //! owned frame class: a subscription bounce logs LOUD and triggers a
 //! resubscribe — never dropped on the floor (spec §2.1).
 //!
-//! Truth model (Invariant 3/4): everything on this socket is a latency
-//! hint. Account notifications feed the QuoteTick path but are reconciled
-//! by REST; `logsSubscribe` never creates an order event by itself.
+//! Truth model (Invariant 3/4): account notifications feed the QuoteTick
+//! path but are reconciled by REST. A `logsSubscribe` notification gives an
+//! order event only as the outcome of the poll of its signature or as a
+//! transaction the hint hands over (spec §1.6 step 7, §1.9 Hint); an
+//! order's truth is the order-state read.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -32,11 +34,12 @@ pub struct AccountNotification {
     pub bytes: Vec<u8>,
 }
 
-/// One `logsNotification`. `err` is the transaction's own error, `None`
-/// for one that succeeded (`value.err` null).
+/// One `logsNotification`. `slot` is its `context.slot`, `None` when it has
+/// none. `err` is the transaction's own error, `None` for one that
+/// succeeded (`value.err` null).
 #[derive(Clone, Debug)]
 pub struct LogsNotification {
-    pub slot: u64,
+    pub slot: Option<u64>,
     pub signature: String,
     pub err: Option<Value>,
     pub logs: Vec<String>,
@@ -476,7 +479,7 @@ fn handle_text(text: &str, registry: &Arc<Mutex<Registry>>) {
         }
         ("logsNotification", SubSink::Logs(tx)) => {
             let result = &params["result"];
-            let slot = result["context"]["slot"].as_u64().unwrap_or_default();
+            let slot = result["context"]["slot"].as_u64();
             let value = &result["value"];
             let text = |text: &str| endpoint_text([text], ENDPOINT_TEXT_CHARS);
             let _ = tx.send(LogsNotification {
@@ -728,7 +731,37 @@ mod tests {
             );
             handle_text(&frame, &client.registry);
             let n = rx.try_recv().expect("routed");
-            assert_eq!((n.slot, n.signature.as_str(), n.err), (7, "sig", want));
+            assert_eq!(
+                (n.slot, n.signature.as_str(), n.err),
+                (Some(7), "sig", want)
+            );
+        }
+    }
+
+    /// Spec §2.1: a notification's slot is its `context.slot`; one with no
+    /// `context.slot` carries none, never a slot of 0.
+    #[test]
+    fn a_logs_notification_without_a_context_slot_carries_no_slot() {
+        let client = DeriverseRpcSubscriptionClient::new(
+            "wss://unused.invalid".to_string(),
+            Commitment::Confirmed,
+            None,
+        )
+        .expect("client");
+        let mut rx = client.logs_subscribe("Program".to_string());
+        client.registry.lock().unwrap().pending.insert(1, 0);
+        handle_text(r#"{"id":1,"result":3}"#, &client.registry);
+        for result in [
+            r#"{"value":{"signature":"sig","err":null,"logs":["a"]}}"#,
+            r#"{"context":{},"value":{"signature":"sig","err":null,"logs":["a"]}}"#,
+            r#"{"context":{"slot":null},"value":{"signature":"sig","err":null,"logs":["a"]}}"#,
+        ] {
+            let frame = format!(
+                r#"{{"method":"logsNotification","params":{{"subscription":3,"result":{result}}}}}"#
+            );
+            handle_text(&frame, &client.registry);
+            let n = rx.try_recv().expect("routed");
+            assert_eq!((n.slot, n.signature.as_str()), (None, "sig"), "{result}");
         }
     }
 

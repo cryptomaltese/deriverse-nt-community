@@ -254,6 +254,8 @@ struct State {
     /// How long `get_latest_blockhash` takes to answer.
     blockhash_delay: Duration,
     send_results: VecDeque<Result<(), SendError>>,
+    /// How long `send_transaction` takes to answer.
+    send_delay: Duration,
     sent: Vec<String>,
     resend_results: VecDeque<Result<(), SendError>>,
     resent: Vec<String>,
@@ -276,6 +278,8 @@ struct State {
     signatures_fail: bool,
     /// The signature of every `get_transaction` call, in order.
     transaction_calls: Vec<String>,
+    /// How long `get_transaction` takes to answer.
+    transaction_delay: Duration,
     /// `land_after_reads_of`: the account whose replies the changes follow,
     /// and the changes left.
     landings: Option<(String, VecDeque<Change>)>,
@@ -481,6 +485,18 @@ impl ScriptedRpc {
     /// answered `delay` later.
     pub fn delay_blockhash_reads(&self, delay: Duration) {
         self.st().blockhash_delay = delay;
+    }
+
+    /// Each `send_transaction` is recorded in `sent` when it is called and
+    /// answered `delay` later.
+    pub fn delay_sends(&self, delay: Duration) {
+        self.st().send_delay = delay;
+    }
+
+    /// Each `get_transaction` is recorded in `transaction_calls` when it is
+    /// called and answered `delay` later.
+    pub fn delay_transactions(&self, delay: Duration) {
+        self.st().transaction_delay = delay;
     }
 
     /// Queue a `send_transaction` result: sends take them in order; an
@@ -763,12 +779,19 @@ impl SolanaRpc for ScriptedRpc {
     }
 
     async fn send_transaction(&self, tx_base64: &str) -> Result<String, SendError> {
-        let mut st = self.st();
-        let index = st.sent.len();
-        st.sent.push(tx_base64.to_string());
         let sig = tx_signature(tx_base64);
-        let script = st.template(index);
-        st.live.insert(sig.clone(), script);
+        let delay = {
+            let mut st = self.st();
+            let index = st.sent.len();
+            st.sent.push(tx_base64.to_string());
+            let script = st.template(index);
+            st.live.insert(sig.clone(), script);
+            st.send_delay
+        };
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
+        let mut st = self.st();
         let answer = st.send_results.pop_front().unwrap_or(Ok(())).map(|()| sig);
         st.answered(Method::SendTransaction);
         answer
@@ -788,8 +811,15 @@ impl SolanaRpc for ScriptedRpc {
     }
 
     async fn get_transaction(&self, signature: &str) -> anyhow::Result<Option<TransactionRead>> {
+        let delay = {
+            let mut st = self.st();
+            st.transaction_calls.push(signature.to_string());
+            st.transaction_delay
+        };
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
         let mut st = self.st();
-        st.transaction_calls.push(signature.to_string());
         let answer = st.transaction(signature);
         st.answered(Method::GetTransaction);
         Ok(answer)
@@ -937,7 +967,7 @@ impl HintFeed {
     /// A transaction that succeeded: `signature` at `slot` with `logs`.
     pub fn notify(&self, signature: &str, slot: u64, logs: Vec<String>) -> bool {
         self.send(LogsNotification {
-            slot,
+            slot: Some(slot),
             signature: signature.to_string(),
             err: None,
             logs,

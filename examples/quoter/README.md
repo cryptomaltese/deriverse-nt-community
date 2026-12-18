@@ -392,16 +392,20 @@ adapter's execution-config keys of those names (the root README owns what
 they do), given to the execution client of `run`, the adapter's defaults when
 absent; L less the base fee (Profit and loss) is at most the priority fee
 ceiling (Constants). `rebalance` and `cancel-all` send at the adapter's
-defaults. `signature_poll_interval_ms` spaces the status reads of a sent
-transaction, which go on until its outcome is known; a log notification of the
-transaction ends the pause between two of them early. It also spaces the hint's
-`getTransaction` reads of a notified transaction after its first four, 20 ms
-apart, and the hand-overs of the take-off wait: at most
-`execution::HINT_ATTEMPTS` − 1 of the first and `execution::HINT_ATTEMPTS` of
-the second (the root
+defaults. A sent transaction's outcome, and a fill of a resting order, are
+learnt from the transaction's log notification when it has a slot and its
+log is not cut or empty (or, for the outcome, it has an error);
+`signature_poll_interval_ms` is how long after its send a transaction no
+notification has resolved has its first status read, and the pause between
+two of them after, which go on until its outcome is known; a log
+notification of the transaction ends that pause early. It also spaces the
+hint's `getTransaction` reads of a notified transaction whose notification is
+not applied as it is, after their first four, 20 ms apart, and the hand-overs
+of the take-off wait: at most `execution::HINT_ATTEMPTS` − 1 of the first and
+`execution::HINT_ATTEMPTS` of the second (the root
 README, "Other exec-config fields"; the module doc of
 [`src/execution.rs`](../../src/execution.rs), Fill path). A shorter interval lets `run` learn a transaction's outcome sooner
-after it is confirmed; it also gives a fill's own event less time to arrive
+when no notification brings it; it also gives a fill's own event less time to arrive
 before a cancel or a replace that took the order off with less left than the
 execution client held is applied as it is, and the hint less time to read a
 notified transaction before leaving it to the scan.

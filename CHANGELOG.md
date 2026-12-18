@@ -121,30 +121,41 @@
 - **`execution::Role` gains `MassReplace(Vec<(u8, i64)>)` and `execution::Effect` gains
   `Listed { order, key, qty }`**, a mass replace's orders and the placing of one of them. Code
   that matches either enum exhaustively needs a change.
-- **A sent transaction's poll reads the transaction at once when the client's log subscription
-  notifies its signature.** The poll that waited `signature_poll_interval_ms` after the one before
-  it now starts at once on such a notification, whatever the notification holds, for the poll after
-  a send and the poll restarted at `connect`; one that comes after a poll's first read was sent
-  ends the pause after that poll, and those that come before one poll's first read is sent are one.
-  A poll a notification woke begins with a notified read of the signature: `getTransaction` at
-  once and, while it returns nothing or fails, again 20 ms after each reply
-  (`tx::send::WAKE_REREAD_MS`), 3 more times at the most (`tx::send::WAKE_REREADS`), since the
-  endpoint can send a notification before its own reads return the transaction
-  ([#82](https://github.com/cryptomaltese/deriverse-nt-community/issues/82)). A reply that holds
-  the transaction is the poll's outcome, `Confirmed` with the reply's `err`; with none the poll
-  reads the status as before. A poll no notification woke reads the status first, as before; the
-  resends and the expiry proof are unchanged. With no notification (the websocket down or late),
-  the polls are spaced as before. Nothing of a notification enters an outcome: the poll's own
-  reads decide it, as before. A hinted signature gets a notified read, then `getTransaction` up to
-  `execution::HINT_ATTEMPTS` − 1 more times `signature_poll_interval_ms` apart, where it was read
-  up to `HINT_ATTEMPTS` times that far apart. A cancel's, a mass cancel's or a replace's outcome is
-  applied sooner after it lands, so its take-off wait (when a fill's own event has not come)
-  starts sooner. Two `info` lines measure the path, `[log:wake]` (the read at which the woken
-  poll's notified read found the transaction, or that it did not) and `[log:hint-read]` (the read
-  at which a hinted transaction was read, of 6 at the most, and its time from the notification, or
-  that it was not read); they are temporary. In the API: `TxSender` has a field `wakes`, the
-  running polls a caller can wake (`tx::send::Wakes`; `Wakes::default()` for a sender nothing
-  wakes), and `tx::send::notified_read`.
+- **A sent transaction's outcome, and a fill of a resting order by another trader, come from the
+  transaction's log notification.** The execution client's log subscription (`logsSubscribe`, at
+  the client's commitment) carries a transaction's slot, its error and its log lines. A
+  notification of a transaction the client sent is its poll's outcome when it has a slot and
+  either an error or lines with no `Log truncated` marker among them: `Confirmed` with that slot,
+  those lines and that error, and no count of venue instructions, with no `getTransaction` and no
+  status read. A failed transaction is rejected from the notification's error, with the reason
+  text a status read gives. A notification with no slot, or with no error and a cut log or no lines, starts a notified
+  read of the transaction: `getTransaction` at once and, while it returns nothing or fails, again
+  20 ms after each reply (`tx::send::WAKE_REREAD_MS`), 3 more times at the most
+  (`tx::send::WAKE_REREADS`), since an endpoint can notify a transaction before its own
+  `getTransaction` returns it
+  ([#82](https://github.com/cryptomaltese/deriverse-nt-community/issues/82), closed by this
+  change); a reply that holds the transaction is the outcome, and its count of venue instructions
+  decides whether a cut transaction is whole, as before. A transaction's polls are registered for
+  its notifications from before its send, so a notification that comes before the send's reply is
+  the first poll's. The first status read comes `signature_poll_interval_ms` after the send, where
+  it came at once, and a notification ends a pause at once; the poll restarted at `connect` starts
+  at once, as before. With no notification (the websocket down, a notification missed), the status
+  reads, the resends and the expiry proof run as before, from one interval after the send. A
+  notification of another party's transaction that holds a fill or a revoke of ours is handed over
+  from its slot and lines, with no read, when it has a slot, lines and no cut; else it gets a
+  notified read, then `getTransaction` up to `execution::HINT_ATTEMPTS` − 1 more times
+  `signature_poll_interval_ms` apart, where it was read up to `HINT_ATTEMPTS` times that far apart.
+  A cancel's, a mass cancel's or a replace's outcome is applied sooner after it lands, so its
+  take-off wait (when a fill's own event has not come) starts sooner. `ws_url`'s endpoint is a
+  source of order events as `rpc_url`'s is (the README's "What the adapter trusts"); the execution
+  client still refuses `processed`. An account-state read not emitted because its slot is below
+  that of a transaction whose events were emitted is logged at `info` with `[log:state-behind]`,
+  its slot and that slot; the line is temporary. In the API: `TxSender` has a field `wakes`, the
+  polls a caller hands log notifications to (`tx::send::Wakes`, `Wakes::wake(&LogsNotification)`;
+  `Wakes::default()` for a sender no caller hands any), `tx::send::notified_read`, and
+  `tx::send::notified_transaction`, the transaction a notification gives (`None`: it is to be
+  read); `rpc::ws::LogsNotification.slot` is an `Option<u64>`, `None` for a notification with no
+  `context.slot`, where it was 0: code that reads it needs a change.
 - **`examples/quoter` charges its books the network fee its config gives**, 5 000 lamports and
   the priority fee above per transaction, where it charged 5 400 whatever the client sent. The
   network fee, the result and the loss limits of a run at the defaults are unchanged. In the
@@ -186,8 +197,9 @@
 ### Verified
 
 - **The mass replace ran on Solana mainnet on 2026-12-18, through `drv-node rest-ladder` inside
-  a node.** A ladder of 16 bids and 16 asks was placed in one transaction, accepted 0.39 s after
-  the submit; it was replaced by another 32 in one transaction, the 32 old orders cancelled and
+  a node**, with the execution client as it was before a transaction's outcome came from its log
+  notification (Changed). A ladder of 16 bids and 16 asks was placed in one transaction, accepted
+  0.39 s after the submit; it was replaced by another 32 in one transaction, the 32 old orders cancelled and
   the 32 new accepted 0.54 s after the submit; a list holding one order under the venue's minimum
   was refused by the endpoint at preflight with error 130 (`custom program error: 0x82`), and the
   resting ladder stayed as it was; one mass cancel removed everything. After each step the

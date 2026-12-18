@@ -1010,7 +1010,7 @@ async fn a_resting_order_is_filled_as_maker_by_its_hint_and_then_canceled() {
         )]
     );
     assert_eq!(positions(&cache), ["0.030000000"]);
-    assert_eq!(venue.reads_of("SWAP"), 1);
+    assert_eq!(venue.reads_of("SWAP"), 0, "taken from its notification");
     ran.expect("node run");
     node.dispose();
 }
@@ -1230,7 +1230,7 @@ async fn a_whole_fill_hinted_before_its_submit_is_applied_is_one_order_filled_af
         held(&cache),
         [held_as(CID, STRATEGY, 700, OrderStatus::Filled, QTY, QTY)]
     );
-    assert_eq!(venue.reads_of("SWAP"), 1, "read by its hint");
+    assert_eq!(venue.reads_of("SWAP"), 0, "taken from its notification");
     assert_eq!(venue.rpc.calls(Method::GetSignaturesForAddress), 0);
     ran.expect("node run");
     node.dispose();
@@ -1309,7 +1309,7 @@ async fn a_torn_read_leaves_the_order_open_and_its_fill_and_cancel_reach_the_nod
     );
     assert_eq!(positions(&cache), ["0.030000000"]);
     assert_eq!(venue.rpc.sent().len(), 2, "the cancel was sent");
-    assert_eq!(venue.reads_of("SWAP"), 1);
+    assert_eq!(venue.reads_of("SWAP"), 0, "taken from its notification");
     ran.expect("node run");
     node.dispose();
 }
@@ -1629,6 +1629,9 @@ struct Outcome {
     seen: Seen,
     /// The `getTransaction` reads of the swap.
     swap_reads: usize,
+    /// Whether the client applied the swap: the spec §1.8 read that follows
+    /// an apply with an effect was made after its notification.
+    applied: bool,
 }
 
 /// The wallet has bid 700 resting, 0.06 at `PX`, that the node's cache does
@@ -1650,14 +1653,16 @@ async fn found_at_connect(exec_engine: LiveExecutionEngineConfig) -> Outcome {
     } = stage(setup).await;
 
     let at_first = RefCell::new(Vec::new());
+    let applied = RefCell::new(false);
     let ran = play(&mut node, async {
         until(|| started(&notes)).await;
         *at_first.borrow_mut() = held(&cache);
         let swap = swap_logs(700, PX_RAW, 10_000_000, 5_000);
         venue.lands("SWAP", 905, &swap);
         venue.rests(910, 5_003, &[(700, 0, 50_000_000, PX_RAW)]);
+        let reads = venue.rpc.account_state_calls().len();
         venue.hints("SWAP", 905, &swap);
-        until(|| venue.reads_of("SWAP") == 1).await;
+        *applied.borrow_mut() = until(|| venue.rpc.account_state_calls().len() > reads).await;
         tokio::time::sleep(TWO_PASSES).await;
     })
     .await;
@@ -1667,6 +1672,7 @@ async fn found_at_connect(exec_engine: LiveExecutionEngineConfig) -> Outcome {
         positions: positions(&cache),
         seen,
         swap_reads: venue.reads_of("SWAP"),
+        applied: applied.into_inner(),
     };
     ran.expect("node run");
     node.dispose();
@@ -1693,6 +1699,7 @@ async fn adopted_by_a_re_base(exec_engine: LiveExecutionEngineConfig) -> Outcome
     } = stage(setup).await;
 
     let at_first = RefCell::new(Vec::new());
+    let applied = RefCell::new(false);
     let ran = play(&mut node, async {
         until(|| started(&notes)).await;
         venue.rests(910, 5_002, &[(705, 0, 40_000_000, ADOPTED_PX_RAW)]);
@@ -1704,8 +1711,9 @@ async fn adopted_by_a_re_base(exec_engine: LiveExecutionEngineConfig) -> Outcome
         let swap = swap_logs(705, ADOPTED_PX_RAW, 10_000_000, 5_002);
         venue.lands("SWAP", 915, &swap);
         venue.rests(920, 5_005, &[(705, 0, 30_000_000, ADOPTED_PX_RAW)]);
+        let reads = venue.rpc.account_state_calls().len();
         venue.hints("SWAP", 915, &swap);
-        until(|| venue.reads_of("SWAP") == 1).await;
+        *applied.borrow_mut() = until(|| venue.rpc.account_state_calls().len() > reads).await;
         tokio::time::sleep(TWO_PASSES).await;
     })
     .await;
@@ -1715,6 +1723,7 @@ async fn adopted_by_a_re_base(exec_engine: LiveExecutionEngineConfig) -> Outcome
         positions: positions(&cache),
         seen,
         swap_reads: venue.reads_of("SWAP"),
+        applied: applied.into_inner(),
     };
     ran.expect("node run");
     node.dispose();
@@ -1753,7 +1762,7 @@ async fn an_order_found_at_connect_is_one_external_order_whose_fill_is_one_order
         [external(OrderStatus::PartiallyFilled, "0.010000000")]
     );
     assert_eq!(node.positions, ["0.010000000"]);
-    assert_eq!(node.swap_reads, 1);
+    assert_eq!((node.swap_reads, node.applied), (0, true));
 }
 
 /// Spec §1.9 Re-base and Table, §2.4 `register_external_order`: an order of
@@ -1784,7 +1793,7 @@ async fn an_order_a_re_base_adopts_is_one_external_order_whose_fill_is_one_order
         [external(OrderStatus::PartiallyFilled, "0.010000000")]
     );
     assert_eq!(node.positions, ["0.010000000"]);
-    assert_eq!(node.swap_reads, 1);
+    assert_eq!((node.swap_reads, node.applied), (0, true));
 }
 
 // ── Spec §1.9 Apply, the fifth row: a cancel's line says what it left ──
@@ -1794,8 +1803,8 @@ async fn an_order_a_re_base_adopts_is_one_external_order_whose_fill_is_one_order
 /// the table holds 0.1. The client sends the order's `CANCELED` status
 /// report in place of `OrderCanceled`, and the node books the fill from it:
 /// its order ends `CANCELED` with 0.01 filled, by one inferred fill. The
-/// fill's own transaction, named by a late notification, is read and
-/// changes nothing; no scan runs.
+/// fill's own transaction, named by a late notification, is handed over
+/// from it and changes nothing; no scan runs.
 #[tokio::test(start_paused = true)]
 async fn a_cancel_that_left_less_than_the_table_held_books_the_missed_fill_once() {
     let _one_node = ONE_NODE.lock().await;
@@ -1826,7 +1835,6 @@ async fn a_cancel_that_left_less_than_the_table_held_books_the_missed_fill_once(
         venue.rests(930, 5_006, &[]);
         tokio::time::sleep(TWO_PASSES).await;
         venue.hints("FILL", 915, &fill);
-        until(|| venue.reads_of("FILL") == 1).await;
         tokio::time::sleep(TWO_PASSES).await;
     })
     .await;
@@ -1869,7 +1877,11 @@ async fn a_cancel_that_left_less_than_the_table_held_books_the_missed_fill_once(
         )]
     );
     assert_eq!(positions(&cache), ["0.010000000"]);
-    assert_eq!(venue.reads_of("FILL"), 1, "read by its hint, and left");
+    assert_eq!(
+        venue.reads_of("FILL"),
+        0,
+        "taken from its notification, and left"
+    );
     assert_eq!(venue.rpc.calls(Method::GetSignaturesForAddress), 0);
     ran.expect("node run");
     node.dispose();
@@ -1944,10 +1956,14 @@ async fn two_fills_of_a_restored_order(
 
     let ran = play(&mut node, async {
         until(|| ready(&venue, &notes)).await;
+        // The client applies each notified fill, then reads the account
+        // state.
+        let applied = |reads: usize| venue.rpc.account_state_calls().len() > reads;
         let first = swap_logs(700, PX_RAW, 10_000_000, 5_000);
         venue.lands("FIRST", 905, &first);
+        let reads = venue.rpc.account_state_calls().len();
         venue.hints("FIRST", 905, &first);
-        until(|| venue.reads_of("FIRST") == 1).await;
+        until(|| applied(reads)).await;
         // The second fill, of 0.02, is on no signature page.
         match second {
             Second::ReBase => {
@@ -1958,22 +1974,25 @@ async fn two_fills_of_a_restored_order(
                 let revoke = revoke_logs(700, 70_000_000, 5_006);
                 venue.lands("REVOKE", 907, &revoke);
                 venue.rests(910, 5_008, &[]);
+                let reads = venue.rpc.account_state_calls().len();
                 venue.hints("REVOKE", 907, &revoke);
-                until(|| venue.reads_of("REVOKE") == 1).await;
+                until(|| applied(reads)).await;
             }
             Second::ReBaseThenRevoke => {
                 venue.rests(910, 5_006, &[(700, 0, 70_000_000, PX_RAW)]);
                 until(|| venue.rpc.calls(Method::GetSignaturesForAddress) == 1).await;
                 let third = swap_logs(700, PX_RAW, 10_000_000, 5_010);
                 venue.lands("THIRD", 915, &third);
+                let reads = venue.rpc.account_state_calls().len();
                 venue.hints("THIRD", 915, &third);
-                until(|| venue.reads_of("THIRD") == 1).await;
+                until(|| applied(reads)).await;
                 // The fourth fill, of 0.02, is on no signature page.
                 let revoke = revoke_logs(700, 40_000_000, 5_014);
                 venue.lands("REVOKE", 917, &revoke);
                 venue.rests(920, 5_016, &[]);
+                let reads = venue.rpc.account_state_calls().len();
                 venue.hints("REVOKE", 917, &revoke);
-                until(|| venue.reads_of("REVOKE") == 1).await;
+                until(|| applied(reads)).await;
             }
         }
         until(|| started(&notes)).await;
@@ -2205,7 +2224,11 @@ async fn pinned_a_node_filtering_unclaimed_orders_books_nothing_of_an_order_foun
     assert_eq!(node.at_end, []);
     assert_eq!(node.positions, Vec::<String>::new());
     assert_eq!(node.seen.borrow().len(), 0, "{:?}", node.seen.borrow());
-    assert_eq!(node.swap_reads, 1, "the client read and applied the fill");
+    assert_eq!(
+        (node.swap_reads, node.applied),
+        (0, true),
+        "the client applied the fill from its notification"
+    );
 }
 
 /// The same for an order a re-base adopts at run time: the node drops the
@@ -2221,7 +2244,11 @@ async fn pinned_a_node_filtering_unclaimed_orders_books_nothing_of_an_order_a_re
     assert_eq!(node.at_end, []);
     assert_eq!(node.positions, Vec::<String>::new());
     assert_eq!(node.seen.borrow().len(), 0, "{:?}", node.seen.borrow());
-    assert_eq!(node.swap_reads, 1, "the client read and applied the fill");
+    assert_eq!(
+        (node.swap_reads, node.applied),
+        (0, true),
+        "the client applied the fill from its notification"
+    );
 }
 
 /// What a node held of `CID` in the script below.

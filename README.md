@@ -150,7 +150,7 @@ Because Deriverse has no gateway, this adapter speaks Solana directly:
 |---|---|
 | Market data | Solana RPC `accountSubscribe` on the instrument account |
 | Orders | Signed v0 Solana transactions, built and signed locally |
-| Fills | Decoded from transaction logs: your order's own transaction, confirmed by signature polling, and for a resting order the transaction that filled it |
+| Fills | Decoded from transaction logs, as the log notification of the transaction carries them: your order's own transaction, and for a resting order the transaction that filled it. A notification with no slot, or one of a transaction that did not fail whose log is cut or empty, is read again with `getTransaction`; with no notification, your transaction is confirmed by signature polling |
 | Byte layouts | Taken from the venue's own [`drv-models`](https://github.com/deriverse/drv-smart-contract-common) crate — never re-declared here |
 
 **Status — please read before planning around this.**
@@ -231,13 +231,16 @@ A hostile or faulty endpoint can:
   away from the top of a book read from the endpoint at submit.
 - **forge outcomes and balances.** Fills, cancels, rejects and the account
   state are decoded from the statuses, logs and accounts the endpoint returns.
-- **hurry the status reads.** A log notification on the websocket that names
-  a pending transaction makes the client poll it at once, where it would wait
-  `signature_poll_interval_ms`: one poll at most for each notification it
-  sends, which reads the transaction first (`getTransaction`, up to four
-  times, 20 ms apart) and its status only when no read returned it. It
-  cannot change an outcome: nothing of the notification enters it, and the
-  poll's reads go to `rpc_url`'s endpoint.
+- **forge outcomes and fills from the log stream.** The log subscription on
+  `ws_url`'s endpoint, at the client's commitment (`confirmed` or
+  `finalized`: the execution client refuses `processed`), is a source of
+  outcomes and fills as `rpc_url`'s reads are. A notification with a slot
+  and log lines with no `Log truncated` marker, or, of a pending transaction
+  of yours, with a slot and an error, is used as it is, with no read of the
+  transaction: of your transaction, it is its outcome; of another party's,
+  the fills of yours it holds are applied. A hostile `ws_url` endpoint can
+  forge them; when `ws_url` and `rpc_url` are on two hosts, the endpoints
+  you trust are both.
 - **defeat the operator tools' spend caps.** `drv-setup`, `drv-spot-order`,
   `drv-exec-live` and `drv-node` each cap a run's spend in USD, and work the
   amount out with a price and token decimals read from the endpoint.
@@ -537,12 +540,29 @@ directory read at connect), and transaction history: `getTransaction` and
 `getSignatureStatuses` with `searchTransactionHistory` (the confirm and expiry
 reads). A node without history answers both with `TransactionHistoryNotAvailable`
 (Agave `rpc/src/rpc.rs`, `check_if_transaction_history_enabled`), so an order
-whose transaction its send does not refuse never reaches a terminal event. The
+whose transaction its send does not refuse reaches a terminal event only by
+a log notification that is its outcome (below), and never by expiry. The
 execution client also asks for `logsSubscribe` (the logs that mention the
-venue program), `getMultipleAccounts` and `getSignaturesForAddress`: how it
-learns of a resting order's fill; `getMultipleAccounts` also reads the
-account state. The default endpoint is Deriverse's own, and
-it serves the first four. Against it the client has used `logsSubscribe`,
+venue program), `getMultipleAccounts` and `getSignaturesForAddress`. The
+outcome of the client's own transaction and the fills of its resting orders
+are learnt from the log notifications: the transaction's slot, its error and
+its log lines. `getTransaction` is read for a notification with no slot,
+for one of a transaction that did not fail whose log is cut (`Log
+truncated`) or that has no lines, and by the scan; a
+transaction of the client's that no notification resolves within
+`signature_poll_interval_ms` of its send has its status read then, and
+every `signature_poll_interval_ms` after, with its block height for the
+expiry proof, and `getTransaction` once its status is `confirmed`. The
+status and height reads of a sent transaction begin one interval after its
+send, not at it. `getMultipleAccounts` and `getSignaturesForAddress` find a
+fill no notification brought; `getMultipleAccounts` also reads the account
+state. Measured on mainnet on 2026-12-18 over 15 minutes, about 12,400
+transactions of the venue program seen on five subscriptions: a
+notification's slot was the same on every subscription, and equal to the
+slot `getTransaction` returned (24 of 24 sampled); its log lines equalled
+`getTransaction`'s (24 of 24); no subscription lost a notification; 0.6% of
+the transactions carried the `Log truncated` marker. The default endpoint is
+Deriverse's own, and it serves the first four. Against it the client has used `logsSubscribe`,
 `getMultipleAccounts` and `getSignaturesForAddress` on mainnet (2026-12-09).
 The execution client's
 websocket carries that log subscription
@@ -748,9 +768,11 @@ Solana keeps at most 10,000 bytes of a transaction's logs and writes `Log
 truncated` in place of the first line over that cap; aggregator routes that
 pass through the venue reach it. The client reads such a transaction's lines
 up to that marker and none after it, so a fill whose line stands before the
-marker reaches the node as any other. `getTransaction` also counts the venue
-program's instructions: when one of them has no invocation that closes before
-the marker, the client logs one error naming the cut, and the order-state
+marker reaches the node as any other. A log notification that holds the
+marker is not applied as it is: the client reads the transaction, whose
+`getTransaction` reply also counts the venue program's instructions. When one
+of them has no invocation that closes before the marker, the client logs one
+error naming the cut, and the order-state
 reads that follow settle what the cut held: an order filled in part after
 the marker is reported with what the read holds of it, and one that the read
 and the fills the client applied since leave nothing of is reported
@@ -1185,12 +1207,13 @@ Other exec-config fields: `send_rpc_url`, `send_api_key_path` and
 `skip_preflight` (where transactions are sent, and whether their first send
 is simulated: "Point it at an RPC endpoint" above), `priority_fee_microlamports` and
 `compute_unit_limit` (Solana fee/compute budget),
-`signature_poll_interval_ms` (how often a sent transaction's status is
-polled, unless a log notification on the client's websocket names the
-transaction: its poll then starts at once, with up to four reads of the
-transaction 20 ms apart before its status read, and the poll's own reads
-still decide the outcome; how often a notified transaction is read again
-after its first four reads, 20 ms apart; and
+`signature_poll_interval_ms` (how long after its send a transaction no log
+notification has resolved has its status read, and how often after that; a
+notification of it ends that wait at once: one that has a slot and is not
+cut or empty, or has an error, is the outcome, and any other is read with up
+to four `getTransaction` reads 20 ms apart before the status read; how often
+a hinted transaction whose notification is not applied as it is is read
+again after its first four reads, 20 ms apart; and
 how often a cancel that left less than the client held is checked again),
 `blockhash_refresh_ms` (0 by default: each transaction is signed against a
 `getLatestBlockhash` read made for it, one round trip before its send. From

@@ -1197,12 +1197,13 @@ fn a_transport_built_on_a_plain_scheme_logs_one_notice() {
 /// Spec §1.9 Hint, §2.1, Invariant 17: `connect` opens the execution
 /// client's own websocket and subscribes to the logs that mention the venue
 /// program, at the config's commitment. A notification that holds a fill of
-/// ours names a signature; the client reads that transaction and applies
-/// it. The order here came from the read at `connect` and the node holds
-/// none under its venue order id, so the entry's report is sent in the
-/// event's place. `disconnect` closes the socket.
+/// ours, full (a slot, lines and no cut), is handed over as the socket
+/// carried it and applied, with no read of the transaction. The order here
+/// came from the read at `connect` and the node holds none under its venue
+/// order id, so the entry's report is sent in the event's place.
+/// `disconnect` closes the socket.
 #[tokio::test]
-async fn the_execution_client_reads_the_transaction_its_log_subscription_names() {
+async fn the_execution_client_applies_the_transaction_its_log_subscription_notifies() {
     use std::str::FromStr;
 
     use drv_models::log::{log_type, PlaceSwapOrderReport, SpotFillOrderReport};
@@ -1290,7 +1291,7 @@ async fn the_execution_client_reads_the_transaction_its_log_subscription_names()
         ),
         ("0-700", OrderStatus::PartiallyFilled, "0.010000000")
     );
-    assert_eq!(rpc.transaction_calls(), ["SWAP"]);
+    assert_eq!(rpc.transaction_calls(), Vec::<String>::new());
 
     assert_eq!(server.open(), 1);
     client.disconnect().await.expect("disconnect");

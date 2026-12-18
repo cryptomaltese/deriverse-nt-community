@@ -232,10 +232,9 @@ A hostile or faulty endpoint can:
 - **forge outcomes and balances.** Fills, cancels, rejects and the account
   state are decoded from the statuses, logs and accounts the endpoint returns.
 - **forge outcomes and fills from the log stream.** The log subscription on
-  `ws_url`'s endpoint, at the client's commitment (`confirmed` or
-  `finalized`: the execution client refuses `processed`), is a source of
-  outcomes and fills as `rpc_url`'s reads are. A notification with a slot
-  and log lines with no `Log truncated` marker, or, of a pending transaction
+  `ws_url`'s endpoint, at the client's `event_commitment` (its `commitment`
+  by default), is a source of outcomes and fills as `rpc_url`'s reads are.
+  A notification with a slot and log lines with no `Log truncated` marker, or, of a pending transaction
   of yours, with a slot and an error, is used as it is, with no read of the
   transaction: of your transaction, it is its outcome; of another party's,
   the fills of yours it holds are applied. A hostile `ws_url` endpoint can
@@ -287,6 +286,47 @@ It cannot:
   error body at 200). The line and paragraph separators (U+2028, U+2029) and
   the bidirectional format characters are not escaped: a viewer that honours
   them can still be misled.
+
+An order event comes from the log notification of its transaction, at the
+execution client's `event_commitment`. With `event_commitment = Processed`
+(below a `commitment` of `Confirmed`), an order event reports a transaction
+the endpoint's node has processed and the cluster has not confirmed.
+Measured on mainnet on 2026-12-18 on the venue's endpoint, over 10.3 hours and
+264,797 transactions of the venue program on two subscriptions: a notification
+at `processed` arrived a median 0.16 s before the one at `confirmed` for the
+same transaction; and once, when the cluster skipped four slots, the
+`processed` subscription had notified seven transactions in two of them: two
+never landed (one of the two had succeeded in the skipped block), four landed
+in a later slot with the same result, and one that had succeeded in the
+skipped block landed failed. The timing of this client's own order events at
+`processed` has not been measured. Nothing takes such an event back. When the block of a transaction
+it reported is dropped:
+
+- the order events and fills sent stand;
+- a notification of the transaction at another slot, while the client holds
+  its signature as resolved or applied, gives nothing and logs one `error`
+  line, `[log:renotified]`, naming the signature and both slots;
+- the periodic order-state read corrects the table: an order accepted whose
+  transaction never lands is taken off with one `error` line and no event,
+  and the node's order stays as last reported; an order reported canceled
+  or replaced is put back, with an `OrderStatusReport` under its old venue
+  order id, of an order the node holds canceled or moved to the new one,
+  and a replace's new order is taken off as an accepted one is; a fill that
+  never lands is undone, and the order's report then states less filled
+  than the node booked;
+- once that read has settled, the client holds the signature no more: the
+  history scan applies your own transaction where it lands later, and the
+  log subscription another trader's fill of your order, so the node can
+  receive a second `OrderCanceled` or `OrderFilled` for one order. A
+  NautilusTrader 0.69.0 node publishes nothing of a second `OrderCanceled`
+  of an order it holds canceled, keeps a fill it booked when a report states
+  less filled, and books a second `OrderFilled`: one fill counted twice
+  (`tests/node_resting.rs`, the tests named `pinned_…`);
+- a rejection stands: when its transaction lands and succeeds, an order it
+  placed comes back from the order-state read as an order the node does not
+  know, and a cancel it made is applied by the scan, `OrderCanceled` after
+  its `OrderCancelRejected`;
+- the next account read corrects the balances.
 
 Five things read from the endpoint go into a transaction as read, unchecked by
 the adapter: an instrument's `maps_address`, its lookup table (the address and
@@ -436,7 +476,8 @@ Every field is optional and defaults to Deriverse mainnet:
 | `api_key_path` | none | A file holding your RPC provider's API key, for a keyed endpoint |
 | `program_id` | mainnet program | The Deriverse on-chain program |
 | `program_version` | mainnet version | Override **together with** `program_id` to target devnet |
-| `commitment` | `Confirmed` | Solana commitment level |
+| `commitment` | `Confirmed` | Solana commitment level; the execution client refuses `Processed` |
+| `event_commitment` | `commitment` | Exec config only: the level of the execution client's log subscription, of its first send's preflight and of its account-state read; every other read stays at `commitment`. The execution client refuses one above `commitment`. What an order event then reports: "What the adapter trusts" |
 | `http_timeout_secs` | — | HTTP request timeout, in seconds. 0 is refused |
 | `reconcile_interval_secs` | — | How often to re-fetch every instrument's snapshot and check it against the live feed, in seconds. 0 is read as 1; a value past the clock's range (about 2^63) is refused |
 | `staleness_threshold_slots` | — | A slot heartbeat silent for this many slots, at 600 ms each, flags every subscription's feed degraded. 0 is refused |
@@ -556,8 +597,11 @@ expiry proof, and `getTransaction` once its status is `confirmed`. The
 status and height reads of a sent transaction begin one interval after its
 send, not at it. `getMultipleAccounts` and `getSignaturesForAddress` find a
 fill no notification brought; `getMultipleAccounts` also reads the account
-state. Measured on mainnet on 2026-12-18 over 15 minutes, about 12,400
-transactions of the venue program seen on five subscriptions: a
+state. The log subscription, the first send's preflight and the account
+state are at the client's `event_commitment`; every other call that names a
+level, the order-state reads, `getTransaction`, the scan and the expiry
+proof's reads included, is at its `commitment`. Measured on mainnet on
+2026-12-18 over 15 minutes, about 12,400 transactions of the venue program seen on five subscriptions: a
 notification's slot was the same on every subscription, and equal to the
 slot `getTransaction` returned (24 of 24 sampled); its log lines equalled
 `getTransaction`'s (24 of 24); no subscription lost a notification; 0.6% of
@@ -587,10 +631,13 @@ failure (HTTP 404: …); outcome unknown` for an HTML page at a mistyped path)
 and an operation that ends by the expiry proof unless a status read finds
 the transaction.
 
-The first send is preflighted at the client's commitment: the endpoint
-simulates the transaction and refuses one the venue would refuse, before it
-passes anything on. With `skip_preflight` set (off by default) the first send
-is `skipPreflight: true` alone: some rate-limited providers charge a simulated
+The first send is preflighted at the client's `event_commitment`: the
+endpoint simulates the transaction and refuses one the venue would refuse,
+before it passes anything on. The simulation reads the bank of that level:
+measured on mainnet on 2026-12-18 on the venue's endpoint, a simulation at
+`confirmed` refused a replace sent within 0.15 s of the order's previous
+replace 367 times of 384, as not resting. With `skip_preflight` set (off by
+default) the first send is `skipPreflight: true` alone: some rate-limited providers charge a simulated
 send several times a plain one. What that costs: a transaction the venue refuses
 lands, fails and pays its network fee (5,000 lamports and the priority fee),
 and the client learns of the refusal at its poll, a confirmation after the

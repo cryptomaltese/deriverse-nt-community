@@ -106,6 +106,9 @@ pub struct DeriverseRpcClient {
     rpc_url: String,
     program_id: String,
     commitment: Commitment,
+    /// The level of the first send's preflight and of
+    /// `get_multiple_accounts_at_event` (spec §2.1).
+    event_commitment: Commitment,
     client: HttpClient,
     /// Sent with each request, never held by `client`: its `Debug` prints
     /// the headers it holds.
@@ -168,6 +171,7 @@ impl DeriverseRpcClient {
             rpc_url,
             program_id,
             commitment,
+            event_commitment: commitment,
             client,
             api_key,
             skip_preflight: false,
@@ -181,6 +185,48 @@ impl DeriverseRpcClient {
     pub fn with_skip_preflight(mut self, skip_preflight: bool) -> Self {
         self.skip_preflight = skip_preflight;
         self
+    }
+
+    /// This client, its first send's preflight and
+    /// `get_multiple_accounts_at_event` at `event_commitment` (spec §2.1;
+    /// [`Self::new`]: its `commitment`).
+    #[must_use]
+    pub fn with_event_commitment(mut self, event_commitment: Commitment) -> Self {
+        self.event_commitment = event_commitment;
+        self
+    }
+
+    /// `getMultipleAccounts` of `pubkeys` at `commitment`: `(context.slot,
+    /// accounts)`, as [`SolanaRpc::get_multiple_accounts`].
+    async fn multiple_accounts(
+        &self,
+        pubkeys: &[String],
+        commitment: Commitment,
+    ) -> anyhow::Result<(u64, Vec<Option<Vec<u8>>>)> {
+        let cfg = json!({"encoding": "base64+zstd", "commitment": commitment.as_str()});
+        let result = self
+            .call("getMultipleAccounts", json!([pubkeys, cfg]))
+            .await?;
+        let slot = result["context"]["slot"]
+            .as_u64()
+            .ok_or_else(|| anyhow::anyhow!("getMultipleAccounts: no context.slot"))?;
+        let values = result["value"]
+            .as_array()
+            .ok_or_else(|| anyhow::anyhow!("getMultipleAccounts: non-array value"))?;
+        anyhow::ensure!(
+            values.len() == pubkeys.len(),
+            "getMultipleAccounts: {} accounts answered for {} asked",
+            values.len(),
+            pubkeys.len()
+        );
+        let accounts = values
+            .iter()
+            .map(|value| match value {
+                Value::Null => Ok(None),
+                value => decode_account_data(&value["data"]).map(Some),
+            })
+            .collect::<anyhow::Result<_>>()?;
+        Ok((slot, accounts))
     }
 
     /// The number of a `getTransaction` reply's instructions whose program
@@ -560,7 +606,7 @@ impl SolanaRpc for DeriverseRpcClient {
             json!({
                 "encoding": "base64",
                 "skipPreflight": false,
-                "preflightCommitment": self.commitment.as_str(),
+                "preflightCommitment": self.event_commitment.as_str(),
             })
         };
         self.send(tx_base64, config).await
@@ -608,30 +654,14 @@ impl SolanaRpc for DeriverseRpcClient {
         &self,
         pubkeys: &[String],
     ) -> anyhow::Result<(u64, Vec<Option<Vec<u8>>>)> {
-        let cfg = json!({"encoding": "base64+zstd", "commitment": self.commitment.as_str()});
-        let result = self
-            .call("getMultipleAccounts", json!([pubkeys, cfg]))
-            .await?;
-        let slot = result["context"]["slot"]
-            .as_u64()
-            .ok_or_else(|| anyhow::anyhow!("getMultipleAccounts: no context.slot"))?;
-        let values = result["value"]
-            .as_array()
-            .ok_or_else(|| anyhow::anyhow!("getMultipleAccounts: non-array value"))?;
-        anyhow::ensure!(
-            values.len() == pubkeys.len(),
-            "getMultipleAccounts: {} accounts answered for {} asked",
-            values.len(),
-            pubkeys.len()
-        );
-        let accounts = values
-            .iter()
-            .map(|value| match value {
-                Value::Null => Ok(None),
-                value => decode_account_data(&value["data"]).map(Some),
-            })
-            .collect::<anyhow::Result<_>>()?;
-        Ok((slot, accounts))
+        self.multiple_accounts(pubkeys, self.commitment).await
+    }
+
+    async fn get_multiple_accounts_at_event(
+        &self,
+        pubkeys: &[String],
+    ) -> anyhow::Result<(u64, Vec<Option<Vec<u8>>>)> {
+        self.multiple_accounts(pubkeys, self.event_commitment).await
     }
 
     async fn get_signatures_for_address(
@@ -1615,9 +1645,9 @@ pub(crate) mod tests {
         );
     }
 
-    /// A send is preflighted at the client's commitment; a resend of the
-    /// same bytes skips preflight and asks the node for no retries of its
-    /// own (spec §1.6).
+    /// A send is preflighted at the client's event commitment, its
+    /// commitment by default; a resend of the same bytes skips preflight and
+    /// asks the node for no retries of its own (spec §1.6).
     #[tokio::test]
     async fn a_resend_skips_preflight_and_asks_for_no_retries() {
         let resp = r#"{"jsonrpc":"2.0","id":1,"result":"sig111"}"#;
@@ -1663,7 +1693,8 @@ pub(crate) mod tests {
 
     /// Spec §1.6 steps 6 and 7, the default config: no send endpoint is
     /// built, and the one endpoint's client sends the first send preflighted
-    /// at the commitment and the resend skipping preflight with no retries,
+    /// at the client's event commitment, its commitment by default, and the
+    /// resend skipping preflight with no retries,
     /// as before `send_rpc_url` and `skip_preflight` existed.
     #[tokio::test]
     async fn by_default_the_one_endpoint_sends_the_first_send_preflighted() {
@@ -1689,7 +1720,8 @@ pub(crate) mod tests {
 
     /// Spec §1.6 step 6: with `skip_preflight` the first send is
     /// `{"encoding":"base64","skipPreflight":true}` and nothing else; without
-    /// it, preflighted at the commitment. It holds on the client that sends:
+    /// it, preflighted at the client's event commitment, its commitment by
+    /// default. It holds on the client that sends:
     /// `rpc_client()`'s without `send_rpc_url`, `send_rpc_client()`'s with
     /// it. The resend is the same in all four.
     #[tokio::test]
@@ -1724,6 +1756,117 @@ pub(crate) mod tests {
                 );
             }
         }
+    }
+
+    /// The method of a captured request, and the `commitment` or
+    /// `preflightCommitment` of the last object of its `params`; `None` when
+    /// that object holds neither.
+    fn level_of(body: &str) -> (String, Option<String>) {
+        let req: Value = serde_json::from_str(body).unwrap();
+        let config = req["params"]
+            .as_array()
+            .and_then(|params| params.last())
+            .cloned()
+            .unwrap_or(Value::Null);
+        let level = config["commitment"]
+            .as_str()
+            .or(config["preflightCommitment"].as_str())
+            .map(String::from);
+        (req["method"].as_str().unwrap().to_string(), level)
+    }
+
+    /// Spec §1.6 step 6, §1.8, §2.1: the exec config's client makes the
+    /// account-state `getMultipleAccounts` and the first send's preflight at
+    /// its `event_commitment`, every other call that names a level at its
+    /// `commitment`; the status reads and the resend name none.
+    #[tokio::test]
+    async fn each_call_names_the_level_its_read_takes() {
+        use crate::config::DeriverseExecClientConfig;
+        let null = r#"{"jsonrpc":"2.0","id":1,"result":null}"#;
+        for (commitment, event, c, e) in [
+            (
+                Commitment::Confirmed,
+                Some(Commitment::Processed),
+                "confirmed",
+                "processed",
+            ),
+            (Commitment::Finalized, None, "finalized", "finalized"),
+        ] {
+            let (url, bodies, _heads) = spawn_capture_server(vec![null.to_string(); 15]).await;
+            let client = DeriverseExecClientConfig {
+                rpc_url: Some(url),
+                commitment,
+                event_commitment: event,
+                ..Default::default()
+            }
+            .rpc_client()
+            .unwrap();
+            let a = ["A".to_string()];
+            let _ = client.get_account_info("A", None).await;
+            let _ = client.get_program_accounts("x", None).await;
+            let _ = client.get_latest_blockhash().await;
+            let _ = client.get_block_height().await;
+            let _ = client.get_epoch_info().await;
+            let _ = client.get_slot().await;
+            let _ = client.get_balance("A").await;
+            let _ = client.get_transaction("S").await;
+            let _ = client.get_multiple_accounts(&a).await;
+            let _ = client.get_multiple_accounts_at_event(&a).await;
+            let _ = client.get_signatures_for_address("A", 1).await;
+            let _ = client.send_transaction("AQID").await;
+            let _ = client.get_signature_status("S").await;
+            let _ = client.get_signature_status_searched("S").await;
+            let _ = client.resend_transaction("AQID").await;
+            let levels: Vec<(String, Option<String>)> =
+                bodies.lock().unwrap().iter().map(|b| level_of(b)).collect();
+            let named =
+                |method: &str, level: Option<&str>| (method.to_string(), level.map(String::from));
+            assert_eq!(
+                levels,
+                [
+                    named("getAccountInfo", Some(c)),
+                    named("getProgramAccounts", Some(c)),
+                    named("getLatestBlockhash", Some(c)),
+                    named("getBlockHeight", Some(c)),
+                    named("getEpochInfo", Some(c)),
+                    named("getSlot", Some(c)),
+                    named("getBalance", Some(c)),
+                    named("getTransaction", Some(c)),
+                    named("getMultipleAccounts", Some(c)),
+                    named("getMultipleAccounts", Some(e)),
+                    named("getSignaturesForAddress", Some(c)),
+                    named("sendTransaction", Some(e)),
+                    named("getSignatureStatuses", None),
+                    named("getSignatureStatuses", None),
+                    named("sendTransaction", None),
+                ],
+                "{commitment:?} {event:?}"
+            );
+        }
+    }
+
+    /// Spec §1.6 step 6: the send endpoint's client preflights the first
+    /// send at the config's `event_commitment`.
+    #[tokio::test]
+    async fn the_send_endpoint_preflights_at_the_event_commitment() {
+        use crate::config::DeriverseExecClientConfig;
+        let (url, bodies, _heads) = spawn_capture_server(vec![SIGNATURE_REPLY.to_string()]).await;
+        let client = DeriverseExecClientConfig {
+            send_rpc_url: Some(url),
+            commitment: Commitment::Confirmed,
+            event_commitment: Some(Commitment::Processed),
+            ..Default::default()
+        }
+        .send_rpc_client()
+        .unwrap()
+        .expect("a send endpoint");
+        assert_eq!(client.send_transaction("AQID").await.unwrap(), "sig111");
+        assert_eq!(
+            send_params(&bodies),
+            [json!(["AQID", {
+                "encoding": "base64", "skipPreflight": false, "preflightCommitment": "processed",
+            }])]
+        );
     }
 
     /// Spec §2.6, Invariant 10: the read endpoint's key (`api_key_path`)

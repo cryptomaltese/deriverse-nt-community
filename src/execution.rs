@@ -156,7 +156,8 @@
 //! entry; the hint; the scan.
 //!
 //! - Hint: the client's own websocket subscribes to the logs that mention
-//!   the venue program. A notification is full when it has a slot, lines
+//!   the venue program, at the client's `event_commitment` (spec §2.1).
+//!   A notification is full when it has a slot, lines
 //!   and no cut ([`notified_transaction`]). Every notification, whatever
 //!   its `err` and lines, first goes to the registered polls of its
 //!   signature in the session (spec §1.6 step 7): it ends the pause it
@@ -178,7 +179,10 @@
 //!   submit's or replace's outcome every kept transaction is handed over
 //!   again, and applied at once when each such line names an entry, with
 //!   no take-off wait; at most [`HINT_KEPT_MAX`] are kept, the oldest
-//!   giving way, and `stop`, `disconnect` and `dispose` empty them.
+//!   giving way, and `stop`, `disconnect` and `dispose` empty them. A
+//!   notification of a signature the ledger holds resolved, or that is
+//!   applied, at a slot other than the one it resolved or was applied at is
+//!   logged at `error` (`[log:renotified]`), and gives nothing.
 //! - Read: at `connect`, after its account-state read, then every
 //!   `order_state_interval_secs`, one [`read_order_state`] of each
 //!   directory instrument that has an entry, or a `SpotOrders` row in the
@@ -253,7 +257,8 @@
 //!
 //! # Account state (spec §1.8)
 //!
-//! A read is rounds of one `get_multiple_accounts` each, at most
+//! A read is rounds of one `get_multiple_accounts_at_event` each, at the
+//! client's `event_commitment`, at most
 //! [`ACCOUNT_STATE_ROUNDS`]: a round asks for the ClientPrimary account and,
 //! per `SpotOrders` row `(i, temp_id)` of the round before with `i` in the
 //! directory, `i`'s whole `SpotClientInfos` account; the first round asks for
@@ -2181,7 +2186,9 @@ pub struct SpotState {
 }
 
 /// Read the spot account state (spec §1.8): rounds of one
-/// `getMultipleAccounts` each, at most [`ACCOUNT_STATE_ROUNDS`]. A round asks
+/// `getMultipleAccounts` each at the client's `event_commitment`
+/// ([`SolanaRpc::get_multiple_accounts_at_event`]), at most
+/// [`ACCOUNT_STATE_ROUNDS`]. A round asks
 /// for the ClientPrimary account and the `SpotClientInfos` account of each
 /// `SpotOrders` row, of an instrument inside the venue directory, that the
 /// round before read (the first round: none). The read is the first round
@@ -2209,7 +2216,7 @@ pub async fn read_spot_state(
             .chain(asked.iter().map(|(_, _, address)| *address))
             .map(|k| k.to_string())
             .collect();
-        let (slot, accounts) = rpc.get_multiple_accounts(&keys).await?;
+        let (slot, accounts) = rpc.get_multiple_accounts_at_event(&keys).await?;
         let ts = clock.get_time_ns();
         let Some(primary) = accounts.first().and_then(Option::as_deref) else {
             log::warn!(
@@ -3151,8 +3158,7 @@ impl AccountReader {
     /// A spec §1.8 read, emitted (`reported = true`) iff its slot is ≥ the
     /// last emitted read's and ≥ the highest slot noted by
     /// `Runner::note_slot`. Every read that finds the ClientPrimary account
-    /// records its `id` as `c`. A read below the latter is logged at `info`
-    /// (`[log:state-behind]`) with its slot and that one.
+    /// records its `id` as `c`.
     async fn read_and_emit(&self) -> anyhow::Result<()> {
         let t = &self.transport;
         let Some(state) = read_spot_state(&*t.rpc, &t.ctx, self.clock).await? else {
@@ -3169,16 +3175,7 @@ impl AccountReader {
         }
         let balances = spot_balances(&state.records, &state.infos, &t.ctx.dir)?;
         let mut gate = self.gate.lock().expect("emit gate lock");
-        if state.slot < gate.max_confirmed_slot {
-            log::info!(
-                "[log:state-behind] deriverse: account read at slot {} not emitted: below \
-                 max_confirmed_slot {}",
-                state.slot,
-                gate.max_confirmed_slot
-            );
-            return Ok(());
-        }
-        if state.slot < gate.last_read_slot {
+        if state.slot < gate.max_confirmed_slot || state.slot < gate.last_read_slot {
             log::debug!(
                 "deriverse: account read at slot {} not emitted ({gate:?})",
                 state.slot
@@ -3373,11 +3370,11 @@ impl Runner {
             | SubmitOutcome::Confirmed { err: Some(e), .. }
                 if NOT_RESTING_CODES.iter().any(|c| is_venue_error(&e, *c)) =>
             {
-                self.ledger.mark_terminal(&op);
+                self.ledger.mark_terminal(&op, confirmed);
                 self.reject_replace(replace, DERIVERSE_NOT_RESTING, ts);
             }
             SubmitOutcome::Rejected { reason, .. } => {
-                self.ledger.mark_terminal(&op);
+                self.ledger.mark_terminal(&op, confirmed);
                 self.reject_replace(replace, &reason, ts);
             }
             SubmitOutcome::Expired => {
@@ -3385,7 +3382,7 @@ impl Runner {
                 self.reject_replace(replace, DERIVERSE_EXPIRED, ts);
             }
             SubmitOutcome::Confirmed { err: Some(e), .. } => {
-                self.ledger.mark_terminal(&op);
+                self.ledger.mark_terminal(&op, confirmed);
                 self.reject_replace(replace, &program_error(&e), ts);
             }
             SubmitOutcome::Confirmed {
@@ -3399,7 +3396,7 @@ impl Runner {
             }
         }
         let handed_over = self.hand_over_kept(ts);
-        if confirmed || handed_over {
+        if confirmed.is_some() || handed_over {
             self.reader.read_and_emit_logged().await;
         }
     }
@@ -3478,11 +3475,11 @@ impl Runner {
             | SubmitOutcome::Confirmed { err: Some(e), .. }
                 if is_venue_error(&e, NO_TRADE_IOC) =>
             {
-                self.ledger.mark_terminal(&op);
+                self.ledger.mark_terminal(&op, confirmed);
                 self.cancel_listed(replace, ts);
             }
             SubmitOutcome::Rejected { reason, .. } => {
-                self.ledger.mark_terminal(&op);
+                self.ledger.mark_terminal(&op, confirmed);
                 self.reject_listed(replace, &reason, ts);
             }
             SubmitOutcome::Expired => {
@@ -3490,7 +3487,7 @@ impl Runner {
                 self.cancel_listed(replace, ts);
             }
             SubmitOutcome::Confirmed { err: Some(e), .. } => {
-                self.ledger.mark_terminal(&op);
+                self.ledger.mark_terminal(&op, confirmed);
                 self.reject_listed(replace, &program_error(&e), ts);
             }
             SubmitOutcome::Confirmed {
@@ -3504,7 +3501,7 @@ impl Runner {
             }
         }
         let handed_over = self.hand_over_kept(ts);
-        if confirmed || handed_over {
+        if confirmed.is_some() || handed_over {
             self.reader.read_and_emit_logged().await;
         }
     }
@@ -3744,19 +3741,19 @@ impl Runner {
         Ok((build(&read)?, read))
     }
 
-    /// `true` for a `Confirmed` outcome, whose slot raises
-    /// `max_confirmed_slot` when the outcome arrives, before its events (a
-    /// read emits under the gate lock, so none below the slot follows
-    /// them): the caller runs one spec §1.8 read after them. A cancel's
-    /// events can follow up to a take-off wait later ([`Self::hand_over`]);
-    /// a read at that slot or later that completes meanwhile is emitted
-    /// before them, one below it is not.
-    fn note_confirmed(&self, outcome: &SubmitOutcome) -> bool {
+    /// The slot of a `Confirmed` outcome, which raises `max_confirmed_slot`
+    /// when the outcome arrives, before its events (a read emits under the
+    /// gate lock, so none below the slot follows them): the caller runs one
+    /// spec §1.8 read after them. A cancel's events can follow up to a
+    /// take-off wait later ([`Self::hand_over`]); a read at that slot or
+    /// later that completes meanwhile is emitted before them, one below it
+    /// is not. `None` for any other outcome.
+    fn note_confirmed(&self, outcome: &SubmitOutcome) -> Option<u64> {
         let SubmitOutcome::Confirmed { slot, .. } = outcome else {
-            return false;
+            return None;
         };
         self.note_slot(*slot);
-        true
+        Some(*slot)
     }
 
     /// `slot` is that of an own `Confirmed` outcome, or of a transaction
@@ -3793,11 +3790,11 @@ impl Runner {
             | SubmitOutcome::Confirmed { err: Some(e), .. }
                 if is_venue_error(&e, NO_TRADE_IOC) =>
             {
-                self.ledger.mark_terminal(&op);
+                self.ledger.mark_terminal(&op, confirmed);
                 self.emitter.emit_order_canceled(order, None, ts);
             }
             SubmitOutcome::Rejected { reason, .. } => {
-                self.ledger.mark_terminal(&op);
+                self.ledger.mark_terminal(&op, confirmed);
                 self.emitter.emit_order_rejected(order, &reason, ts, false);
             }
             SubmitOutcome::Expired => {
@@ -3805,7 +3802,7 @@ impl Runner {
                 self.emitter.emit_order_canceled(order, None, ts);
             }
             SubmitOutcome::Confirmed { err: Some(e), .. } => {
-                self.ledger.mark_terminal(&op);
+                self.ledger.mark_terminal(&op, confirmed);
                 self.emitter
                     .emit_order_rejected(order, &program_error(&e), ts, false);
             }
@@ -3825,7 +3822,7 @@ impl Runner {
             resting.submits.remove(&order.client_order_id());
         }
         let handed_over = self.hand_over_kept(ts);
-        if confirmed || handed_over {
+        if confirmed.is_some() || handed_over {
             self.reader.read_and_emit_logged().await;
         }
     }
@@ -3864,11 +3861,11 @@ impl Runner {
             | SubmitOutcome::Confirmed { err: Some(e), .. }
                 if NOT_RESTING_CODES.iter().any(|c| is_venue_error(&e, *c)) =>
             {
-                self.ledger.mark_terminal(&op);
+                self.ledger.mark_terminal(&op, confirmed);
                 self.reject_cancel(cancel, targets, DERIVERSE_NOT_RESTING, ts);
             }
             SubmitOutcome::Rejected { reason, .. } => {
-                self.ledger.mark_terminal(&op);
+                self.ledger.mark_terminal(&op, confirmed);
                 self.reject_cancel(cancel, targets, &reason, ts);
             }
             SubmitOutcome::Expired => {
@@ -3876,7 +3873,7 @@ impl Runner {
                 self.reject_cancel(cancel, targets, DERIVERSE_EXPIRED, ts);
             }
             SubmitOutcome::Confirmed { err: Some(e), .. } => {
-                self.ledger.mark_terminal(&op);
+                self.ledger.mark_terminal(&op, confirmed);
                 self.reject_cancel(cancel, targets, &program_error(&e), ts);
             }
             SubmitOutcome::Confirmed {
@@ -3889,7 +3886,7 @@ impl Runner {
                 self.hand_over(tx, Feeder::Poll, ts).await;
             }
         }
-        if confirmed {
+        if confirmed.is_some() {
             self.reader.read_and_emit_logged().await;
         }
     }
@@ -4176,7 +4173,7 @@ impl Runner {
                     .expect("anomalies lock")
                     .insert(op.clone());
             }
-            (Some(op), None) => self.ledger.mark_terminal(op),
+            (Some(op), None) => self.ledger.mark_terminal(op, Some(slot)),
             (None, Some(reason)) => {
                 log::error!("{at}: {reason}; the settling read decides");
             }
@@ -4648,20 +4645,30 @@ impl Runner {
     /// The hint takes a notification (spec §1.9 Hint): its transaction
     /// succeeded, it holds a tag-11 or tag-14 line of the venue program with
     /// `client_id = c`, and its signature is no ledger entry's and is not
-    /// applied yet.
+    /// applied yet. Whatever it holds, a notification at a slot other than
+    /// the one its signature resolved at (a terminal ledger record's,
+    /// [`TxLedger::resolved_slot`]) or is applied at is one `error` line,
+    /// `[log:renotified]`.
     fn hinted(&self, n: &LogsNotification) -> bool {
-        if n.err.is_some() {
+        let held = self.ledger.holds_signature(&n.signature);
+        let (applied_at, c) = {
+            let resting = self.reader.resting.lock().expect("resting lock");
+            (resting.applied.get(&n.signature).copied(), resting.client)
+        };
+        let resolved = self.ledger.resolved_slot(&n.signature).or(applied_at);
+        if let (Some(slot), Some(resolved)) = (n.slot, resolved) {
+            if slot != resolved {
+                log::error!(
+                    "[log:renotified] deriverse: tx {} notified at slot {slot}, resolved at slot \
+                     {resolved}: not applied",
+                    n.signature
+                );
+            }
+        }
+        if held || applied_at.is_some() || n.err.is_some() {
             return false;
         }
-        let c = {
-            let resting = self.reader.resting.lock().expect("resting lock");
-            if resting.applied.contains_key(&n.signature) {
-                return false;
-            }
-            resting.client
-        };
         c.is_some()
-            && !self.ledger.holds_signature(&n.signature)
             && decode_reports(&n.logs, &self.transport.program_id)
                 .iter()
                 .any(|(event, _)| ours(event, c).is_some())
@@ -5415,9 +5422,12 @@ impl DeriverseExecutionClient {
     }
 
     /// `connect` uses `rpc` and `key` instead of the configured RPC client
-    /// and keypair file. The config's `commitment` is not read on this path:
-    /// `rpc` carries its own, and one that reads below `confirmed` voids the
-    /// expiry proof (spec Invariant 5).
+    /// and keypair file. `rpc` carries its own levels (spec §2.1): the
+    /// config's `commitment` and `event_commitment` reach no HTTP call, and
+    /// an `rpc` that reads below `confirmed` voids the expiry proof (spec
+    /// Invariant 5). The log subscription, when the config names `ws_url`
+    /// and no [`Self::with_hints`] is set, is the config's
+    /// `subscription_client()`, at its `event_commitment`.
     #[must_use]
     pub fn with_rpc(mut self, rpc: Arc<dyn SolanaRpc>, key: SigningKey) -> Self {
         self.seam = Some((rpc, Arc::new(key)));
@@ -5646,7 +5656,8 @@ impl DeriverseExecutionClient {
     /// The websocket client of this session's log subscription. `None`:
     /// [`Self::with_hints`] gives the notifications, or [`Self::with_rpc`]
     /// gave the RPC client and the config names no websocket. `Err` as
-    /// `DeriverseExecClientConfig::subscription_client` is.
+    /// `DeriverseExecClientConfig::subscription_client` is. Otherwise it is
+    /// the config's `subscription_client()`, at its `event_commitment`.
     fn subscription_client(&self) -> anyhow::Result<Option<DeriverseRpcSubscriptionClient>> {
         if self.hint_seam.is_some() || (self.seam.is_some() && self.config.ws_url.is_none()) {
             return Ok(None);

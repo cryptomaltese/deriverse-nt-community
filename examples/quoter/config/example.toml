@@ -42,3 +42,5 @@ priority_fee_microlamports = 1000  # run: priority fee per unit asked; a transac
 blockhash_refresh_ms = 0           # run: 0 reads a blockhash for each transaction; 100 to 2500, the client reads one this many ms after each read ends, and a transaction is signed against the latest
 signature_poll_interval_ms = 500   # run: the client's pause between a transaction's send and its first status read, and between two status reads after (a log notification of it ends the pause early), two reads of a hinted one and two hand-overs of the take-off wait, ms; at least 100
 skip_preflight = false             # run: true sends each transaction's first send without the endpoint's simulation; a transaction the venue refuses then lands, fails and pays its fee
+event_commitment = "confirmed"     # run: the level of the execution client's log subscription, its first send's preflight and its balance read; processed takes order events before the cluster confirms them, and nothing takes one back
+data_commitment = "confirmed"      # run: the data client's commitment (its quotes)

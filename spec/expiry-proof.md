@@ -6,8 +6,9 @@ holds the argument and the measurements behind it.
 
 ## The argument
 
-The execution client reads at `confirmed` or `finalized` (spec §2.1), one
-level with the root (agave v4.4.2 `core/src/commitment_service.rs:184-205`,
+The proof reads at the execution client's `commitment`, `confirmed` or
+`finalized` (spec §2.1), one level with the root (agave v4.4.2
+`core/src/commitment_service.rs:184-205`,
 `votor/src/event_handler.rs:927-990`): the height proof is read on a finalized
 bank, and every block ≤ `last_valid_block_height` is final when `slot_A` is
 recorded.

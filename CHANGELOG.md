@@ -4,6 +4,34 @@
 
 ### Added
 
+- **`event_commitment`, an execution-config key: order events at another level than the
+  client's reads.** Three things move to it: the execution client's log subscription
+  (`logsSubscribe`), its first send's `preflightCommitment`, and the `getMultipleAccounts` rounds
+  of its account-state read. Every other call that names a level stays at `commitment`: the
+  order-state read, `getTransaction`, `getEpochInfo` of the expiry proof, the scan, the blockhash
+  read, the MARKET order's book read and the directory and lookup-table reads at `connect`.
+  `None`, the default, is `commitment`: nothing changes. `rpc_client()` refuses an
+  `event_commitment` above `commitment`,
+  and still refuses `commitment = processed`; `event_commitment = processed` builds. At
+  `processed` an order event reports a transaction the endpoint's node has processed and the
+  cluster has not confirmed, and nothing takes such an event back: when its block is dropped, the
+  events sent stand, the order-state read corrects the table, a transaction that lands later is
+  applied where it lands once a read has settled (the client's own by the scan, another trader's
+  fill of an order of the client's by the log subscription too), so the node can receive a second
+  `OrderCanceled` or `OrderFilled` for one order, and the next account read corrects the balances
+  (the README's "What the adapter trusts"). A notification of a signature the client
+  holds as resolved or applied, at a slot other than the one it resolved or was applied at, is
+  logged at `error` with `[log:renotified]`, the signature and both slots; the line is
+  temporary. `examples/quoter` takes two config keys, `event_commitment` (the execution
+  client's, for `run`) and `data_commitment` (the data client's `commitment`, for `run`), each
+  `processed`, `confirmed` or `finalized`, `confirmed` when absent. In the API:
+  `DeriverseExecClientConfig.event_commitment` and `effective_event_commitment()`,
+  `DeriverseRpcClient::with_event_commitment`, `Commitment` is ordered (`PartialOrd`, `Ord`:
+  `processed < confirmed < finalized`), `SolanaRpc::get_multiple_accounts_at_event` (required:
+  an implementor of `SolanaRpc` needs a change), `TxLedger::mark_terminal` takes the slot of the
+  outcome a record resolved by, and `TxLedger::resolved_slot` reads it; the quoter's
+  `harness::build_node` takes the data client's config, which `harness::data_config` builds.
+
 - **`submit_order_list` with the parameter `deriverse_mass_replace = true` replaces every order the
   wallet has resting on an instrument by a list of up to 32 post-only orders, in one
   transaction.** The execution client sends the list as one venue instruction 88
@@ -123,7 +151,8 @@
   that matches either enum exhaustively needs a change.
 - **A sent transaction's outcome, and a fill of a resting order by another trader, come from the
   transaction's log notification.** The execution client's log subscription (`logsSubscribe`, at
-  the client's commitment) carries a transaction's slot, its error and its log lines. A
+  the client's `event_commitment`, its `commitment` by default: Added) carries a transaction's
+  slot, its error and its log lines. A
   notification of a transaction the client sent is its poll's outcome when it has a slot and
   either an error or lines with no `Log truncated` marker among them: `Confirmed` with that slot,
   those lines and that error, and no count of venue instructions, with no `getTransaction` and no
@@ -148,9 +177,7 @@
   A cancel's, a mass cancel's or a replace's outcome is applied sooner after it lands, so its
   take-off wait (when a fill's own event has not come) starts sooner. `ws_url`'s endpoint is a
   source of order events as `rpc_url`'s is (the README's "What the adapter trusts"); the execution
-  client still refuses `processed`. An account-state read not emitted because its slot is below
-  that of a transaction whose events were emitted is logged at `info` with `[log:state-behind]`,
-  its slot and that slot; the line is temporary. In the API: `TxSender` has a field `wakes`, the
+  client's `commitment` still refuses `processed`. In the API: `TxSender` has a field `wakes`, the
   polls a caller hands log notifications to (`tx::send::Wakes`, `Wakes::wake(&LogsNotification)`;
   `Wakes::default()` for a sender no caller hands any), `tx::send::notified_read`, and
   `tx::send::notified_transaction`, the transaction a notification gives (`None`: it is to be

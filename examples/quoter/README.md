@@ -392,8 +392,17 @@ adapter's execution-config keys of those names (the root README owns what
 they do), given to the execution client of `run`, the adapter's defaults when
 absent; L less the base fee (Profit and loss) is at most the priority fee
 ceiling (Constants). `rebalance` and `cancel-all` send at the adapter's
-defaults. A sent transaction's outcome, and a fill of a resting order, are
-learnt from the transaction's log notification when it has a slot and its
+defaults. `event_commitment` and `data_commitment` (`processed`,
+`confirmed` or `finalized`; `confirmed` when absent) are, for `run`, the
+execution client's `event_commitment` (the level of its log subscription,
+of its first send's preflight and of its account-state read; the root
+README, "What the adapter trusts", says what an order event reports at
+`processed`, and that nothing takes one back) and the data client's
+`commitment` (its quotes). The execution client's `commitment` stays
+`confirmed`: `event_commitment = "finalized"` is above it, and the adapter
+refuses it when `run` connects. `rebalance` and `cancel-all` take the
+adapter's defaults for both. A sent transaction's outcome, and a fill of a
+resting order, are learnt from the transaction's log notification when it has a slot and its
 log is not cut or empty (or, for the outcome, it has an error);
 `signature_poll_interval_ms` is how long after its send a transaction no
 notification has resolved has its first status read, and the pause between

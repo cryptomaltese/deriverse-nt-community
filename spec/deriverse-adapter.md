@@ -302,7 +302,7 @@ A transaction goes through, in order (reference:
 6. `sendTransaction` to the send endpoint: `send_rpc_url`'s (§2.5) when it
    is set, else `rpc_url`'s; every other HTTP call goes to `rpc_url`'s. With
    `skip_preflight` false: `{encoding: base64, skipPreflight: false,
-   preflightCommitment: commitment}`; with it true: `{encoding: base64,
+   preflightCommitment: event_commitment}`; with it true: `{encoding: base64,
    skipPreflight: true}`.
 7. Confirm by signature polling: `getSignatureStatuses([sig])`
    (`searchTransactionHistory: false`, recent-status cache), one per poll,
@@ -439,7 +439,7 @@ The unit of `perp_funding_rate`: Invariant 9; the emitted unit: §6.
   tickers resolve to one currency code are two balances of that currency in
   the one `AccountState`, and the read logs a `warn` naming both.
   A read = rounds `k = 1, 2, …`, at most `ACCOUNT_STATE_ROUNDS`, each one
-  `getMultipleAccounts` at `commitment` of ClientPrimary and the whole
+  `getMultipleAccounts` at `event_commitment` of ClientPrimary and the whole
   `SpotClientInfos` account of `i` per row `(i, temp_id) ∈ rows_{k−1}` with
   `i` inside the directory; `rows_0 = ∅`, `rows_k` = the `SpotOrders` rows
   of round `k`'s ClientPrimary. The read is the first round with `rows_k =
@@ -662,9 +662,10 @@ signature, slot, log lines, venue instructions and `err` as its feeder took
 them: from a log notification, its slot, lines and `err`, and no venue
 instructions; from a `getTransaction` reply (§2.1), the reply's, but the
 `err` of a poll's outcome after a status read, which is that read's (§1.6
-step 7). A transaction is applied once, by signature, and only with
-`err = null`; an applied signature is kept while its slot is above the least
-`base.slot` of the instruments with a `base` or an entry. In a submit transaction of the ledger, of order `o`, among its lines
+step 7). A transaction is applied only with `err = null` and while its
+signature is not applied: an applied signature stays so, with the slot it was
+applied at, while that slot is above the least `base.slot` of the instruments
+with a `base` or an entry. In a submit transaction of the ledger, of order `o`, among its lines
 (§1.5): `P` = the tag-10 line, `F` = the tag-11 lines after `P` (with no `P`:
 every tag-11 line), `N` = a tag-12 line after `P` (with no `P`: any tag-12
 line), `fees` = Σ tag-15 `fees`.
@@ -747,14 +748,16 @@ replace or a mass replace of the ledger, or the hint (Fill path), hands over, an
 to the table at that hand-over gives a fifth-row line or a replace's `C_i`
 naming an entry with `0 ≤ qty <` its `remaining`, is not applied; it is handed over again
 `signature_poll_interval_ms` later, up to `HINT_ATTEMPTS` hand-overs in all,
-the last applying it as it is. The scan, the hint's hand-over of a kept
+the last applying it as it is; its ledger entry is marked terminal when it
+is applied. The scan, the hint's hand-over of a kept
 transaction and a submit's poll apply at their hand-over.
 
 **Fill path.** Three feeders hand transactions to Apply: the §1.6 step-7
 poll of each ledger entry; the hint; the scan.
 
-- Hint: the client's `logs_subscribe(program_id)` (§2.1). A notification
-  is full when it has a slot, lines and no cut (§1.5). A notified read of a
+- Hint: the client's `logs_subscribe(program_id)` (§2.1), at
+  `event_commitment` (§2.5). A notification is full when it has a slot,
+  lines and no cut (§1.5). A notified read of a
   signature: `getTransaction` at once and, while it returns nothing or
   fails, again `WAKE_REREAD_MS` after each reply, `WAKE_REREADS` more times
   at the most. A notification of a signature whose polls are registered
@@ -809,8 +812,9 @@ poll of each ledger entry; the hint; the scan.
   `HISTORY_SCAN_MAX` entries whose oldest is at a slot > `base.slot` is not
   scanned: nothing is applied. Else each entry with `err = null`, a slot in
   the window and a signature not yet applied: `getTransaction`, then Apply,
-  oldest first, a signature of the ledger as its entry's (Submit, Cancel,
-  Replace);
+  oldest first, the signature of a ledger entry not marked terminal as its
+  entry's (Submit, Cancel, Replace, Mass replace), any other as not of the
+  ledger;
   one applied with an effect on an order of the client's (an event of Apply,
   the report sent in its place, or a cancel line of the ledger that names no
   entry) is logged at `info` with its signature and
@@ -946,7 +950,10 @@ pub struct DeriverseRpcClient    // JSON-RPC over HTTP; implements SolanaRpc
 // new(rpc_url, program_id, commitment, timeout_secs, api_key)     [§2.6]
 // with_skip_preflight(bool) -> Self   [§1.6 step 6's first send; new: false;
 //                                      the exec config's builders: skip_preflight]
-// methods: the SolanaRpc trait
+// with_event_commitment(Commitment) -> Self   [new: commitment;
+//                                      the exec config's builders: event_commitment]
+// methods: the SolanaRpc trait; getMultipleAccounts twice, at commitment and,
+//          for the §1.8 account-state read, at event_commitment
 
 pub struct DeriverseRpcSubscriptionClient   // JSON-RPC over WS
 // new(ws_url, commitment, api_key)   [one commitment: account and logs subscriptions]
@@ -957,9 +964,13 @@ pub struct DeriverseRpcSubscriptionClient   // JSON-RPC over WS
 // slot_subscribe() -> stream of slot
 ```
 
-`Commitment` = enum `processed | confirmed | finalized`; adapter default
-`confirmed`. `DeriverseExecClientConfig::rpc_client()` is `Err` at
-`processed`; its `subscription_client()` and the data config build at all
+`Commitment` = enum `processed | confirmed | finalized`, ascending; adapter
+default `confirmed`. A `DeriverseRpcClient` makes a call at its `event_commitment`
+where §1.6 or §1.8 names that level, and every other call that names a level
+at its `commitment`. `DeriverseExecClientConfig` builds its
+`subscription_client()` at its `event_commitment` (§2.5); its `rpc_client()`
+is `Err` at `commitment = processed` and at an `event_commitment` above
+`commitment`. Its `subscription_client()` and the data config build at all
 three.
 
 Transaction reads: `getTransaction` asks for
@@ -1187,7 +1198,8 @@ pub struct DeriverseExecClientConfig {
     pub skip_preflight: bool,           // §1.6 step 6; default false
     pub program_id: Option<String>,     // default PROGRAM_ID (mainnet)
     pub program_version: Option<u32>,   // default PROGRAM_VERSION (mainnet)
-    pub commitment: Commitment,
+    pub commitment: Commitment,         // §2.1
+    pub event_commitment: Option<Commitment>, // §2.1; None = commitment
     pub http_timeout_secs: u64,             // default 15; 0 is Err at connect
     pub priority_fee_microlamports: u64,    // default 1_000 (compute_unit_price)
     pub compute_unit_limit: u32,
@@ -1330,7 +1342,9 @@ the adapter authenticates the venue, not the Strategy.
    nothing and is not repeated.
 4. An order's truth is the order-state read. A log notification gives an
    order event only as the outcome of the poll of its signature (§1.6 step
-   7) or as a transaction the hint hands over (§1.9 Hint). With no
+   7) or as a transaction the hint hands over (§1.9 Hint); with
+   `event_commitment` below `commitment`, such an event reports a
+   transaction at `event_commitment` (§7). With no
    notification the table settles to the order-state reads (§1.9 Settle).
 5. A sent transaction is `Pending` until `Confirmed` or expiry is proven
    per §1.6 step 7; no code path treats "not yet visible" as "not landed",
@@ -1417,7 +1431,7 @@ the adapter authenticates the venue, not the Strategy.
     `reset` clears them, and every per-instrument value of the
     `FeedFreshness` handle.
 19. The client is the one writer of its orders' fills. An `OrderFilled`
-    comes from one applied report, once (§1.9 Apply). An `OrderStatusReport`
+    comes from one report of one apply of its transaction (§1.9 Apply). An `OrderStatusReport`
     states the table, never the chain ahead of it: the node infers a fill
     only from a re-base's report, from a report sent in place of a line's
     event (§1.9 Table, Apply), whose `OrderFilled` is never emitted, from a
@@ -1516,6 +1530,10 @@ Out:
 
 - A perp execution client and perp account state; funding (Invariant 9);
   Python bindings; a taxonomy of reject reasons; a `flatten` binary.
+- Taking an event back: the events of a transaction a notification below
+  `commitment` reported (Invariant 4) stand when it does not land at that
+  slot; its signature, its orders' entries and a later landing are §1.9's
+  (Apply, Hint, Re-base, Scan), as any other transaction's.
 - Venue questions carried open: `MakerOnly` via `NewPerpOrder`; the band
   reference (mid vs EMA) and its perp applicability; the price a spot
   `MakerOnly` order is placed at when its own would trade; when the program

@@ -48,7 +48,7 @@ use anyhow::Context;
 use solana_pubkey::Pubkey;
 
 use deriverse_nt::common::consts::{DF, INSTR_SNAPSHOT_LEN};
-use deriverse_nt::common::resting::{bid_on_step, instr0_min_qty_raw, spot_price_step_raw};
+use deriverse_nt::common::resting::{ask_on_step, bid_on_step, instr0_min_qty_raw};
 use deriverse_nt::config::{CliArgs, DeriverseExecClientConfig, Takes};
 use deriverse_nt::decode::instr::decode_instr_account;
 use deriverse_nt::rpc::SolanaRpc;
@@ -81,14 +81,6 @@ struct Line<'a> {
     data_bytes: usize,
     tx_bytes: usize,
     tx_base64: String,
-}
-
-/// An ask price raised to the venue's price step (an ask is placed at its
-/// step's ceiling, spec §1.4).
-fn ask_on_step(price_raw: i64) -> i64 {
-    let step = i128::from(spot_price_step_raw(price_raw));
-    let raised = (i128::from(price_raw) + step - 1) / step * step;
-    i64::try_from(raised).unwrap_or(i64::MAX)
 }
 
 /// The price of a quote of `side` (0 bid, 1 ask) `bps` behind `touch`, the
@@ -305,6 +297,8 @@ mod tests {
     use base64::Engine as _;
     use deriverse_nt::tx::accounts::{InstrMeta, VenueDirectory};
     use deriverse_nt::tx::build::{quote_ticks, MASS_REPLACE_MAX};
+
+    use deriverse_nt::common::resting::spot_price_step_raw;
 
     use super::*;
 

@@ -31,7 +31,7 @@ use nautilus_trading::nautilus_strategy;
 use nautilus_trading::strategy::{Strategy, StrategyCore};
 use serde_json::{json, Value};
 
-use crate::config::{nano, Config, MIN_QTY_SOL, NANO_PER_SOL};
+use crate::config::{nano, Config, NANO_PER_SOL};
 use crate::exit::{exit_step, ids, outstanding, ExitStep};
 use crate::fair::{basis_observation, fair_gap_bps, Basis, Observed};
 use crate::gate::{admitted, Admit, Proposal, QuoteGate};
@@ -264,6 +264,9 @@ pub struct Quoter {
     gate: Box<dyn QuoteGate>,
     /// The gate's last answer, for the `gate` event when it changes.
     gate_last: Option<Admit>,
+    /// The sides last under the venue's minimum at their price, for the
+    /// `under_minimum` event when they change.
+    under_minimum_last: [bool; 2],
     interrupt: Arc<AtomicBool>,
     outcome: Rc<RefCell<Outcome>>,
     log: RunLog,
@@ -326,6 +329,7 @@ impl Quoter {
             reference: a.reference,
             gate: a.gate,
             gate_last: None,
+            under_minimum_last: [false; 2],
             interrupt: a.interrupt,
             outcome: a.outcome,
             log: a.log,
@@ -890,7 +894,6 @@ impl Quoter {
                 half_width: self.cfg.band,
             },
             qty: self.cfg.quantity,
-            min_qty: nano(MIN_QTY_SOL),
             size_increment: self.specs().map_or(1, |s| s.size_increment),
             half_spread_bps: self.cfg.half_spread_bps,
             skew_k_bps: self.cfg.skew_bps,
@@ -900,6 +903,11 @@ impl Quoter {
             own_ask: self.sides[ASK].live_price(),
         });
         let skew = wanted.skew_bps;
+        if self.under_minimum_last != wanted.under_minimum {
+            self.under_minimum_last = wanted.under_minimum;
+            let [bid, ask] = wanted.under_minimum;
+            self.event(json!({"ts": now, "kind": "under_minimum", "bid": bid, "ask": ask}));
+        }
         // The gate sees what this decision would quote and may withhold a
         // side; a withheld side has no desired order.
         let proposal = Proposal {

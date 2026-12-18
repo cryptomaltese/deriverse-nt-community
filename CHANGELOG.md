@@ -54,7 +54,7 @@
   default.
 
 - **`examples/quoter`: a ladder drawn from numbers, the module `ladder` and the command
-  `drv-quoter draw`.** `ladder::draw(centre, bid, ask, venue, step_at)` gives, per side,
+  `drv-quoter draw`.** `ladder::draw(centre, bid, ask, venue, step_at, min_at)` gives, per side,
   `count` levels equally spaced from `near` to `far` on the ladder's price step (level 1 the
   nearest step price strictly beyond the centre; equal levels merged), each moved onto the
   venue's grid at its price as the venue moves an order's price (a bid floored, an ask raised,
@@ -62,14 +62,14 @@
   on one price are one quote of their summed shares. Sizes are linear from `tilt` to 2 − `tilt`
   times the flat share of the side's budget (an ask's budget in the asset, a bid's in the quote
   currency, each bid sized at its own grid price), floored to the size step; a size under the
-  minimum comes back in `dropped`; bids then asks, nearest first, at most 32 quotes
-  (`MAX_QUOTES`), in raw integer units. Refused: more than 32, a tilt above 2·`TILT_FLAT`, a
-  side's levels out of order, a step ≤ 0, a level with no price (`DrawError`). The module uses
-  neither the adapter nor NautilusTrader. `drv-quoter draw --centre <price> --bid
-  <near>,<far>,<tilt>,<budget>,<count> --ask … [--price-step] [--min-size] [--size-step]`, on
-  the venue's step function, prints one `bid|ask <price> <qty>` line per quote, one `# dropped …`
-  line per dropped quote and one `# moved bid|ask <from> -> <to>` line per moved level; it reads
-  and sends nothing.
+  larger of `min_size` and `min_at(price)` at its grid price comes back in `dropped`; bids then
+  asks, nearest first, at most 32 quotes (`MAX_QUOTES`), in raw integer units. Refused: more
+  than 32, a tilt above 2·`TILT_FLAT`, a side's levels out of order, a step ≤ 0, a level with no
+  price (`DrawError`). The module uses neither the adapter nor NautilusTrader. `drv-quoter draw
+  --centre <price> --bid <near>,<far>,<tilt>,<budget>,<count> --ask … [--price-step]
+  [--min-size] [--size-step]`, on the venue's step function and minimum quantity at a price,
+  prints one `bid|ask <price> <qty>` line per quote, one `# dropped …` line per dropped quote and
+  one `# moved bid|ask <from> -> <to>` line per moved level; it reads and sends nothing.
 
 - **`send_rpc_url`, `send_api_key_path` and `skip_preflight`, execution-config keys: transactions
   sent through an endpoint of their own, and a first send that skips the endpoint's
@@ -151,6 +151,49 @@
   example's library, `Ledger::new` takes the lamports per transaction, `ledger::LAMPORTS_PER_TX`
   is gone (`Config::lamports_per_tx`), and `harness::build_node` takes the execution client's
   config where it took the keypair's path (`harness::exec_config` builds it).
+
+### Fixed
+
+- **`examples/quoter`, `drv-quoter draw`, `drv-node` and `drv-exec-live` size each order to the
+  venue's minimum quantity at that order's own price** (`common::resting::instr0_min_qty_raw`:
+  0.05 WSOL at a price of 50 USDC or less, 0.02 above), where they took 0.02 at every price, which
+  the venue refuses at 50 or less (`InvalidQuantity`, 130). The quoter: a side whose size is under
+  the minimum at its price has no order, as a side under 0.02 had none, and an `under_minimum`
+  event (`bid`, `ask`) is written to `events.jsonl` when the sides under it change; `rebalance`
+  takes the minimum at its MARKET order's bound over the node's last quote, computed as the
+  adapter computes it (`execution::market_price_raw`), and waits for that quote; the execution
+  client computes the bound again over a fresh read of the book when it sends, and an order under
+  the minimum at that bound (one that fell to 50 USDC or less between the two reads) is refused by
+  the venue (130), nothing filled; a `quantity_sol` under 0.02 is still refused. `drv-quoter
+  draw` drops a quote under the larger of `--min-size` and the venue's minimum at its price
+  (`ladder::draw`'s `min_at`). In the example's library, `inventory::order_sizes` gives the sizes before the minimum,
+  `QuoteInput` loses `min_qty`, `Desired` gains `under_minimum`, and `rebalance::plan` takes a
+  buy's and a sell's price where it took a minimum. `drv-node` and `drv-exec-live` take an
+  order's minimum at the price the venue places it at, a BUY's floored to the price step and a
+  SELL's raised to it (`common::resting::instr0_min_qty_on_step_raw`, new): an IOC bid limited at
+  50.00135 is placed at 50.000, and is of 0.05. `drv-node`: each order but a ladder's is of
+  the minimum at its price (`rest-replace`: each order the minimum at the lowest price it takes),
+  and a `rest-touch --qty` under the minimum at the order's price is refused before anything is
+  sent, with the minimum and the price named. `drv-exec-live`: each order but `sell-back`'s is of
+  the minimum at its price; a `sell-back --qty` under the minimum at its MARKET bound over the
+  pre-state's book is refused before anything is sent (the client computes the bound again over
+  a fresh read when it sends, and an order under the minimum at that bound is refused by the
+  venue, 130, nothing filled); `rest-touch`'s fact `sell_back` gives the `sell-back` command only
+  for a fill that command's guard takes, at the bound over the post-state's book, and says a
+  smaller fill stays in the wallet. The spec's rule of the minimum quantity states
+  both bands. The execution client checks no minimum quantity, as before.
+
+### Verified
+
+- **The mass replace ran on Solana mainnet on 2026-12-18, through `drv-node rest-ladder` inside
+  a node.** A ladder of 16 bids and 16 asks was placed in one transaction, accepted 0.39 s after
+  the submit; it was replaced by another 32 in one transaction, the 32 old orders cancelled and
+  the 32 new accepted 0.54 s after the submit; a list holding one order under the venue's minimum
+  was refused by the endpoint at preflight with error 130 (`custom program error: 0x82`), and the
+  resting ladder stayed as it was; one mass cancel removed everything. After each step the
+  venue's account held exactly the orders the node reported, order ids included. No order was
+  filled. Not run on mainnet: a fill of a ladder order, a list sent while another is unanswered,
+  and a refusal after landing.
 
 ## 0.4.0 (2026-12-13)
 

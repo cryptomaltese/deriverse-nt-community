@@ -1,7 +1,8 @@
 //! A ladder drawn from numbers: a centre price and, per side, a near and a
 //! far level, a tilt, a budget and a count give the quotes: levels counted on
 //! one step, moved onto the venue's grid at their prices (a step function
-//! given). Raw integer units: prices × `DF`, sizes in the asset's raw
+//! given), each kept to the venue's minimum size at its price (a minimum
+//! function given). Raw integer units: prices × `DF`, sizes in the asset's raw
 //! unit, a bid's budget in the quote currency's raw unit and an ask's in the
 //! asset's. Integer arithmetic only; it uses neither the adapter nor the
 //! node. README, "Ladder".
@@ -31,8 +32,9 @@ pub struct Side {
     pub count: u32,
 }
 
-/// The instrument: its price step and size step, its minimum size (raw),
-/// and the decimals of its asset and of its quote currency.
+/// The instrument: its price step and size step, a minimum size (raw) every
+/// quote keeps to beside the venue's at its price, and the decimals of its
+/// asset and of its quote currency.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Venue {
     pub price_step: i64,
@@ -59,7 +61,7 @@ pub struct Moved {
     pub to: i64,
 }
 
-/// A drawn ladder: the quotes, those under the minimum size, and the levels
+/// A drawn ladder: the quotes, those under their minimum size, and the levels
 /// moved onto the venue's grid, each bids then asks, nearest first.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Drawn {
@@ -92,13 +94,15 @@ pub enum DrawError {
 /// quote of their summed [`shares`] (an ask's share is its size; a bid's size
 /// is its share over its grid price). A size ≤ 0 is no quote; any other is
 /// floored to a multiple of the size step, and is no quote when that leaves
-/// 0; a size under the minimum is dropped.
+/// 0; a size under its minimum, the larger of `venue.min_size` and
+/// `min_at(price)` at its grid price, is dropped.
 pub fn draw(
     centre: i64,
     bid: Side,
     ask: Side,
     venue: Venue,
     step_at: &dyn Fn(i64) -> i64,
+    min_at: &dyn Fn(i64) -> i64,
 ) -> Result<Drawn, DrawError> {
     let total = bid.count.saturating_add(ask.count);
     if total > MAX_QUOTES as u32 {
@@ -158,7 +162,7 @@ pub fn draw(
                 continue;
             }
             let quote = Quote { side, price, size };
-            if size < venue.min_size {
+            if size < venue.min_size.max(min_at(price)) {
                 drawn.dropped.push(quote);
             } else {
                 drawn.quotes.push(quote);
@@ -276,6 +280,8 @@ fn saturate(x: i128) -> i64 {
 
 #[cfg(test)]
 mod tests {
+    use deriverse_nt::common::resting::instr0_min_qty_raw;
+
     use super::*;
 
     /// The price step of WSOL-USDC between 50 and 100 USDC.
@@ -321,9 +327,17 @@ mod tests {
     }
 
     /// [`draw`] with the venue's step at every price the ladder's own step:
-    /// every level is on the grid and none moves.
+    /// every level is on the grid and none moves; the venue's minimum of
+    /// WSOL-USDC.
     fn on_one_step(centre: i64, bid: Side, ask: Side, venue: Venue) -> Result<Drawn, DrawError> {
-        draw(centre, bid, ask, venue, &|_| venue.price_step)
+        draw(
+            centre,
+            bid,
+            ask,
+            venue,
+            &|_| venue.price_step,
+            &instr0_min_qty_raw,
+        )
     }
 
     /// The venue's step at a price in three bands: 0.002 up to 50, 0.005 up
@@ -444,6 +458,49 @@ mod tests {
                 dropped: vec![quote(ASK, 55_010_000_000, 16_666_666)],
                 moved: vec![],
             })
+        );
+    }
+
+    /// A quote's minimum is the larger of `min_size` and the venue's at its
+    /// grid price: 0.05 up to 50, 0.02 above. Ask level 1 of 49.997 is
+    /// 50.000, of 50.002 is 50.005, of 49.897 is 49.900.
+    #[test]
+    fn a_quote_s_minimum_is_the_larger_of_min_size_and_the_venue_s_at_its_price() {
+        let one = |centre: i64, size: i64, min_size: i64| {
+            let d = on_one_step(
+                centre,
+                NONE,
+                side(1, 1, TILT_FLAT, size, 1),
+                venue(min_size, 1),
+            )
+            .expect("drawn");
+            (d.quotes, d.dropped)
+        };
+        let five = 50_000_000;
+        assert_eq!(
+            one(49_997_000_000, MIN, MIN),
+            (vec![], vec![quote(ASK, 50_000_000_000, MIN)])
+        );
+        assert_eq!(
+            one(49_997_000_000, five, MIN),
+            (vec![quote(ASK, 50_000_000_000, five)], vec![])
+        );
+        assert_eq!(
+            one(50_002_000_000, MIN, MIN),
+            (vec![quote(ASK, 50_005_000_000, MIN)], vec![])
+        );
+        assert_eq!(
+            one(49_897_000_000, five, MIN),
+            (vec![quote(ASK, 49_900_000_000, five)], vec![])
+        );
+        // `min_size` above the venue's, and under it.
+        assert_eq!(
+            one(50_002_000_000, MIN, 30_000_000),
+            (vec![], vec![quote(ASK, 50_005_000_000, MIN)])
+        );
+        assert_eq!(
+            one(49_997_000_000, MIN, 10_000_000),
+            (vec![], vec![quote(ASK, 50_000_000_000, MIN)])
         );
     }
 
@@ -628,7 +685,7 @@ mod tests {
     /// Around 49.99 on a step of 0.002: ask levels 6 to 9 (50.002 to 50.008)
     /// are raised onto the step 0.005 above 50; levels 6 and 7 land on
     /// 50.005, levels 8 to 10 on 50.010, each group one quote of its summed
-    /// shares. Around 50.01 on a step of 0.001: bid levels 1 and 2 (50.009,
+    /// shares; each level's share is 0.05, the venue's minimum up to 50. Around 50.01 on a step of 0.001: bid levels 1 and 2 (50.009,
     /// 50.008) are floored onto 50.005, one bid of their summed 2.2 USDC over
     /// 50.005.
     #[test]
@@ -637,18 +694,18 @@ mod tests {
             price_step: 2_000_000,
             ..venue(MIN, 1)
         };
-        let ask = side(1, 10, TILT_FLAT, 200_000_000, 10);
+        let ask = side(1, 10, TILT_FLAT, 500_000_000, 10);
         assert_eq!(
-            draw(49_990_000_000, NONE, ask, v, &bands),
+            draw(49_990_000_000, NONE, ask, v, &bands, &instr0_min_qty_raw),
             Ok(Drawn {
                 quotes: vec![
-                    quote(ASK, 49_992_000_000, 20_000_000),
-                    quote(ASK, 49_994_000_000, 20_000_000),
-                    quote(ASK, 49_996_000_000, 20_000_000),
-                    quote(ASK, 49_998_000_000, 20_000_000),
-                    quote(ASK, 50_000_000_000, 20_000_000),
-                    quote(ASK, 50_005_000_000, 40_000_000),
-                    quote(ASK, 50_010_000_000, 60_000_000),
+                    quote(ASK, 49_992_000_000, 50_000_000),
+                    quote(ASK, 49_994_000_000, 50_000_000),
+                    quote(ASK, 49_996_000_000, 50_000_000),
+                    quote(ASK, 49_998_000_000, 50_000_000),
+                    quote(ASK, 50_000_000_000, 50_000_000),
+                    quote(ASK, 50_005_000_000, 100_000_000),
+                    quote(ASK, 50_010_000_000, 150_000_000),
                 ],
                 dropped: vec![],
                 moved: vec![
@@ -665,7 +722,7 @@ mod tests {
         };
         let bid = side(1, 2, TILT_FLAT, 2_200_000, 2);
         assert_eq!(
-            draw(50_010_000_000, bid, NONE, v, &bands),
+            draw(50_010_000_000, bid, NONE, v, &bands, &instr0_min_qty_raw),
             Ok(Drawn {
                 quotes: vec![quote(BID, 50_005_000_000, 43_995_600)],
                 dropped: vec![],
@@ -703,7 +760,7 @@ mod tests {
                         ..venue(MIN, 1_000)
                     };
                     let at = format!("centre {centre}, step {price_step}, tilt {tilt}");
-                    let drawn = draw(centre, bid, ask, v, &bands).expect(&at);
+                    let drawn = draw(centre, bid, ask, v, &bands, &instr0_min_qty_raw).expect(&at);
                     assert!(drawn.quotes.len() <= MAX_QUOTES, "{at}");
                     let all: Vec<&Quote> = drawn.quotes.iter().chain(&drawn.dropped).collect();
                     for q in &all {
@@ -741,22 +798,26 @@ mod tests {
     fn the_venue_s_step_and_the_grid_price_are_checked() {
         let ok = side(1, 4, TILT_FLAT, 100_000_000, 4);
         let v = venue(MIN, 1);
+        let min = &instr0_min_qty_raw;
         assert_eq!(
-            draw(55_000_000_000, ok, NONE, v, &|_| 0),
+            draw(55_000_000_000, ok, NONE, v, &|_| 0, min),
             Err(DrawError::Step(0))
         );
         assert_eq!(
-            draw(55_000_000_000, NONE, ok, v, &|_| -5),
+            draw(55_000_000_000, NONE, ok, v, &|_| -5, min),
             Err(DrawError::Step(-5))
         );
         // On a step of 1: bid level 1 of 3 is 2, floored to 0 on a step of 5.
         let one = Venue { price_step: 1, ..v };
         let first = side(1, 1, TILT_FLAT, 1, 1);
-        assert_eq!(draw(3, first, NONE, one, &|_| 5), Err(DrawError::NoPrice));
+        assert_eq!(
+            draw(3, first, NONE, one, &|_| 5, min),
+            Err(DrawError::NoPrice)
+        );
         // Ask level 1 of i64::MAX − 2 is i64::MAX − 1, raised past i64::MAX
         // on a step of 4.
         assert_eq!(
-            draw(i64::MAX - 2, NONE, first, one, &|_| 4),
+            draw(i64::MAX - 2, NONE, first, one, &|_| 4, min),
             Err(DrawError::NoPrice)
         );
     }

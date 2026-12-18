@@ -10,6 +10,8 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::Arc;
 
+use deriverse_nt::config::DeriverseExecClientConfig;
+use deriverse_nt::execution::market_price_raw;
 use nautilus_common::actor::DataActor;
 use nautilus_common::timer::TimeEvent;
 use nautilus_core::DurationNanos;
@@ -24,9 +26,10 @@ use nautilus_model::types::Quantity;
 use nautilus_trading::nautilus_strategy;
 use nautilus_trading::strategy::{Strategy, StrategyCore};
 
-use crate::config::{nano, MIN_QTY_SOL, NANO_PER_SOL};
+use crate::config::{nano, NANO_PER_SOL};
 use crate::exit::{exit_step, ExitStep};
 use crate::ledger::Side;
+use crate::price::{from_raw, to_raw};
 use crate::rebalance::{plan, Plan};
 
 const TICK: &str = "DRV-QUOTER-ONESHOT";
@@ -212,12 +215,31 @@ impl OneShot {
         ))
     }
 
+    /// The bounds of a MARKET buy and a MARKET sell over the node's last
+    /// quote, the adapter's `market_price_raw`, at the `market_slippage_bps`
+    /// of the adapter's default config, which `rebalance`'s execution client
+    /// runs with. The client computes the bound again over a fresh read of
+    /// the book when it sends: an order under the minimum at that bound (one
+    /// that fell to 50 USDC or less between the two reads) is refused by the
+    /// venue (error 130), nothing filled.
+    fn market_prices(&self) -> Option<(i64, i64)> {
+        let (bid, ask) = self
+            .cache()
+            .quote(&self.instrument_id)
+            .map(|q| (to_raw(q.bid_price.as_f64()), to_raw(q.ask_price.as_f64())))?;
+        let bps = DeriverseExecClientConfig::default().market_slippage_bps;
+        let at = |side| market_price_raw(Some(bid), Some(ask), side, bps);
+        Some((at(OrderSide::Buy)?, at(OrderSide::Sell)?))
+    }
+
     fn rebalance(&mut self, now: u64, target: i64, max: i64) -> anyhow::Result<()> {
-        let Some((holding, increment, size_precision)) = self.holding() else {
+        let (Some((holding, increment, size_precision)), Some(prices)) =
+            (self.holding(), self.market_prices())
+        else {
             if now.saturating_sub(self.started_ns) > START_WAIT_NS {
                 self.done(
                     false,
-                    "no instrument or account balance within the wait".to_owned(),
+                    "no instrument, account balance or quote within the wait".to_owned(),
                 );
             }
             return Ok(());
@@ -234,14 +256,16 @@ impl OneShot {
             return Ok(());
         }
         let sol = |n: i64| n as f64 / NANO_PER_SOL;
-        match plan(holding, target, increment, nano(MIN_QTY_SOL), max) {
-            Plan::Nothing { delta } => self.done(
+        match plan(holding, target, increment, prices, max) {
+            Plan::Nothing { delta, price, min } => self.done(
                 true,
                 format!(
-                    "nothing to do: holding {} SOL, target {}, move {} under the minimum {MIN_QTY_SOL}",
+                    "nothing to do: holding {} SOL, target {}, move {} under the minimum {} at {}",
                     sol(holding),
                     sol(target),
-                    sol(delta)
+                    sol(delta),
+                    sol(min),
+                    from_raw(price)
                 ),
             ),
             Plan::Refused { qty, max } => self.done(

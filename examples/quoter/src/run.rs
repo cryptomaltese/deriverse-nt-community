@@ -11,7 +11,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Duration;
 
-use deriverse_nt::common::resting::spot_price_step_raw;
+use deriverse_nt::common::resting::{instr0_min_qty_raw, spot_price_step_raw};
 use deriverse_nt::config::EndpointArgs;
 use nautilus_model::identifiers::{AccountId, InstrumentId, StrategyId};
 use nautilus_trading::strategy::{StrategyConfig, StrategyCore};
@@ -347,12 +347,19 @@ fn ladder_lines(drawn: &Drawn) -> Vec<String> {
         .collect()
 }
 
-/// What `draw` prints for its ladder, drawn on the venue's step function:
-/// the lines of [`ladder_lines`] on stdout, or one line on stderr,
-/// `ladder::draw`'s refusal.
+/// What `draw` prints for its ladder, drawn on the venue's step function and
+/// its minimum quantity at a price: the lines of [`ladder_lines`] on stdout,
+/// or one line on stderr, `ladder::draw`'s refusal.
 fn draw_output(centre: i64, bid: Side, ask: Side, venue: Venue) -> Result<Vec<String>, String> {
-    let drawn = ladder::draw(centre, bid, ask, venue, &spot_price_step_raw)
-        .map_err(|e| format!("no ladder: {e:?}"))?;
+    let drawn = ladder::draw(
+        centre,
+        bid,
+        ask,
+        venue,
+        &spot_price_step_raw,
+        &instr0_min_qty_raw,
+    )
+    .map_err(|e| format!("no ladder: {e:?}"))?;
     Ok(ladder_lines(&drawn))
 }
 
@@ -432,10 +439,9 @@ pub async fn run_cli(argv: &[String], seams: Seams) -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use deriverse_nt::common::resting::bid_on_step;
+    use deriverse_nt::common::resting::{ask_on_step, bid_on_step};
 
     use super::*;
-    use crate::price::ask_on_step;
 
     #[test]
     fn the_last_line_says_a_dropped_line_and_a_summary_not_written() {
@@ -480,6 +486,72 @@ mod tests {
         );
     }
 
+    /// A quote under the venue's minimum at its price (0.05 up to 50, 0.02
+    /// above) is dropped: 0.02 at 50.000, kept at 50.005; 0.05 kept at
+    /// 49.900 and at 50.000. A `--min-size` above the venue's is the
+    /// minimum.
+    #[test]
+    fn draw_drops_a_quote_under_the_venue_s_minimum_at_its_price() {
+        let one = |centre: &str, bid: &str, ask: &str, extra: &[&str]| {
+            let args: Vec<&str> = [
+                "--centre",
+                centre,
+                "--price-step",
+                "0.005",
+                "--bid",
+                bid,
+                "--ask",
+                ask,
+            ]
+            .iter()
+            .chain(extra)
+            .copied()
+            .collect();
+            draw_line(&args)
+        };
+        let printed = |lines: &[&str]| -> Result<Vec<String>, String> {
+            Ok(lines.iter().map(|l| (*l).to_owned()).collect())
+        };
+        let none = "1,1,10000,0,0";
+        // Ask level 1 of 49.997 on 0.005 is 50.000, of 50.002 is 50.005, of
+        // 49.897 is 49.900; each on the venue's grid.
+        assert_eq!(
+            one("49.997", none, "1,1,10000,0.02,1", &[]),
+            printed(&["# dropped ask 50.000000000 0.020000000"])
+        );
+        assert_eq!(
+            one("49.997", none, "1,1,10000,0.05,1", &[]),
+            printed(&["ask 50.000000000 0.050000000"])
+        );
+        assert_eq!(
+            one("50.002", none, "1,1,10000,0.02,1", &[]),
+            printed(&["ask 50.005000000 0.020000000"])
+        );
+        assert_eq!(
+            one("49.897", none, "1,1,10000,0.05,1", &[]),
+            printed(&["ask 49.900000000 0.050000000"])
+        );
+        // Bid level 1 of 50.002 is 50.000: 1 USDC is 0.02 there, 2.5 USDC
+        // 0.05.
+        assert_eq!(
+            one("50.002", "1,1,10000,1,1", none, &[]),
+            printed(&["# dropped bid 50.000000000 0.020000000"])
+        );
+        assert_eq!(
+            one("50.002", "1,1,10000,2.5,1", none, &[]),
+            printed(&["bid 50.000000000 0.050000000"])
+        );
+        // The larger of `--min-size` and the venue's minimum.
+        assert_eq!(
+            one("50.002", none, "1,1,10000,0.02,1", &["--min-size", "0.03"]),
+            printed(&["# dropped ask 50.005000000 0.020000000"])
+        );
+        assert_eq!(
+            one("49.997", none, "1,1,10000,0.02,1", &["--min-size", "0.01"]),
+            printed(&["# dropped ask 50.000000000 0.020000000"])
+        );
+    }
+
     /// [`draw_output`] of the command line `drv-quoter draw <args>`.
     fn draw_line(args: &[&str]) -> Result<Vec<String>, String> {
         let argv: Vec<String> = ["drv-quoter", "draw"]
@@ -500,10 +572,11 @@ mod tests {
     }
 
     /// The venue's step is 0.002 above 20 and up to 50, and 0.005 above 50
-    /// and up to 100. Each level off the venue's grid at its price is moved
-    /// onto it (a bid down, an ask up), levels landing on one price are one
-    /// quote of their summed shares, and each move is printed after the
-    /// quotes and the dropped quotes.
+    /// and up to 100; its minimum 0.05 up to 50, 0.02 above. Each level off
+    /// the venue's grid at its price is moved onto it (a bid down, an ask
+    /// up), levels landing on one price are one quote of their summed
+    /// shares, and each move is printed after the quotes and the dropped
+    /// quotes.
     #[test]
     fn draw_moves_each_level_onto_the_venue_s_grid_and_prints_each_move() {
         let printed = |lines: &[&str]| -> Result<Vec<String>, String> {
@@ -516,40 +589,40 @@ mod tests {
                 "--centre",
                 "49.99",
                 "--bid",
-                "1,1,10000,1,1",
+                "1,1,10000,2.5,1",
                 "--ask",
-                "1,10,10000,0.2,10"
+                "1,10,10000,0.5,10"
             ]),
             printed(&[
-                "bid 49.988000000 0.020004000",
-                "ask 49.992000000 0.020000000",
-                "ask 49.994000000 0.020000000",
-                "ask 49.996000000 0.020000000",
-                "ask 49.998000000 0.020000000",
-                "ask 50.000000000 0.020000000",
-                "ask 50.005000000 0.040000000",
-                "ask 50.010000000 0.060000000",
+                "bid 49.988000000 0.050012000",
+                "ask 49.992000000 0.050000000",
+                "ask 49.994000000 0.050000000",
+                "ask 49.996000000 0.050000000",
+                "ask 49.998000000 0.050000000",
+                "ask 50.000000000 0.050000000",
+                "ask 50.005000000 0.100000000",
+                "ask 50.010000000 0.150000000",
                 "# moved ask 50.002000000 -> 50.005000000",
                 "# moved ask 50.004000000 -> 50.005000000",
                 "# moved ask 50.006000000 -> 50.010000000",
                 "# moved ask 50.008000000 -> 50.010000000",
             ])
         );
-        // Step 0.005: bid level 3 (49.995) lands on 49.994, its 1.1 USDC over
+        // Step 0.005: bid level 3 (49.995) lands on 49.994, its 2.5 USDC over
         // 49.994.
         assert_eq!(
             draw_line(&[
                 "--centre",
                 "50.01",
                 "--bid",
-                "1,3,10000,3.3,3",
+                "1,3,10000,7.5,3",
                 "--ask",
                 "1,1,10000,0.02,1"
             ]),
             printed(&[
-                "bid 50.005000000 0.021997000",
-                "bid 50.000000000 0.022000000",
-                "bid 49.994000000 0.022002000",
+                "bid 50.005000000 0.049995000",
+                "bid 50.000000000 0.050000000",
+                "bid 49.994000000 0.050006000",
                 "ask 50.015000000 0.020000000",
                 "# moved bid 49.995000000 -> 49.994000000",
             ])
@@ -560,12 +633,12 @@ mod tests {
                 "--centre",
                 "49.99",
                 "--bid",
-                "1,1,10000,1,1",
+                "1,1,10000,2.5,1",
                 "--ask",
                 "6,6,10000,0.01,1"
             ]),
             printed(&[
-                "bid 49.988000000 0.020004000",
+                "bid 49.988000000 0.050012000",
                 "# dropped ask 50.005000000 0.010000000",
                 "# moved ask 50.002000000 -> 50.005000000",
             ])
@@ -592,21 +665,21 @@ mod tests {
         );
         // Up to 50, which is on the step below it: no level moves.
         let lines = [
-            "bid 49.988000000 0.020004000",
-            "ask 49.992000000 0.020000000",
-            "ask 49.994000000 0.020000000",
-            "ask 49.996000000 0.020000000",
-            "ask 49.998000000 0.020000000",
-            "ask 50.000000000 0.020000000",
+            "bid 49.988000000 0.050012000",
+            "ask 49.992000000 0.050000000",
+            "ask 49.994000000 0.050000000",
+            "ask 49.996000000 0.050000000",
+            "ask 49.998000000 0.050000000",
+            "ask 50.000000000 0.050000000",
         ];
         assert_eq!(
             draw_line(&[
                 "--centre",
                 "49.99",
                 "--bid",
-                "1,1,10000,1,1",
+                "1,1,10000,2.5,1",
                 "--ask",
-                "1,5,10000,0.1,5"
+                "1,5,10000,0.25,5"
             ]),
             Ok(lines.map(String::from).to_vec())
         );
@@ -651,6 +724,7 @@ mod tests {
                 side(640_000_000),
                 venue,
                 &spot_price_step_raw,
+                &instr0_min_qty_raw,
             )
             .expect("drawn");
             assert!(!drawn.moved.is_empty(), "{centre}");

@@ -139,7 +139,7 @@ simulated carried it (a step-6 send with `skip_preflight` true, a resend;
 |---|---|
 | limit price inside the band, ±9.375% (`trading_limitations::MAX_DEVIATION = 10_000`) of the band reference (mid or EMA, open: §7) | else `InvalidPrice` (131) |
 | sell quantity ≤ holdings; never clamped | else `InsufficientFunds` (132) |
-| instr 0 quantity ≥ `20_000_000` raw (0.02 WSOL); not stepped | else `InvalidQuantity` (130, `errors.rs:193–201`) |
+| instr 0 quantity ≥ `50_000_000` raw (0.05 WSOL) at a `price` ≤ `50_000_000_000` raw (50 USDC), ≥ `20_000_000` raw (0.02 WSOL) at a `price` above it; not stepped | else `InvalidQuantity` (130, `errors.rs:193–201`) |
 | limit price quantized to the step (kit `utils.ts:27` `getSpotPriceStep`): bids floor, asks ceil | placed at the quantized price (instr 0: bid 100.123456789 → 100.12, ask 106.9999 → 107.00) |
 | an IOC (`ioc = 1`) matches at least one level | else the instruction fails `NoTradeIOC` (210, drv-errors `errors.rs:377`) |
 | an order with `ioc = 0` | matches in its own transaction like any other, against resting orders and the pool; what is left rests (tag 12, §1.5) |

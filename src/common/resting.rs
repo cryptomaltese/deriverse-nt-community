@@ -3,6 +3,8 @@
 //! the venue's spot price step, the bid each sends, and the bounds of their
 //! flags.
 
+use nautilus_model::enums::OrderSide;
+
 /// `rest-cancel`: how far under the best bid the order rests, in bps, when
 /// `--below-bps` is not given.
 pub const REST_BELOW_BPS: u32 = 500;
@@ -56,6 +58,33 @@ pub fn bid_on_step(price_raw: i64) -> i64 {
     price_raw / step * step
 }
 
+/// The price an ask sent at `price_raw` rests at: raised to its step (spec
+/// §1.4).
+#[must_use]
+pub fn ask_on_step(price_raw: i64) -> i64 {
+    let step = spot_price_step_raw(price_raw);
+    let floor = price_raw.div_euclid(step) * step;
+    if floor == price_raw {
+        price_raw
+    } else {
+        floor.saturating_add(step)
+    }
+}
+
+/// The venue's minimum quantity of an instrument-0 order sent on `side` at
+/// `price_raw`, raw: [`instr0_min_qty_raw`] at the price the venue places it
+/// at, a bid's floored to its step and an ask's raised to it (spec §1.4).
+/// Whether the venue checks the minimum before or after it moves the price
+/// is not known.
+#[must_use]
+pub fn instr0_min_qty_on_step_raw(side: OrderSide, price_raw: i64) -> i64 {
+    // A BUY's floored price is never above its raw one: this minimum holds whichever is checked.
+    instr0_min_qty_raw(match side {
+        OrderSide::Buy => bid_on_step(price_raw),
+        OrderSide::Sell => ask_on_step(price_raw),
+    })
+}
+
 /// The bid a resting run sends, raw: `below_bps` under `best_bid_raw`,
 /// floored to the venue's price step; 0 when nothing is left of the bid.
 #[must_use]
@@ -106,6 +135,25 @@ mod tests {
             (53_715_000_000, 20_000_000),
         ] {
             assert_eq!(instr0_min_qty_raw(price), min, "{price}");
+        }
+    }
+
+    /// An order's minimum is the venue's at the price it is placed at: a
+    /// bid's floored to its step, an ask's raised to it.
+    #[test]
+    fn an_order_s_minimum_is_the_venue_s_at_its_price_on_the_step() {
+        for (side, price, min) in [
+            // 52.633 × 0.95 is 50.00135: a bid placed at 50.000.
+            (OrderSide::Buy, 50_001_350_000, 50_000_000),
+            (OrderSide::Buy, 50_005_000_000, 20_000_000),
+            (OrderSide::Buy, 50_000_000_000, 50_000_000),
+            // An ask at 49.999 is placed at 50.000, at 50.001 at 50.005.
+            (OrderSide::Sell, 49_999_000_000, 50_000_000),
+            (OrderSide::Sell, 50_001_000_000, 20_000_000),
+            (OrderSide::Sell, 50_000_000_000, 50_000_000),
+        ] {
+            let got = instr0_min_qty_on_step_raw(side, price);
+            assert_eq!(got, min, "{side:?} {price}");
         }
     }
 

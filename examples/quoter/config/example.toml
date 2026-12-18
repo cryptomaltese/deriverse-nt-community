@@ -3,11 +3,12 @@
 # the quoter's defaults, except answer_wait_s. Endpoints are command-line flags (--rpc-url,
 # --ws-url, --api-key-file, --send-rpc-url, --send-api-key-file), not keys here.
 #
-# These values are a dust setup: one 0.02 SOL order a side (the venue's minimum), about 0.06 SOL
-# and a few USDC on the venue account.
+# These values are a dust setup: one 0.02 SOL order a side (the venue's minimum above 50 USDC;
+# at 50 or less it is 0.05 and a side of 0.02 is not quoted), about 0.06 SOL and a few USDC on
+# the venue account.
 
 # Required
-quantity_sol = 0.02        # size of each order, SOL; at least the venue minimum 0.02
+quantity_sol = 0.02        # size of each order, SOL; at least 0.02, the venue's least minimum
 target_sol = 0.06          # the SOL holding the strategy steers to
 band_sol = 0.04            # half-width of the inventory band around the target, SOL; target - band >= 0
 loss_total_usd = 0.5       # stop when profit and loss since start falls below minus this

@@ -162,7 +162,7 @@ Because Deriverse has no gateway, this adapter speaks Solana directly:
 | Order execution **through Nautilus**, spot IOC orders | **Live-proven on Solana mainnet**. See [Execution](#execution) below |
 | Resting orders (GTC LIMIT, post-only), their cancel and mass cancel | **Run on Solana mainnet, through the client and inside a node.** The order is sent and rests, a cancel is a transaction, a fill by another trader's order is reported to the node, the order status reports state the client's table of resting orders, and a client that connects reads the orders the wallet has resting. See [Execution](#execution) below for what ran and what did not |
 | Replace of resting orders (`modify_order`, `modify_orders`) | **Run on Solana mainnet, through a tool and inside a node.** One transaction, the venue's quote replace, for up to 12 resting orders of one instrument, all or none. On 2026-12-11 the instruction ran through `drv-spot-order replace` (one and two quotes, an ask before a bid, post-only, a quantity up and down, a bid locking the whole balance, and its refusals: 175, 132 and 323 at preflight), a strategy moved a bid and an ask through `drv-node rest-replace`, and two four-hour runs of two-sided quoting moved orders 6,718 times in 5,167 replace transactions. A replace of more than two orders has not run on mainnet. See [Replacing quotes](#replacing-quotes) below |
-| Replace of every resting order by a list (`submit_order_list` with `deriverse_mass_replace`) | **Tested against the scripted RPC; not yet run on mainnet.** One transaction, the venue's mass replace (instruction 88), takes off every order the wallet has resting on the instrument and places a list of up to 32 post-only orders. See [Replacing a ladder](#replacing-a-ladder) below |
+| Replace of every resting order by a list (`submit_order_list` with `deriverse_mass_replace`) | **Run on Solana mainnet, through a tool inside a node.** One transaction, the venue's mass replace (instruction 88), takes off every order the wallet has resting on the instrument and places a list of up to 32 post-only orders. On 2026-12-18 `drv-node rest-ladder` placed a ladder of 16 bids and 16 asks in one transaction (accepted 0.39 s after the submit), replaced it by another 32 in one transaction (the 32 old orders cancelled and the 32 new accepted 0.54 s after the submit), sent a list holding one order under the venue's minimum, which the endpoint refused at preflight with error 130 (`custom program error: 0x82`) while the resting ladder stayed as it was, and removed everything with one mass cancel; after each step the venue's account held exactly the orders the node reported, order ids included; no order was filled. Not run on mainnet: a fill of a ladder order, a list sent while another is unanswered, and a refusal after landing. See [Replacing a ladder](#replacing-a-ladder) below |
 | Reduce-only | **Not implemented** — denied locally, nothing sent |
 | Dropping a quote subscription (`unsubscribe_quotes`) | **Not implemented** — a subscription stays fed, and is fed again after every reconnect, until the client is reset |
 | Perpetual futures | Fixture-proven, waiting on the venue's perp launch |
@@ -682,8 +682,16 @@ venue, connects a new client as a restarted process would, and cancels the
 order from it. No fill is intended at that distance, and a fill fails the
 run. `rest-touch` rests the same bid at the best bid, waits for a maker fill
 (`--wait-secs`, 120 by default) and cancels what is left: it uses funds.
-`sell-back` sells what it bought when the whole 0.02 was filled; a smaller
-fill is under the venue's minimum order, and stays in the wallet. A run that
+Each order is of the venue's minimum quantity at the price the venue places
+it at, a bid's floored to the price step and an ask's raised to it (0.05 at
+50 USDC or less, 0.02 above; what was measured: [Replacing a
+ladder](#replacing-a-ladder)).
+`sell-back` sells what a run bought when it is not under that minimum at the
+MARKET bound over the book the command reads before its order; the client
+reads the book again when it sends, and a sell under the minimum at the
+bound it computes then (the bound fell to 50 USDC or less between the two
+reads) is refused by the venue (error 130), nothing filled. A fill under the
+minimum stays in the wallet; `rest-touch`'s fact `sell_back` says which. A run that
 fails after its order is sent asks for one mass cancel, and its verdict names
 every order that still rests with the `drv-spot-order cancel` command that
 removes it.
@@ -1067,7 +1075,9 @@ venue's reason, and the orders it was to take off stay: 132 when the free
 balance does not cover the new orders (the orders taken off are freed first),
 323 when a bid is at or above an ask, 130 when an order is under the venue's
 minimum quantity at its price (on WSOL/USDC, 0.02 at a price above 50 USDC
-and 0.05 at 50 or less, measured on 2026-12-16; the client checks neither).
+and 0.05 at 50 or less, measured on 2026-12-16 around 50 USDC, at 49.900,
+50.000 and 50.005, and not measured at 20 USDC or less or above 100; the
+client checks neither).
 With `skip_preflight` such a list lands and fails, its
 network fee paid, and the reason is `DERIVERSE_PROGRAM_ERROR: …`. A list that
 never lands is one `OrderCanceled` per order, with no venue order id, once its
@@ -1368,8 +1378,8 @@ and safe to run against mainnet at any time:
 | `drv-mass-replace-tx` (example) | Prints the unsigned transactions of nine mass replaces (instruction 88, 1 to 32 quotes, and two in one transaction) as the execution client builds them on WSOL/USDC for the wallet `--wallet <public key>`, one JSON line each, for an unsigned simulation (`simulateTransaction` with `sigVerify` false). It takes no keypair and sends nothing: it reads the venue directory, the instrument's lookup table, its best bid and ask, and a blockhash |
 | `drv-setup` | Wallet onboarding — `keygen`, `check`, `init-deposit` (**sends transactions**) |
 | `drv-spot-order` | Attended spot order `place` / `cancel` / `replace`, bypassing Nautilus; each takes `--side bid\|ask`, since the venue's cancel names the side. `replace` sends the venue's quote replace (instruction 34) of one resting order, `--old <id> --side --price --qty`, or of two with `--old2 --side2 --price2 --qty2`; `--post-only` sends order type 3. It prints the outcome, the compute units and the transaction's report lines. The `ExecutionClient` sends the same instruction for `modify_order` and `modify_orders` (**sends transactions**) |
-| `drv-exec-live` | Attended harness that submits a spot IOC order through the `ExecutionClient` itself — the worked reference for driving it outside a strategy. Its `rest-cancel` and `rest-touch` commands rest an order and cancel it, and `sell-back --qty q` (0.02 to 0.08) sells as taker what a run bought (**sends transactions**) |
-| `drv-node` (example) | One `LiveNode` at its default config with both clients and a strategy that sends one order (two for `rest-replace`, lists for `rest-ladder`) on the first quote — the worked reference for running the adapter in a node. Its `rest-cancel` and `rest-touch` commands rest the order from the strategy and cancel it, as `drv-exec-live`'s do through the client; `rest-touch --qty q` rests 0.02 to 0.06, and `rest-mass-cancel` cancels the order with one mass cancel. `rest-replace` rests a bid and an ask, replaces both with one `modify_orders`, then the ask alone with `modify_order`, and cancels them, printing each event. `rest-ladder --ladder-a <file> --ladder-b <file>` rests ladder A with one `submit_order_list` sent as a mass replace, replaces it with ladder B the same way, sends a list of one bid under the venue's minimum, which the venue refuses, and cancels ladder B with `cancel_all_orders`, printing each event and, after each step, the node's open orders and a direct read of what the wallet has resting (**sends transactions**) |
+| `drv-exec-live` | Attended harness that submits a spot IOC order through the `ExecutionClient` itself — the worked reference for driving it outside a strategy. Its orders are of the venue's minimum quantity at their price (0.05 at 50 USDC or less, 0.02 above; what was measured: [Replacing a ladder](#replacing-a-ladder)). Its `rest-cancel` and `rest-touch` commands rest an order and cancel it, and `sell-back --qty q` (0.02 to 0.08, refused under the minimum at its MARKET bound over the book it reads before the order, which the client computes again when it sends: [Execution](#execution)) sells as taker what a run bought (**sends transactions**) |
+| `drv-node` (example) | One `LiveNode` at its default config with both clients and a strategy that sends one order (two for `rest-replace`, lists for `rest-ladder`) on the first quote — the worked reference for running the adapter in a node. Each order but a ladder's is of the venue's minimum quantity at its price (0.05 at 50 USDC or less, 0.02 above; what was measured: [Replacing a ladder](#replacing-a-ladder)). Its `rest-cancel` and `rest-touch` commands rest the order from the strategy and cancel it, as `drv-exec-live`'s do through the client; `rest-touch --qty q` rests 0.02 to 0.06, refused under the minimum at the order's price, and `rest-mass-cancel` cancels the order with one mass cancel. `rest-replace` rests a bid and an ask, replaces both with one `modify_orders`, then the ask alone with `modify_order`, and cancels them, printing each event. `rest-ladder --ladder-a <file> --ladder-b <file>` rests ladder A with one `submit_order_list` sent as a mass replace, replaces it with ladder B the same way, sends a list of one bid under the venue's minimum, which the venue refuses, and cancels ladder B with `cancel_all_orders`, printing each event and, after each step, the node's open orders and a direct read of what the wallet has resting (**sends transactions**) |
 
 ```sh
 cargo run --bin drv-probe -- version

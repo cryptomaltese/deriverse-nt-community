@@ -10,7 +10,9 @@ use crate::requote::RequoteBy;
 
 /// nano-SOL in a SOL.
 pub const NANO_PER_SOL: f64 = 1e9;
-/// The venue's minimum order on WSOL-USDC, SOL (venue error 130 under it).
+/// The venue's least minimum order on WSOL-USDC, SOL: its minimum at a price
+/// above 50 USDC (`instr0_min_qty_raw`; 0.05 at 50 or less; venue error 130
+/// under it).
 pub const MIN_QTY_SOL: f64 = 0.02;
 /// The most `exit_wait_s` and `pause_window_s` take, s: a day. The first
 /// reaches a `Duration`, as `tick_ms` and `min_action_gap_ms` do; the samples
@@ -317,7 +319,7 @@ pub fn parse(text: &str) -> anyhow::Result<Config> {
     }
     anyhow::ensure!(
         c.quantity >= nano(MIN_QTY_SOL),
-        "quantity_sol is under the venue minimum {MIN_QTY_SOL}"
+        "quantity_sol is under the venue's least minimum {MIN_QTY_SOL}"
     );
     anyhow::ensure!(
         c.target >= c.band,
@@ -552,7 +554,7 @@ mod tests {
             assert_ne!(text, MONEY, "{from}");
             assert!(parse(&text).is_err(), "{to}");
         };
-        // Under the venue minimum.
+        // Under the venue's least minimum.
         refused("quantity_sol = 0.02", "quantity_sol = 0.019");
         // The band's lower edge under zero: an ask there sells SOL the
         // account does not hold.

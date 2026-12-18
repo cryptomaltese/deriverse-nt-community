@@ -6,14 +6,19 @@
 //!                 [--qty <q>] [--below-bps <b>] [--wait-secs <s>]
 //!                 [--rpc-url <url>] [--ws-url <url>] [--api-key-file <path>]
 //!
+//! `MIN(p)` is the venue's minimum quantity of an order sent at price p,
+//! taken at the price the venue places it at, a BUY's floored to the price
+//! step and a SELL's raised to it (`instr0_min_qty_on_step_raw`: 0.05 at 50
+//! USDC or less, 0.02 above), the quantity of every order but `sell-back`'s.
+//!
 //! | Command | Order |
 //! |---|---|
 //! | `gate0` | none: the venue state record |
-//! | `ioc-nomatch` | LIMIT FOK BUY `LIVE_QTY` (denied locally, nothing sent), then LIMIT IOC BUY `LIVE_QTY` at best bid × 0.95 |
-//! | `ioc-fill` | LIMIT IOC BUY `LIVE_QTY` at best ask × 1.01 |
-//! | `sell-back` | MARKET SELL `--qty q`, `0.02 ≤ q ≤ 0.08` (`--qty` only here) |
-//! | `rest-cancel` | LIMIT GTC post-only BUY `LIVE_QTY`, `--below-bps b` under the best bid (default 500, `200 ≤ b ≤ 800`), on the venue's price step; then its cancel. No fill is intended, and a fill fails the run |
-//! | `rest-touch` | LIMIT GTC post-only BUY `LIVE_QTY` at the best bid, on the price step; a maker fill is waited for `--wait-secs s` (default 120), then what is left is cancelled. Uses funds; a fill under the venue's minimum cannot be sold with `sell-back` |
+//! | `ioc-nomatch` | LIMIT FOK BUY `MIN(p)` (denied locally, nothing sent), then LIMIT IOC BUY `MIN(p)`, at p = best bid × 0.95 |
+//! | `ioc-fill` | LIMIT IOC BUY `MIN(p)` at p = best ask × 1.01 |
+//! | `sell-back` | MARKET SELL `--qty q`, `0.02 ≤ q ≤ 0.08` and `q ≥ MIN(p)` at p = its bound `P_mkt` over the pre-state's best bid and ask (`--qty` only here) |
+//! | `rest-cancel` | LIMIT GTC post-only BUY `MIN(p)` at p, `--below-bps b` under the best bid (default 500, `200 ≤ b ≤ 800`), on the venue's price step; then its cancel. No fill is intended, and a fill fails the run |
+//! | `rest-touch` | LIMIT GTC post-only BUY `MIN(p)` at p = the best bid, on the price step; a maker fill is waited for `--wait-secs s` (default 120), then what is left is cancelled. Uses funds; a fill under the venue's minimum cannot be sold with `sell-back` |
 //!
 //! The two resting rungs. `rest-cancel`: the order
 //! is accepted and rests (the client's order status reports and a direct
@@ -36,9 +41,10 @@
 //! the client has stated, the rung keeps watching for two order-state
 //! intervals and 5 s (spec §1.9 Bound) before its verdict; a wallet that
 //! moved by more than the client stated by then is `a fill the client did
-//! not report`. The asset bought stays in the wallet: `sell-back` sells a
-//! fill of the whole 0.02, and a smaller one is under the venue's minimum,
-//! so no command of this harness sells it (fact `sell_back`).
+//! not report`. The asset bought stays in the wallet: fact `sell_back` gives
+//! the `sell-back` command that sells it when that command's guard takes it,
+//! not under `MIN(P_mkt)` over the post-state's best bid and ask; a fill
+//! under it is sold by no command of this harness.
 //! Both write a `plan` line (price, quantity, the quote the order locks)
 //! before the order, and one more state line: `rest-cancel` the venue while
 //! the order rests (`resting_state`), `rest-touch` the venue before that
@@ -59,6 +65,11 @@
 //! lamports.
 //!
 //! Guards before the order: pre-state counts 0/0, a two-sided book,
+//! `sell-back --qty` not under `MIN(P_mkt)`, `P_mkt` over the pre-state's
+//! book (the client works `P_mkt` out again over a fresh read when it sends;
+//! a quantity under `MIN` at that bound, which fell to 50 USDC or less
+//! between the two reads, is refused by the venue, error 130, nothing
+//! filled),
 //! `qty × reference price ≤ MAX_NOTIONAL_USD` (reference: the limit price, or
 //! the best bid for the MARKET SELL); for a resting rung also a price under
 //! the best ask and a free quote balance that covers the order. `ioc-nomatch` sends its IOC only after
@@ -108,8 +119,8 @@ use nautilus_model::types::{Price, Quantity};
 
 use deriverse_nt::common::consts::{DF, INSTR_SNAPSHOT_LEN, PRICE_PRECISION};
 use deriverse_nt::common::resting::{
-    bid_below_raw, REST_BELOW_BPS, REST_BELOW_BPS_MAX, REST_BELOW_BPS_MIN, TOUCH_WAIT_SECS,
-    TOUCH_WAIT_SECS_MAX,
+    bid_below_raw, instr0_min_qty_on_step_raw, instr0_min_qty_raw, REST_BELOW_BPS,
+    REST_BELOW_BPS_MAX, REST_BELOW_BPS_MIN, TOUCH_WAIT_SECS, TOUCH_WAIT_SECS_MAX,
 };
 use deriverse_nt::config::{CliArgs, DeriverseExecClientConfig, Takes};
 use deriverse_nt::data::instrument_from_meta;
@@ -120,18 +131,21 @@ use deriverse_nt::decode::logs::{
 };
 use deriverse_nt::decode::spot::{order_count, RestingOrder};
 use deriverse_nt::execution::{
-    read_order_state, read_spot_state, DeriverseExecutionClient, SpotState,
+    market_price_raw, read_order_state, read_spot_state, DeriverseExecutionClient, SpotState,
     ACCOUNT_STATE_INTERVAL_SECS, DERIVERSE_NOT_RESTING, HISTORY_SCAN_MAX,
 };
 use deriverse_nt::factories::DeriverseExecutionClientFactory;
 use deriverse_nt::rpc::{DeriverseRpcClient, SolanaRpc};
 use deriverse_nt::tx::accounts::{resolve_directory, InstrMeta, VenueContext, VenueDirectory};
-use deriverse_nt::tx::build::qty_to_raw;
+use deriverse_nt::tx::build::{price_to_raw, qty_to_raw};
 use deriverse_nt::tx::keys::{load_signing_key, signer_pubkey};
 
 const INSTR: u32 = 0;
-/// Instrument 0's minimum quantity (spec §1.4).
-const LIVE_QTY: f64 = 0.02;
+/// The least `sell-back --qty` takes: instrument 0's least minimum
+/// quantity, its minimum above 50 USDC (spec §1.4, `instr0_min_qty_raw`).
+const QTY_MIN: f64 = 0.02;
+/// WSOL's decimals, those of `instr0_min_qty_raw`'s quantity.
+const WSOL_DECS: u32 = 9;
 /// The most `sell-back --qty` takes: the 0.06 one `drv-node rest-touch
 /// --qty` run buys at most, and a remainder under the venue's minimum.
 const SELL_BACK_MAX_QTY: f64 = 0.08;
@@ -935,10 +949,11 @@ struct Rested<'a> {
 
 // ── Resting rungs: the order, its verdicts (pure) ────────────────────────────
 
-/// The guards of a resting rung over the pre-state, and its order: a bid of
-/// `qty_raw` at the best bid less `below_bps`, floored to the venue's price
-/// step. `Err`: why the rung refuses, with nothing sent.
-fn plan_rest(pre: &State, pair: Pair, qty_raw: i64, below_bps: u32) -> Result<RestPlan, String> {
+/// The guards of a resting rung over the pre-state, and its order: a bid at
+/// the best bid less `below_bps`, floored to the venue's price step, of the
+/// venue's minimum at that price. `Err`: why the rung refuses, with nothing
+/// sent.
+fn plan_rest(pre: &State, pair: Pair, below_bps: u32) -> Result<RestPlan, String> {
     if pre.bid_count != 0 || pre.ask_count != 0 {
         return Err(format!(
             "guard: pre-state instr-{INSTR} order counts {}/{}, expected 0/0",
@@ -959,6 +974,7 @@ fn plan_rest(pre: &State, pair: Pair, qty_raw: i64, below_bps: u32) -> Result<Re
             "guard: a bid at {price_raw} raw is not under the best ask {ask}"
         ));
     }
+    let qty_raw = instr0_min_qty_raw(price_raw);
     let scale = 10_i128.pow(asset.decimals) * i128::from(DF);
     let quote = i128::from(qty_raw) * i128::from(price_raw) * 10_i128.pow(crncy.decimals);
     let cost_raw = (quote + scale - 1) / scale;
@@ -1184,13 +1200,16 @@ fn verdict_rest_cancel(
 /// `updated_price_raw`, `waited_secs`, `fills` (`"no fill"` or each
 /// `OrderFilled`), `filled_qty_raw`, `fill_form`, `cancel_form`,
 /// `sell_back`, `usdc_delta_raw`, `event_slot`, `fill_tx`,
-/// `fill_delay_slots`, `sol_spent_lamports`, `times_ns`.
+/// `fill_delay_slots`, `sol_spent_lamports`, `times_ns`. `sell_back` is
+/// priced at the MARKET SELL's bound over the post-state's book, at
+/// `slippage_bps`, the client's `market_slippage_bps`.
 fn verdict_rest_touch(
     run: &RestTouchRun,
     plan: &RestPlan,
     tx: Option<&TxReports>,
     (pre, post): (&State, &State),
     pair: Pair,
+    slippage_bps: u32,
 ) -> Verdict {
     let mut v = Verdict::default();
     rest_facts(&mut v, plan, &run.times_ns, (pre, post));
@@ -1284,7 +1303,11 @@ fn verdict_rest_touch(
         },
     );
     let asset_decs = token(post, pair.asset).map_or(0, |t| t.decimals);
-    v.fact("sell_back", sell_back_fact(stated.total, asset_decs));
+    let sell_at = market_price_raw(post.bid_px, post.ask_px, OrderSide::Sell, slippage_bps);
+    v.fact(
+        "sell_back",
+        sell_back_fact(stated.total, asset_decs, sell_at),
+    );
     let usdc = total(post, pair.crncy) - total(pre, pair.crncy);
     v.fact("usdc_delta_raw", i64::try_from(usdc).unwrap_or(i64::MAX));
     v.fact("event_slot", json!(run.event_slot));
@@ -1394,20 +1417,29 @@ fn decimal_of(raw: i128, decs: u32) -> String {
 }
 
 /// What can be done with `filled` raw of the asset a rung bought: fact
-/// `sell_back`. `sell-back` takes `LIVE_QTY`, the venue's minimum, to
-/// `SELL_BACK_MAX_QTY`; less than the minimum is no order the venue takes
+/// `sell_back`. `sell-back` takes up to `SELL_BACK_MAX_QTY` and refuses a
+/// quantity under the venue's minimum at its MARKET bound (`order_qty`, its
+/// guard); `sell_at` is that bound over the book the rung read last, `None`
+/// without a two-sided book. What it refuses is no order the venue takes
 /// (its error 130), and stays in the wallet.
-fn sell_back_fact(filled: i128, asset_decs: u32) -> String {
-    let least = i128::from(qty_to_raw(LIVE_QTY, asset_decs));
+fn sell_back_fact(filled: i128, asset_decs: u32, sell_at: Option<i64>) -> String {
     let most = i128::from(qty_to_raw(SELL_BACK_MAX_QTY, asset_decs));
+    let qty = decimal_of(filled, asset_decs);
+    // The guard of `sell-back --qty <qty>`, the command this fact prints.
+    let taken = |at| {
+        qty.parse()
+            .is_ok_and(|q| order_qty(Some(q), OrderSide::Sell, at).is_ok())
+    };
     if filled <= 0 {
         "nothing bought".to_owned()
-    } else if filled < least {
-        "under the venue's minimum: stays in the wallet".to_owned()
-    } else if filled <= most {
-        format!("sell-back --qty {}", decimal_of(filled, asset_decs))
-    } else {
+    } else if filled > most {
         "above what sell-back takes".to_owned()
+    } else {
+        match sell_at {
+            None => "no two-sided book: the minimum at the sell's price is not known".to_owned(),
+            Some(at) if taken(at) => format!("sell-back --qty {qty}"),
+            Some(_) => "under the venue's minimum: stays in the wallet".to_owned(),
+        }
     }
 }
 
@@ -1849,7 +1881,9 @@ impl Live {
         // The raw price is in `DF` units: `PRICE_PRECISION` decimals.
         let exponent = -(PRICE_PRECISION as i8);
         let px = Price::from_mantissa_exponent_checked(plan.price_raw, exponent, PRICE_PRECISION)?;
-        let qty = self.instrument.make_qty(LIVE_QTY, None);
+        let qty = self
+            .instrument
+            .make_qty(plan.qty_raw as f64 / 10f64.powi(WSOL_DECS as i32), None);
         let order = self.orders.limit(
             self.instrument.id(),
             OrderSide::Buy,
@@ -2115,8 +2149,9 @@ struct Args {
     cmd: Cmd,
     keypair: PathBuf,
     out: PathBuf,
-    /// sell-back: `--qty`; every other order: `LIVE_QTY`.
-    qty: f64,
+    /// sell-back: `--qty`; every other order: `None`, the venue's minimum at
+    /// its price.
+    qty: Option<f64>,
     /// rest-cancel: `--below-bps`, else `REST_BELOW_BPS`.
     below_bps: u32,
     /// rest-touch: `--wait-secs`, else `TOUCH_WAIT_SECS`.
@@ -2154,14 +2189,14 @@ fn parse_args(cli: &CliArgs) -> anyhow::Result<Args> {
     let qty = match (cmd, cli.f64("--qty")) {
         (Cmd::SellBack, Some(q)) => {
             anyhow::ensure!(
-                (LIVE_QTY..=SELL_BACK_MAX_QTY).contains(&q),
-                "--qty {q}: sell-back takes {LIVE_QTY} ≤ q ≤ {SELL_BACK_MAX_QTY}"
+                (QTY_MIN..=SELL_BACK_MAX_QTY).contains(&q),
+                "--qty {q}: sell-back takes {QTY_MIN} ≤ q ≤ {SELL_BACK_MAX_QTY}"
             );
-            q
+            Some(q)
         }
         (Cmd::SellBack, None) => anyhow::bail!("sell-back needs --qty <q>"),
         (_, Some(_)) => anyhow::bail!("--qty is accepted by sell-back only"),
-        (_, None) => LIVE_QTY,
+        (_, None) => None,
     };
     let (below_bps, wait_secs) = rest_flags(cmd, cli)?;
     Ok(Args {
@@ -2172,6 +2207,22 @@ fn parse_args(cli: &CliArgs) -> anyhow::Result<Args> {
         below_bps,
         wait_secs,
     })
+}
+
+/// An order's quantity, WSOL, on `side` at `price_raw` (its limit price, or
+/// a MARKET bound): `given` (`sell-back --qty`), refused under the venue's
+/// minimum there (`instr0_min_qty_on_step_raw`), else that minimum.
+fn order_qty(given: Option<f64>, side: OrderSide, price_raw: i64) -> Result<f64, String> {
+    let least = instr0_min_qty_on_step_raw(side, price_raw);
+    let sol = least as f64 / 10f64.powi(WSOL_DECS as i32);
+    match given {
+        Some(q) if qty_to_raw(q, WSOL_DECS) < least => Err(format!(
+            "guard: --qty {q} is under the venue's minimum {sol} at {}",
+            price_raw as f64 / DF as f64
+        )),
+        Some(q) => Ok(q),
+        None => Ok(sol),
+    }
 }
 
 // ── The resting rungs ────────────────────────────────────────────────────────
@@ -2195,8 +2246,7 @@ async fn rest(
         Cmd::RestCancel => args.below_bps,
         _ => 0,
     };
-    let qty_raw = qty_to_raw(LIVE_QTY, venue.meta.asset_decs);
-    let plan = plan_rest(pre, venue.pair(), qty_raw, below_bps).map_err(anyhow::Error::msg)?;
+    let plan = plan_rest(pre, venue.pair(), below_bps).map_err(anyhow::Error::msg)?;
     out.line("plan", &plan)?;
 
     let mut live = Live::connect(cfg, venue, out).await?;
@@ -2213,7 +2263,18 @@ async fn rest(
                 Duration::from_secs(args.wait_secs),
                 fill_bound(cfg.order_state_interval_secs),
             );
-            rest_touch(&mut live, venue, out, &plan, cid, pre, waits, &mut accepted).await
+            rest_touch(
+                &mut live,
+                cfg,
+                venue,
+                out,
+                &plan,
+                cid,
+                pre,
+                waits,
+                &mut accepted,
+            )
+            .await
         }
     };
     // Whatever the steps came to: the client is stopped, and what it sent
@@ -2327,6 +2388,7 @@ async fn rest_cancel(
 #[allow(clippy::too_many_arguments)]
 async fn rest_touch(
     live: &mut Live,
+    cfg: &DeriverseExecClientConfig,
     venue: &Venue,
     out: &mut Out,
     plan: &RestPlan,
@@ -2442,6 +2504,7 @@ async fn rest_touch(
         tx.as_ref(),
         (pre, &post),
         pair,
+        cfg.market_slippage_bps,
     ))
 }
 
@@ -2540,13 +2603,29 @@ async fn run() -> anyhow::Result<bool> {
         anyhow::bail!("guard: instr {INSTR} book is not two-sided");
     };
     let px = |raw: i64| raw as f64 / DF as f64;
-    let qty = args.qty;
     let reference = match args.cmd {
         Cmd::IocNomatch => px(bid) * NOMATCH_PX_FACTOR,
         Cmd::IocFill => px(ask) * FILL_PX_FACTOR,
         Cmd::SellBack => px(bid),
         Cmd::Gate0 | Cmd::RestCancel | Cmd::RestTouch => unreachable!("returned above"),
     };
+    // The price the order is sized at: the limit price, or the MARKET SELL's
+    // bound as the client works it out, over the pre-state's book. The
+    // client works the bound out again over a fresh read when it sends.
+    let (side, sent_at) = match args.cmd {
+        Cmd::SellBack => (
+            OrderSide::Sell,
+            market_price_raw(
+                Some(bid),
+                Some(ask),
+                OrderSide::Sell,
+                cfg.market_slippage_bps,
+            )
+            .context("guard: no MARKET bound")?,
+        ),
+        _ => (OrderSide::Buy, price_to_raw(reference)),
+    };
+    let qty = order_qty(args.qty, side, sent_at).map_err(anyhow::Error::msg)?;
     anyhow::ensure!(
         qty * reference <= MAX_NOTIONAL_USD,
         "guard: {qty} × {reference} > ${MAX_NOTIONAL_USD}"
@@ -3113,37 +3192,57 @@ mod tests {
     fn a_resting_rung_bids_under_the_best_bid_on_the_step_and_counts_what_it_locks() {
         let pre = state((0, 0), (5_000_000, 0), SOL);
         // 500 bps under 76.0 is 72.2, on the step: 0.02 of it locks 1.444.
-        assert_eq!(plan_rest(&pre, PAIR, QTY, 500), Ok(plan()));
+        assert_eq!(plan_rest(&pre, PAIR, 500), Ok(plan()));
         // 333 bps under is 73.4692: floored to 73.465, which locks 1.4693.
         let floored = RestPlan {
             price_raw: 73_465_000_000,
             qty_raw: QTY,
             cost_raw: 1_469_300,
         };
-        assert_eq!(plan_rest(&pre, PAIR, QTY, 333), Ok(floored));
+        assert_eq!(plan_rest(&pre, PAIR, 333), Ok(floored));
         // `rest-touch`: at the best bid, floored to the step.
         let mut off_step = pre.clone();
         off_step.bid_px = Some(76_717_442_637);
-        let at_bid = plan_rest(&off_step, PAIR, QTY, 0).expect("plan");
+        let at_bid = plan_rest(&off_step, PAIR, 0).expect("plan");
         assert_eq!(at_bid.price_raw, 76_715_000_000);
-        // A cost that is no whole raw unit rounds up: 1.4440000722.
-        let odd = plan_rest(&pre, PAIR, QTY + 1, 500).expect("plan");
-        assert_eq!(odd.cost_raw, 1_444_001);
+        // A cost that is no whole raw unit rounds up: 1.444 at two decimals.
+        let mut cents = pre.clone();
+        cents.tokens.insert(USDC, tok("USDC", 2, (500, 0)));
+        let odd = plan_rest(&cents, PAIR, 500).expect("plan");
+        assert_eq!(odd.cost_raw, 145);
+    }
+
+    /// A resting rung's bid is of the venue's minimum at its price: 0.05 up
+    /// to 50, 0.02 above.
+    #[test]
+    fn a_resting_rung_bids_the_venue_s_minimum_at_its_price() {
+        let at = |bid: i64, below: u32| {
+            let pre = State {
+                bid_px: Some(bid),
+                ..state((0, 0), (5_000_000, 0), SOL)
+            };
+            plan_rest(&pre, PAIR, below).map(|p| (p.price_raw, p.qty_raw))
+        };
+        // 500 bps under 52.6 is 49.97, under 52.7 50.065, each on its step.
+        assert_eq!(at(52_600_000_000, 500), Ok((49_970_000_000, 50_000_000)));
+        assert_eq!(at(52_700_000_000, 500), Ok((50_065_000_000, QTY)));
+        // `rest-touch`, at the best bid.
+        assert_eq!(at(50_000_000_000, 0), Ok((50_000_000_000, 50_000_000)));
+        assert_eq!(at(50_005_000_000, 0), Ok((50_005_000_000, QTY)));
+        assert_eq!(at(49_900_000_000, 0), Ok((49_900_000_000, 50_000_000)));
     }
 
     #[test]
     fn a_resting_rung_refuses_before_anything_is_sent() {
         let pre = state((0, 0), (5_000_000, 0), SOL);
-        let refusal = |s: &State, qty: i64, below: u32| {
-            plan_rest(s, PAIR, qty, below).expect_err("a refusal")
-        };
+        let refusal = |s: &State, below: u32| plan_rest(s, PAIR, below).expect_err("a refusal");
         for counts in [(1, 0), (0, 1)] {
             let resting = State {
                 bid_count: counts.0,
                 ask_count: counts.1,
                 ..pre.clone()
             };
-            assert!(refusal(&resting, QTY, 500).contains("order counts"));
+            assert!(refusal(&resting, 500).contains("order counts"));
         }
         for one_sided in [
             State {
@@ -3155,27 +3254,31 @@ mod tests {
                 ..pre.clone()
             },
         ] {
-            assert!(refusal(&one_sided, QTY, 500).contains("not two-sided"));
+            assert!(refusal(&one_sided, 500).contains("not two-sided"));
         }
         // The free quote balance, R + A, does not cover the 1.444 it locks.
         let short = state((0, 0), (1_443_999, 0), SOL);
-        assert!(refusal(&short, QTY, 500).contains("does not cover"));
+        assert!(refusal(&short, 500).contains("does not cover"));
         let mut exact = state((0, 0), (1_000_000, 0), SOL);
         exact
             .tokens
             .insert(USDC, tok("USDC", 6, (1_000_000, 444_000)));
-        assert_eq!(plan_rest(&exact, PAIR, QTY, 500), Ok(plan()));
-        // Above the notional cap: 0.06 at 72.2 is 4.332.
-        let rich = state((0, 0), (50_000_000, 0), SOL);
-        assert!(refusal(&rich, 60_000_000, 500).contains("above $4"));
+        assert_eq!(plan_rest(&exact, PAIR, 500), Ok(plan()));
+        // Above the notional cap: 0.02 at 237.5, 500 bps under 250, is 4.75.
+        let rich = State {
+            bid_px: Some(250_000_000_000),
+            ask_px: Some(251_000_000_000),
+            ..state((0, 0), (50_000_000, 0), SOL)
+        };
+        assert!(refusal(&rich, 500).contains("above $4"));
         // A bid that is not under the best ask is no order that rests.
         let crossed = State {
             ask_px: Some(76_000_000_000),
             ..pre.clone()
         };
-        assert!(refusal(&crossed, QTY, 0).contains("not under the best ask"));
+        assert!(refusal(&crossed, 0).contains("not under the best ask"));
         // Nothing is left of the best bid.
-        assert!(refusal(&pre, QTY, 10_000).contains("not under the best ask"));
+        assert!(refusal(&pre, 10_000).contains("not under the best ask"));
     }
 
     fn args(line: &[&str]) -> anyhow::Result<Args> {
@@ -3190,7 +3293,7 @@ mod tests {
         let a = args(&["rest-cancel"]).expect("rest-cancel");
         assert_eq!(
             (a.cmd, a.below_bps, a.wait_secs, a.qty),
-            (Cmd::RestCancel, 500, 0, LIVE_QTY)
+            (Cmd::RestCancel, 500, 0, None)
         );
         for within in ["200", "800"] {
             let a = args(&["rest-cancel", "--below-bps", within]).expect(within);
@@ -3199,7 +3302,7 @@ mod tests {
         let a = args(&["rest-touch"]).expect("rest-touch");
         assert_eq!(
             (a.cmd, a.below_bps, a.wait_secs, a.qty),
-            (Cmd::RestTouch, 0, 120, LIVE_QTY)
+            (Cmd::RestTouch, 0, 120, None)
         );
         let a = args(&["rest-touch", "--wait-secs", "30"]).expect("30");
         assert_eq!(a.wait_secs, 30);
@@ -3223,11 +3326,40 @@ mod tests {
         }
     }
 
+    /// An order's quantity is the venue's minimum at the price it is sized
+    /// at, on the venue's step, 0.05 up to 50 and 0.02 above; a `--qty`
+    /// under it is refused, naming the minimum and the price.
+    #[test]
+    fn an_order_s_quantity_is_the_venue_s_minimum_at_its_price() {
+        let (buy, sell) = (OrderSide::Buy, OrderSide::Sell);
+        assert_eq!(order_qty(None, buy, 50_000_000_000), Ok(0.05));
+        assert_eq!(order_qty(None, buy, 49_900_000_000), Ok(0.05));
+        assert_eq!(order_qty(None, buy, 50_005_000_000), Ok(0.02));
+        let why = order_qty(Some(0.02), sell, 50_000_000_000).expect_err("refused");
+        assert_eq!(
+            why,
+            "guard: --qty 0.02 is under the venue's minimum 0.05 at 50"
+        );
+        assert_eq!(order_qty(Some(0.02), sell, 50_005_000_000), Ok(0.02));
+        assert_eq!(order_qty(Some(0.05), sell, 49_900_000_000), Ok(0.05));
+        assert_eq!(order_qty(Some(0.05), sell, 50_000_000_000), Ok(0.05));
+        // `ioc-nomatch` at a best bid of 52.633: its limit 50.00135 is a bid
+        // placed at 50.000, where the minimum is 0.05.
+        let limit = price_to_raw(52.633 * NOMATCH_PX_FACTOR);
+        assert_eq!(limit, 50_001_350_000);
+        assert_eq!(order_qty(None, buy, limit), Ok(0.05));
+        assert_eq!(order_qty(None, buy, 50_005_000_000), Ok(0.02));
+        // A sell's bound is raised to the step: 49.999 to 50.000, 50.001 to
+        // 50.005.
+        assert!(order_qty(Some(0.02), sell, 49_999_000_000).is_err());
+        assert_eq!(order_qty(Some(0.02), sell, 50_001_000_000), Ok(0.02));
+    }
+
     #[test]
     fn sell_back_takes_up_to_what_a_drv_node_rest_touch_buys_and_a_remainder() {
         for (q, qty) in [("0.02", 0.02), ("0.06", 0.06), ("0.08", 0.08)] {
             let a = args(&["sell-back", "--qty", q]).expect(q);
-            assert_eq!((a.cmd, a.qty), (Cmd::SellBack, qty));
+            assert_eq!((a.cmd, a.qty), (Cmd::SellBack, Some(qty)));
         }
         for refused in [
             &["sell-back"][..],
@@ -3467,8 +3599,9 @@ mod tests {
         (r, pre, post)
     }
 
+    /// At the client's default `market_slippage_bps`, 50.
     fn rest_touch(r: &RestTouchRun, pre: &State, post: &State) -> Verdict {
-        verdict_rest_touch(r, &plan(), Some(&rest_tx()), (pre, post), PAIR)
+        verdict_rest_touch(r, &plan(), Some(&rest_tx()), (pre, post), PAIR, 50)
     }
 
     #[test]
@@ -3520,6 +3653,18 @@ mod tests {
         assert!(v.pass(), "{:?}", v.failures);
         assert_eq!(v.facts["cancel_form"], "none: filled whole");
         assert_eq!(v.facts["sell_back"], "sell-back --qty 0.02");
+        // The post-state's book prices the sell: at a best bid of 49.70 the
+        // 0.02 bought is under the minimum at the bound, 49.4515.
+        let low = State {
+            bid_px: Some(49_700_000_000),
+            ask_px: Some(49_800_000_000),
+            ..bought.clone()
+        };
+        let v = rest_touch(&whole, &pre, &low);
+        assert_eq!(
+            v.facts["sell_back"],
+            "under the venue's minimum: stays in the wallet"
+        );
         let varied = |vary: fn(&mut RestTouchRun)| {
             let mut bad = r.clone();
             vary(&mut bad);
@@ -4154,9 +4299,15 @@ mod tests {
         assert!(fill_bound(u64::MAX) >= Duration::from_secs(u64::MAX / 2));
     }
 
+    /// What a rung bought is sold with the `sell-back` command its guard
+    /// takes: not under the venue's minimum at the MARKET SELL's bound over
+    /// the book; else it stays in the wallet.
     #[test]
     fn what_a_rung_bought_is_sold_with_sell_back_or_stays_in_the_wallet() {
+        let bound = |bid, ask| market_price_raw(Some(bid), Some(ask), OrderSide::Sell, 50);
         let stays = "under the venue's minimum: stays in the wallet";
+        // A best bid of 52.0: the bound 51.74 is above 50, the minimum 0.02.
+        let high = bound(52_000_000_000, 52_100_000_000);
         for (filled, says) in [
             (0, "nothing bought"),
             (1, stays),
@@ -4168,8 +4319,22 @@ mod tests {
             (80_000_000, "sell-back --qty 0.08"),
             (80_000_001, "above what sell-back takes"),
         ] {
-            assert_eq!(sell_back_fact(filled, 9), says, "{filled}");
+            assert_eq!(sell_back_fact(filled, 9, high), says, "{filled}");
         }
+        // A best bid of 49.70 and ask of 49.80: the bound 49.4515 is under
+        // 50, the minimum 0.05, and `sell-back --qty 0.02` is refused there.
+        let low = bound(49_700_000_000, 49_800_000_000);
+        assert_eq!(low, Some(49_451_500_000));
+        let at = low.expect("a bound");
+        assert!(order_qty(Some(0.02), OrderSide::Sell, at).is_err());
+        assert_eq!(sell_back_fact(20_000_000, 9, low), stays);
+        assert_eq!(sell_back_fact(49_999_999, 9, low), stays);
+        assert_eq!(sell_back_fact(50_000_000, 9, low), "sell-back --qty 0.05");
+        // No two-sided book: no bound to take the minimum at.
+        assert_eq!(
+            sell_back_fact(20_000_000, 9, None),
+            "no two-sided book: the minimum at the sell's price is not known"
+        );
     }
 
     #[test]

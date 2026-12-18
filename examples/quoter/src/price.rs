@@ -3,7 +3,9 @@
 //! venue's touch. Prices are raw: USD × `DF`.
 
 use deriverse_nt::common::consts::DF;
-use deriverse_nt::common::resting::{bid_on_step, spot_price_step_raw};
+use deriverse_nt::common::resting::{
+    ask_on_step, bid_on_step, instr0_min_qty_raw, spot_price_step_raw,
+};
 
 use crate::inventory::{order_sizes, Band};
 
@@ -17,18 +19,6 @@ pub fn to_raw(px: f64) -> i64 {
 #[must_use]
 pub fn from_raw(raw: i64) -> f64 {
     raw as f64 / DF as f64
-}
-
-/// The price an ask sent at `raw` rests at: raised to its step.
-#[must_use]
-pub fn ask_on_step(raw: i64) -> i64 {
-    let step = spot_price_step_raw(raw);
-    let floor = raw.div_euclid(step) * step;
-    if floor == raw {
-        raw
-    } else {
-        floor + step
-    }
 }
 
 /// The venue's price step at `raw`.
@@ -89,7 +79,6 @@ pub struct QuoteInput {
     pub inventory: i64,
     pub band: Band,
     pub qty: i64,
-    pub min_qty: i64,
     pub size_increment: i64,
     pub half_spread_bps: f64,
     pub skew_k_bps: f64,
@@ -108,23 +97,33 @@ pub struct Desired {
     /// (price, size) of the bid and of the ask; `None`: no order there.
     pub bid: Option<(i64, i64)>,
     pub ask: Option<(i64, i64)>,
+    /// Bid, ask: the side has a price and a size above 0 under the venue's
+    /// minimum at that price, and so no order.
+    pub under_minimum: [bool; 2],
 }
 
 /// The desired orders: the skew at the inventory, each side's size
 /// (`order_sizes`), and the quotes (`desired_quotes`) against the touch with
 /// the strategy's own live orders in it (they rest on the venue's book even
-/// when the last venue quote predates them).
+/// when the last venue quote predates them). A side has an order when its
+/// size is at least the venue's minimum at its own price
+/// (`instr0_min_qty_raw`).
 #[must_use]
 pub fn desired_orders(q: &QuoteInput) -> Desired {
     let skew = skew_bps(q.inventory, q.band.target, q.band.half_width, q.skew_k_bps);
-    let (bid_qty, ask_qty) = order_sizes(q.inventory, q.band, q.qty, q.min_qty, q.size_increment);
+    let (bid_qty, ask_qty) = order_sizes(q.inventory, q.band, q.qty, q.size_increment);
     let touch_bid = q.own_bid.map_or(q.venue_bid, |p| p.max(q.venue_bid));
     let touch_ask = q.own_ask.map_or(q.venue_ask, |p| p.min(q.venue_ask));
     let quotes = desired_quotes(q.f, q.half_spread_bps, skew, touch_bid, touch_ask);
+    let order = |price: i64, n: i64| (n >= instr0_min_qty_raw(price)).then_some((price, n));
+    let under = |price: i64, n: i64| n > 0 && n < instr0_min_qty_raw(price);
     Desired {
         skew_bps: skew,
-        bid: quotes.zip(bid_qty).map(|(p, n)| (p.bid, n)),
-        ask: quotes.zip(ask_qty).map(|(p, n)| (p.ask, n)),
+        bid: quotes.and_then(|p| order(p.bid, bid_qty)),
+        ask: quotes.and_then(|p| order(p.ask, ask_qty)),
+        under_minimum: quotes.map_or([false; 2], |p| {
+            [under(p.bid, bid_qty), under(p.ask, ask_qty)]
+        }),
     }
 }
 
@@ -260,7 +259,6 @@ mod tests {
                 half_width: 500_000_000,
             },
             qty: 150_000_000,
-            min_qty: 20_000_000,
             size_increment: 1,
             half_spread_bps: 2.5,
             skew_k_bps: 1.5,
@@ -303,6 +301,62 @@ mod tests {
             ..input()
         });
         assert_eq!(near.bid.map(|b| b.1), Some(100_000_000));
+    }
+
+    /// Each side's minimum is the venue's at that side's own price: 0.05 up
+    /// to 50, 0.02 above. F 50.0025 at h 0.1: bid 50.0024999 → 50.000 (step
+    /// 0.005), ask 50.0030000 → 50.005. F 49.901: bid 49.9005 → 49.900 (step
+    /// 0.002), ask 49.9015 → 49.902.
+    #[test]
+    fn each_side_s_minimum_is_the_venue_s_at_its_own_price() {
+        let at = |f: f64, qty: i64| {
+            desired_orders(&QuoteInput {
+                f,
+                qty,
+                half_spread_bps: 0.1,
+                venue_bid: px("49.000"),
+                venue_ask: px("51.000"),
+                ..input()
+            })
+        };
+        let two = 20_000_000;
+        let five = 50_000_000;
+        let d = at(50.0025, two);
+        assert_eq!((d.bid, d.ask), (None, Some((px("50.005"), two))));
+        assert_eq!(d.under_minimum, [true, false]);
+        let d = at(50.0025, five);
+        assert_eq!(
+            (d.bid, d.ask),
+            (Some((px("50.000"), five)), Some((px("50.005"), five)))
+        );
+        assert_eq!(d.under_minimum, [false, false]);
+        let d = at(49.901, five);
+        assert_eq!(
+            (d.bid, d.ask),
+            (Some((px("49.900"), five)), Some((px("49.902"), five)))
+        );
+        let d = at(49.901, two);
+        assert_eq!((d.bid, d.ask), (None, None));
+        assert_eq!(d.under_minimum, [true, true]);
+    }
+
+    /// A side at or beyond its band edge has a size of 0: no order, and not
+    /// under the minimum; one with less room than the minimum is under it.
+    #[test]
+    fn a_side_with_no_room_is_not_under_the_minimum() {
+        let upper = desired_orders(&QuoteInput {
+            inventory: 16 * SOL / 10,
+            ..input()
+        });
+        assert_eq!(upper.bid, None);
+        assert_eq!(upper.under_minimum, [false, false]);
+        // 0.01 left under the upper edge: under 0.02 at any bid above 50.
+        let near = desired_orders(&QuoteInput {
+            inventory: 159 * SOL / 100,
+            ..input()
+        });
+        assert_eq!(near.bid, None);
+        assert_eq!(near.under_minimum, [true, false]);
     }
 
     #[test]

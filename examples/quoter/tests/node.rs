@@ -58,7 +58,7 @@ use drv_models::log::{
 use drv_models::new_types::client::ClientId as VenueClientId;
 use drv_models::new_types::instrument::InstrId;
 
-use deriverse_quoter::config::{self, nano, Config, MIN_QTY_SOL};
+use deriverse_quoter::config::{self, Config};
 use deriverse_quoter::gate::AdmitAll;
 use deriverse_quoter::harness::INSTRUMENT_ID;
 use deriverse_quoter::inventory::Band;
@@ -546,7 +546,6 @@ fn desired(cfg: &Config, f: f64, inventory: i64, own: (Option<i64>, Option<i64>)
             half_width: cfg.band,
         },
         qty: cfg.quantity,
-        min_qty: nano(MIN_QTY_SOL),
         size_increment: 1,
         half_spread_bps: cfg.half_spread_bps,
         skew_k_bps: cfg.skew_bps,

@@ -11,15 +11,21 @@
 //!       [--ladder-a <file> --ladder-b <file>]
 //!       [--rpc-url <url>] [--ws-url <url>] [--api-key-file <path>]
 //!
+//! `MIN(p)` is the venue's minimum quantity of an order sent at price p,
+//! taken at the price the venue places it at, a BUY's floored to the price
+//! step and a SELL's raised to it (`instr0_min_qty_on_step_raw`: 0.05 at 50
+//! USDC or less, 0.02 above): the quantity of each order but
+//! `rest-ladder`'s, and `rest-touch`'s when `--qty` is given.
+//!
 //! | Command | Order | Passes on |
 //! |---|---|---|
-//! | `ioc-nomatch` | LIMIT IOC BUY `QTY` at best bid × 0.95 | `Submitted`, `Canceled`, or `Submitted`, `Accepted`, `Canceled`; nothing filled |
-//! | `ioc-fill` | LIMIT IOC BUY `QTY` at best ask × 1.01 | `Submitted`, `Accepted`, `Filled` × k ≥ 1; the cached order `FILLED` for `QTY` |
-//! | `post-only` | LIMIT IOC BUY `QTY`, post-only, at best bid × 0.95 | `Denied(UNSUPPORTED_POST_ONLY)` alone, in `on_order_denied`; nothing sent |
-//! | `rest-cancel` | LIMIT GTC post-only BUY `QTY`, `--below-bps b` under the best bid (default 500, `200 ≤ b ≤ 800`), floored to the venue's price step; `cancel_order` on its `OrderAccepted` | `Submitted`, `Accepted`, (`Updated`), `Canceled`; nothing filled |
+//! | `ioc-nomatch` | LIMIT IOC BUY `MIN(p)` at p = best bid × 0.95 | `Submitted`, `Canceled`, or `Submitted`, `Accepted`, `Canceled`; nothing filled |
+//! | `ioc-fill` | LIMIT IOC BUY `MIN(p)` at p = best ask × 1.01 | `Submitted`, `Accepted`, `Filled` × k ≥ 1; the cached order `FILLED` for `MIN(p)` |
+//! | `post-only` | LIMIT IOC BUY `MIN(p)`, post-only, at p = best bid × 0.95 | `Denied(UNSUPPORTED_POST_ONLY)` alone, in `on_order_denied`; nothing sent |
+//! | `rest-cancel` | LIMIT GTC post-only BUY `MIN(p)` at p, `--below-bps b` under the best bid (default 500, `200 ≤ b ≤ 800`), floored to the venue's price step; `cancel_order` on its `OrderAccepted` | `Submitted`, `Accepted`, (`Updated`), `Canceled`; nothing filled |
 //! | `rest-mass-cancel` | the order of `rest-cancel`, under the same `--below-bps b`; on its `OrderAccepted`, one `cancel_all_orders` of the instrument with no side, which the client sends as one `SpotMassCancel` and which cancels every order the wallet has resting on the instrument | as `rest-cancel` |
-//! | `rest-replace` | two orders, LIMIT GTC post-only, `QTY` each: a BUY `--below-bps b` under the best bid (default 500, `200 ≤ b ≤ 600`) and a SELL `b` over the best ask, each on the venue's price step. Once both are accepted, one `modify_orders` of both, each 100 bps further from the touch (one quote replace); once both are updated, one `modify_order` of the SELL, 200 bps further than its first price; once it is updated, `cancel_order` of the BUY; once that is canceled, one `cancel_all_orders` of the instrument with no side. Each event is printed as it comes | BUY: `Submitted`, `Accepted`, `Updated`, `Canceled`; SELL: `Submitted`, `Accepted`, `Updated`, `Updated`, `Canceled`; each `OrderUpdated` under a new venue order id, at the price planned for that order and step; each `OrderCanceled` under the order's last venue order id; the node's cache resolving every venue order id each order had to it, and holding these two orders on the instrument and no other; nothing filled |
-//! | `rest-touch` | LIMIT GTC post-only BUY `--qty q` (default 0.02, `0.02 ≤ q ≤ 0.06`) at the best bid, floored to the price step; a fill is waited for `--wait-secs s` (default 120, `1 ≤ s ≤ 3600`) from its `OrderAccepted`, then what is left is cancelled, after a partial fill too | `Submitted`, `Accepted`, (`Updated`), then `Filled`, `Canceled`, `CancelRejected`, `CancelDenied` only; each `OrderFilled` a maker fill at the order's price; the order `FILLED` or `CANCELED`, its fills summing to its `filled_qty`; a refused cancel only on an order that ends `FILLED`, or `CANCELED` when each refusal is `DERIVERSE_NOT_RESTING` |
+//! | `rest-replace` | two orders, LIMIT GTC post-only, each of `MIN(p)` at the lowest price p it takes: a BUY `--below-bps b` under the best bid (default 500, `200 ≤ b ≤ 600`) and a SELL `b` over the best ask, each on the venue's price step. Once both are accepted, one `modify_orders` of both, each 100 bps further from the touch (one quote replace); once both are updated, one `modify_order` of the SELL, 200 bps further than its first price; once it is updated, `cancel_order` of the BUY; once that is canceled, one `cancel_all_orders` of the instrument with no side. Each event is printed as it comes | BUY: `Submitted`, `Accepted`, `Updated`, `Canceled`; SELL: `Submitted`, `Accepted`, `Updated`, `Updated`, `Canceled`; each `OrderUpdated` under a new venue order id, at the price planned for that order and step; each `OrderCanceled` under the order's last venue order id; the node's cache resolving every venue order id each order had to it, and holding these two orders on the instrument and no other; nothing filled |
+//! | `rest-touch` | LIMIT GTC post-only BUY `--qty q` (default `MIN(p)`, `0.02 ≤ q ≤ 0.06` and `q ≥ MIN(p)`, else nothing is sent) at p = the best bid, floored to the price step; a fill is waited for `--wait-secs s` (default 120, `1 ≤ s ≤ 3600`) from its `OrderAccepted`, then what is left is cancelled, after a partial fill too | `Submitted`, `Accepted`, (`Updated`), then `Filled`, `Canceled`, `CancelRejected`, `CancelDenied` only; each `OrderFilled` a maker fill at the order's price; the order `FILLED` or `CANCELED`, its fills summing to its `filled_qty`; a refused cancel only on an order that ends `FILLED`, or `CANCELED` when each refusal is `DERIVERSE_NOT_RESTING` |
 //! | `rest-ladder` | the ladders of `--ladder-a` and `--ladder-b`, each a file of 1 to 32 quotes, one per line, `bid\|ask <price> <qty>` at up to nine decimals (`#` lines ignored; `drv-quoter draw` prints one), each quote a LIMIT GTC post-only order. Step 1: list A, one `submit_order_list` with `deriverse_mass_replace`, which the client sends as one mass replace (instruction 88), taking every order the wallet has resting on the instrument off first; step 2: list B, the same way; step 3: list C, one bid of 0.01 at B's lowest bid price, under the venue's minimum; step 4: one `cancel_all_orders` of the instrument with no side. Each step is sent once the step before has its answers and a venue read that holds what it leaves. Before step 1, a direct read of the venue (the wallet's orders on the instrument and its lamports) is printed. After each step, once its answers are in, the node's open orders on the instrument are printed, then a direct read of the venue (the wallet's orders there, under their venue order ids, with side, price and remaining, and the wallet's lamports), 2 s after; while a read does not hold what the step leaves, both are printed again 2 s later, three reads in all. Each event is printed as it comes | step 1: every order of A `Accepted` (`Updated` allowed); step 2: every order of A `Canceled`, every order of B `Accepted` (`Updated` allowed); step 3: the order of C `Rejected` with a reason naming the venue's error 130 (`custom program error: 0x82` from the endpoint's preflight, `"Custom":130` in a landed transaction's error); step 4: every order of B `Canceled`. The venue read after steps 1 and 2 holding the node's open orders and no other, each under the venue order id the node holds it by, with the node's side, price and remaining, as many bids and asks as the list; the venue order ids list A was accepted under being those the read after step 1 holds, none of them in the read after step 2; the read after step 3 equal to the read after step 2; after step 4 holding no order. Nothing filled |
 //!
 //! Each step is recorded in the strategy callback of its name. The run
@@ -29,7 +35,7 @@
 //!
 //! The resting commands but `rest-ladder` (below) send nothing when the node
 //! holds an open order on the instrument, when the bid is not under the best
-//! ask, when an order is
+//! ask, when `rest-touch --qty` is under `MIN(p)`, when an order is
 //! above the spend cap, or when the free balance of the quote currency in
 //! the node's account does not cover the bid or is not known (`rest-replace`:
 //! nor that of the base currency its SELL); a one-sided book emits no quote,
@@ -108,8 +114,8 @@ use solana_pubkey::Pubkey;
 
 use deriverse_nt::common::consts::{DF, PRICE_PRECISION};
 use deriverse_nt::common::resting::{
-    bid_below_raw, instr0_min_qty_raw, spot_price_step_raw, REST_BELOW_BPS, REST_BELOW_BPS_MAX,
-    REST_BELOW_BPS_MIN, TOUCH_WAIT_SECS, TOUCH_WAIT_SECS_MAX,
+    bid_below_raw, instr0_min_qty_on_step_raw, instr0_min_qty_raw, spot_price_step_raw,
+    REST_BELOW_BPS, REST_BELOW_BPS_MAX, REST_BELOW_BPS_MIN, TOUCH_WAIT_SECS, TOUCH_WAIT_SECS_MAX,
 };
 use deriverse_nt::config::{CliArgs, DeriverseDataClientConfig, DeriverseExecClientConfig, Takes};
 use deriverse_nt::data::instrument_from_meta;
@@ -153,10 +159,12 @@ const REPLACE_STEP_BPS: u32 = 100;
 /// The most `rest-replace --below-bps` takes: its SELL's last price is 200
 /// bps further out, inside `REST_BELOW_BPS_MAX`.
 const REPLACE_BELOW_BPS_MAX: u32 = REST_BELOW_BPS_MAX - 2 * REPLACE_STEP_BPS;
-/// The instrument's minimum quantity (venue error 130 below it).
-const QTY: f64 = 0.02;
-/// The most `rest-touch --qty` takes. Above twice `QTY`, a fill can leave
-/// the minimum resting: the venue removes a remainder under it.
+/// The least `rest-touch --qty` takes: the venue's least minimum quantity,
+/// its minimum above 50 USDC (`instr0_min_qty_raw`; venue error 130 under
+/// the minimum at the order's price).
+const QTY_MIN: f64 = 0.02;
+/// The most `rest-touch --qty` takes. Above twice the minimum, a fill can
+/// leave the minimum resting: the venue removes a remainder under it.
 const QTY_MAX: f64 = 0.06;
 const MAX_NOTIONAL_USD: f64 = 4.0;
 /// From process start to the order's last event: connect, the first quote,
@@ -195,7 +203,7 @@ enum Rung {
     PostOnly,
     RestCancel { below_bps: u32 },
     RestMassCancel { below_bps: u32 },
-    RestTouch { wait_secs: u64, qty: f64 },
+    RestTouch { wait_secs: u64, qty: Option<f64> },
     RestReplace { below_bps: u32 },
     RestLadder,
 }
@@ -516,10 +524,11 @@ impl DataActor for OneOrder {
                 return Ok(());
             }
         };
-        if QTY * px > MAX_NOTIONAL_USD {
+        let qty = min_qty_at(OrderSide::Buy, price_to_raw(px));
+        if qty * px > MAX_NOTIONAL_USD {
             let mut run = self.run.borrow_mut();
             run.refused = Some(format!(
-                "{QTY} × {px} is above {MAX_NOTIONAL_USD} USD: not sent"
+                "{qty} × {px} is above {MAX_NOTIONAL_USD} USD: not sent"
             ));
             run.done = true;
             return Ok(());
@@ -527,12 +536,12 @@ impl DataActor for OneOrder {
         // The price is worked out from the quote: the checked constructors
         // refuse what `new` would panic on.
         let (Ok(quantity), Ok(price)) = (
-            Quantity::new_checked(QTY, quote.bid_size.precision),
+            Quantity::new_checked(qty, quote.bid_size.precision),
             Price::new_checked(px, quote.bid_price.precision),
         ) else {
             let mut run = self.run.borrow_mut();
             run.refused = Some(format!(
-                "{QTY} at {px} is no quantity and price Nautilus holds: not sent"
+                "{qty} at {px} is no quantity and price Nautilus holds: not sent"
             ));
             run.done = true;
             return Ok(());
@@ -566,11 +575,12 @@ impl DataActor for OneOrder {
     }
 }
 
-/// `rest-replace`'s prices: the BUY's, first and after the batch; the
-/// SELL's, first, after the batch and after its own modify.
+/// `rest-replace`'s quantities, the BUY's and the SELL's, and its prices:
+/// the BUY's, first and after the batch; the SELL's, first, after the batch
+/// and after its own modify.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Quotes {
-    qty: Quantity,
+    qty: [Quantity; 2],
     bid: [Price; 2],
     ask: [Price; 3],
 }
@@ -667,14 +677,14 @@ impl Replacer {
         self.run.borrow_mut().planned = Some(quotes);
         self.enter(Stage::Accept, ANSWER_WAIT);
         self.run.borrow_mut().submitted = true;
-        for (first, (cid, side, price)) in [
-            (true, (BID, OrderSide::Buy, quotes.bid[0])),
-            (false, (ASK, OrderSide::Sell, quotes.ask[0])),
+        for (first, (cid, side, price, qty)) in [
+            (true, (BID, OrderSide::Buy, quotes.bid[0], quotes.qty[0])),
+            (false, (ASK, OrderSide::Sell, quotes.ask[0], quotes.qty[1])),
         ] {
             let order = self.order().limit(
                 self.instrument_id,
                 side,
-                quotes.qty,
+                qty,
                 price,
                 Some(TimeInForce::Gtc),
                 None,
@@ -992,12 +1002,20 @@ fn ask_above_raw(best_ask_raw: i64, above_bps: u32) -> i64 {
     raised.saturating_add(step - 1) / step * step
 }
 
+/// The venue's minimum quantity of an order sent on `side` at `price_raw`,
+/// WSOL (`instr0_min_qty_on_step_raw` over WSOL's nine decimals).
+fn min_qty_at(side: OrderSide, price_raw: i64) -> f64 {
+    instr0_min_qty_on_step_raw(side, price_raw) as f64 / 1e9
+}
+
 /// `rest-replace`'s prices over the first quote, from what the node holds:
 /// `open` orders on the instrument, the free balances of its quote and base
 /// currencies. The BUY `below_bps` under the best bid, then
 /// `REPLACE_STEP_BPS` further; the SELL `below_bps` over the best ask, then
 /// `REPLACE_STEP_BPS` further, then twice that; each on the venue's price
-/// step, `QTY` each. `Err`: why nothing is sent.
+/// step, each order of the venue's minimum at the lowest price it takes
+/// (the BUY's after the batch, the SELL's first). `Err`: why nothing is
+/// sent.
 fn plan_replace(
     below_bps: u32,
     quote: &QuoteTick,
@@ -1028,13 +1046,19 @@ fn plan_replace(
     };
     let top = ask_raw(2 * REPLACE_STEP_BPS);
     let px = top as f64 / DF as f64;
-    if QTY * px > MAX_NOTIONAL_USD {
+    let (buy, sell) = (
+        min_qty_at(OrderSide::Buy, bid_raw(REPLACE_STEP_BPS)),
+        min_qty_at(OrderSide::Sell, ask_raw(0)),
+    );
+    let most = buy.max(sell);
+    if most * px > MAX_NOTIONAL_USD {
         return Err(format!(
-            "{QTY} × {px} is above {MAX_NOTIONAL_USD} USD: not sent"
+            "{most} × {px} is above {MAX_NOTIONAL_USD} USD: not sent"
         ));
     }
-    let (Ok(qty), Some(bid0), Some(bid1), Some(ask0), Some(ask1), Some(ask2)) = (
-        Quantity::new_checked(QTY, quote.bid_size.precision),
+    let (Ok(buy), Ok(sell), Some(bid0), Some(bid1), Some(ask0), Some(ask1), Some(ask2)) = (
+        Quantity::new_checked(buy, quote.bid_size.precision),
+        Quantity::new_checked(sell, quote.bid_size.precision),
         price(bid_raw(0)),
         price(bid_raw(REPLACE_STEP_BPS)),
         price(ask_raw(0)),
@@ -1048,9 +1072,9 @@ fn plan_replace(
             "the node holds no balance of the quote currency in {ACCOUNT_ID}: not sent"
         ));
     };
-    if free_quote.as_decimal() < qty.as_decimal() * bid0.as_decimal() {
+    if free_quote.as_decimal() < buy.as_decimal() * bid0.as_decimal() {
         return Err(format!(
-            "free {free_quote} does not cover the {qty} × {bid0} the BUY locks: not sent"
+            "free {free_quote} does not cover the {buy} × {bid0} the BUY locks: not sent"
         ));
     }
     let Some(free_base) = free_base else {
@@ -1058,13 +1082,13 @@ fn plan_replace(
             "the node holds no balance of the base currency in {ACCOUNT_ID}: not sent"
         ));
     };
-    if free_base.as_decimal() < qty.as_decimal() {
+    if free_base.as_decimal() < sell.as_decimal() {
         return Err(format!(
-            "free {free_base} does not cover the {qty} the SELL locks: not sent"
+            "free {free_base} does not cover the {sell} the SELL locks: not sent"
         ));
     }
     Ok(Quotes {
-        qty,
+        qty: [buy, sell],
         bid: [bid0, bid1],
         ask: [ask0, ask1, ask2],
     })
@@ -2480,9 +2504,11 @@ fn ladder_run_lines(run: &Run, keypair: &str, failed: bool) -> Vec<String> {
 
 /// A resting command's order over the first quote, from what the node
 /// holds: `open` orders on the instrument, `free` the free balance of its
-/// quote currency. `QTY` at the best bid less `--below-bps` (`rest-cancel`,
-/// `rest-mass-cancel`) or `--qty` at the best bid (`rest-touch`), floored to
-/// the venue's price step. `Err`: why it is not sent.
+/// quote currency. The venue's minimum at the order's price at the best bid
+/// less `--below-bps` (`rest-cancel`, `rest-mass-cancel`), or `--qty`, else
+/// that minimum, at the best bid (`rest-touch`), floored to the venue's price
+/// step; a `--qty` under the minimum at the order's price is refused. `Err`:
+/// why it is not sent.
 fn plan_rest(
     rung: Rung,
     quote: &QuoteTick,
@@ -2494,8 +2520,8 @@ fn plan_rest(
             "the node holds {open} open order(s) on {INSTRUMENT_ID}: not sent"
         ));
     }
-    let (below_bps, qty) = match rung {
-        Rung::RestCancel { below_bps } | Rung::RestMassCancel { below_bps } => (below_bps, QTY),
+    let (below_bps, given) = match rung {
+        Rung::RestCancel { below_bps } | Rung::RestMassCancel { below_bps } => (below_bps, None),
         Rung::RestTouch { qty, .. } => (0, qty),
         Rung::IocNomatch
         | Rung::IocFill
@@ -2513,6 +2539,16 @@ fn plan_rest(
         ));
     }
     let px = price_raw as f64 / DF as f64;
+    let least = min_qty_at(OrderSide::Buy, price_raw);
+    let qty = match given {
+        Some(q) if qty_to_raw(q, LADDER_DECIMALS) < instr0_min_qty_raw(price_raw) => {
+            return Err(format!(
+                "--qty {q} is under the venue's minimum {least} at {px}: not sent"
+            ));
+        }
+        Some(q) => q,
+        None => least,
+    };
     if qty * px > MAX_NOTIONAL_USD {
         return Err(format!(
             "{qty} × {px} is above {MAX_NOTIONAL_USD} USD: not sent"
@@ -2768,7 +2804,10 @@ fn verdict(rung: Rung, run: &Run) -> Result<(), String> {
                 && steps[..2] == ["Submitted", "Accepted"]
                 && steps[2..].iter().all(|s| *s == "Filled")
                 && run.order.is_some_and(|(status, filled)| {
-                    status == OrderStatus::Filled && filled.as_f64() == QTY
+                    status == OrderStatus::Filled
+                        && run.price.is_some_and(|px| {
+                            filled.as_f64() == min_qty_at(OrderSide::Buy, price_to_raw(px.as_f64()))
+                        })
                 })
         }
         Rung::PostOnly => steps[..] == ["Denied(UNSUPPORTED_POST_ONLY)"],
@@ -2928,15 +2967,13 @@ fn parse(argv: &[String]) -> anyhow::Result<(CliArgs, Rung)> {
                 (1..=TOUCH_WAIT_SECS_MAX).contains(&s),
                 "--wait-secs {s}: rest-touch takes 1 ≤ s ≤ {TOUCH_WAIT_SECS_MAX}"
             );
-            let q = qty.unwrap_or(QTY);
-            anyhow::ensure!(
-                (QTY..=QTY_MAX).contains(&q),
-                "--qty {q}: rest-touch takes {QTY} ≤ q ≤ {QTY_MAX}"
-            );
-            Rung::RestTouch {
-                wait_secs: s,
-                qty: q,
+            if let Some(q) = qty {
+                anyhow::ensure!(
+                    (QTY_MIN..=QTY_MAX).contains(&q),
+                    "--qty {q}: rest-touch takes {QTY_MIN} ≤ q ≤ {QTY_MAX}"
+                );
             }
+            Rung::RestTouch { wait_secs: s, qty }
         }
         "rest-ladder" => {
             anyhow::ensure!(
@@ -3039,7 +3076,7 @@ mod tests {
     const MASS: Rung = Rung::RestMassCancel { below_bps: 500 };
     const TOUCH: Rung = Rung::RestTouch {
         wait_secs: 120,
-        qty: QTY,
+        qty: None,
     };
     /// 500 bps under a best bid of 76.0, on its 0.005 step.
     const PX: &str = "72.200000000";
@@ -3067,7 +3104,7 @@ mod tests {
                 keyed_rung(&["rest-touch", "--qty", q]).expect(q),
                 Rung::RestTouch {
                     wait_secs: 120,
-                    qty
+                    qty: Some(qty)
                 }
             );
         }
@@ -3075,7 +3112,7 @@ mod tests {
             keyed_rung(&["rest-touch", "--qty", "0.05", "--wait-secs", "600"]).expect("both"),
             Rung::RestTouch {
                 wait_secs: 600,
-                qty: 0.05
+                qty: Some(0.05)
             }
         );
         for refused in [
@@ -3130,7 +3167,7 @@ mod tests {
                 keyed(&["rest-touch", "--wait-secs", s]),
                 Rung::RestTouch {
                     wait_secs,
-                    qty: QTY
+                    qty: None
                 }
             );
         }
@@ -3216,7 +3253,7 @@ mod tests {
     fn rest_touch_bids_its_qty_under_the_same_guards_and_spend_cap() {
         let touch = |qty| Rung::RestTouch {
             wait_secs: 120,
-            qty,
+            qty: Some(qty),
         };
         let q = quote("76.000000000", "76.100000000");
         // 0.05 at the best bid 76.0 locks 3.8.
@@ -3237,6 +3274,89 @@ mod tests {
         // 0.05 at 80.1 is 4.005.
         let dearer = quote("80.100000000", "80.200000000");
         assert!(refusal(touch(0.05), &dearer, 0, usdc(50.0)).contains("above 4 USD"));
+    }
+
+    /// An IOC order is of the venue's minimum at its limit price on the
+    /// step: at a best bid of 52.633, `ioc-nomatch`'s limit 50.00135 is a
+    /// bid placed at 50.000, where the minimum is 0.05; `ioc-fill` passes on
+    /// a fill of that minimum at its limit.
+    #[test]
+    fn an_ioc_order_is_of_the_minimum_at_its_limit_price_on_the_step() {
+        assert_eq!(
+            min_qty_at(OrderSide::Buy, price_to_raw(52.633 * 0.95)),
+            0.05
+        );
+        assert_eq!(min_qty_at(OrderSide::Buy, 50_005_000_000), 0.02);
+        let filled = |qty: &str, px: &str| Run {
+            steps: ["Submitted", "Accepted", "Filled"]
+                .map(str::to_owned)
+                .to_vec(),
+            order: Some((OrderStatus::Filled, Quantity::from(qty))),
+            price: Some(Price::from(px)),
+            done: true,
+            ..Run::default()
+        };
+        let fill = |qty, px| verdict(Rung::IocFill, &filled(qty, px));
+        assert_eq!(fill("0.050000000", "50.001350000"), Ok(()));
+        assert!(fill("0.020000000", "50.001350000").is_err());
+        assert_eq!(fill("0.020000000", "50.005000000"), Ok(()));
+    }
+
+    /// A resting order's quantity is the venue's minimum at its price, 0.05
+    /// up to 50 and 0.02 above; a `--qty` under it is refused before
+    /// anything is sent, naming the minimum and the price.
+    #[test]
+    fn a_resting_order_s_quantity_is_the_venue_s_minimum_at_its_price() {
+        let at = |rung: Rung, bid: &str, ask: &str| plan_rest(rung, &quote(bid, ask), 0, usdc(5.0));
+        let planned = |qty: &str, px: &str| Ok((Quantity::from(qty), Price::from(px)));
+        // 500 bps under 52.6 is 49.97, under 52.7 50.065, each on its step.
+        assert_eq!(
+            at(CANCEL, "52.600000000", "52.700000000"),
+            planned("0.050000000", "49.970000000")
+        );
+        assert_eq!(
+            at(MASS, "52.700000000", "52.800000000"),
+            planned("0.020000000", "50.065000000")
+        );
+        let touch = |qty| Rung::RestTouch {
+            wait_secs: 120,
+            qty: Some(qty),
+        };
+        // `--qty` not given: the minimum at the best bid.
+        assert_eq!(
+            at(TOUCH, "50.000000000", "50.100000000"),
+            planned("0.050000000", "50.000000000")
+        );
+        assert_eq!(
+            at(TOUCH, "50.005000000", "50.100000000"),
+            planned("0.020000000", "50.005000000")
+        );
+        assert_eq!(
+            at(TOUCH, "49.900000000", "50.100000000"),
+            planned("0.050000000", "49.900000000")
+        );
+        let why = at(touch(0.02), "50.000000000", "50.100000000").expect_err("refused");
+        assert!(
+            why.contains("under the venue's minimum 0.05 at 50"),
+            "{why}"
+        );
+        let why = at(touch(0.049_999), "49.900000000", "50.100000000").expect_err("refused");
+        assert!(
+            why.contains("under the venue's minimum 0.05 at 49.9"),
+            "{why}"
+        );
+        assert_eq!(
+            at(touch(0.02), "50.005000000", "50.100000000"),
+            planned("0.020000000", "50.005000000")
+        );
+        assert_eq!(
+            at(touch(0.05), "49.900000000", "50.100000000"),
+            planned("0.050000000", "49.900000000")
+        );
+        assert_eq!(
+            at(touch(0.05), "50.000000000", "50.100000000"),
+            planned("0.050000000", "50.000000000")
+        );
     }
 
     #[test]
@@ -3638,7 +3758,7 @@ mod tests {
         let q = quote("76.000000000", "76.100000000");
         let quotes = plan_replace(500, &q, 0, usdc(5.0), wsol(1.0)).expect("planned");
         let shown = |ps: &[Price]| ps.iter().map(ToString::to_string).collect::<Vec<_>>();
-        assert_eq!(quotes.qty, Quantity::from("0.020000000"));
+        assert_eq!(quotes.qty, [Quantity::from("0.020000000"); 2]);
         // 500 and 600 bps under 76.0, on the 0.005 step.
         assert_eq!(shown(&quotes.bid), ["72.200000000", "71.440000000"]);
         // 500, 600 and 700 bps over 76.1, raised to the 0.005 step: 79.905,
@@ -3665,6 +3785,32 @@ mod tests {
             .contains("above 4 USD"));
     }
 
+    /// Each `rest-replace` order is of the venue's minimum at the lowest
+    /// price it takes: around 52.7 / 52.8 the BUY's 500 bps under is 50.065,
+    /// 600 bps under 49.538 (0.05), the SELL's first 55.44 (0.02).
+    #[test]
+    fn each_rest_replace_order_is_of_the_minimum_at_its_lowest_price() {
+        let q = quote("52.700000000", "52.800000000");
+        let quotes = plan_replace(500, &q, 0, usdc(5.0), wsol(1.0)).expect("planned");
+        assert_eq!(
+            quotes.qty,
+            [Quantity::from("0.050000000"), Quantity::from("0.020000000")]
+        );
+        assert_eq!(quotes.bid[1], Price::from("49.538000000"));
+        assert_eq!(quotes.ask[0], Price::from("55.440000000"));
+        // The BUY locks 0.05 × 50.065 = 2.50325; the SELL 0.02.
+        assert!(plan_replace(500, &q, 0, usdc(2.503_25), wsol(0.02)).is_ok());
+        let refusal = |free_quote, free_base| {
+            plan_replace(500, &q, 0, free_quote, free_base).expect_err("a refusal")
+        };
+        assert!(refusal(usdc(2.503_249), wsol(1.0)).contains("the BUY locks"));
+        assert!(refusal(usdc(5.0), wsol(0.019_999)).contains("the SELL locks"));
+        // Above 50 at every price: 0.02 each.
+        let high = quote("53.000000000", "53.100000000");
+        let quotes = plan_replace(200, &high, 0, usdc(5.0), wsol(1.0)).expect("planned");
+        assert_eq!(quotes.qty, [Quantity::from("0.020000000"); 2]);
+    }
+
     /// A `rest-replace` run that sent its orders and ended with `steps` and
     /// the node holding both orders `status` with nothing filled.
     fn replaced(steps: &[&str], status: OrderStatus) -> Run {
@@ -3679,7 +3825,7 @@ mod tests {
                 (ASK.to_owned(), status, none),
             ],
             planned: Some(Quotes {
-                qty: Quantity::from("0.020000000"),
+                qty: [Quantity::from("0.020000000"); 2],
                 bid: [px("72.200000000"), px("71.440000000")],
                 ask: [px("79.905000000"), px("80.670000000"), px("81.430000000")],
             }),

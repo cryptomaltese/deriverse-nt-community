@@ -63,10 +63,13 @@ basis warms. In `dry-run`, I₀ = T and nothing fills: I = T.
   ask₀ > b, else the lowest step price > b.
 - No quotes when b ≥ a, bid ≤ 0 or bid ≥ ask.
 
-**Sizes.** Q = `quantity_sol`, min = the venue minimum order (Constants), inc
-= the instrument's size increment. bid size = ⌊min(Q, T + W − I) / inc⌋ · inc,
-ask size = ⌊min(Q, I − (T − W)) / inc⌋ · inc; a side whose size is < min has
-no order.
+**Sizes.** Q = `quantity_sol`, m(p) = the venue minimum order at price p
+(Constants), inc = the instrument's size increment. bid size = ⌊min(Q, T + W −
+I) / inc⌋ · inc, ask size = ⌊min(Q, I − (T − W)) / inc⌋ · inc; a side whose
+size is < m(p) at its own price p has no order. A side with a price and a
+size > 0 under m(p) is under the minimum; an `under_minimum` event (`bid`,
+`ask`: each side under it or not) is written when that changes, from neither
+side under it at the start.
 
 **Gate.** At each decision that prices quotes, the run's `QuoteGate` (Seams)
 sees the proposal: now, F, R, the venue's touch, I, and each side's desired
@@ -220,14 +223,14 @@ units: prices × `DF` (10⁹), sizes in the asset's raw unit, a bid side's
 budget in the quote currency's raw unit and an ask side's in the asset's.
 Inputs: a centre c; per side `near` and `far` (levels), a tilt t, a budget
 B and a count; the price step s the levels are counted on, the size step
-z, the minimum size, and the decimals d_a of the asset and d_c of the quote
-currency (`Venue`); the venue's price step at a price p, σ(p). F =
-`TILT_FLAT` (Constants).
+z, the minimum size z_min, and the decimals d_a of the asset and d_c of the
+quote currency (`Venue`); the venue's price step at a price p, σ(p), and its
+minimum size at p, m(p). F = `TILT_FLAT` (Constants).
 
 - Level k ≥ 1: its price p, a bid's (⌈c/s⌉ − k)·s, an ask's (⌊c/s⌋ + k)·s.
   Level 1 is the nearest step price strictly beyond c.
 - Its grid price g: a bid's ⌊p/σ(p)⌋·σ(p), an ask's ⌈p/σ(p)⌉·σ(p) (the
-  adapter's `bid_on_step` and `price::ask_on_step`, with σ for the venue's
+  adapter's `bid_on_step` and `ask_on_step`, with σ for the venue's
   step). A level with g ≠ p is moved: (side, p, g).
 - A side's levels: none at count 0; `near` at count 1; else near +
   ⌊(far − near)·j/(count − 1)⌋ for j = 0 … count − 1, equal neighbours
@@ -241,7 +244,8 @@ currency (`Venue`); the venue's price step at a price p, σ(p). F =
 - Size: an ask's is its share; a bid's is ⌊share·10^d_a·`DF` /
   (g·10^d_c)⌋, at most `i64::MAX`. A size ≤ 0 is no quote; any other is
   floored to a multiple of z, and is no quote when that leaves 0.
-- A size under the minimum is dropped; every other quote keeps its size.
+- A size under max(z_min, m(g)) at its grid price g is dropped; every other
+  quote keeps its size.
 - Output: the quotes, the dropped quotes and the moved levels (`moved`),
   each bids then asks, nearest first. Every bid is below c and every ask
   above it. With σ the venue's step, every price is a multiple of σ at it.
@@ -278,9 +282,9 @@ when `--send-rpc-url` is given.
 |---|---|---|
 | `dry-run` | the Deriverse data client and the reference's clients | the model in full; each decision that prices quotes writes a `quote` line (F, R, B, s, desired prices and sizes, venue touch); sends nothing; ends with the tuning summary |
 | `run` | the same and the Deriverse execution client | refuses to start (`open_orders_at_start`, nothing sent) when the node's cache holds an open or in-flight order on the instrument; with `--cancel-resting`, mass cancels first, sent as the Exit sends them, and waited for `exit_wait_s` (an order still open then: `open_orders_at_start`) |
-| `rebalance` | the Deriverse data and execution clients | one MARKET IOC order of ⌊\|T − balance\| / inc⌋ · inc toward T (balance = the base currency's total); nothing under the venue minimum order; refused above `rebalance_max_sol`, or when the node holds an order on the instrument; prints each fill and the order's end |
+| `rebalance` | the Deriverse data and execution clients | one MARKET IOC order of ⌊\|T − balance\| / inc⌋ · inc toward T (balance = the base currency's total); nothing under the venue minimum order (Constants) at the MARKET order's bound over the node's last quote, computed as the adapter computes it (`execution::market_price_raw`, at the adapter's default `market_slippage_bps`, in the root README); the execution client computes the bound again over a fresh read of the book when it sends, and an order under the minimum at that bound (its bound fell to 50 USDC or less between the two reads) is refused by the venue (error 130), nothing filled; refused above `rebalance_max_sol`, or when the node holds an order on the instrument; prints each fill and the order's end |
 | `cancel-all` | the Deriverse data and execution clients | one mass cancel of the instrument, waited for the `cancel-all` wait (another for an order that rested after it, up to the mass cancels per exit) |
-| `draw` | none | the Ladder of `--centre` and the two sides, each `<near>,<far>,<tilt>,<budget>,<count>` (four whole numbers and a budget ≥ 0: the bid's in USDC, the ask's in SOL), at WSOL's and USDC's decimals (9, 6), its levels counted on the price step `--price-step` (default step(centre)), with σ = step, the minimum size `--min-size` (default the venue minimum order) and the size step `--size-step` (default `draw`'s size step, Constants); prints one `bid\|ask <price> <qty>` line per quote, then one `# dropped bid\|ask <price> <qty>` line per dropped quote, then one `# moved bid\|ask <from> -> <to>` line per moved level, at nine decimals, exit 0; a ladder refused: `no ladder: <reason>` on stderr, exit 2, nothing on stdout; a centre ≤ 0 refuses the line; reads and sends nothing |
+| `draw` | none | the Ladder of `--centre` and the two sides, each `<near>,<far>,<tilt>,<budget>,<count>` (four whole numbers and a budget ≥ 0: the bid's in USDC, the ask's in SOL), at WSOL's and USDC's decimals (9, 6), its levels counted on the price step `--price-step` (default step(centre)), with σ = step, m = the venue minimum order at a price (Constants), the minimum size `--min-size` (default 0.02, the venue's least minimum order, Constants) and the size step `--size-step` (default `draw`'s size step, Constants); prints one `bid\|ask <price> <qty>` line per quote, then one `# dropped bid\|ask <price> <qty>` line per dropped quote, then one `# moved bid\|ask <from> -> <to>` line per moved level, at nine decimals, exit 0; a ladder refused: `no ladder: <reason>` on stderr, exit 2, nothing on stdout; a centre ≤ 0 refuses the line; reads and sends nothing |
 
 `run`, `rebalance` and `cancel-all` end by printing each order outstanding on
 the instrument (as in the exit, for the command's strategy) with its status and
@@ -311,7 +315,8 @@ working directory, holding:
   submit, cancel and mass cancel (with its reason), per modify (one line per
   order: client order id, side, `price` before, `desired`, `quantity` = the
   whole quantity asked, `filled`, `together` = sent with the other side), per
-  gate answer that changed (`bid`, `ask`), and per start (with `reference` and
+  gate answer that changed (`bid`, `ask`), per change of the sides under the
+  minimum (`under_minimum`: `bid`, `ask`), and per start (with `reference` and
   `requote_by`), trading, pause, resume, fair-value gap pause and resume,
   stale, fresh, stop and exit;
 - `fills.jsonl`: one line per fill, written when its last horizon passes or at
@@ -372,7 +377,7 @@ ends before its run directory or its node exists prints
 `QUOTER error pnl_usd=0 fills=0` and writes no summary.
 
 **Config:** one TOML file, every key in [`config/example.toml`](config/example.toml),
-which is a dust setup. Required, no default: `quantity_sol` (≥ the venue minimum order),
+which is a dust setup. Required, no default: `quantity_sol` (≥ 0.02, the venue's least minimum order, Constants; a side under the minimum at its price has no order, Sizes),
 `target_sol`, `band_sol` (> 0, ≤ `target_sol`), `loss_total_usd`,
 `loss_hour_usd`, `rebalance_max_sol`, `duration_s` (each > 0). `exit_wait_s`
 and `pause_window_s` are at most 86 400 s, `tick_ms` and `min_action_gap_ms`
@@ -425,9 +430,10 @@ printed.
 
 **Ladder** (the library's module `ladder`, which uses neither the adapter nor
 NautilusTrader): `draw(centre, bid: Side, ask: Side, venue: Venue, step_at:
-&dyn Fn(i64) -> i64) -> Result<Drawn, DrawError>` (Ladder, above; `step_at`
-is σ); `Side { near, far, tilt, budget, count }`; `Venue { price_step,
-size_step, min_size, asset_decs, crncy_decs }`; `Drawn { quotes, dropped,
+&dyn Fn(i64) -> i64, min_at: &dyn Fn(i64) -> i64) -> Result<Drawn,
+DrawError>` (Ladder, above; `step_at` is σ, `min_at` is m); `Side { near,
+far, tilt, budget, count }`; `Venue { price_step, size_step, min_size,
+asset_decs, crncy_decs }` (`min_size` is z_min); `Drawn { quotes, dropped,
 moved }`, `quotes` and `dropped` each a list of `Quote { side, price, size }`,
 `moved` a list of `Moved { side, from, to }`, side `BID` (0) or `ASK` (1), the
 venue's; `DrawError` `TooManyQuotes(sum)`, `Tilt(t)`, `Levels { near, far }`,
@@ -467,7 +473,7 @@ venue's; `DrawError` `TooManyQuotes(sum)`, `Tilt(t)`, `Levels { near, far }`,
 | default reference | `SOL-USD-PERP.HYPERLIQUID`, data client `HYPERLIQUID` |
 | account id | `DERIVERSE-001` |
 | trader id, strategy ids | `DRV-QUOTER-001`; `QUOTER-001`, `REBALANCE-001`, `CANCEL-ALL-001` |
-| venue minimum order | 0.02 SOL |
+| venue minimum order at a price p | 0.05 SOL at p ≤ 50 USDC, 0.02 SOL above (`instr0_min_qty_raw`); measured around 50 USDC (at 49.900, 50.000 and 50.005), not at 20 USDC or less or above 100 |
 | base fee of a transaction | 5 000 lamports |
 | priority fee ceiling | 100 000 lamports a transaction |
 | markout horizons | 5, 30, 300 s |

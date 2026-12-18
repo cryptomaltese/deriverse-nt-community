@@ -18,12 +18,18 @@
 //! at `SLOT_A` at first or the slot `set_multi_slot` gives, and one slot on
 //! with every such reply, as a chain's reads are; any other reply (an
 //! account-state read) at the least next slot of the accounts it asks, each
-//! account's slots moving on as at `get_account_info`. A change
+//! account's slots moving on as at `get_account_info`. A
+//! `get_multiple_accounts_at_event` reply answers by the same two rules,
+//! `set_event_lead` slots past them (0 unless set). A change
 //! `land_after_reads_of` scripts lands after a reply, between two reads.
 //! `get_transaction` reads
 //! the confirm script of a signature the mock was sent, else the
 //! transaction `set_transaction` scripted under it, else `None`.
 //! `get_signatures_for_address` serves the page `set_signatures` scripted.
+//!
+//! The mock sees no commitment: it records, per `getMultipleAccounts` call,
+//! the level the called method carries under the `SolanaRpc` contract
+//! (`Level`; `account_state_levels`, `order_state_levels`).
 //!
 //! `node` is the harness of the tests that run the client inside a `LiveNode`.
 //!
@@ -147,6 +153,14 @@ pub enum Method {
     GetSignaturesForAddress,
 }
 
+/// The level a call carries under the `SolanaRpc` contract: the client's
+/// `commitment`, or its `event_commitment`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Level {
+    Commitment,
+    EventCommitment,
+}
+
 /// Scripted answer sequence: each read takes the next value; the last
 /// value repeats.
 #[derive(Clone, Debug)]
@@ -266,10 +280,14 @@ struct State {
     answers: Vec<(Method, u64)>,
     /// `get_multiple_accounts`: the `context.slot` of the next order-state
     /// reply (`None`: `SLOT_A`), whether it fails, and the accounts each call
-    /// asked.
+    /// asked and its level.
     multi_slot: Option<u64>,
     multi_fails: bool,
     multi_calls: Vec<Vec<String>>,
+    multi_levels: Vec<Level>,
+    /// The slots a `get_multiple_accounts_at_event` reply answers past the
+    /// rules of `get_multiple_accounts`.
+    event_lead: u64,
     /// Transactions of the chain the mock was not sent, by signature.
     chain: HashMap<String, Seq<Option<TransactionRead>>>,
     /// `get_signatures_for_address` pages by address, newest first, and
@@ -632,6 +650,37 @@ impl ScriptedRpc {
             .collect()
     }
 
+    /// The level of each call [`Self::account_state_calls`] returns.
+    #[must_use]
+    pub fn account_state_levels(&self) -> Vec<Level> {
+        self.multi_levels(false)
+    }
+
+    /// The level of each call [`Self::order_state_reads`] counts.
+    #[must_use]
+    pub fn order_state_levels(&self) -> Vec<Level> {
+        self.multi_levels(true)
+    }
+
+    /// The level of each `get_multiple_accounts` call that asked for
+    /// instrument 0's account (`order_state`), or that did not.
+    fn multi_levels(&self, order_state: bool) -> Vec<Level> {
+        let instr = instr0_pubkey();
+        let st = self.st();
+        st.multi_calls
+            .iter()
+            .zip(&st.multi_levels)
+            .filter(|(keys, _)| keys.contains(&instr) == order_state)
+            .map(|(_, level)| *level)
+            .collect()
+    }
+
+    /// A `get_multiple_accounts_at_event` reply answers `slots` past the
+    /// slot the same call to `get_multiple_accounts` would (module doc).
+    pub fn set_event_lead(&self, slots: u64) {
+        self.st().event_lead = slots;
+    }
+
     /// A transaction of the chain that this mock was not sent:
     /// `get_transaction(signature)` takes the next of `reads` (the last
     /// repeats).
@@ -829,8 +878,42 @@ impl SolanaRpc for ScriptedRpc {
         &self,
         pubkeys: &[String],
     ) -> anyhow::Result<(u64, Vec<Option<Vec<u8>>>)> {
+        self.multiple(pubkeys, Level::Commitment)
+    }
+
+    async fn get_multiple_accounts_at_event(
+        &self,
+        pubkeys: &[String],
+    ) -> anyhow::Result<(u64, Vec<Option<Vec<u8>>>)> {
+        self.multiple(pubkeys, Level::EventCommitment)
+    }
+
+    async fn get_signatures_for_address(
+        &self,
+        address: &str,
+        limit: usize,
+    ) -> anyhow::Result<Vec<SignatureEntry>> {
+        let mut st = self.st();
+        st.answered(Method::GetSignaturesForAddress);
+        anyhow::ensure!(
+            !st.signatures_fail,
+            "scripted getSignaturesForAddress failure"
+        );
+        let page = st.signatures.get(address).cloned().unwrap_or_default();
+        Ok(page.into_iter().take(limit).collect())
+    }
+}
+
+impl ScriptedRpc {
+    /// A `getMultipleAccounts` reply at `level` (module doc).
+    fn multiple(
+        &self,
+        pubkeys: &[String],
+        level: Level,
+    ) -> anyhow::Result<(u64, Vec<Option<Vec<u8>>>)> {
         let mut st = self.st();
         st.multi_calls.push(pubkeys.to_vec());
+        st.multi_levels.push(level);
         st.answered(Method::GetMultipleAccounts);
         anyhow::ensure!(!st.multi_fails, "scripted getMultipleAccounts failure");
         if let Some(p) = pubkeys.iter().find(|p| st.failing_accounts.contains(p)) {
@@ -853,27 +936,16 @@ impl SolanaRpc for ScriptedRpc {
                 .min()
                 .unwrap_or(SLOT_A)
         };
+        let slot = match level {
+            Level::Commitment => slot,
+            Level::EventCommitment => slot + st.event_lead,
+        };
         let accounts = pubkeys
             .iter()
             .map(|p| st.accounts.get(p).map(|a| a.bytes.clone()))
             .collect();
         st.land_after(pubkeys);
         Ok((slot, accounts))
-    }
-
-    async fn get_signatures_for_address(
-        &self,
-        address: &str,
-        limit: usize,
-    ) -> anyhow::Result<Vec<SignatureEntry>> {
-        let mut st = self.st();
-        st.answered(Method::GetSignaturesForAddress);
-        anyhow::ensure!(
-            !st.signatures_fail,
-            "scripted getSignaturesForAddress failure"
-        );
-        let page = st.signatures.get(address).cloned().unwrap_or_default();
-        Ok(page.into_iter().take(limit).collect())
     }
 }
 

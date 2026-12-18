@@ -2,6 +2,7 @@
 //! loss limits, the rebalance ceiling, the duration) has no default; every
 //! other key has one. An unknown key is refused.
 
+use deriverse_nt::common::enums::Commitment;
 use deriverse_nt::config::DeriverseExecClientConfig;
 use deriverse_nt::execution::{BLOCKHASH_REFRESH_MS_MAX, BLOCKHASH_REFRESH_MS_MIN};
 use serde::Deserialize;
@@ -73,6 +74,8 @@ struct Raw {
     blockhash_refresh_ms: Option<u64>,
     signature_poll_interval_ms: Option<u64>,
     skip_preflight: Option<bool>,
+    event_commitment: Option<String>,
+    data_commitment: Option<String>,
 }
 
 /// The config, validated. Quantities nano-SOL.
@@ -119,6 +122,12 @@ pub struct Config {
     /// The execution client's `skip_preflight` for `run`; the adapter's
     /// default when the key is absent.
     pub skip_preflight: bool,
+    /// The execution client's `event_commitment` for `run`; `Confirmed`
+    /// when the key is absent.
+    pub event_commitment: Commitment,
+    /// The data client's `commitment` for `run`; `Confirmed` when the key is
+    /// absent.
+    pub data_commitment: Commitment,
 }
 
 impl Config {
@@ -171,6 +180,16 @@ pub fn nano(sol: f64) -> i64 {
     (sol * NANO_PER_SOL).round() as i64
 }
 
+/// The level the key `key` names: `Confirmed` when it is absent.
+fn commitment(key: &str, word: Option<&str>) -> anyhow::Result<Commitment> {
+    match word {
+        None | Some("confirmed") => Ok(Commitment::Confirmed),
+        Some("processed") => Ok(Commitment::Processed),
+        Some("finalized") => Ok(Commitment::Finalized),
+        Some(word) => anyhow::bail!("{key} {word:?} is not processed, confirmed or finalized"),
+    }
+}
+
 /// toml's refusal of `text` as its position and its message: never a line
 /// of `text` (a file given by mistake, a keypair, is not echoed).
 fn syntax_error(text: &str, e: &toml::de::Error) -> anyhow::Error {
@@ -213,6 +232,8 @@ pub fn parse(text: &str) -> anyhow::Result<Config> {
         Some(word) => RequoteBy::parse(word)
             .ok_or_else(|| anyhow::anyhow!("requote_by {word:?} is not cancel or replace"))?,
     };
+    let event_commitment = commitment("event_commitment", raw.event_commitment.as_deref())?;
+    let data_commitment = commitment("data_commitment", raw.data_commitment.as_deref())?;
     let adapter = DeriverseExecClientConfig::default();
     let c = Config {
         quantity: nano(get(raw.quantity_sol)),
@@ -257,6 +278,8 @@ pub fn parse(text: &str) -> anyhow::Result<Config> {
             .signature_poll_interval_ms
             .unwrap_or(adapter.signature_poll_interval_ms),
         skip_preflight: raw.skip_preflight.unwrap_or(adapter.skip_preflight),
+        event_commitment,
+        data_commitment,
     };
     let floats = [
         ("quantity_sol", raw.quantity_sol),
@@ -428,6 +451,8 @@ mod tests {
         assert_eq!(c.max_fair_gap_bps, defaults::MAX_FAIR_GAP_BPS);
         assert_eq!(c.requote_by, defaults::REQUOTE_BY);
         assert_eq!(c.requote_by, RequoteBy::Replace);
+        assert_eq!(c.event_commitment, Commitment::Confirmed);
+        assert_eq!(c.data_commitment, Commitment::Confirmed);
         // Every key of the struct is in the example, uncommented.
         for key in [
             "quantity_sol",
@@ -462,12 +487,46 @@ mod tests {
             "blockhash_refresh_ms",
             "signature_poll_interval_ms",
             "skip_preflight",
+            "event_commitment",
+            "data_commitment",
         ] {
             assert!(
                 EXAMPLE.lines().any(|l| l.starts_with(&format!("{key} ="))),
                 "{key}"
             );
         }
+    }
+
+    #[test]
+    fn the_two_commitment_keys_are_confirmed_by_default_and_one_of_three_words() {
+        let c = parse(MONEY).expect("defaults");
+        assert_eq!(
+            (c.event_commitment, c.data_commitment),
+            (Commitment::Confirmed, Commitment::Confirmed)
+        );
+        for (word, level) in [
+            ("processed", Commitment::Processed),
+            ("confirmed", Commitment::Confirmed),
+            ("finalized", Commitment::Finalized),
+        ] {
+            let c = parse(&format!("{MONEY}event_commitment = \"{word}\"\n")).expect(word);
+            assert_eq!(
+                (c.event_commitment, c.data_commitment),
+                (level, Commitment::Confirmed)
+            );
+            let c = parse(&format!("{MONEY}data_commitment = \"{word}\"\n")).expect(word);
+            assert_eq!(
+                (c.event_commitment, c.data_commitment),
+                (Commitment::Confirmed, level)
+            );
+        }
+        let e = parse(&format!("{MONEY}event_commitment = \"fast\"\n")).expect_err("refused");
+        assert!(
+            format!("{e:#}")
+                .contains("event_commitment \"fast\" is not processed, confirmed or finalized"),
+            "{e:#}"
+        );
+        assert!(parse(&format!("{MONEY}data_commitment = 1\n")).is_err());
     }
 
     #[test]

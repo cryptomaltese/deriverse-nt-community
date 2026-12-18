@@ -8,7 +8,9 @@
 //! path but are reconciled by REST. A `logsSubscribe` notification gives an
 //! order event only as the outcome of the poll of its signature or as a
 //! transaction the hint hands over (spec §1.6 step 7, §1.9 Hint); an
-//! order's truth is the order-state read.
+//! order's truth is the order-state read. A notification is at its
+//! subscription's commitment: the execution client's is its
+//! `event_commitment` (spec §2.1, §2.5).
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};

@@ -1297,3 +1297,56 @@ async fn the_execution_client_applies_the_transaction_its_log_subscription_notif
     client.disconnect().await.expect("disconnect");
     within_passes("the socket closes", || server.open() == 0).await;
 }
+
+/// Spec §1.9 Hint, §2.1, §2.5: the execution client's log subscription is
+/// at its config's `event_commitment`, its `commitment` when that is not set.
+#[tokio::test]
+async fn the_execution_client_s_log_subscription_is_at_its_event_commitment() {
+    use std::str::FromStr;
+
+    use nautilus_common::clients::ExecutionClient;
+
+    use common::{script_order_state, signing_key, test_client_with};
+    use deriverse_nt::config::DeriverseExecClientConfig;
+    use deriverse_nt::tx::accounts::{resolve_directory, VenueContext};
+    use deriverse_nt::tx::keys::signer_pubkey;
+
+    let program_id = solana_pubkey::Pubkey::from_str(PROGRAM_ID).expect("program id");
+    let dir = resolve_directory(&ScriptedRpc::mainnet(), &program_id, PROGRAM_VERSION)
+        .await
+        .expect("directory");
+    let primary = VenueContext::new(dir, signer_pubkey(&signing_key()))
+        .client_primary
+        .to_string();
+    for (commitment, event_commitment, frame) in [
+        (Commitment::Confirmed, None, "confirmed"),
+        (Commitment::Finalized, None, "finalized"),
+        (
+            Commitment::Confirmed,
+            Some(Commitment::Processed),
+            "processed",
+        ),
+    ] {
+        let server = PubsubServer::serving().await;
+        let rpc = Arc::new(ScriptedRpc::mainnet());
+        script_order_state(&rpc, &primary, 900, 0, &[]);
+        let config = DeriverseExecClientConfig {
+            ws_url: Some(server.url.clone()),
+            commitment,
+            event_commitment,
+            ..Default::default()
+        };
+        let (mut client, _rx, _cache) = test_client_with(rpc, config);
+        client.connect().await.expect("connect");
+        within_passes("the log subscription", || {
+            server.logs_subscriptions().len() == 1
+        })
+        .await;
+        assert_eq!(
+            server.logs_subscriptions(),
+            [json!([{"mentions": [PROGRAM_ID]}, {"commitment": frame}])],
+            "{commitment:?} {event_commitment:?}"
+        );
+        client.disconnect().await.expect("disconnect");
+    }
+}

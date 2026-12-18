@@ -111,7 +111,7 @@ use common::{
     order_account_addresses, program_data_lines, script_order_state, script_order_state_row_kept,
     sent_blockhash, sent_instructions, sent_new_spot_order, signing_key, spot_client_infos_bytes,
     test_client, test_client_hinted, test_client_with, token_state_bytes, trader_id, tx_signature,
-    venue_invocations, HintFeed, Method, ScriptedRpc, SendScript, Seq, BLOCKHASH_LVBH,
+    venue_invocations, HintFeed, Level, Method, ScriptedRpc, SendScript, Seq, BLOCKHASH_LVBH,
     BLOCKHASH_SLOT, SLOT_A, TX_SLOT, USDC_TOKEN_ID, WSOL_TOKEN_ID,
 };
 
@@ -3030,6 +3030,13 @@ impl SolanaRpc for Endpoint {
         self.call(Method::GetMultipleAccounts);
         self.chain.get_multiple_accounts(pubkeys).await
     }
+    async fn get_multiple_accounts_at_event(
+        &self,
+        pubkeys: &[String],
+    ) -> anyhow::Result<(u64, Vec<Option<Vec<u8>>>)> {
+        self.call(Method::GetMultipleAccounts);
+        self.chain.get_multiple_accounts_at_event(pubkeys).await
+    }
     async fn get_signatures_for_address(
         &self,
         address: &str,
@@ -3208,6 +3215,13 @@ async fn expired_tx_is_canceled_without_venue_id_and_pruned() {
     assert_eq!(rpc.calls(Method::GetEpochInfo), 2);
     assert_eq!(rpc.calls(Method::GetSignatureStatusSearched), 2);
     assert_eq!(rpc.calls(Method::GetTransaction), 0);
+    // Spec §1.8, §2.1: the account read at `event_commitment`.
+    let account_reads = rpc.account_state_levels();
+    assert!(!account_reads.is_empty());
+    assert!(
+        account_reads.iter().all(|l| *l == Level::EventCommitment),
+        "{account_reads:?}"
+    );
 }
 
 /// Spec §1.6 step 7: a transaction no status read sees is sent again, the
@@ -8513,6 +8527,15 @@ async fn the_same_transaction_by_hint_and_by_scan_gives_one_fill() {
     assert_eq!(rpc.transaction_calls(), ["SECOND"]);
     assert_eq!(client.table().entries[&(0, 700)].remaining, 30_000_000);
     assert_eq!(client.table().base[&0], (910, 5_008));
+    // Spec §1.8, §1.9, §2.1: the order-state read at `commitment`, the
+    // account read at `event_commitment`.
+    for (calls, level) in [
+        (rpc.order_state_levels(), Level::Commitment),
+        (rpc.account_state_levels(), Level::EventCommitment),
+    ] {
+        assert!(!calls.is_empty());
+        assert!(calls.iter().all(|l| *l == level), "{calls:?}");
+    }
 }
 
 /// A fill of a held order, read before the order's own submit is applied
@@ -9347,8 +9370,8 @@ async fn a_notification_of_ours_without_a_slot_is_read_and_the_reply_is_the_outc
 /// Spec §1.8, §1.9 Settle, with `ws_url` and `rpc_url` on two hosts and the
 /// second a slot behind the first: a resting GTC of ours resolves from its
 /// notification at `TX_SLOT`, `base = (TX_SLOT − 1, 12)`. The spec §1.8
-/// read after the outcome is answered at `TX_SLOT − 1`: not emitted, one
-/// `[log:state-behind]` line. The
+/// read after the outcome is answered at `TX_SLOT − 1`: not emitted, and no
+/// `info` line says so. The
 /// first order-state read, at `TX_SLOT − 1` too, is not past that `base`:
 /// dropped at its settle, one `warn`. The reads after them, past the slot,
 /// settle, and the account read is emitted.
@@ -9375,14 +9398,7 @@ async fn reads_from_a_node_behind_a_notified_outcome_are_not_emitted_nor_settled
     assert_eq!(client.table().base[&0], (TX_SLOT - 1, 12));
     assert!(rpc.account_state_calls().len() > reads, "read after it");
     assert_eq!(client.last_read_slot(), 900, "and not emitted");
-    assert_eq!(
-        infos_tagged("[log:state-behind]"),
-        [format!(
-            "[log:state-behind] deriverse: account read at slot {} not emitted: below \
-             max_confirmed_slot {TX_SLOT}",
-            TX_SLOT - 1
-        )]
-    );
+    assert_eq!(infos_tagged("not emitted"), Vec::<String>::new());
 
     // 5 s: an order-state read at `TX_SLOT − 1`. 10 s: it is dropped at its
     // settle, and the next one is taken at `TX_SLOT`.
@@ -9411,6 +9427,87 @@ async fn reads_from_a_node_behind_a_notified_outcome_are_not_emitted_nor_settled
     );
 }
 
+/// Spec §1.8, §1.9 Settle, §2.1, the account read at an `event_commitment`
+/// one slot ahead of the order-state read at `commitment`: a resting GTC of
+/// ours resolves from its notification at `TX_SLOT`, with no status read and
+/// no `getTransaction`, `base = (TX_SLOT − 1, 12)`. The spec §1.8 read after
+/// the outcome is answered at `TX_SLOT`: emitted. The first order-state read,
+/// at `TX_SLOT − 1`, is not past that `base`: dropped at its settle, one
+/// `warn`. The next, at `TX_SLOT`, settles, and nothing is reported.
+#[tokio::test(start_paused = true)]
+async fn an_account_read_a_level_ahead_is_emitted_after_a_notified_outcome_and_the_order_state_read_settles(
+) {
+    let spot = spot_id().await;
+    let primary = primary_address().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    rpc.set_event_lead(1);
+    script_order_state(&rpc, &primary, 900, 0, &[]);
+    let order = gtc("O-REST", spot, OrderSide::Buy);
+    let ((client, mut rx, _cache, feed), signature) =
+        hinted_and_sent(&rpc, pending_script(), &order).await;
+    assert_eq!(client.last_read_slot(), 901);
+    let resting = [(VID, 0, QTY_RAW, PX_RAW)];
+    script_order_state(&rpc, &primary, TX_SLOT - 1, 13, &resting);
+    capture_logs();
+    assert!(feed.notify(&signature, TX_SLOT, resting_logs(VID, 0, PX_RAW)));
+    eventually(|| client.task_count() == HINTED_TASKS).await;
+    let events = drain(&mut rx);
+    let orders: Vec<OrderEventAny> = events
+        .iter()
+        .filter_map(|e| match e {
+            ExecutionEvent::Order(o) => Some(o.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        shape(&orders),
+        [("Submitted", None), ("Accepted", vid(VID))]
+    );
+    assert_eq!(account_states(&events).len(), 1);
+    assert!(
+        matches!(events.last(), Some(ExecutionEvent::Account(_))),
+        "after the outcome"
+    );
+    assert_eq!(client.table().base[&0], (TX_SLOT - 1, 12));
+    assert_eq!(client.last_read_slot(), TX_SLOT, "emitted");
+    assert_eq!(rpc.status_calls(&signature), 0);
+    assert_eq!(rpc.calls(Method::GetTransaction), 0);
+    let account_reads = rpc.account_state_levels();
+    assert!(
+        account_reads.iter().all(|l| *l == Level::EventCommitment),
+        "{account_reads:?}"
+    );
+    let order_reads = rpc.order_state_levels();
+    assert!(
+        order_reads.iter().all(|l| *l == Level::Commitment),
+        "{order_reads:?}"
+    );
+
+    // 5 s: an order-state read at `TX_SLOT − 1`. 10 s: it is dropped at its
+    // settle, and the next one is taken at `TX_SLOT`. 15 s: that one settles.
+    tokio::time::sleep(3 * PASS + A_LITTLE).await;
+    let behind: Vec<String> = captured_logs()
+        .into_iter()
+        .filter(|(level, msg)| *level == log::Level::Warn && msg.contains("order-state read"))
+        .map(|(_, msg)| msg)
+        .collect();
+    assert_eq!(behind.len(), 1, "{behind:?}");
+    let at = format!("at slot {}", TX_SLOT - 1);
+    assert!(behind[0].contains(&at), "{}", behind[0]);
+    assert_eq!(client.table().base[&0], (TX_SLOT, 13));
+    let (reports, orders) = drained_reports(&mut rx);
+    assert!(
+        reports.is_empty() && orders.is_empty(),
+        "{reports:?} {orders:?}"
+    );
+    let order_reads = rpc.order_state_levels();
+    assert!(!order_reads.is_empty());
+    assert!(
+        order_reads.iter().all(|l| *l == Level::Commitment),
+        "{order_reads:?}"
+    );
+}
+
 /// Spec §1.6 step 7, §1.9 Apply: a full notification of ours that comes
 /// while its poll's status path is in flight (the status read said
 /// `confirmed`; its `getTransaction`, 100 ms long, not answered yet) is no
@@ -9420,6 +9517,7 @@ async fn reads_from_a_node_behind_a_notified_outcome_are_not_emitted_nor_settled
 #[tokio::test(start_paused = true)]
 async fn a_notification_while_its_poll_reads_the_transaction_gives_the_events_once() {
     let spot = spot_id().await;
+    capture_logs();
     let rpc = Arc::new(ScriptedRpc::mainnet());
     rpc.delay_transactions(Duration::from_millis(100));
     let logs = resting_logs(VID, 0, PX_RAW);
@@ -9445,6 +9543,814 @@ async fn a_notification_while_its_poll_reads_the_transaction_gives_the_events_on
         (1, 1)
     );
     assert_eq!(client.poll_wakes().expect("connected").polls(), 0);
+    assert_eq!(
+        errors_holding("[log:renotified]"),
+        Vec::<String>::new(),
+        "notified in flight"
+    );
+}
+
+/// The line a notification of `signature` at `slot` logs when the client
+/// resolved or applied it at `resolved`.
+fn renotified(signature: &str, slot: u64, resolved: u64) -> String {
+    format!(
+        "[log:renotified] deriverse: tx {signature} notified at slot {slot}, resolved at slot \
+         {resolved}: not applied"
+    )
+}
+
+/// The client's table and what it read, to compare a later state with:
+/// the table, the `getTransaction` calls, the account-state reads and the
+/// status reads of `signature`.
+fn read_so_far(
+    client: &DeriverseExecutionClient,
+    rpc: &ScriptedRpc,
+    signature: &str,
+) -> (OrderTable, usize, usize, usize) {
+    (
+        client.table(),
+        rpc.transaction_calls().len(),
+        rpc.account_state_calls().len(),
+        rpc.status_calls(signature),
+    )
+}
+
+/// Spec §1.9 Hint, Apply, Settle, §7: a resting GTC of ours resolved from
+/// its notification at `TX_SLOT`; an order-state read at `TX_SLOT` then
+/// settles, `base = (TX_SLOT, 13)`, which drops the signature from the
+/// applied ones: its ledger record alone holds it. Its signature notified
+/// again gives no event, no read and no change to the table, whatever the
+/// notification holds: at another slot, with an error, with other lines or
+/// with a fill line of ours naming the table's entry, full or cut, one
+/// `error` line `[log:renotified]` naming both slots; at `TX_SLOT` or with
+/// no slot, none.
+#[tokio::test(start_paused = true)]
+async fn a_notification_of_a_resolved_signature_gives_nothing_and_one_at_another_slot_is_logged() {
+    let spot = spot_id().await;
+    let primary = primary_address().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    script_order_state(&rpc, &primary, 900, 0, &[]);
+    let order = gtc("O-REST", spot, OrderSide::Buy);
+    let ((client, mut rx, _cache, feed), signature) =
+        hinted_and_sent(&rpc, pending_script(), &order).await;
+    assert!(feed.notify(&signature, TX_SLOT, resting_logs(VID, 0, PX_RAW)));
+    eventually(|| client.task_count() == HINTED_TASKS).await;
+    assert_eq!(
+        shape(&drained_orders(&mut rx)),
+        [("Submitted", None), ("Accepted", vid(VID))]
+    );
+    // 5 s: an order-state read at `TX_SLOT`. 10 s: it settles.
+    script_order_state(&rpc, &primary, TX_SLOT, 13, &[(VID, 0, QTY_RAW, PX_RAW)]);
+    tokio::time::sleep(2 * PASS + A_LITTLE).await;
+    assert_eq!(client.table().base[&0], (TX_SLOT, 13), "settled");
+    let (reports, orders) = drained_reports(&mut rx);
+    assert!(
+        reports.is_empty() && orders.is_empty(),
+        "{reports:?} {orders:?}"
+    );
+    let before = read_so_far(&client, &rpc, &signature);
+    capture_logs();
+    let notification = |slot: Option<u64>, err: Option<serde_json::Value>, logs: Vec<String>| {
+        deriverse_nt::rpc::ws::LogsNotification {
+            slot,
+            signature: signature.clone(),
+            err,
+            logs,
+        }
+    };
+    let failed = notification(
+        Some(TX_SLOT + 1),
+        Some(instruction_error(2, 175)),
+        Vec::new(),
+    );
+    // A tag-11 line with `client_id = c` naming the table's entry: the hint
+    // would take it but for the signature's ledger record, and read it cut.
+    let a_fill_of_ours = swap_logs(VID, 0, 10_000_000, 56, 5_000, false);
+    let mut lines = Vec::new();
+    for (step, again, logged) in [
+        ("an error at another slot", failed, Some(TX_SLOT + 1)),
+        (
+            "other lines at another slot",
+            notification(Some(TX_SLOT + 2), None, resting_logs(VID + 1, 0, PX_RAW)),
+            Some(TX_SLOT + 2),
+        ),
+        (
+            "a fill of ours at another slot",
+            notification(Some(TX_SLOT + 3), None, a_fill_of_ours.clone()),
+            Some(TX_SLOT + 3),
+        ),
+        (
+            "a fill of ours, cut, at another slot",
+            notification(Some(TX_SLOT + 4), None, cut(a_fill_of_ours)),
+            Some(TX_SLOT + 4),
+        ),
+        (
+            "the same at its slot",
+            notification(Some(TX_SLOT), None, resting_logs(VID, 0, PX_RAW)),
+            None,
+        ),
+        (
+            "the same with no slot",
+            notification(None, None, resting_logs(VID, 0, PX_RAW)),
+            None,
+        ),
+    ] {
+        assert!(feed.send(again));
+        tokio::time::sleep(A_LITTLE).await;
+        assert!(drain(&mut rx).is_empty(), "{step}");
+        assert_eq!(read_so_far(&client, &rpc, &signature), before, "{step}");
+        lines.extend(logged.map(|slot| renotified(&signature, slot, TX_SLOT)));
+        assert_eq!(errors_holding("[log:renotified]"), lines, "{step}");
+    }
+}
+
+/// Spec §1.9 Hint, Apply: another party's swap that filled our resting
+/// order, applied from its notification at 905, notified again at 907
+/// while it is applied: no event, no read, no change to the table, one
+/// `[log:renotified]` line; notified again at 905: no line.
+#[tokio::test(start_paused = true)]
+async fn a_notification_of_an_applied_signature_at_another_slot_gives_nothing_and_is_logged() {
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let (client, mut rx, _cache, feed) = hinted_with_an_order_on_chain(&rpc).await;
+    let swap = swap_logs(700, 0, 10_000_000, 56, 5_000, false);
+    assert!(feed.notify("SWAP", 905, swap.clone()));
+    eventually(|| client.table().entries[&(0, 700)].remaining == 50_000_000).await;
+    eventually(|| client.task_count() == HINTED_TASKS).await;
+    assert_eq!(shape(&drained_orders(&mut rx)), [("Filled", vid(700))]);
+    let before = read_so_far(&client, &rpc, "SWAP");
+    capture_logs();
+    let line = [renotified("SWAP", 907, 905)];
+    for (slot, step) in [(907, "at another slot"), (905, "at its slot")] {
+        assert!(feed.notify("SWAP", slot, swap.clone()));
+        tokio::time::sleep(A_LITTLE).await;
+        assert!(drain(&mut rx).is_empty(), "{step}");
+        assert_eq!(read_so_far(&client, &rpc, "SWAP"), before, "{step}");
+        assert_eq!(errors_holding("[log:renotified]"), line, "{step}");
+    }
+}
+
+/// A status report as [`report_shown`] displays it, with the `FillReport`s
+/// it carries (`None`: sent as `ExecutionReport::Order`).
+type ReportWithFills = (
+    (String, Option<String>, OrderStatus, String, String),
+    Option<Vec<nautilus_model::reports::FillReport>>,
+);
+
+/// [`drained_reports`], each report with the `FillReport`s it carries.
+fn drained_reports_with_fills(
+    rx: &mut UnboundedReceiver<ExecutionEvent>,
+) -> (Vec<ReportWithFills>, Vec<OrderEventAny>) {
+    let (mut reports, mut orders) = (Vec::new(), Vec::new());
+    for e in drain(rx) {
+        match e {
+            ExecutionEvent::Order(o) => orders.push(o),
+            ExecutionEvent::Report(ExecutionReport::Order(r)) => {
+                reports.push((report_shown(&r), None));
+            }
+            ExecutionEvent::Report(ExecutionReport::OrderWithFills(r, fills)) => {
+                reports.push((report_shown(&r), Some(fills)));
+            }
+            _ => {}
+        }
+    }
+    (reports, orders)
+}
+
+/// Spec §1.9 Apply, Settle, Re-base, §7: a resting GTC of ours accepted
+/// from its notification at `TX_SLOT`, whose transaction never lands. The
+/// instrument's sequence moves past the order's `N` (12) with no order of
+/// ours resting: the first read that shows it is dropped, one `warn` naming
+/// the entry, and the instrument is marked; at the next, the re-base takes
+/// the entry off with no event and one `error` that names it. The
+/// `OrderAccepted` stands.
+#[tokio::test(start_paused = true)]
+async fn an_order_accepted_from_a_notification_whose_transaction_never_lands_goes_at_the_re_base_with_no_event(
+) {
+    let spot = spot_id().await;
+    let primary = primary_address().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    script_order_state(&rpc, &primary, 900, 0, &[]);
+    let order = gtc("O-REST", spot, OrderSide::Buy);
+    let ((client, mut rx, _cache, feed), signature) =
+        hinted_and_sent(&rpc, pending_script(), &order).await;
+    assert!(feed.notify(&signature, TX_SLOT, resting_logs(VID, 0, PX_RAW)));
+    eventually(|| client.task_count() == HINTED_TASKS).await;
+    assert_eq!(
+        shape(&drained_orders(&mut rx)),
+        [("Submitted", None), ("Accepted", vid(VID))]
+    );
+    assert_eq!(client.table().entries, the_resting_entry());
+    assert_eq!(client.table().base[&0], (TX_SLOT - 1, 12));
+
+    // The block is dropped: the sequence is past 12, and nothing rests.
+    script_order_state(&rpc, &primary, TX_SLOT + 1, 20, &[]);
+    capture_logs();
+    // 5 s: a read at `TX_SLOT + 1`. 10 s: it is dropped at its settle, and
+    // the instrument is marked.
+    tokio::time::sleep(2 * PASS + A_LITTLE).await;
+    assert_eq!(client.table().entries, the_resting_entry());
+    assert_eq!(client.table().base[&0], (TX_SLOT - 1, 12));
+    assert_eq!(drops_holding("0-700").len(), 1);
+    assert_eq!(errors_holding("rests no more"), Vec::<String>::new());
+
+    // 15 s: the read at `TX_SLOT + 2` is re-based on.
+    tokio::time::sleep(PASS).await;
+    let table = client.table();
+    assert!(table.entries.is_empty(), "{table:?}");
+    assert_eq!(table.base[&0], (TX_SLOT + 2, 20));
+    let gone = errors_holding("rests no more");
+    assert_eq!(gone.len(), 1, "{gone:?}");
+    assert!(gone[0].contains("0-700"), "{}", gone[0]);
+    assert_eq!(drops_holding("0-700").len(), 1);
+    let (reports, orders) = drained_reports(&mut rx);
+    assert!(
+        reports.is_empty() && orders.is_empty(),
+        "{reports:?} {orders:?}"
+    );
+    assert_eq!(rpc.transaction_calls(), Vec::<String>::new());
+}
+
+/// Spec §1.9 Cancel, Apply, Re-base, Scan, §7: our cancel of bid 700,
+/// reported from its notification at 906 (its line at 5 004), whose block
+/// is dropped. The `OrderCanceled` stands and the entry is gone. The read at
+/// 910 holds the order: its re-base makes no entry while the journal names
+/// the order, and settles. The read at 911 makes it an entry again, with its
+/// `OrderStatusReport` of an order the node holds closed. The cancel then
+/// lands at 915, its line at 5 011. Its notification gives nothing, and one
+/// `[log:renotified]` line: the ledger holds the signature, resolved at 906.
+/// The settle at 910 dropped the signature from the applied ones, and the
+/// scan of the read that lacks the order reads it once and applies it where
+/// it lands, as a transaction not of the ledger: a second `OrderCanceled` of
+/// the order.
+#[tokio::test(start_paused = true)]
+async fn an_order_canceled_from_a_notification_whose_cancel_lands_later_comes_back_then_the_scan_applies_the_cancel(
+) {
+    let spot = spot_id().await;
+    let primary = primary_address().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let (client, mut rx, _cache, feed) = hinted_with_an_order_on_chain(&rpc).await;
+    let cancel_lines = |seq_no| {
+        let line = SpotOrderCancelReport {
+            seq_no,
+            ..cancel_report(700, 60_000_000)
+        };
+        program_data_lines(&[bytemuck::bytes_of(&line)])
+    };
+    let relanded = cancel_lines(5_011);
+    let count = venue_invocations(&relanded);
+    let mut script = pending_script();
+    script.transaction = Seq::of([Some((915, None, relanded, count))]);
+    rpc.set_send_scripts(vec![script]);
+    client
+        .cancel_order(cancel(spot, "O-REST", vid(700)))
+        .unwrap();
+    eventually(|| rpc.sent().len() == 1).await;
+    let signature = tx_signature(&rpc.sent()[0]);
+    assert!(feed.notify(&signature, 906, cancel_lines(5_004)));
+    eventually(|| client.in_flight() == 0 && client.task_count() == HINTED_TASKS).await;
+    let events = drained_orders(&mut rx);
+    assert_eq!(shape(&events), [("Canceled", vid(700))]);
+    assert_eq!(events[0].client_order_id(), ClientOrderId::from("O-REST"));
+    assert!(client.table().entries.is_empty());
+
+    // The block is dropped: the order rests, the sequence past 5 004.
+    script_order_state(&rpc, &primary, 910, 5_010, &[(700, 0, 60_000_000, PX_RAW)]);
+    // 5 s: a read at 910. 10 s: its re-base makes no entry, and `base` is
+    // the read.
+    tokio::time::sleep(2 * PASS + A_LITTLE).await;
+    assert!(client.table().entries.is_empty());
+    assert_eq!(client.table().base[&0], (910, 5_010));
+    let (reports, orders) = drained_reports(&mut rx);
+    assert!(
+        reports.is_empty() && orders.is_empty(),
+        "{reports:?} {orders:?}"
+    );
+    // 15 s: the read at 911 makes the entry again: the cached order's
+    // quantity, what the read holds remaining.
+    tokio::time::sleep(PASS).await;
+    let table = client.table();
+    assert_eq!(
+        table.entries,
+        BTreeMap::from([((0, 700), entry(0, PX_RAW, QTY_RAW, 60_000_000))])
+    );
+    assert_eq!(table.base[&0], (911, 5_010));
+    let (reports, orders) = drained_reports(&mut rx);
+    assert!(orders.is_empty(), "{orders:?}");
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert_eq!(
+        report_shown(&reports[0]),
+        (
+            "0-700".to_string(),
+            Some("O-REST".to_string()),
+            OrderStatus::PartiallyFilled,
+            "0.100000000".to_string(),
+            "0.040000000".to_string()
+        )
+    );
+
+    // The cancel lands at 915, and the order rests no more. Its notification
+    // gives nothing: the signature is the ledger's, resolved at 906.
+    capture_logs();
+    script_order_state(&rpc, &primary, 916, 5_012, &[]);
+    rpc.set_signatures(&instr0_pubkey(), vec![(signature.clone(), 915, None)]);
+    assert!(feed.notify(&signature, 915, cancel_lines(5_011)));
+    tokio::time::sleep(A_LITTLE).await;
+    assert!(drain(&mut rx).is_empty());
+    assert_eq!(
+        errors_holding("[log:renotified]"),
+        [renotified(&signature, 915, 906)]
+    );
+    assert_eq!(rpc.transaction_calls(), Vec::<String>::new());
+    // 20 s: the read at 912 agrees. 25 s: the read at 916 does not: its scan
+    // reads the cancel and applies it.
+    tokio::time::sleep(2 * PASS).await;
+    assert_eq!(rpc.transaction_calls(), std::slice::from_ref(&signature));
+    let (reports, orders) = drained_reports(&mut rx);
+    assert!(reports.is_empty(), "{reports:?}");
+    assert_eq!(shape(&orders), [("Canceled", vid(700))]);
+    assert_eq!(orders[0].client_order_id(), ClientOrderId::from("O-REST"));
+    let table = client.table();
+    assert!(table.entries.is_empty(), "{table:?}");
+    assert_eq!(table.base[&0], (916, 5_012));
+    assert_eq!(
+        scan_applies(),
+        [format!(
+            "deriverse: scan applied tx {signature} at slot 915 to orders of ours: 1 effect(s) \
+             [log:scan-apply]"
+        )]
+    );
+}
+
+/// Spec §1.9 Replace, Apply, Settle, Re-base, §7: our replace of bid 700 by
+/// bid 800, reported from its notification at 906 (700 taken off at 5 004,
+/// 800 resting from 5 006), whose transaction never lands. The
+/// `OrderUpdated` stands. The read at 910 holds 700 and not 800: it is
+/// dropped, one `warn` naming 800, and the instrument is marked. At the read
+/// at 911 the re-base takes 800 off with no event and one `error`, and makes
+/// no entry of 700 while the journal names it; at the read at 912 it makes
+/// 700 an entry again, with its `OrderStatusReport`: the cached order's,
+/// which the node moved to 800.
+#[tokio::test(start_paused = true)]
+async fn an_order_replaced_from_a_notification_whose_replace_never_lands_comes_back_at_the_re_base()
+{
+    let spot = spot_id().await;
+    let primary = primary_address().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let (client, mut rx, _cache, feed) = hinted_with_an_order_on_chain(&rpc).await;
+    rpc.set_send_scripts(vec![pending_script()]);
+    client
+        .modify_order(modify(spot, "O-REST", vid(700), None, Some("76.500000000")))
+        .unwrap();
+    eventually(|| rpc.sent().len() == 1).await;
+    let signature = tx_signature(&rpc.sent()[0]);
+    let lines = replace_logs(700, 60_000_000, 800, 60_000_000, 76_500_000_000, 5_004);
+    assert!(feed.notify(&signature, 906, lines));
+    eventually(|| client.in_flight() == 0 && client.task_count() == HINTED_TASKS).await;
+    assert_eq!(shape(&drained_orders(&mut rx)), [("Updated", vid(800))]);
+    let replaced = BTreeMap::from([((0, 800), entry(0, 76_500_000_000, QTY_RAW, 60_000_000))]);
+    assert_eq!(client.table().entries, replaced);
+
+    // The replace never lands: 700 rests, the sequence past 5 006.
+    script_order_state(&rpc, &primary, 910, 5_010, &[(700, 0, 60_000_000, PX_RAW)]);
+    capture_logs();
+    // 5 s: a read at 910. 10 s: it is dropped at its settle.
+    tokio::time::sleep(2 * PASS + A_LITTLE).await;
+    assert_eq!(client.table().entries, replaced);
+    assert_eq!(drops_holding("0-800").len(), 1);
+    assert_eq!(errors_holding("rests no more"), Vec::<String>::new());
+    // 15 s: the read at 911 is re-based on: 800 goes, 700 is not made.
+    tokio::time::sleep(PASS).await;
+    let table = client.table();
+    assert!(table.entries.is_empty(), "{table:?}");
+    assert_eq!(table.base[&0], (911, 5_010));
+    let gone = errors_holding("rests no more");
+    assert_eq!(gone.len(), 1, "{gone:?}");
+    assert!(gone[0].contains("0-800"), "{}", gone[0]);
+    let (reports, orders) = drained_reports(&mut rx);
+    assert!(
+        reports.is_empty() && orders.is_empty(),
+        "{reports:?} {orders:?}"
+    );
+    // 20 s: the read at 912 makes 700 an entry again.
+    tokio::time::sleep(PASS).await;
+    let table = client.table();
+    assert_eq!(
+        table.entries,
+        BTreeMap::from([((0, 700), entry(0, PX_RAW, QTY_RAW, 60_000_000))])
+    );
+    assert_eq!(table.base[&0], (912, 5_010));
+    let (reports, orders) = drained_reports(&mut rx);
+    assert!(orders.is_empty(), "{orders:?}");
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert_eq!(
+        report_shown(&reports[0]),
+        (
+            "0-700".to_string(),
+            Some("O-REST".to_string()),
+            OrderStatus::PartiallyFilled,
+            "0.100000000".to_string(),
+            "0.040000000".to_string()
+        )
+    );
+    assert_eq!(errors_holding("rests no more").len(), 1);
+}
+
+/// Spec §1.9 Hint, Re-base, Fill record, Invariant 19, §7: another party's
+/// swap that fills our resting bid 700 for 0.01, reported from its
+/// notification at 905, whose block is dropped. The `OrderFilled` stands.
+/// The read at 906 holds 0.06 of the order: the re-base moves the entry's
+/// `remaining` back to it and sends the order's `OrderStatusReport`, whose
+/// filled quantity holds nothing of that fill, with the fill's `FillReport`.
+/// The record keeps the fill.
+#[tokio::test(start_paused = true)]
+async fn a_maker_fill_from_a_notification_whose_transaction_never_lands_stands_and_the_re_base_reports_the_order(
+) {
+    let primary = primary_address().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let (client, mut rx, _cache, feed) = hinted_with_an_order_on_chain(&rpc).await;
+    let swap = swap_logs(700, 0, 10_000_000, 56, 5_000, false);
+    assert!(feed.notify("SWAP", 905, swap));
+    eventually(|| client.table().entries[&(0, 700)].remaining == 50_000_000).await;
+    eventually(|| client.task_count() == HINTED_TASKS).await;
+    let events = drained_orders(&mut rx);
+    assert_eq!(shape(&events), [("Filled", vid(700))]);
+    assert_eq!(
+        fills_shown(&events),
+        [maker_usdc(
+            "0-5001-M",
+            "0.010000000",
+            PX,
+            "-0.00005600 USDC"
+        )]
+    );
+    let recorded = client
+        .generate_fill_reports(fill_reports(None, None, None, None))
+        .await
+        .unwrap();
+    assert_eq!(recorded.len(), 1);
+
+    // The block is dropped: 0.06 of the order rests, the sequence past 5 001.
+    script_order_state(&rpc, &primary, 906, 5_100, &[(700, 0, 60_000_000, PX_RAW)]);
+    // 5 s: a read at 906. 10 s: its settle re-bases.
+    tokio::time::sleep(2 * PASS + A_LITTLE).await;
+    let (reports, orders) = drained_reports_with_fills(&mut rx);
+    assert!(orders.is_empty(), "{orders:?}");
+    assert_eq!(
+        reports,
+        [(
+            (
+                "0-700".to_string(),
+                Some("O-REST".to_string()),
+                OrderStatus::PartiallyFilled,
+                "0.100000000".to_string(),
+                "0.040000000".to_string()
+            ),
+            Some(recorded.clone())
+        )]
+    );
+    let table = client.table();
+    assert_eq!(
+        table.entries[&(0, 700)],
+        entry(0, PX_RAW, QTY_RAW, 60_000_000)
+    );
+    assert_eq!(table.base[&0], (906, 5_100));
+    let kept = client
+        .generate_fill_reports(fill_reports(None, None, None, None))
+        .await
+        .unwrap();
+    assert_eq!(kept, recorded);
+}
+
+/// Spec §1.6 step 7, §1.9 Submit, Hint, Read, Re-base, §7: a resting GTC of
+/// ours rejected from a notification at `TX_SLOT` with venue error 133,
+/// whose transaction then lands at `TX_SLOT + 1` and succeeds, the order
+/// resting. The `OrderRejected` stands: the signature notified again gives
+/// no event, and one `[log:renotified]` line. Once an account read shows
+/// instrument 0's `SpotOrders` row, the order-state reads find the order,
+/// and the re-base makes it an entry and sends its `OrderStatusReport` with
+/// no client order id, its quantity what rests.
+#[tokio::test(start_paused = true)]
+async fn a_rejection_from_a_notification_stands_when_its_transaction_lands_and_succeeds() {
+    let spot = spot_id().await;
+    let primary = primary_address().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    script_order_state(&rpc, &primary, 900, 0, &[]);
+    let order = gtc("O-REST", spot, OrderSide::Buy);
+    let ((client, mut rx, _cache, feed), signature) =
+        hinted_and_sent(&rpc, pending_script(), &order).await;
+    assert!(feed.send(deriverse_nt::rpc::ws::LogsNotification {
+        slot: Some(TX_SLOT),
+        signature: signature.clone(),
+        err: Some(instruction_error(2, 133)),
+        logs: Vec::new(),
+    }));
+    eventually(|| client.in_flight() == 0 && client.task_count() == HINTED_TASKS).await;
+    assert_eq!(
+        rejected_reason(&drained_orders(&mut rx), order.client_order_id()),
+        format!(r#"{DERIVERSE_PROGRAM_ERROR}: {{"InstructionError":[2,{{"Custom":133}}]}}"#)
+    );
+
+    // The transaction lands at `TX_SLOT + 1` and succeeds.
+    capture_logs();
+    assert!(feed.notify(&signature, TX_SLOT + 1, resting_logs(VID, 0, PX_RAW)));
+    tokio::time::sleep(A_LITTLE).await;
+    assert!(drain(&mut rx).is_empty());
+    assert_eq!(
+        errors_holding("[log:renotified]"),
+        [renotified(&signature, TX_SLOT + 1, TX_SLOT)]
+    );
+    assert!(client.table().entries.is_empty());
+
+    // The chain: the order rests, and the ClientPrimary account holds
+    // instrument 0's `SpotOrders` row; an account read shows it.
+    let resting = [(VID, 0, QTY_RAW, PX_RAW)];
+    script_order_state(&rpc, &primary, TX_SLOT + 2, 13, &resting);
+    client.query_account(query()).unwrap();
+    eventually(|| client.task_count() == HINTED_TASKS).await;
+    // 5 s: a read at `TX_SLOT + 2`. 10 s: its settle re-bases.
+    tokio::time::sleep(2 * PASS + A_LITTLE).await;
+    let (reports, orders) = drained_reports(&mut rx);
+    assert!(orders.is_empty(), "{orders:?}");
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert_eq!(
+        report_shown(&reports[0]),
+        (
+            "0-700".to_string(),
+            None,
+            OrderStatus::Accepted,
+            "0.100000000".to_string(),
+            "0.000000000".to_string()
+        )
+    );
+    let table = client.table();
+    assert_eq!(table.entries, the_resting_entry());
+    assert_eq!(table.base[&0], (TX_SLOT + 2, 13));
+    assert_eq!(errors_holding("[log:renotified]").len(), 1);
+}
+
+/// Spec §1.9 Cancel, Hint, Scan, §7: our cancel of bid 700 rejected from a
+/// notification at 905 with venue error 175 (not resting); the entry stays.
+/// The transaction then lands at 906 and succeeds. Its notification gives
+/// no event, and one `[log:renotified]` line. The next read lacks the
+/// order: its scan reads the cancel, a transaction not of the ledger now,
+/// and applies it where it landed: `OrderCanceled` after the
+/// `OrderCancelRejected`, and the read agrees.
+#[tokio::test(start_paused = true)]
+async fn a_cancel_rejected_from_a_notification_that_lands_and_succeeds_is_applied_by_the_scan() {
+    let spot = spot_id().await;
+    let primary = primary_address().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let (client, mut rx, _cache, feed) = hinted_with_an_order_on_chain(&rpc).await;
+    let line = SpotOrderCancelReport {
+        seq_no: 5_004,
+        ..cancel_report(700, 60_000_000)
+    };
+    let lines = program_data_lines(&[bytemuck::bytes_of(&line)]);
+    let count = venue_invocations(&lines);
+    let mut script = pending_script();
+    script.transaction = Seq::of([Some((906, None, lines.clone(), count))]);
+    rpc.set_send_scripts(vec![script]);
+    client
+        .cancel_order(cancel(spot, "O-REST", vid(700)))
+        .unwrap();
+    eventually(|| rpc.sent().len() == 1).await;
+    let signature = tx_signature(&rpc.sent()[0]);
+    assert!(feed.send(deriverse_nt::rpc::ws::LogsNotification {
+        slot: Some(905),
+        signature: signature.clone(),
+        err: Some(instruction_error(2, 175)),
+        logs: Vec::new(),
+    }));
+    eventually(|| client.in_flight() == 0 && client.task_count() == HINTED_TASKS).await;
+    let (reason, _) = cancel_rejected(&drained_orders(&mut rx), "O-REST", 700);
+    assert_eq!(reason, DERIVERSE_NOT_RESTING);
+    assert!(client.table().entries.contains_key(&(0, 700)));
+
+    // It lands at 906 and succeeds: the order rests no more.
+    capture_logs();
+    assert!(feed.notify(&signature, 906, lines));
+    tokio::time::sleep(A_LITTLE).await;
+    assert!(drain(&mut rx).is_empty());
+    assert_eq!(
+        errors_holding("[log:renotified]"),
+        [renotified(&signature, 906, 905)]
+    );
+    assert!(client.table().entries.contains_key(&(0, 700)));
+    script_order_state(&rpc, &primary, 910, 5_010, &[]);
+    page(&rpc, &[(signature.as_str(), 906)]);
+    // 5 s: a read at 910. 10 s: its scan applies the cancel, and it agrees.
+    tokio::time::sleep(2 * PASS).await;
+    let (reports, orders) = drained_reports(&mut rx);
+    assert!(reports.is_empty(), "{reports:?}");
+    assert_eq!(shape(&orders), [("Canceled", vid(700))]);
+    assert_eq!(orders[0].client_order_id(), ClientOrderId::from("O-REST"));
+    let table = client.table();
+    assert!(table.entries.is_empty(), "{table:?}");
+    assert_eq!(table.base[&0], (910, 5_010));
+    assert_eq!(rpc.transaction_calls(), [signature]);
+}
+
+/// Spec §1.9 Hint, Invariant 11, the `[log:renotified]` line: each outcome
+/// of ours that marks its ledger entry terminal holds the slot it resolved
+/// at. Resolved from a notification at `TX_SLOT` with a venue error: an IOC
+/// with 210 (no trade) and with 133, a cancel and a replace with 175 (not
+/// resting) and with 133, a mass replace with 210 and with 133. Its
+/// signature notified again at `TX_SLOT + 1` gives no event and one line
+/// naming both slots. A send the endpoint refused resolves at no slot: its
+/// signature notified gives no event and no line.
+#[tokio::test(start_paused = true)]
+async fn each_outcome_of_ours_resolved_from_a_notification_holds_its_slot_for_the_renotified_line()
+{
+    let spot = spot_id().await;
+    let failed = |signature: &str, code: u32| deriverse_nt::rpc::ws::LogsNotification {
+        slot: Some(TX_SLOT),
+        signature: signature.to_string(),
+        err: Some(instruction_error(2, code)),
+        logs: Vec::new(),
+    };
+    for (op, code) in [
+        ("ioc", 210),
+        ("ioc", 133),
+        ("cancel", 175),
+        ("cancel", 133),
+        ("replace", 175),
+        ("replace", 133),
+        ("list", 210),
+        ("list", 133),
+    ] {
+        let rpc = Arc::new(ScriptedRpc::mainnet());
+        let (client, mut rx, cache, feed) = hinted_with_an_order_on_chain(&rpc).await;
+        rpc.set_send_scripts(vec![pending_script()]);
+        match op {
+            "ioc" => submit(&client, &cache, &ioc_buy("O-IOC", spot, qty())),
+            "cancel" => client
+                .cancel_order(cancel(spot, "O-REST", vid(700)))
+                .unwrap(),
+            "replace" => client
+                .modify_order(modify(spot, "O-REST", vid(700), None, Some("76.500000000")))
+                .unwrap(),
+            _ => submit_list(
+                &client,
+                &cache,
+                &bids_first_ladder("L", spot),
+                mass_params(),
+            ),
+        }
+        eventually(|| rpc.sent().len() == 1).await;
+        let signature = tx_signature(&rpc.sent()[0]);
+        assert!(feed.send(failed(&signature, code)));
+        eventually(|| client.in_flight() == 0 && client.task_count() == HINTED_TASKS).await;
+        assert!(!drained_orders(&mut rx).is_empty(), "{op} {code}");
+        capture_logs();
+        assert!(feed.notify(&signature, TX_SLOT + 1, Vec::new()));
+        tokio::time::sleep(A_LITTLE).await;
+        assert!(drained_orders(&mut rx).is_empty(), "{op} {code}");
+        assert_eq!(
+            errors_holding("[log:renotified]"),
+            [renotified(&signature, TX_SLOT + 1, TX_SLOT)],
+            "{op} {code}"
+        );
+    }
+
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let (client, mut rx, cache, feed) = hinted_with_an_order_on_chain(&rpc).await;
+    rpc.push_send(Err(SendError::Definitive {
+        reason: "refused".to_string(),
+        err: None,
+    }));
+    let order = ioc_buy("O-IOC", spot, qty());
+    submit(&client, &cache, &order);
+    eventually(|| client.in_flight() == 0 && client.task_count() == HINTED_TASKS).await;
+    assert_eq!(
+        rejected_reason(&drained_orders(&mut rx), order.client_order_id()),
+        "refused"
+    );
+    let signature = tx_signature(&rpc.sent()[0]);
+    capture_logs();
+    for slot in [TX_SLOT, TX_SLOT + 1] {
+        assert!(feed.notify(&signature, slot, Vec::new()));
+        tokio::time::sleep(A_LITTLE).await;
+        assert!(drained_orders(&mut rx).is_empty(), "at {slot}");
+        assert_eq!(errors_holding("[log:renotified]"), Vec::<String>::new());
+    }
+}
+
+/// Spec §1.8, §1.9 Table and Read, §2.1, the account read a slot ahead of
+/// the order-state read: at `connect` the account read shows instrument 0's
+/// `SpotOrders` row, and the order-state read after it, one level behind,
+/// shows neither the row nor an order. That read is the table: no entry,
+/// `base` the read's. The first pass finds the instrument with no entry, no
+/// row in the ClientPrimary account the client last read (the order-state
+/// read's) and no open placement: it drops `base` and reads nothing. No
+/// order event, no report, no `error`.
+#[tokio::test(start_paused = true)]
+async fn a_row_the_account_read_shows_ahead_of_the_order_state_read_makes_no_entry() {
+    let primary = primary_address().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    script_order_state_row_kept(&rpc, &primary, 900, 5_000, &[]);
+    rpc.set_event_lead(1);
+    let usdc = token_row(USDC_TOKEN_ID, 12_340_000);
+    let with_row = client_primary_bytes(&[usdc, spot_orders_row(1)]);
+    let without_row = client_primary_bytes(&[usdc]);
+    // After the account read's first round the row stays; after its second,
+    // the order-state read that follows finds none.
+    rpc.land_after_reads_of(
+        &primary,
+        vec![
+            vec![(primary.clone(), with_row)],
+            vec![(primary.clone(), without_row)],
+        ],
+    );
+    capture_logs();
+    let (mut client, mut rx, _cache) = test_client(rpc.clone());
+    client.connect().await.expect("connect");
+    assert_eq!(account_states(&drain(&mut rx)).len(), 1);
+    assert_eq!(client.last_read_slot(), 901);
+    assert_eq!(rpc.account_state_calls().len(), 2);
+    assert_eq!(rpc.order_state_reads(), 1);
+    let table = client.table();
+    assert!(table.entries.is_empty(), "{table:?}");
+    assert_eq!(table.base, BTreeMap::from([(0, (900, 5_000))]));
+
+    tokio::time::sleep(PASS + A_LITTLE).await;
+    let table = client.table();
+    assert!(
+        table.entries.is_empty() && table.base.is_empty(),
+        "{table:?}"
+    );
+    assert_eq!(rpc.order_state_reads(), 1);
+    let (reports, orders) = drained_reports(&mut rx);
+    assert!(
+        reports.is_empty() && orders.is_empty(),
+        "{reports:?} {orders:?}"
+    );
+    assert_eq!(errors_holding(""), Vec::<String>::new());
+}
+
+/// Spec §1.9 Apply, Hint, Settle, Re-base, §7: another party's swap that
+/// fills our resting bid 700 for 0.01, applied from its notification at
+/// 905: `OrderFilled`, trade id `0-5001-M`. Its block is dropped: the read
+/// at 906 holds 0.06 of the order, and its settle re-bases the entry to it,
+/// with the order's report, and drops the signature from the applied ones.
+/// The swap lands again at 910, its lines past the read's head: its
+/// notification is handed over and applied where it lands, a second
+/// `OrderFilled` with the trade id of its own fill line, and no
+/// `[log:renotified]` line. The reads after it agree with the table.
+#[tokio::test(start_paused = true)]
+async fn a_fill_reported_below_commitment_that_lands_again_after_a_settle_is_applied_where_it_lands(
+) {
+    let primary = primary_address().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let (client, mut rx, _cache, feed) = hinted_with_an_order_on_chain(&rpc).await;
+    assert!(feed.notify("SWAP", 905, swap_logs(700, 0, 10_000_000, 56, 5_000, false)));
+    eventually(|| client.table().entries[&(0, 700)].remaining == 50_000_000).await;
+    eventually(|| client.task_count() == HINTED_TASKS).await;
+    let first = maker_usdc("0-5001-M", "0.010000000", PX, "-0.00005600 USDC");
+    assert_eq!(fills_shown(&drained_orders(&mut rx)), [first]);
+
+    // The block is dropped: 0.06 of the order rests, the sequence past 5 001.
+    script_order_state(&rpc, &primary, 906, 5_100, &[(700, 0, 60_000_000, PX_RAW)]);
+    // 5 s: a read at 906. 10 s: its settle re-bases.
+    tokio::time::sleep(2 * PASS + A_LITTLE).await;
+    let (reports, orders) = drained_reports(&mut rx);
+    assert!(orders.is_empty(), "{orders:?}");
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert_eq!(client.table().entries[&(0, 700)].remaining, 60_000_000);
+    assert_eq!(client.table().base[&0], (906, 5_100));
+
+    // The swap lands again at 910, its fill line at 5 201; the chain's reads
+    // from 911 on hold what it left.
+    capture_logs();
+    script_order_state(&rpc, &primary, 911, 5_204, &[(700, 0, 50_000_000, PX_RAW)]);
+    assert!(feed.notify("SWAP", 910, swap_logs(700, 0, 10_000_000, 56, 5_200, false)));
+    eventually(|| client.table().entries[&(0, 700)].remaining == 50_000_000).await;
+    eventually(|| client.task_count() == HINTED_TASKS).await;
+    let events = drained_orders(&mut rx);
+    assert_eq!(shape(&events), [("Filled", vid(700))]);
+    let second = maker_usdc("0-5201-M", "0.010000000", PX, "-0.00005600 USDC");
+    assert_eq!(fills_shown(&events), [second]);
+    assert_eq!(errors_holding("[log:renotified]"), Vec::<String>::new());
+    assert_eq!(rpc.transaction_calls(), Vec::<String>::new());
+
+    // 15 s: the read at 907 agrees as of its head. 20 s: the read at 911,
+    // past the second fill, agrees.
+    tokio::time::sleep(2 * PASS).await;
+    let (reports, orders) = drained_reports(&mut rx);
+    assert!(
+        reports.is_empty() && orders.is_empty(),
+        "{reports:?} {orders:?}"
+    );
+    let table = client.table();
+    assert_eq!(table.entries[&(0, 700)].remaining, 50_000_000);
+    assert_eq!(table.base[&0], (911, 5_204));
+    let trade_ids: Vec<String> = client
+        .generate_fill_reports(fill_reports(None, None, None, None))
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r.trade_id.to_string())
+        .collect();
+    assert_eq!(trade_ids, ["0-5001-M", "0-5201-M"]);
 }
 
 /// Spec §1.9 Hint, Apply, the take-off wait: one full notification of

@@ -392,7 +392,8 @@ pub struct DeriverseExecClientConfig {
     pub program_id: Option<String>,    // default PROGRAM_ID (mainnet)
     pub program_version: Option<u32>,  // default PROGRAM_VERSION (mainnet)
     pub commitment: Commitment,
-    pub http_timeout_secs: u64, // 0 is Err at connect (§2.5)
+    pub event_commitment: Option<Commitment>, // spec §2.1; None = commitment
+    pub http_timeout_secs: u64,               // 0 is Err at connect (§2.5)
     pub priority_fee_microlamports: u64,
     pub compute_unit_limit: u32,         // budget includes crank CU (§4)
     pub signature_poll_interval_ms: u64, // 0 is read as 1 (§2.5)
@@ -416,6 +417,7 @@ impl Default for DeriverseExecClientConfig {
             program_id: None,
             program_version: None,
             commitment: Commitment::Confirmed,
+            event_commitment: None,
             http_timeout_secs: 15,
             priority_fee_microlamports: 1_000,
             compute_unit_limit: 400_000,
@@ -487,17 +489,25 @@ impl DeriverseExecClientConfig {
 
     /// The HTTP client of this config's endpoint, authenticated by the key
     /// of `api_key_path` when `rpc_url` is set; its first send skips
-    /// preflight with `skip_preflight`. `Err` when `rpc_url` is not
-    /// an absolute `http` or `https` URL, at an `http_timeout_secs` of 0,
-    /// and at `Commitment::Processed`:
-    /// the expiry proof (spec Invariant 5) reads the block height at this
-    /// commitment and holds on a finalized bank, and the node refuses
-    /// `getTransaction` below `confirmed`.
+    /// preflight with `skip_preflight`; its first send's preflight and the
+    /// account-state read at `effective_event_commitment()` (spec §2.1).
+    /// `Err` when `rpc_url` is not an absolute `http` or `https` URL, at an
+    /// `http_timeout_secs` of 0, at `Commitment::Processed`: the expiry
+    /// proof (spec Invariant 5) reads the block height at this commitment
+    /// and holds on a finalized bank, and the node refuses `getTransaction`
+    /// below `confirmed`; and at an `event_commitment` above `commitment`.
     pub fn rpc_client(&self) -> anyhow::Result<DeriverseRpcClient> {
         anyhow::ensure!(
             self.commitment != Commitment::Processed,
             "DeriverseExecClientConfig.commitment is processed: execution reads at confirmed \
              or finalized"
+        );
+        let event_commitment = self.effective_event_commitment();
+        anyhow::ensure!(
+            event_commitment <= self.commitment,
+            "DeriverseExecClientConfig.event_commitment {} is above commitment {}",
+            event_commitment.as_str(),
+            self.commitment.as_str()
         );
         let client = DeriverseRpcClient::new(
             self.effective_rpc_url(),
@@ -506,13 +516,16 @@ impl DeriverseExecClientConfig {
             self.http_timeout_secs,
             load_api_key(self.rpc_key_path()?)?,
         )?;
-        Ok(client.with_skip_preflight(self.skip_preflight))
+        Ok(client
+            .with_skip_preflight(self.skip_preflight)
+            .with_event_commitment(event_commitment))
     }
 
     /// The HTTP client of the send endpoint (spec §1.6 steps 6 and 7) when
     /// `send_rpc_url` is set, authenticated by the key of
     /// `send_api_key_path`; its first send skips preflight with
-    /// `skip_preflight`. `None` when `send_rpc_url` is not set: the client
+    /// `skip_preflight`, else is preflighted at
+    /// `effective_event_commitment()`. `None` when `send_rpc_url` is not set: the client
     /// of [`Self::rpc_client`] sends. `Err` when `send_api_key_path` is set
     /// and `send_rpc_url` is not, when `send_rpc_url` is not an absolute
     /// `http` or `https` URL, and at an `http_timeout_secs` of 0.
@@ -529,17 +542,21 @@ impl DeriverseExecClientConfig {
             self.http_timeout_secs,
             load_api_key(key_path)?,
         )?;
-        Ok(Some(client.with_skip_preflight(self.skip_preflight)))
+        Ok(Some(
+            client
+                .with_skip_preflight(self.skip_preflight)
+                .with_event_commitment(self.effective_event_commitment()),
+        ))
     }
 
     /// The websocket client of this config's endpoint, for the client's
-    /// log subscription (spec §1.9 Hint), authenticated by the key of
-    /// `api_key_path` when `ws_url` is set. `Err` when `ws_url` is not an
-    /// absolute `ws` or `wss` URL.
+    /// log subscription (spec §1.9 Hint), at `effective_event_commitment()`
+    /// (spec §2.1), authenticated by the key of `api_key_path` when `ws_url`
+    /// is set. `Err` when `ws_url` is not an absolute `ws` or `wss` URL.
     pub fn subscription_client(&self) -> anyhow::Result<DeriverseRpcSubscriptionClient> {
         DeriverseRpcSubscriptionClient::new(
             self.effective_ws_url(),
-            self.commitment,
+            self.effective_event_commitment(),
             load_api_key(self.ws_key_path()?)?,
         )
     }
@@ -565,6 +582,11 @@ impl DeriverseExecClientConfig {
     #[must_use]
     pub fn effective_program_version(&self) -> u32 {
         self.program_version.unwrap_or(PROGRAM_VERSION)
+    }
+    /// `event_commitment`, else `commitment` (spec §2.1, §2.5).
+    #[must_use]
+    pub fn effective_event_commitment(&self) -> Commitment {
+        self.event_commitment.unwrap_or(self.commitment)
     }
     /// Wire leverage byte: None ⇒ 0 = venue max (spec §1.4).
     #[must_use]
@@ -824,7 +846,7 @@ mod tests {
     /// The expiry proof reads the block height at this commitment, and it
     /// is a proof only on a finalized bank; the node also refuses
     /// `getTransaction` at `processed`. The data feed is a latency hint and
-    /// may read there.
+    /// may read there. The event level is not refused.
     #[test]
     fn the_exec_config_builds_no_client_at_processed() {
         for (commitment, builds) in [
@@ -851,6 +873,93 @@ mod tests {
             ..Default::default()
         };
         assert!(data.rpc_client().is_ok());
+
+        let events_at_processed = DeriverseExecClientConfig {
+            commitment: Commitment::Confirmed,
+            event_commitment: Some(Commitment::Processed),
+            ..Default::default()
+        };
+        assert!(events_at_processed.rpc_client().is_ok());
+        assert!(events_at_processed.subscription_client().is_ok());
+        let with_a_send_endpoint = DeriverseExecClientConfig {
+            send_rpc_url: Some("https://send.example".to_string()),
+            ..events_at_processed
+        };
+        assert!(matches!(
+            with_a_send_endpoint.send_rpc_client(),
+            Ok(Some(_))
+        ));
+        let err = DeriverseExecClientConfig {
+            commitment: Commitment::Processed,
+            event_commitment: Some(Commitment::Confirmed),
+            ..Default::default()
+        }
+        .rpc_client()
+        .map(|_| ())
+        .expect_err("processed");
+        assert!(err.to_string().contains("processed"), "{err}");
+    }
+
+    /// Spec §2.1, §2.5: `event_commitment` is the `commitment` unless set.
+    #[test]
+    fn event_commitment_is_the_commitment_unless_set() {
+        for c in [
+            Commitment::Processed,
+            Commitment::Confirmed,
+            Commitment::Finalized,
+        ] {
+            let exec = DeriverseExecClientConfig {
+                commitment: c,
+                ..Default::default()
+            };
+            assert_eq!(exec.effective_event_commitment(), c, "{c:?}");
+        }
+        for (commitment, event, effective) in [
+            (
+                Commitment::Confirmed,
+                Commitment::Processed,
+                Commitment::Processed,
+            ),
+            (
+                Commitment::Finalized,
+                Commitment::Confirmed,
+                Commitment::Confirmed,
+            ),
+        ] {
+            let exec = DeriverseExecClientConfig {
+                commitment,
+                event_commitment: Some(event),
+                ..Default::default()
+            };
+            assert_eq!(exec.effective_event_commitment(), effective);
+        }
+    }
+
+    /// Spec §2.1: the levels are ordered, `processed` the lowest; the HTTP
+    /// client is refused at an `event_commitment` above `commitment`.
+    #[test]
+    fn an_event_commitment_above_the_commitment_builds_no_client() {
+        let err = DeriverseExecClientConfig {
+            commitment: Commitment::Confirmed,
+            event_commitment: Some(Commitment::Finalized),
+            ..Default::default()
+        }
+        .rpc_client()
+        .map(|_| ())
+        .expect_err("above");
+        assert!(err.to_string().contains("event_commitment"), "{err}");
+        for (commitment, event) in [
+            (Commitment::Finalized, Commitment::Confirmed),
+            (Commitment::Finalized, Commitment::Finalized),
+            (Commitment::Confirmed, Commitment::Processed),
+        ] {
+            let exec = DeriverseExecClientConfig {
+                commitment,
+                event_commitment: Some(event),
+                ..Default::default()
+            };
+            assert!(exec.rpc_client().is_ok(), "{commitment:?} {event:?}");
+        }
     }
 
     /// Nautilus's HTTP client ends a request at `now + timeout`: at zero
@@ -1290,6 +1399,7 @@ mod tests {
         assert!(!e.memo_tag);
         assert_eq!((e.send_rpc_url, e.send_api_key_path), (None, None));
         assert!(!e.skip_preflight);
+        assert_eq!(e.event_commitment, None);
     }
 
     #[test]

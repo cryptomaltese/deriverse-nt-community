@@ -143,6 +143,10 @@ pub type TransactionRead = (u64, Option<serde_json::Value>, Vec<String>, Option<
 /// One `getSignaturesForAddress` entry: `(signature, slot, err)`.
 pub type SignatureEntry = (String, u64, Option<serde_json::Value>);
 
+/// Solana JSON-RPC reads and sends. Every method that names a level names
+/// the client's `commitment`, but `send_transaction`'s preflight and
+/// `get_multiple_accounts_at_event`, which name its `event_commitment` (spec
+/// §2.1).
 #[async_trait::async_trait]
 pub trait SolanaRpc: Send + Sync {
     /// `getAccountInfo` with `encoding: base64+zstd` (+ optional dataSlice).
@@ -192,8 +196,8 @@ pub trait SolanaRpc: Send + Sync {
         signature: &str,
     ) -> anyhow::Result<(u64, Option<SignatureStatus>)>;
     /// `sendTransaction`: a first send (spec §1.6 step 6), base64,
-    /// skipPreflight = false at the client's commitment, or skipPreflight =
-    /// true alone on a client built to skip it.
+    /// skipPreflight = false at the client's `event_commitment`, or
+    /// skipPreflight = true alone on a client built to skip it.
     async fn send_transaction(&self, tx_base64: &str) -> Result<String, SendError>;
     /// `sendTransaction` of a transaction already sent (base64,
     /// skipPreflight = true, maxRetries = 0): a resend (spec §1.6 step 7),
@@ -207,10 +211,17 @@ pub trait SolanaRpc: Send + Sync {
     /// list, and an executed transaction's recorded logs are never empty
     /// (each top-level instruction logs its `invoke`).
     async fn get_transaction(&self, signature: &str) -> anyhow::Result<Option<TransactionRead>>;
-    /// `getMultipleAccounts`: `(context.slot, accounts)`, the accounts in
-    /// the order asked and all at that one slot; `None` for an account that
-    /// does not exist.
+    /// `getMultipleAccounts` at the client's `commitment`: `(context.slot,
+    /// accounts)`, the accounts in the order asked and all at that one slot;
+    /// `None` for an account that does not exist.
     async fn get_multiple_accounts(
+        &self,
+        pubkeys: &[String],
+    ) -> anyhow::Result<(u64, Vec<Option<Vec<u8>>>)>;
+    /// `getMultipleAccounts` at the client's `event_commitment`: the rounds
+    /// of the spec §1.8 account-state read; as
+    /// [`Self::get_multiple_accounts`] otherwise.
+    async fn get_multiple_accounts_at_event(
         &self,
         pubkeys: &[String],
     ) -> anyhow::Result<(u64, Vec<Option<Vec<u8>>>)>;

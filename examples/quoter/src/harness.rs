@@ -9,6 +9,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::Duration;
 
+use deriverse_nt::common::enums::Commitment;
 use deriverse_nt::config::{DeriverseDataClientConfig, DeriverseExecClientConfig, EndpointArgs};
 use deriverse_nt::factories::{DeriverseDataClientFactory, DeriverseExecutionClientFactory};
 use nautilus_common::cache::Cache;
@@ -32,8 +33,8 @@ const TRADER_ID: &str = "DRV-QUOTER-001";
 
 /// The execution client's config for `keypair`: the adapter's defaults,
 /// the send endpoint of `send`, and with `cfg` (a `run`) its compute-unit
-/// limit and price, its blockhash refresh, its signature poll interval and
-/// its `skip_preflight`.
+/// limit and price, its blockhash refresh, its signature poll interval, its
+/// `skip_preflight` and its `event_commitment`.
 #[must_use]
 pub fn exec_config(
     keypair: &Path,
@@ -52,18 +53,30 @@ pub fn exec_config(
         exec.blockhash_refresh_ms = cfg.blockhash_refresh_ms;
         exec.signature_poll_interval_ms = cfg.signature_poll_interval_ms;
         exec.skip_preflight = cfg.skip_preflight;
+        exec.event_commitment = Some(cfg.event_commitment);
     }
     exec
 }
 
-/// The node: the data client, with `reference` the data clients it adds
-/// (`Reference::add_clients`), and with `exec` the execution client.
+/// The data client's config: the adapter's defaults, and with `cfg` (a
+/// `run`) its `data_commitment`.
+#[must_use]
+pub fn data_config(cfg: Option<&Config>) -> DeriverseDataClientConfig {
+    DeriverseDataClientConfig {
+        commitment: cfg.map_or(Commitment::Confirmed, |c| c.data_commitment),
+        ..Default::default()
+    }
+}
+
+/// The node: the data client of `data`, with `reference` the data clients
+/// it adds (`Reference::add_clients`), and with `exec` the execution client.
 pub fn build_node(
     endpoint: &EndpointArgs,
+    data: DeriverseDataClientConfig,
     exec: Option<DeriverseExecClientConfig>,
     reference: Option<&dyn Reference>,
 ) -> anyhow::Result<LiveNode> {
-    let data_config = DeriverseDataClientConfig::default().with_endpoint(endpoint);
+    let data_config = data.with_endpoint(endpoint);
     eprintln!("data {}", data_config.endpoints()?);
     let mut builder = LiveNode::builder(TraderId::from(TRADER_ID), Environment::Live)?
         .with_name("drv-quoter".to_string())
@@ -379,6 +392,72 @@ mod tests {
             exec_config(key, None, &none).signature_poll_interval_ms,
             DeriverseExecClientConfig::default().signature_poll_interval_ms
         );
+    }
+
+    /// The config's `event_commitment` reaches the execution client of
+    /// `run`, its `data_commitment` the data client of `run`; `rebalance` and
+    /// `cancel-all` take the adapter's defaults.
+    #[test]
+    fn the_commitment_keys_reach_the_execution_and_the_data_client() {
+        let key = Path::new("/w/key.json");
+        let none = SendArgs::default();
+        let example = include_str!("../config/example.toml");
+        let text = example
+            .replace(
+                "event_commitment = \"confirmed\"",
+                "event_commitment = \"processed\"",
+            )
+            .replace(
+                "data_commitment = \"confirmed\"",
+                "data_commitment = \"processed\"",
+            );
+        assert_ne!(text, example);
+        let cfg = crate::config::parse(&text).expect("config");
+        assert_eq!(
+            exec_config(key, Some(&cfg), &none).event_commitment,
+            Some(Commitment::Processed)
+        );
+        assert_eq!(data_config(Some(&cfg)).commitment, Commitment::Processed);
+        let cfg = crate::config::parse(example).expect("config");
+        assert_eq!(
+            exec_config(key, Some(&cfg), &none).event_commitment,
+            Some(Commitment::Confirmed)
+        );
+        assert_eq!(data_config(Some(&cfg)).commitment, Commitment::Confirmed);
+        assert_eq!(exec_config(key, None, &none).event_commitment, None);
+        assert_eq!(data_config(None).commitment, Commitment::Confirmed);
+    }
+
+    /// The quoter adds no check of the two levels: `event_commitment =
+    /// "finalized"` parses, and the adapter refuses the execution client's
+    /// config it gives where it refuses one, at its RPC client (an
+    /// `event_commitment` above its `commitment`, `confirmed`); the other
+    /// two words build it.
+    #[test]
+    fn an_event_commitment_above_confirmed_parses_and_the_adapter_refuses_it() {
+        let key = Path::new("/w/key.json");
+        let none = SendArgs::default();
+        let example = include_str!("../config/example.toml");
+        for (word, builds) in [
+            ("finalized", false),
+            ("processed", true),
+            ("confirmed", true),
+        ] {
+            let text = example.replace(
+                "event_commitment = \"confirmed\"",
+                &format!("event_commitment = \"{word}\""),
+            );
+            let cfg = crate::config::parse(&text).expect(word);
+            let exec = exec_config(key, Some(&cfg), &none);
+            assert_eq!(exec.commitment, Commitment::Confirmed, "{word}");
+            match exec.rpc_client() {
+                Ok(_) => assert!(builds, "{word}"),
+                Err(e) => {
+                    assert!(!builds, "{word}: {e:#}");
+                    assert!(format!("{e:#}").contains("event_commitment"), "{e:#}");
+                }
+            }
+        }
     }
 
     /// The send endpoint's flags reach the execution client of every

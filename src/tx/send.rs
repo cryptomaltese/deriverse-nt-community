@@ -124,8 +124,9 @@ pub struct TxLedger<K: Eq + Hash + Clone> {
 
 #[derive(Debug)]
 struct Records<K> {
-    /// Each record, and whether it is marked terminal.
-    by_key: HashMap<K, (TxRecord, bool)>,
+    /// Each record, whether it is marked terminal, and the slot of the
+    /// outcome it was marked by ([`TxLedger::resolved_slot`]).
+    by_key: HashMap<K, (TxRecord, bool, Option<u64>)>,
     /// The highest block height shown to the ledger; it only grows.
     block_height: u64,
 }
@@ -153,7 +154,7 @@ impl<K> Records<K> {
         self.block_height = self.block_height.max(block_height);
         let height = self.block_height;
         self.by_key
-            .retain(|_, (r, terminal)| stays(r, *terminal, height));
+            .retain(|_, (r, terminal, _)| stays(r, *terminal, height));
     }
 }
 
@@ -177,7 +178,7 @@ impl<K: Eq + Clone> Records<K> {
         );
         self.by_key
             .iter()
-            .find(|(k, (r, terminal))| {
+            .find(|(k, (r, terminal, _))| {
                 *k != key && r.signature == record.signature && stays(r, *terminal, height)
             })
             .map(|(k, _)| Refusal::Identical(k.clone()))
@@ -262,7 +263,7 @@ impl<K: Eq + Hash + Clone> TxLedger<K> {
         if let Some(refusal) = refusal {
             return Err(refusal);
         }
-        inner.by_key.insert(key, (record, false));
+        inner.by_key.insert(key, (record, false, None));
         Ok(())
     }
 
@@ -275,16 +276,21 @@ impl<K: Eq + Hash + Clone> TxLedger<K> {
     }
 
     pub fn bind_order_id(&self, key: &K, venue_order_id: i64) {
-        if let Some((r, _)) = self.inner.lock().expect("ledger lock").by_key.get_mut(key) {
+        if let Some((r, _, _)) = self.inner.lock().expect("ledger lock").by_key.get_mut(key) {
             r.venue_order_id = Some(venue_order_id);
         }
     }
 
     /// Mark the key's record terminal: [`Self::entries`] omits it, and it
     /// stays until a block-height read passes its `last_valid_block_height`.
-    pub fn mark_terminal(&self, key: &K) {
-        if let Some((_, terminal)) = self.inner.lock().expect("ledger lock").by_key.get_mut(key) {
+    /// It holds `slot`, the slot of the outcome it resolved by (`None`: an
+    /// outcome with no slot), for the `[log:renotified]` line; removed with
+    /// it.
+    pub fn mark_terminal(&self, key: &K, slot: Option<u64>) {
+        let mut inner = self.inner.lock().expect("ledger lock");
+        if let Some((_, terminal, resolved)) = inner.by_key.get_mut(key) {
             *terminal = true;
+            *resolved = slot;
         }
     }
 
@@ -302,7 +308,7 @@ impl<K: Eq + Hash + Clone> TxLedger<K> {
             .expect("ledger lock")
             .by_key
             .remove(key)
-            .map(|(r, _)| r)
+            .map(|(r, _, _)| r)
     }
 
     #[must_use]
@@ -312,14 +318,31 @@ impl<K: Eq + Hash + Clone> TxLedger<K> {
             .expect("ledger lock")
             .by_key
             .get(key)
-            .map(|(r, _)| r.clone())
+            .map(|(r, _, _)| r.clone())
     }
 
     /// A record, terminal or not, holds `signature`.
     #[must_use]
     pub fn holds_signature(&self, signature: &str) -> bool {
         let inner = self.inner.lock().expect("ledger lock");
-        inner.by_key.values().any(|(r, _)| r.signature == signature)
+        inner
+            .by_key
+            .values()
+            .any(|(r, _, _)| r.signature == signature)
+    }
+
+    /// The slot a terminal record of `signature` holds
+    /// ([`Self::mark_terminal`]); `None` for no record, a record not
+    /// terminal, or one marked with no slot. For the `[log:renotified]`
+    /// line; removed with it.
+    #[must_use]
+    pub fn resolved_slot(&self, signature: &str) -> Option<u64> {
+        let inner = self.inner.lock().expect("ledger lock");
+        inner
+            .by_key
+            .values()
+            .find(|(r, terminal, _)| *terminal && r.signature == signature)
+            .and_then(|(_, _, slot)| *slot)
     }
 
     /// Every entry not marked terminal, in no particular order.
@@ -330,8 +353,8 @@ impl<K: Eq + Hash + Clone> TxLedger<K> {
             .expect("ledger lock")
             .by_key
             .iter()
-            .filter(|(_, (_, terminal))| !terminal)
-            .map(|(k, (r, _))| (k.clone(), r.clone()))
+            .filter(|(_, (_, terminal, _))| !terminal)
+            .map(|(k, (r, _, _))| (k.clone(), r.clone()))
             .collect()
     }
 
@@ -344,7 +367,7 @@ impl<K: Eq + Hash + Clone> TxLedger<K> {
             .expect("ledger lock")
             .by_key
             .iter()
-            .map(|(k, (r, terminal))| (k.clone(), r.clone(), *terminal))
+            .map(|(k, (r, terminal, _))| (k.clone(), r.clone(), *terminal))
             .collect()
     }
 
@@ -365,8 +388,9 @@ impl<K: Eq + Hash + Clone> TxLedger<K> {
 /// answering node, at processed slot ≥ slot_A + this margin, has itself
 /// rooted through slot_A.
 ///
-/// The execution client reads at `confirmed` or `finalized`, which are one
-/// level with the root (agave v4.4.2 `core/src/commitment_service.rs:184-205`;
+/// The proof's reads are at the execution client's `commitment`,
+/// `confirmed` or `finalized`, which are one level with the root (agave
+/// v4.4.2 `core/src/commitment_service.rs:184-205`;
 /// the root is the highest finalized block, `votor/src/event_handler.rs:927-990`).
 /// So the height proof is read on a finalized bank: every block ≤ lvbh is
 /// final when slot_A is recorded, and the searched read finds a rooted
@@ -997,6 +1021,12 @@ mod tests {
         ) -> anyhow::Result<(u64, Vec<Option<Vec<u8>>>)> {
             unimplemented!("not used")
         }
+        async fn get_multiple_accounts_at_event(
+            &self,
+            _p: &[String],
+        ) -> anyhow::Result<(u64, Vec<Option<Vec<u8>>>)> {
+            unimplemented!("not used")
+        }
         async fn get_signatures_for_address(
             &self,
             _a: &str,
@@ -1256,6 +1286,12 @@ mod tests {
         ) -> anyhow::Result<(u64, Vec<Option<Vec<u8>>>)> {
             unimplemented!("not used")
         }
+        async fn get_multiple_accounts_at_event(
+            &self,
+            _p: &[String],
+        ) -> anyhow::Result<(u64, Vec<Option<Vec<u8>>>)> {
+            unimplemented!("not used")
+        }
         async fn get_signatures_for_address(
             &self,
             _a: &str,
@@ -1385,6 +1421,12 @@ mod tests {
             Ok(None)
         }
         async fn get_multiple_accounts(
+            &self,
+            _p: &[String],
+        ) -> anyhow::Result<(u64, Vec<Option<Vec<u8>>>)> {
+            unimplemented!("not used")
+        }
+        async fn get_multiple_accounts_at_event(
             &self,
             _p: &[String],
         ) -> anyhow::Result<(u64, Vec<Option<Vec<u8>>>)> {
@@ -1620,6 +1662,12 @@ mod tests {
                 }))
         }
         async fn get_multiple_accounts(
+            &self,
+            _p: &[String],
+        ) -> anyhow::Result<(u64, Vec<Option<Vec<u8>>>)> {
+            unimplemented!("not used")
+        }
+        async fn get_multiple_accounts_at_event(
             &self,
             _p: &[String],
         ) -> anyhow::Result<(u64, Vec<Option<Vec<u8>>>)> {
@@ -2444,6 +2492,12 @@ mod tests {
         ) -> anyhow::Result<(u64, Vec<Option<Vec<u8>>>)> {
             unimplemented!("not used")
         }
+        async fn get_multiple_accounts_at_event(
+            &self,
+            _p: &[String],
+        ) -> anyhow::Result<(u64, Vec<Option<Vec<u8>>>)> {
+            unimplemented!("not used")
+        }
         async fn get_signatures_for_address(
             &self,
             _a: &str,
@@ -2566,6 +2620,12 @@ mod tests {
             )))
         }
         async fn get_multiple_accounts(
+            &self,
+            _p: &[String],
+        ) -> anyhow::Result<(u64, Vec<Option<Vec<u8>>>)> {
+            unimplemented!("not used")
+        }
+        async fn get_multiple_accounts_at_event(
             &self,
             _p: &[String],
         ) -> anyhow::Result<(u64, Vec<Option<Vec<u8>>>)> {
@@ -2721,7 +2781,7 @@ mod tests {
         ledger
             .insert_before_send("pending", record("p", 100))
             .unwrap();
-        ledger.mark_terminal(&"done");
+        ledger.mark_terminal(&"done", None);
         assert_eq!(
             ledger.entries().iter().map(|(k, _)| *k).collect::<Vec<_>>(),
             ["pending"]
@@ -2754,12 +2814,33 @@ mod tests {
         );
 
         ledger.insert_before_send("late", record("l", 300)).unwrap();
-        ledger.mark_terminal(&"late");
+        ledger.mark_terminal(&"late", None);
         ledger.prune_passed(300);
         assert!(ledger.get(&"late").is_some(), "height 300 = lvbh");
         ledger.prune_passed(301);
         assert!(ledger.get(&"late").is_none());
         assert!(ledger.get(&"pending").is_some());
+    }
+
+    /// A record marked terminal holds the slot of the outcome it resolved
+    /// by, while it stays; one marked with none, one not terminal and no
+    /// record hold none.
+    #[test]
+    fn a_terminal_record_holds_the_slot_it_resolved_at() {
+        let ledger: TxLedger<&str> = TxLedger::new();
+        for (key, signature) in [("a", "S1"), ("b", "S2"), ("c", "S3")] {
+            ledger
+                .insert_before_send(key, record(signature, 1_000))
+                .unwrap();
+        }
+        ledger.mark_terminal(&"a", Some(905));
+        ledger.mark_terminal(&"b", None);
+        assert_eq!(ledger.resolved_slot("S1"), Some(905));
+        assert_eq!(ledger.resolved_slot("S2"), None);
+        assert_eq!(ledger.resolved_slot("S3"), None, "not terminal");
+        assert_eq!(ledger.resolved_slot("S9"), None, "no record");
+        ledger.prune_passed(1_001);
+        assert_eq!(ledger.resolved_slot("S1"), None, "pruned");
     }
 
     /// `refusal` answers what `insert_before_send` of the record under the
@@ -2775,7 +2856,7 @@ mod tests {
             .insert_before_send("flying", record("f", 100))
             .unwrap();
         ledger.insert_before_send("done", record("d", 100)).unwrap();
-        ledger.mark_terminal(&"done");
+        ledger.mark_terminal(&"done", None);
         ledger.insert_before_send("gone", record("g", 100)).unwrap();
         ledger.prune_terminal(&"gone");
         let identical = |holder| Some(Refusal::Identical(holder));
@@ -2837,7 +2918,7 @@ mod tests {
         // the insert's own height drops it, so neither the query nor the
         // insert refuses.
         ledger.insert_before_send("old", record("o", 200)).unwrap();
-        ledger.mark_terminal(&"old");
+        ledger.mark_terminal(&"old", None);
         assert_eq!(ledger.refusal(&"again", &record("o", 400)), None);
         ledger
             .insert_before_send("again", record("o", 400))
@@ -2852,7 +2933,7 @@ mod tests {
         let ledger: TxLedger<&str> = TxLedger::new();
         ledger.insert_before_send("P", record("p", 100)).unwrap();
         ledger.insert_before_send("H", record("h", 400)).unwrap();
-        ledger.mark_terminal(&"P");
+        ledger.mark_terminal(&"P", None);
         assert_eq!(
             ledger.insert_before_send("late", record("l", 249)),
             Err(Refusal::Expired {
@@ -2874,7 +2955,7 @@ mod tests {
         let ledger: TxLedger<&str> = TxLedger::new();
         ledger.insert_before_send("P", record("p", 100)).unwrap();
         ledger.insert_before_send("H", record("s", 400)).unwrap();
-        ledger.mark_terminal(&"P");
+        ledger.mark_terminal(&"P", None);
         assert_eq!(
             ledger.insert_before_send("X", record("s", 400)),
             Err(Refusal::Identical("H"))

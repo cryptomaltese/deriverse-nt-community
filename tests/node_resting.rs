@@ -12,10 +12,11 @@
 //! The tests named `pinned_…` state what a NautilusTrader 0.69.0 node does
 //! at the two points the spec's §7 carries open: a node that filters
 //! unclaimed external orders, and the node's order of an entry a re-base
-//! removes with no event; and with a re-base's report of an order it holds
-//! closed. They assert what happens, not what should. Those
-//! marked KNOWN BAD end with a fill booked nowhere, or an order that stays
-//! open at the node.
+//! removes with no event; with a re-base's report of an order it holds
+//! closed; and with a fill reported from a notification whose block is
+//! dropped and that lands again. They assert what happens, not what should.
+//! Those marked KNOWN BAD end with a fill booked nowhere or twice, or an
+//! order that stays open at the node.
 
 mod common;
 
@@ -1615,6 +1616,143 @@ async fn pinned_a_re_base_report_of_an_order_the_node_holds_filled_is_ignored() 
         node.kinds,
         ["Initialized", "Submitted", "Accepted", "Filled"]
     );
+}
+
+/// KNOWN BAD, pinned as NautilusTrader 0.69.0 does it (spec §7, an event a
+/// notification reported whose block is dropped): another trader's swap
+/// fills 0.03 of the order, reported from its notification at 907; it never
+/// lands there. The read past it holds the order whole: the re-base's
+/// report, `ACCEPTED` with nothing filled, is below the 0.03 the node
+/// booked, and the node keeps the order `PARTIALLY_FILLED` with 0.03, with
+/// one node `warn` (`Ignoring fill decrease without explicit void evidence
+/// for O-REST: cached=0.030000000, venue=0.000000000`). The
+/// swap then lands at 925, its lines past that read's head: its
+/// notification is a second `OrderFilled`, with the trade id of its own
+/// line, and the node books it too: 0.06 filled where the venue filled
+/// 0.03. The reads after it agree with the client's table.
+#[tokio::test(start_paused = true)]
+async fn pinned_a_fill_whose_block_is_dropped_and_that_lands_again_is_booked_twice() {
+    let _one_node = ONE_NODE.lock().await;
+    let setup = Setup {
+        plan: Plan::Rest,
+        sends: vec![SendScript::confirmed(905, resting_logs(700, 5_000))],
+        ..Default::default()
+    };
+    let Staged {
+        mut node,
+        venue,
+        seen,
+        notes: _,
+        cache,
+    } = stage(setup).await;
+    let at_report = RefCell::new(Vec::new());
+    let ran = play(&mut node, async {
+        until(|| kinds(&seen, CID).contains(&"Accepted")).await;
+        venue.hints("SWAP", 907, &swap_logs(700, PX_RAW, 30_000_000, 5_002));
+        until(|| kinds(&seen, CID).contains(&"Filled")).await;
+        // The block is dropped: the order rests whole past the swap's lines.
+        venue.rests(910, 5_010, &[(700, 0, QTY_RAW, PX_RAW)]);
+        tokio::time::sleep(TWO_PASSES).await;
+        *at_report.borrow_mut() = held(&cache);
+        // The swap lands at 925.
+        let swap = swap_logs(700, PX_RAW, 30_000_000, 5_020);
+        venue.lands("SWAP", 925, &swap);
+        venue.rests(926, 5_023, &[(700, 0, 70_000_000, PX_RAW)]);
+        venue.hints("SWAP", 925, &swap);
+        until(|| fills_of(&seen, CID).len() == 2).await;
+        tokio::time::sleep(TWO_PASSES).await;
+    })
+    .await;
+
+    assert_eq!(
+        kinds(&seen, CID),
+        ["Initialized", "Submitted", "Accepted", "Filled", "Filled"]
+    );
+    assert_eq!(
+        fills(&seen, CID),
+        [
+            maker("0-5003-M", "0.030000000", PX),
+            maker("0-5021-M", "0.030000000", PX)
+        ]
+    );
+    let partly = |filled| {
+        [held_as(
+            CID,
+            STRATEGY,
+            700,
+            OrderStatus::PartiallyFilled,
+            QTY,
+            filled,
+        )]
+    };
+    assert_eq!(at_report.into_inner(), partly("0.030000000"));
+    assert_eq!(held(&cache), partly("0.060000000"));
+    assert_eq!(venue.reads_of("SWAP"), 0, "taken from its notifications");
+    ran.expect("node run");
+    node.dispose();
+}
+
+/// Pinned, as NautilusTrader 0.69.0 does it (spec §7, an event a
+/// notification reported whose block is dropped): the strategy's cancel is
+/// reported from its notification at 906, and the node holds the order
+/// `CANCELED`; it never lands there. The reads past it hold the order: the
+/// re-base makes it an entry again and sends its report, `ACCEPTED`. The
+/// cancel then lands at 915: the scan of the read that lacks the order
+/// reads it and applies it, a second `OrderCanceled` of the order. The node
+/// publishes no second event and keeps the order `CANCELED` with nothing
+/// filled, and no other order is created.
+#[tokio::test(start_paused = true)]
+async fn pinned_a_cancel_whose_block_is_dropped_and_that_lands_again_leaves_the_order_canceled() {
+    let _one_node = ONE_NODE.lock().await;
+    let landed = cancel_logs(700, QTY_RAW, 5_011);
+    let mut cancel = SendScript::confirmed(915, landed);
+    cancel.status = Seq::of([None]);
+    let setup = Setup {
+        plan: Plan::RestThenCancel,
+        sends: vec![SendScript::confirmed(905, resting_logs(700, 5_000)), cancel],
+        holding: Some([0; 4]),
+        ..Default::default()
+    };
+    let Staged {
+        mut node,
+        venue,
+        seen,
+        notes: _,
+        cache,
+    } = stage(setup).await;
+    let signature = RefCell::new(String::new());
+    let ran = play(&mut node, async {
+        until(|| venue.rpc.sent().len() == 2).await;
+        let sent = common::tx_signature(&venue.rpc.sent()[1]);
+        venue.hints(&sent, 906, &cancel_logs(700, QTY_RAW, 5_004));
+        until(|| kinds(&seen, CID).contains(&"Canceled")).await;
+        // The block is dropped: the order rests past the cancel's line.
+        venue.rests(910, 5_010, &[(700, 0, QTY_RAW, PX_RAW)]);
+        tokio::time::sleep(2 * TWO_PASSES).await;
+        // The cancel lands at 915.
+        venue.rests(916, 5_012, &[]);
+        let page = vec![(sent.clone(), 915, None)];
+        venue.rpc.set_signatures(&instr0_pubkey(), page);
+        until(|| venue.reads_of(&sent) == 1).await;
+        tokio::time::sleep(TWO_PASSES).await;
+        *signature.borrow_mut() = sent;
+    })
+    .await;
+
+    assert_eq!(venue.reads_of(&signature.into_inner()), 1, "by the scan");
+    assert_eq!(
+        kinds(&seen, CID),
+        [
+            "Initialized",
+            "Submitted",
+            "Accepted",
+            "PendingCancel",
+            "Canceled"
+        ]
+    );
+    assert_eq!(held(&cache), unfilled(OrderStatus::Canceled));
+    ran.expect("node run");
+    node.dispose();
 }
 
 // ── Spec §1.9 Table, §2.4: an order the node has none for ──

@@ -4,6 +4,15 @@
 
 ### Added
 
+- **`examples/quoter`: the config keys `commitment` and `data_commitment`**, each `processed`,
+  `confirmed` or `finalized`, `confirmed` when absent; any other word refuses the config, naming
+  the key. `commitment` is the execution client's `commitment`, given to the execution client of
+  `run`; the adapter refuses `processed` there when `run` connects, and the quoter adds no check
+  of its own. `data_commitment` is the data client's `commitment`, given to the data client of
+  `dry-run` and `run`. `rebalance` and `cancel-all` take the adapter's defaults for both. In the
+  API: `harness::build_node` takes the data client's config, which `harness::data_config`
+  builds.
+
 - **`submit_order_list` with the parameter `deriverse_mass_replace = true` replaces every order the
   wallet has resting on an instrument by a list of up to 32 post-only orders, in one
   transaction.** The execution client sends the list as one venue instruction 88

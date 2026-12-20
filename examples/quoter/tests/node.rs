@@ -2260,11 +2260,12 @@ async fn ladder_more_refused_mass_cancels_in_a_row_than_the_limit_stop_the_run()
 
 /// List A lands with logs the runtime cut after its third quote's lines:
 /// `OrderAccepted` for its three bids, no event for its three asks. The run
-/// stops with `no_answer` at once (no gap here), not after `answer_wait_s`,
-/// and its exit sends the mass cancel. That one finds no entry in the
-/// client's table (the root README, "A mass cancel acts on the client's
-/// table"); once the order-state read holds A's six orders, the asks come
-/// back as external orders, and the exit's next mass cancel takes all six.
+/// stops with `no_answer` once that has held for about a second of real
+/// time, not after `answer_wait_s`, and its exit sends the mass cancel.
+/// That one finds no entry in the client's table (the root README, "A mass
+/// cancel acts on the client's table"); once the order-state read holds A's
+/// six orders, the asks come back as external orders, and the exit's next
+/// mass cancel takes all six.
 #[tokio::test(start_paused = true)]
 async fn ladder_a_list_landed_in_part_stops_the_run_without_waiting_for_its_answers() {
     let _one_node = ONE_NODE.lock().await;
@@ -2290,7 +2291,7 @@ async fn ladder_a_list_landed_in_part_stops_the_run_without_waiting_for_its_answ
             "the three bids land"
         );
         rests(&run.venue, 906, 5_014, &a, SOL0);
-        assert!(decide_until(stopped).await, "the run stops");
+        assert!(decide_until_real(stopped).await, "the run stops");
         assert!(
             decide_until(|| each_had(&run.seen, 0, 3, "Canceled")).await,
             "the exit's mass cancel takes the three bids"

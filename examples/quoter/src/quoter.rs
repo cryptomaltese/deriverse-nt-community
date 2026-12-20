@@ -62,6 +62,9 @@ const EQUITY_EVERY_NS: u64 = 10_000_000_000;
 const PRICE_EXPONENT: i8 = -9;
 /// How far behind the clock a fill's `ts_event` may be and still date it.
 const FILL_TS_TRUST_NS: u64 = 600_000_000_000;
+/// Ladder mode: how long a list in flight landed in part holds before it
+/// stops the run.
+const PART_LANDED_WAIT_MS: u64 = 1_000;
 
 /// What the strategy hands back to the process when it ends.
 #[derive(Debug, Default)]
@@ -176,19 +179,18 @@ fn part_landed_detail(held_s: f64, orders: usize, answered: usize) -> String {
 /// At a decision at `now_ns`, `part` the list in flight landed in part (its
 /// orders, how many answered; `ListState::part_landed`): `since` is the
 /// time it was first seen so, none once it is not. `Some((held_ns, orders,
-/// answered))` once it has held for `gap_ns` or longer.
+/// answered))` once it has held for `PART_LANDED_WAIT_MS` or longer.
 fn part_landed_stop(
     since: &mut Option<u64>,
     part: Option<(usize, usize)>,
     now_ns: u64,
-    gap_ns: u64,
 ) -> Option<(u64, usize, usize)> {
     let Some((orders, answered)) = part else {
         *since = None;
         return None;
     };
     let held_ns = now_ns.saturating_sub(*since.get_or_insert(now_ns));
-    (held_ns >= gap_ns).then_some((held_ns, orders, answered))
+    (held_ns >= PART_LANDED_WAIT_MS * 1_000_000).then_some((held_ns, orders, answered))
 }
 
 /// Runs `f`; a panic in it comes back as its text.
@@ -975,13 +977,12 @@ impl Quoter {
             answer_wait_s: self.cfg.answer_wait_s,
             duration_s: self.cfg.duration_s,
         };
-        // Ladder mode: a list landed in part for `min_action_gap_ms` stops
+        // Ladder mode: a list landed in part for `PART_LANDED_WAIT_MS` stops
         // the run, before the other stops are read.
-        let gap_ns = self.cfg.min_action_gap_ms * 1_000_000;
         let part = self
             .ladder
             .as_mut()
-            .and_then(|l| part_landed_stop(&mut l.part_since, l.list.part_landed(), now, gap_ns));
+            .and_then(|l| part_landed_stop(&mut l.part_since, l.list.part_landed(), now));
         if let Some((held_ns, orders, answered)) = part {
             let detail = part_landed_detail(held_ns as f64 / 1e9, orders, answered);
             return self.stop(StopReason::NoAnswer, Some(detail));
@@ -2774,30 +2775,31 @@ mod tests {
     }
 
     #[test]
-    fn a_list_landed_in_part_stops_once_it_has_held_for_the_gap() {
+    fn a_list_landed_in_part_stops_once_it_has_held_for_the_wait() {
+        const MS: u64 = 1_000_000;
         let mut since = None;
         // Not in part: no stop, and no time kept.
-        assert_eq!(part_landed_stop(&mut since, None, 10, 5), None);
+        assert_eq!(part_landed_stop(&mut since, None, 10), None);
         assert_eq!(since, None);
-        // First seen at 10: held 0.
-        assert_eq!(part_landed_stop(&mut since, Some((6, 3)), 10, 5), None);
+        // First seen at 10: held 0, no stop; the action gap has no part.
+        assert_eq!(part_landed_stop(&mut since, Some((6, 3)), 10), None);
         assert_eq!(since, Some(10));
-        assert_eq!(part_landed_stop(&mut since, Some((6, 4)), 14, 5), None);
         assert_eq!(
-            part_landed_stop(&mut since, Some((6, 4)), 15, 5),
-            Some((5, 6, 4))
+            part_landed_stop(&mut since, Some((6, 4)), 10 + 999 * MS),
+            None
+        );
+        assert_eq!(
+            part_landed_stop(&mut since, Some((6, 4)), 10 + 1_000 * MS),
+            Some((1_000 * MS, 6, 4))
         );
         // Resolved: the time is dropped; seen again, it counts afresh.
-        assert_eq!(part_landed_stop(&mut since, None, 16, 5), None);
+        assert_eq!(part_landed_stop(&mut since, None, 20 * 1_000 * MS), None);
         assert_eq!(since, None);
-        assert_eq!(part_landed_stop(&mut since, Some((6, 1)), 20, 5), None);
-        assert_eq!(since, Some(20));
-        // No gap: at once.
-        let mut since = None;
         assert_eq!(
-            part_landed_stop(&mut since, Some((6, 1)), 30, 0),
-            Some((0, 6, 1))
+            part_landed_stop(&mut since, Some((6, 1)), 30 * 1_000 * MS),
+            None
         );
+        assert_eq!(since, Some(30 * 1_000 * MS));
     }
 
     #[test]

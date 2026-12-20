@@ -345,10 +345,11 @@ list denied whole gives it back. `rejected` and `denied` count orders.
 **Stops.** `rejects` counts as Counters says; `no_answer`: a list in flight
 for more than `answer_wait_s` since its send, or, read before every other
 stop, a list in flight that has had an order landed and an order
-unanswered at each decision for `min_action_gap_ms` or longer, counted
-from the first decision that found it so (a list that landed with logs the
-client could not read whole; the root README, "Replacing a ladder"), each
-detail naming its orders and how many are unanswered; `cancel_refused`: c
+unanswered at each decision for the part-landed wait (Constants) or
+longer, counted from the first decision that found it so (a list that
+landed with logs the client could not read whole; the root README,
+"Replacing a ladder"), each detail naming its orders and how many are
+unanswered; `cancel_refused`: c
 is the larger of either side's and the mass cancels refused in a row. A
 mass cancel is refused at the first `OrderCancelRejected` or
 `OrderCancelDenied` (`INFLIGHT_TIMEOUT` aside) of an order of the resting
@@ -679,6 +680,7 @@ With a `[ladder]` table (Ladder mode):
 | `rebalance` order wait, `cancel-all` wait, their start wait | 480 s, 120 s, 120 s |
 | ladder: `MAX_QUOTES`, `TILT_FLAT`, `draw`'s size step | 32, 10 000, 0.000001 SOL |
 | Ladder mode: size step, minimum size | 0.000001 SOL, 0.02 SOL |
+| Ladder mode: part-landed wait (`PART_LANDED_WAIT_MS`) | 1 000 ms |
 | `steer_poll_ms`: default, bounds | 100 ms, 10 to 60 000 ms |
 | steer file's most bytes (`steer::MAX_STEER_BYTES`) | 65 536 |
 | a bid side's most budget (`config::MAX_USDC`) | 10⁹ USDC |

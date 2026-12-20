@@ -318,7 +318,7 @@ events: `steer` per version, `steer_refused` per refusal.
 **A list**: its quotes, bids then asks, nearest first, each a LIMIT GTC
 post-only order of its size at its price, in one `submit_order_list` with
 `params = {"deriverse_mass_replace": true}` (the root README, "Replacing a
-ladder"). A `ladder` event is written at each list sent.
+ladder"). A `ladder` event is written per list decided, before its send.
 
 **List state.** A list is in flight from its send until each of its orders
 has an answer: `OrderAccepted`, `OrderRejected`, `OrderDenied`,
@@ -435,7 +435,7 @@ working directory, holding:
   minimum (`under_minimum`: `bid`, `ask`), and per start (with `reference` and
   `requote_by`; in Ladder mode `requote_by` null and `ladder` true), trading,
   pause, resume, fair-value gap pause and resume, stale, fresh, stop and exit;
-  in Ladder mode also per list sent (`ladder`: `trigger`, `seq` (null for the
+  in Ladder mode also per list decided (`ladder`: `trigger`, `seq` (null for the
   table's numbers), `centre` and `step` (USD), `budget` (`bid` in USDC and
   `ask` in SOL, capped), and `quotes`, `dropped`, `crossing` and `withheld`,
   each a list of `{side, level, price, size}`, `level` the first level of its
@@ -460,8 +460,9 @@ working directory, holding:
   stale suspensions,
   rejected, denied, pnl split (total, spread at fill, markout, fees), the
   orders outstanding at the end, the node's end, `log_dropped`, `log_flushed`,
-  in `dry-run` the tuning summary, and in Ladder mode `ladder`: `lists` (sent),
-  `quotes` (theirs), `lists_refused` (refused whole), `steer_versions`,
+  in `dry-run` the tuning summary, and in Ladder mode `ladder`: `lists` (sent:
+  a list whose call failed, or that the node denied whole, is not), `quotes`
+  (theirs), `lists_refused` (refused whole), `steer_versions`,
   `steer_refused`.
 
 **Tuning summary** (`dry-run`): `tuning` in `summary.json`, and

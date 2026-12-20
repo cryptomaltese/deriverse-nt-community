@@ -4,6 +4,29 @@
 
 ### Added
 
+- **`examples/quoter`: a ladder mode.** A `[ladder]` table in the config (`[ladder.bid]` and
+  `[ladder.ask]`, each `near`, `far`, `tilt`, `count` and `budget`, the bid's in USDC and the ask's
+  in SOL; `steer_file`, `steer_poll_ms`) switches `dry-run` and `run` to a ladder of up to 32
+  post-only quotes, drawn by `ladder::draw` around fair value at each decision and sent as one
+  `submit_order_list` with `deriverse_mass_replace`. A list is sent when nothing rests, when fair
+  value is `requote_steps` price steps from the resting ladder's centre, when the numbers or the
+  gate's answer change, or when an order of the resting ladder closes; none while a list is in
+  flight or within `min_action_gap_ms` of the last list or mass cancel. Each side's budget is capped
+  at its room to the inventory band's edge (the bid's at the far bid level's price) and, in `run`,
+  at half the account's balance of its currency; a quote at or through the venue's opposite touch,
+  or of a side the gate withholds, is taken out. A list refused whole is one refusal in
+  `rejects_in_row`, a list denied whole gives its transaction back, `no_answer` reads the list in
+  flight, and a list that lands after a suspension's mass cancel is mass cancelled once it has
+  landed. The numbers change while the quoter runs: a thread of its own reads `steer_file` (a JSON
+  document of the same numbers and a `seq`) every `steer_poll_ms`, and its last valid content is in
+  force; a refused or removed file changes nothing. With the table, `quantity_sol`,
+  `half_spread_bps`, `skew_bps` and `requote_by` refuse the config. Events: `ladder` per list
+  sent, `no_ladder`, `steer`, `steer_refused`; the start line adds `ladder` and the summary a
+  `ladder` object, with `requote_by` null in both. `config/ladder.toml` is a dust ladder. Without
+  the table nothing changes. In the API: `ladder::check_numbers`, the modules `ladder_mode`,
+  `ladder_list` and `steer`, `config::Numbers` and `config::LadderConfig`; `cli::ASSET_DECS`,
+  `cli::CRNCY_DECS` and `cli::DRAW_SIZE_STEP_SOL` are public.
+
 - **`examples/quoter`: the config keys `commitment` and `data_commitment`**, each `processed`,
   `confirmed` or `finalized`, `confirmed` when absent; any other word refuses the config, naming
   the key. `commitment` is the execution client's `commitment`, given to the execution client of

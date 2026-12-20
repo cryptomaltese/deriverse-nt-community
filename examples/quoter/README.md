@@ -77,8 +77,9 @@ price and size, or none. It admits each side or withholds it; a withheld side
 has no desired order at that decision. A `gate` event is written at its
 first answer and when its answer changes. The default admits both sides.
 
-**Orders.** Every order of `run` is LIMIT, GTC, post-only, of its side's size
-at its side's desired price. One order per side at a time.
+**Orders.** Without a `[ladder]` table, every order of `run` is LIMIT, GTC,
+post-only, of its side's size at its side's desired price, one order per side
+at a time; with one, Ladder mode (below).
 
 **Side state.** none → pending (submitted) → resting (accepted; price updated
 by `OrderUpdated`) → cancelling (cancel sent) → none; resting → modifying
@@ -254,6 +255,104 @@ minimum size at p, m(p). F = `TILT_FLAT` (Constants).
   near; s ≤ 0 or z ≤ 0; then per level, bids then asks, nearest first: p
   outside 1 … `i64::MAX`, σ(p) ≤ 0, g outside 1 … `i64::MAX`.
 
+### Ladder mode
+
+A config with a `[ladder]` table quotes a ladder: the rules below replace
+Desired prices, Sizes, Gate, Orders, Side state, Requote mode and Action per
+side; every other rule above holds, as amended here.
+
+**Numbers.** Per side `near`, `far`, `tilt`, `count` and `budget` (Ladder's
+inputs), the bid's budget in USDC and the ask's in SOL, each made raw at its
+currency's decimals (6, 9) to the nearest unit. Refused: a budget not finite
+or < 0, a bid's above 10⁹ USDC, an ask's above 10⁹ SOL; then Ladder's
+refusals that precede its levels (the counts' sum, a tilt, a side's levels),
+as `ladder::check_numbers` gives them. A count of 0: no quote on that side.
+
+**Numbers in force.** The steer file's version in force once it has one, else
+the table's (version 0). The steer file (`steer_file`), a JSON document of
+`seq` (u64) and `bid` and `ask`, each of the five fields above (Interfaces),
+is read by a thread of the quoter at the strategy's start and every
+`steer_poll_ms`. Per read, in this order: equal to the previous read, or no
+file → nothing; a read that fails, more than the steer file's most bytes
+(Constants), a document not of that shape, or numbers refused → one refusal;
+the seq and numbers in force → nothing; else the next version (1, 2, …) is in
+force. A document that is not JSON of that shape is refused by its position
+and serde's category, never its text; a budget refused names its key, never
+its value. The strategy reads the version in force under a lock. At
+each decision, in every phase, the thread's notes since the previous one are
+events: `steer` per version, `steer_refused` per refusal.
+
+**A decision**, while trading with no suspension, its numbers those in force:
+
+1. Caps. c = F raw, to the nearest unit; σ = step(c); g_far = the grid price
+   of the bid level `far` on σ (Ladder). The ask's budget is at most max(0, I
+   − (T − W)); the bid's at most ⌊max(0, T + W − I) · g_far / 10¹²⌋ in raw
+   USDC (0 when the bid's count is 0 or g_far ≤ 0). In `run`, each is at most
+   ⌊B / 2⌋, B the account's total balance of its currency (free plus
+   locked), raw; 0 when the node holds no such balance.
+2. The ladder: Ladder at c of the capped numbers, with s = σ, z = 0.000001
+   SOL, z_min = 0.02 SOL, d_a = 9, d_c = 6, σ the venue's step and m its
+   minimum order (Constants), as `draw` draws it. A refusal is no quote; a
+   `no_ladder` event (`reason`: the refusal, or null when it clears) is
+   written when the refusal changes, from none at the start.
+3. Crossing: each bid ≥ a_v and each ask ≤ b_v (the touch as last seen) is
+   taken out.
+4. The gate sees the proposal of Gate with each side's nearest quote (its
+   highest bid, its lowest ask); each quote of a side it withholds is taken
+   out. A `gate` event as in Gate.
+5. Action. L = the list the resting ladder came from; gap =
+   `min_action_gap_ms` from the last list or mass cancel sent.
+   - A list in flight, or within the gap: none.
+   - No quote left: one mass cancel when an order of the resting ladder is
+     uncovered, else none.
+   - Else a list, by the first of these triggers that holds, else none:
+     nothing rests or there is no L (`nothing_rests`); |⌊c / σ_L⌋ − ⌊c_L /
+     σ_L⌋| ≥ `requote_steps`, c_L and σ_L L's centre and step (`centre`); the
+     numbers' version is not L's (`numbers`); the gate's answer is not L's
+     (`gate`); an order of the resting ladder closed since the last list
+     resolved (`closed`).
+
+**A list**: its quotes, bids then asks, nearest first, each a LIMIT GTC
+post-only order of its size at its price, in one `submit_order_list` with
+`params = {"deriverse_mass_replace": true}` (the root README, "Replacing a
+ladder"). A `ladder` event is written at each list sent.
+
+**List state.** A list is in flight from its send until each of its orders
+has an answer: `OrderAccepted`, `OrderRejected`, `OrderDenied`,
+`OrderCanceled`, `OrderExpired`, or a fill that closes it. An order of the
+list in flight that is accepted, or filled whole, lands; at the list's first
+landing, the orders resting at its send leave the resting ladder. The
+resting ladder: the orders landed and not closed (filled whole, canceled,
+rejected, expired), each at its accepted price, moved by `OrderUpdated`. A
+list resolved with an order landed is the one the resting ladder comes from,
+and the closes counted since are its own orders' only; a list resolved with
+none leaves the resting ladder, L and the closes as they were. An order is
+uncovered when no mass cancel sent since its acceptance covers it; a mass
+cancel covers every order resting when it is sent. A partial fill changes
+nothing here.
+
+**Counters.** A list refused whole (each order rejected or denied) is one
+refusal in `rejects_in_row`; a list with an order landed resets it, as
+`OrderAccepted` does. A list sent is one transaction (n, Profit and loss); a
+list denied whole gives it back. `rejected` and `denied` count orders.
+
+**Stops.** `rejects` counts as Counters says; `no_answer`: a list in flight
+for more than `answer_wait_s` since its send, the detail naming its orders
+and how many are unanswered.
+
+**Suspensions and exit.** A suspension's start sends its one mass cancel
+(Suspension starts); while a suspension holds, no list is sent and, once no
+list is in flight, an uncovered order of the resting ladder gets one mass
+cancel, under no gap. The exit is Exit's: an order of a list that lands after
+the stop's mass cancel is open and uncovered, and the exit sends another.
+
+**Basis observation.** In `run`, the strategy's live order of a side (Basis
+and fair value) is the side's nearest order of the resting ladder.
+
+**Dry-run.** I = T and no balance cap; each list is taken as resting whole at
+once and each mass cancel as answered at once; nothing is sent; a `ladder`
+event per list.
+
 ## Interfaces
 
 ```
@@ -280,7 +379,7 @@ when `--send-rpc-url` is given.
 
 | Command | Node | Does |
 |---|---|---|
-| `dry-run` | the Deriverse data client and the reference's clients | the model in full; each decision that prices quotes writes a `quote` line (F, R, B, s, desired prices and sizes, venue touch); sends nothing; ends with the tuning summary |
+| `dry-run` | the Deriverse data client and the reference's clients | the model in full; each decision that prices quotes writes a `quote` line (F, R, B, s, desired prices and sizes, venue touch), in Ladder mode a `ladder` line per list instead; sends nothing; ends with the tuning summary |
 | `run` | the same and the Deriverse execution client | refuses to start (`open_orders_at_start`, nothing sent) when the node's cache holds an open or in-flight order on the instrument; with `--cancel-resting`, mass cancels first, sent as the Exit sends them, and waited for `exit_wait_s` (an order still open then: `open_orders_at_start`) |
 | `rebalance` | the Deriverse data and execution clients | one MARKET IOC order of ⌊\|T − balance\| / inc⌋ · inc toward T (balance = the base currency's total); nothing under the venue minimum order (Constants) at the MARKET order's bound over the node's last quote, computed as the adapter computes it (`execution::market_price_raw`, at the adapter's default `market_slippage_bps`, in the root README); the execution client computes the bound again over a fresh read of the book when it sends, and an order under the minimum at that bound (its bound fell to 50 USDC or less between the two reads) is refused by the venue (error 130), nothing filled; refused above `rebalance_max_sol`, or when the node holds an order on the instrument; prints each fill and the order's end |
 | `cancel-all` | the Deriverse data and execution clients | one mass cancel of the instrument, waited for the `cancel-all` wait (another for an order that rested after it, up to the mass cancels per exit) |
@@ -317,14 +416,23 @@ working directory, holding:
   whole quantity asked, `filled`, `together` = sent with the other side), per
   gate answer that changed (`bid`, `ask`), per change of the sides under the
   minimum (`under_minimum`: `bid`, `ask`), and per start (with `reference` and
-  `requote_by`), trading, pause, resume, fair-value gap pause and resume,
-  stale, fresh, stop and exit;
+  `requote_by`; in Ladder mode `requote_by` null and `ladder` true), trading,
+  pause, resume, fair-value gap pause and resume, stale, fresh, stop and exit;
+  in Ladder mode also per list sent (`ladder`: `trigger`, `seq` (null for the
+  table's numbers), `centre` and `step` (USD), `budget` (`bid` in USDC and
+  `ask` in SOL, capped), and `quotes`, `dropped`, `crossing` and `withheld`,
+  each a list of `{side, level, price, size}`, `level` the first level of its
+  side whose grid price is the quote's), per change of the ladder's refusal
+  (`no_ladder`: `reason`), per steer version (`steer`: `seq`, `bid`, `ask`,
+  each side's five numbers, budgets in USDC and SOL) and per steer refusal
+  (`steer_refused`: `reason`);
 - `fills.jsonl`: one line per fill, written when its last horizon passes or at
   the end: side, price, quantity, F and m_v at the fill, and per horizon the
   markouts or `missing`;
 - `equity.jsonl`: at the equity cadence (Constants) and at the end: phase, I, cash, F, R, age(R), B,
   pnl, open orders, the venue touch, the account's SOL and USDC;
-- `summary.json` at the end: reason, `requote_by`, `reference`, fills, volume
+- `summary.json` at the end: reason, `requote_by` (null in Ladder mode),
+  `reference`, fills, volume
   and notional by side, rebates, commission, network fees, transactions,
   submits, requotes (one per side requoted, by either mode), modifies
   (orders), modify transactions (calls), modify rejects (`OrderModifyRejected`
@@ -335,7 +443,9 @@ working directory, holding:
   stale suspensions,
   rejected, denied, pnl split (total, spread at fill, markout, fees), the
   orders outstanding at the end, the node's end, `log_dropped`, `log_flushed`,
-  and in `dry-run` the tuning summary.
+  in `dry-run` the tuning summary, and in Ladder mode `ladder`: `lists` (sent),
+  `quotes` (theirs), `lists_refused` (refused whole), `steer_versions`,
+  `steer_refused`.
 
 **Tuning summary** (`dry-run`): `tuning` in `summary.json`, and
 `TUNING <json>` on stdout before the last line. Percentiles are nearest-rank.
@@ -359,6 +469,9 @@ working directory, holding:
   modify call (one side or both);
 - `modifies_live`: the orders those modifies replace.
 
+In Ladder mode, no decision enters `decisions`, the two shares or the three
+`*_live` counts.
+
 The strategy queues each line of the three `.jsonl` files into a bounded queue
 (the run log queue, Constants) and never waits on it; a writer thread writes
 and flushes each line. A full queue drops the line and counts it
@@ -377,7 +490,7 @@ ends before its run directory or its node exists prints
 `QUOTER error pnl_usd=0 fills=0` and writes no summary.
 
 **Config:** one TOML file, every key in [`config/example.toml`](config/example.toml),
-which is a dust setup. Required, no default: `quantity_sol` (≥ 0.02, the venue's least minimum order, Constants; a side under the minimum at its price has no order, Sizes),
+which is a dust setup. Required, no default: `quantity_sol` (without a `[ladder]` table; ≥ 0.02, the venue's least minimum order, Constants; a side under the minimum at its price has no order, Sizes),
 `target_sol`, `band_sol` (> 0, ≤ `target_sol`), `loss_total_usd`,
 `loss_hour_usd`, `rebalance_max_sol`, `duration_s` (each > 0). `exit_wait_s`
 and `pause_window_s` are at most 86 400 s, `tick_ms` and `min_action_gap_ms`
@@ -425,6 +538,18 @@ out of range refuses the file. A file that is not TOML of these keys is refused 
 and column where it fails and toml's message; no line of the file is
 printed.
 
+**`[ladder]` table** (Ladder mode; every key in
+[`config/ladder.toml`](config/ladder.toml), a dust ladder): `steer_file` (a
+path, not empty; optional), `steer_poll_ms` (10 to 60 000 ms, default 100),
+and the tables `[ladder.bid]` and `[ladder.ask]`, each of `near`, `far`,
+`tilt`, `count` (whole numbers) and `budget` (the bid's in USDC, the ask's in
+SOL), every one required, refused as Numbers refuses them. With the table,
+`quantity_sol`, `half_spread_bps`, `skew_bps` and `requote_by` are refused
+(`<key> is not read in ladder mode`) and `quantity_sol` is not required; every
+other key is read as without it. The steer file is a JSON document of the
+same shape, `{"seq": <u64>, "bid": {near, far, tilt, count, budget}, "ask":
+{…}}`, every field required, an unknown one refused.
+
 **Seams** (the library `deriverse_quoter`). A binary calls
 `run_cli(argv, Seams { reference, gate })`; `drv-quoter` passes
 `Seams::default()`.
@@ -454,21 +579,35 @@ moved }`, `quotes` and `dropped` each a list of `Quote { side, price, size }`,
 venue's; `DrawError` `TooManyQuotes(sum)`, `Tilt(t)`, `Levels { near, far }`,
 `Step(step)`, `NoPrice`, the refusals of Ladder; `levels(near, far, count)`,
 `level_price(centre, side, level, step)` (held to `i64`'s bounds) and
-`shares(budget, n, tilt)`, its formulas.
+`shares(budget, n, tilt)`, its formulas; `check_numbers(bid, ask)`, its
+refusals that precede the levels.
+
+**Ladder mode** (the library's modules `ladder_mode`, `ladder_list` and
+`steer`; Ladder mode, above): `ladder_mode::draw_ladder(&Inputs) -> Drawing`
+(a decision's steps 1 to 3; `Inputs { centre, venue_bid, venue_ask,
+inventory, band, balances, numbers }`, `Drawing { centre, step, budgets,
+quotes, dropped, crossing, withheld, error }`), `caps`, `nearest`, `withhold`,
+`level_of`, `grid_index` and `ladder_line` (the `ladder` event);
+`ladder_list::ListState` (List state; `act` gives step 5's `Act`: `None`,
+`MassCancel` or `Send(Trigger)`); `steer::SteerReader` (the steer file's
+thread: `start(path, poll)`, `latest()`, `drain()`), `steer::parse_steer`,
+`steer::read_steer`, `steer::Watch` (one read's rule); `config::Numbers`
+and `config::LadderConfig` (the table, validated).
 
 ## Invariants
 
 1. Nothing is sent before the start check passes but the mass cancels of
    `--cancel-resting`.
-2. A bid of `run` is below the touch's ask and an ask above its bid, the
-   strategy's own live orders included.
-3. No bid when I ≥ T + W, no ask when I ≤ T − W; a filled order moves I at
-   most to its edge, except by `replace`, where a fill of the old order that
-   races the replace (the root README, "Replacing quotes") lets I pass the
-   edge by at most that fill, under one order's quantity.
-4. One action (submit, cancel or modify) per side per `min_action_gap_ms`
-   except the submit that completes a requote; a two-sided modify never asks
-   a bid at or above its ask.
+2. Without a `[ladder]` table, a bid of `run` is below the touch's ask and an
+   ask above its bid, the strategy's own live orders included.
+3. Without a `[ladder]` table, no bid when I ≥ T + W, no ask when I ≤ T − W;
+   a filled order moves I at most to its edge, except by `replace`, where a
+   fill of the old order that races the replace (the root README,
+   "Replacing quotes") lets I pass the edge by at most that fill, under one
+   order's quantity.
+4. Without a `[ladder]` table, one action (submit, cancel or modify) per side
+   per `min_action_gap_ms` except the submit that completes a requote; a
+   two-sided modify never asks a bid at or above its ask.
 5. No order is sent before the basis warms or after a stop.
 6. Every stop of `run` after the start check has passed sends a mass cancel,
    or says in its detail that none could be sent (Exit).
@@ -479,6 +618,28 @@ venue's; `DrawError` `TooManyQuotes(sum)`, `Tilt(t)`, `Levels { near, far }`,
    `summary.json`.
 9. A panic or error in a strategy callback, a `Reference`'s `on_quote`
    included, ends in the exit of rule 6.
+
+With a `[ladder]` table (Ladder mode):
+
+10. A list holds 1 to 32 quotes; at most one list is in flight; no list is
+    sent while a suspension holds, during the exit, or within
+    `min_action_gap_ms` of the last list or mass cancel.
+11. With no list in flight, a side of the resting ladder filled whole leaves
+    I inside [T − W, T + W]; a side of the list in flight filled whole, with
+    the ladder it replaces taken off, likewise. A fill of the replaced
+    ladder that lands before the list lets I pass the edge by at most that
+    fill.
+12. In `run`, at the decision that sends a list, each of its sides is at
+    most half of the account's total balance of its currency: the bids' Σ
+    size · price in USDC, the asks' Σ size in SOL.
+13. The node's thread reads no file for the steer file: its thread alone
+    does.
+14. A steer file refused, or removed, changes neither the numbers in force
+    nor what rests.
+15. No quote of a list is at or through the venue's opposite touch as last
+    seen: every bid below a_v, every ask above b_v.
+16. Without a `[ladder]` table, no rule of Ladder mode applies: no list, no
+    steer file, and the run directory as without it.
 
 ## Constants
 
@@ -497,6 +658,10 @@ venue's; `DrawError` `TooManyQuotes(sum)`, `Tilt(t)`, `Levels { near, far }`,
 | run log queue, writer wait at the end | 16 384 lines, 60 s |
 | `rebalance` order wait, `cancel-all` wait, their start wait | 480 s, 120 s, 120 s |
 | ladder: `MAX_QUOTES`, `TILT_FLAT`, `draw`'s size step | 32, 10 000, 0.000001 SOL |
+| Ladder mode: size step, minimum size | 0.000001 SOL, 0.02 SOL |
+| `steer_poll_ms`: default, bounds | 100 ms, 10 to 60 000 ms |
+| steer file's most bytes (`steer::MAX_STEER_BYTES`) | 65 536 |
+| a bid side's most budget (`config::MAX_USDC`) | 10⁹ USDC |
 
 ## Acceptance
 
@@ -513,10 +678,11 @@ replace, cancel and mass cancel, fill reports, account state) is the root
 
 ## Scope
 
-In: the five commands above on mainnet `WSOL-USDC.DERIVERSE`. Out: other
-instruments, perpetuals, deposits and withdrawals (a first deposit is
-`drv-setup init-deposit`), restart recovery of a run's state, any change to the
-adapter.
+In: the five commands above on mainnet `WSOL-USDC.DERIVERSE`, Ladder mode of
+`dry-run` and `run`. Out: other instruments, perpetuals, deposits and
+withdrawals (a first deposit is `drv-setup init-deposit`), restart recovery of
+a run's state, any change to the adapter, a list sent while an earlier one is
+in flight, a rule that changes a ladder's numbers by itself.
 
 ## Build
 

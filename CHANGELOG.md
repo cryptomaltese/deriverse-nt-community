@@ -19,7 +19,7 @@
   (only through it, where that side of the touch is the strategy's own quote alone), or of a side
   the gate withholds, is taken out. A list refused whole is one refusal in
   `rejects_in_row`, a list denied whole gives its transaction back, and `no_answer` reads the list
-  in flight: past `answer_wait_s`, or landed with orders unanswered for `min_action_gap_ms`. A
+  in flight: past `answer_wait_s`, or landed with orders unanswered for 1 000 ms. A
   list in flight when a suspension begins is mass cancelled once each of its orders has an
   answer; one landed with orders unanswered stops the run, and the exit's mass cancels take it.
   A refused mass cancel is sent again no sooner than `min_action_gap_ms` after it, and each

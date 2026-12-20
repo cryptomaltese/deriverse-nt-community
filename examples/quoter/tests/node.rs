@@ -2251,3 +2251,76 @@ async fn ladder_more_refused_mass_cancels_in_a_row_than_the_limit_stop_the_run()
     assert_eq!(summary["cancels_refused"], 12);
     assert_eq!(events_of(run_dir, "exit_clear").len(), 1);
 }
+
+/// List A lands with logs the runtime cut after its third quote's lines:
+/// `OrderAccepted` for its three bids, no event for its three asks. The run
+/// stops with `no_answer` at once (no gap here), not after `answer_wait_s`,
+/// and its exit sends the mass cancel. That one finds no entry in the
+/// client's table (the root README, "A mass cancel acts on the client's
+/// table"); once the order-state read holds A's six orders, the asks come
+/// back as external orders, and the exit's next mass cancel takes all six.
+#[tokio::test(start_paused = true)]
+async fn ladder_a_list_landed_in_part_stops_the_run_without_waiting_for_its_answers() {
+    let _one_node = ONE_NODE.lock().await;
+    let cfg = ladder_config("");
+    let a = placed(&drawn(&cfg, R0, SOL0, Some(WALLET)), 801);
+    assert_eq!(a.iter().filter(|o| o.1 == 0).count(), 3);
+    // The invoke line, the head line, then two lines per quote.
+    let mut cut = mass_replace_lines(65, 0, &[], &a, 5_001);
+    cut.truncate(2 + 3 * 2);
+    cut.push("Log truncated".to_owned());
+    let sends = vec![
+        SendScript::confirmed(905, cut),
+        SendScript::confirmed(910, ladder_cancel_logs(&a, 5_020)),
+    ];
+    let (mut node, mut run) = stage("ladder-part-landed", cfg, sends).await;
+    let ts0 = realtime_ns();
+    let stopped = || run.outcome.borrow().reason.is_some();
+
+    let ran = play(&mut node, async {
+        reference_at_r0(&run, ts0).await;
+        assert!(
+            decide_until(|| each_had(&run.seen, 0, 3, "Accepted")).await,
+            "the three bids land"
+        );
+        rests(&run.venue, 906, 5_014, &a, SOL0);
+        assert!(decide_until(stopped).await, "the run stops");
+        assert!(
+            decide_until(|| each_had(&run.seen, 0, 3, "Canceled")).await,
+            "the exit's mass cancel takes the three bids"
+        );
+        rests(&run.venue, 911, 5_027, &[], SOL0);
+    })
+    .await;
+    // The node's own stop names the orders that never had an answer.
+    let unresolved = format!("{:#}", ran.expect_err("orders without an answer"));
+    let summary = ended(node, &mut run);
+    let (seen, run_dir) = (&run.seen, &run.run_dir);
+
+    let ids = all_orders(seen);
+    // A's six, then its three asks back as external orders.
+    assert_eq!(ids[6..], ["0-804", "0-805", "0-806"], "{ids:?}");
+    for id in &ids[3..6] {
+        assert!(!kinds(seen, id).contains(&"Accepted"), "{id}");
+        assert!(unresolved.contains(id.as_str()), "{unresolved}");
+    }
+    assert_eq!(summary["reason"], "no_answer");
+    let detail = summary["detail"].as_str().expect("a detail");
+    assert!(
+        detail.starts_with("the list of 6 orders landed with 3 unanswered"),
+        "{detail}"
+    );
+    let whys: Vec<Value> = events_of(run_dir, "mass_cancel")
+        .iter()
+        .map(|m| m["why"].clone())
+        .collect();
+    assert_eq!(
+        whys[..2],
+        [
+            json!("no_answer"),
+            json!("exit: an order rested after the last")
+        ],
+        "{whys:?}"
+    );
+    assert_eq!(run.venue.rpc.sent().len(), 2);
+}

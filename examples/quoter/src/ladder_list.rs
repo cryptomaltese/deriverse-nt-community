@@ -339,6 +339,16 @@ impl ListState {
         })
     }
 
+    /// The list in flight when an order of it landed and an order of it has
+    /// no answer: its orders, how many have an answer.
+    #[must_use]
+    pub fn part_landed(&self) -> Option<(usize, usize)> {
+        let f = self.in_flight.as_ref()?;
+        let landed = f.orders.values().any(|m| m.got == Some(Got::Landed));
+        let answered = f.orders.values().filter(|m| m.got.is_some()).count();
+        (landed && answered < f.orders.len()).then_some((f.orders.len(), answered))
+    }
+
     /// The nearest resting order of `side` and its price: the highest bid,
     /// the lowest ask.
     #[must_use]
@@ -879,6 +889,32 @@ mod tests {
         s.unsent();
         assert_eq!(s.waiting(), None);
         assert!(ids(2).iter().all(|i| !s.owns(i)));
+    }
+
+    #[test]
+    fn a_list_landed_in_part_has_an_order_landed_and_an_order_unanswered() {
+        let mut s = ListState::default();
+        assert_eq!(s.part_landed(), None);
+        s.sent(T0, &list(1), S0);
+        assert_eq!(s.part_landed(), None);
+        let all = ids(1);
+        // Answers but no landing: not in part.
+        assert_eq!(s.closed(&all[0], Answer::Rejected), None);
+        assert_eq!(s.part_landed(), None);
+        assert_eq!(s.accepted(&all[1], None), None);
+        assert_eq!(s.part_landed(), Some((6, 2)));
+        // Filled whole is a landing too.
+        let mut f = ListState::default();
+        f.sent(T0, &list(1), S0);
+        assert_eq!(f.closed(&all[2], Answer::Filled), None);
+        assert_eq!(f.part_landed(), Some((6, 1)));
+        // Every order answered: resolved, nothing in flight.
+        for i in &all[2..5] {
+            assert_eq!(s.accepted(i, None), None);
+        }
+        assert_eq!(s.part_landed(), Some((6, 5)));
+        assert!(s.accepted(&all[5], None).is_some());
+        assert_eq!(s.part_landed(), None);
     }
 
     #[test]

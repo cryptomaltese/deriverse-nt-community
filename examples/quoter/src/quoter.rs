@@ -164,6 +164,33 @@ fn list_wait_detail(waited_s: f64, orders: usize, answered: usize, answer_wait_s
     )
 }
 
+/// The `no_answer` detail of a list of `orders` landed in part for `held_s`,
+/// `answered` of them answered.
+fn part_landed_detail(held_s: f64, orders: usize, answered: usize) -> String {
+    format!(
+        "the list of {orders} orders landed with {} unanswered for {held_s:.1} s",
+        orders.saturating_sub(answered)
+    )
+}
+
+/// At a decision at `now_ns`, `part` the list in flight landed in part (its
+/// orders, how many answered; `ListState::part_landed`): `since` is the
+/// time it was first seen so, none once it is not. `Some((held_ns, orders,
+/// answered))` once it has held for `gap_ns` or longer.
+fn part_landed_stop(
+    since: &mut Option<u64>,
+    part: Option<(usize, usize)>,
+    now_ns: u64,
+    gap_ns: u64,
+) -> Option<(u64, usize, usize)> {
+    let Some((orders, answered)) = part else {
+        *since = None;
+        return None;
+    };
+    let held_ns = now_ns.saturating_sub(*since.get_or_insert(now_ns));
+    (held_ns >= gap_ns).then_some((held_ns, orders, answered))
+}
+
 /// Runs `f`; a panic in it comes back as its text.
 fn caught<T>(f: impl FnOnce() -> T) -> Result<T, String> {
     catch_unwind(AssertUnwindSafe(f)).map_err(|panic| panic_text(&*panic))
@@ -290,6 +317,9 @@ struct Ladder {
     /// Mass cancels refused in a row: a covered order's cancel and a list
     /// resolved with an order landed end the row.
     cancel_refused_in_row: u32,
+    /// The decision that first saw the list in flight landed in part, while
+    /// it is.
+    part_since: Option<u64>,
 }
 
 impl Ladder {
@@ -305,6 +335,7 @@ impl Ladder {
             steer_versions: 0,
             steer_refused: 0,
             cancel_refused_in_row: 0,
+            part_since: None,
         }
     }
 
@@ -944,6 +975,17 @@ impl Quoter {
             answer_wait_s: self.cfg.answer_wait_s,
             duration_s: self.cfg.duration_s,
         };
+        // Ladder mode: a list landed in part for `min_action_gap_ms` stops
+        // the run, before the other stops are read.
+        let gap_ns = self.cfg.min_action_gap_ms * 1_000_000;
+        let part = self
+            .ladder
+            .as_mut()
+            .and_then(|l| part_landed_stop(&mut l.part_since, l.list.part_landed(), now, gap_ns));
+        if let Some((held_ns, orders, answered)) = part {
+            let detail = part_landed_detail(held_ns as f64 / 1e9, orders, answered);
+            return self.stop(StopReason::NoAnswer, Some(detail));
+        }
         if let Some(reason) = stop_reason(&state, &limits) {
             if let (StopReason::NoAnswer, Some((waited_s, orders, answered))) =
                 (&reason, list_waiting)
@@ -2708,6 +2750,41 @@ mod tests {
                 last_action_ns: Some(2_000),
                 replace: false
             }
+        );
+    }
+
+    #[test]
+    fn a_list_landed_in_part_names_its_orders_and_the_unanswered() {
+        assert_eq!(
+            part_landed_detail(2.0, 6, 3),
+            "the list of 6 orders landed with 3 unanswered for 2.0 s"
+        );
+    }
+
+    #[test]
+    fn a_list_landed_in_part_stops_once_it_has_held_for_the_gap() {
+        let mut since = None;
+        // Not in part: no stop, and no time kept.
+        assert_eq!(part_landed_stop(&mut since, None, 10, 5), None);
+        assert_eq!(since, None);
+        // First seen at 10: held 0.
+        assert_eq!(part_landed_stop(&mut since, Some((6, 3)), 10, 5), None);
+        assert_eq!(since, Some(10));
+        assert_eq!(part_landed_stop(&mut since, Some((6, 4)), 14, 5), None);
+        assert_eq!(
+            part_landed_stop(&mut since, Some((6, 4)), 15, 5),
+            Some((5, 6, 4))
+        );
+        // Resolved: the time is dropped; seen again, it counts afresh.
+        assert_eq!(part_landed_stop(&mut since, None, 16, 5), None);
+        assert_eq!(since, None);
+        assert_eq!(part_landed_stop(&mut since, Some((6, 1)), 20, 5), None);
+        assert_eq!(since, Some(20));
+        // No gap: at once.
+        let mut since = None;
+        assert_eq!(
+            part_landed_stop(&mut since, Some((6, 1)), 30, 0),
+            Some((0, 6, 1))
         );
     }
 

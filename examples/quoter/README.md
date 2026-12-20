@@ -340,13 +340,17 @@ refusal in `rejects_in_row`; a list with an order landed resets it, as
 list denied whole gives it back. `rejected` and `denied` count orders.
 
 **Stops.** `rejects` counts as Counters says; `no_answer`: a list in flight
-for more than `answer_wait_s` since its send, the detail naming its orders
-and how many are unanswered; `cancel_refused`: c is the larger of either
-side's and the mass cancels refused in a row. A mass cancel is refused at
-the first `OrderCancelRejected` or `OrderCancelDenied` (`INFLIGHT_TIMEOUT`
-aside) of an order of the resting ladder it covers, and then covers no
-order; an `OrderCanceled` of a covered order, and a list resolved with an
-order landed, end the row.
+for more than `answer_wait_s` since its send, or, read before every other
+stop, a list in flight that has had an order landed and an order
+unanswered at each decision for `min_action_gap_ms` or longer, counted
+from the first decision that found it so (a list that landed with logs the
+client could not read whole; the root README, "Replacing a ladder"), each
+detail naming its orders and how many are unanswered; `cancel_refused`: c
+is the larger of either side's and the mass cancels refused in a row. A
+mass cancel is refused at the first `OrderCancelRejected` or
+`OrderCancelDenied` (`INFLIGHT_TIMEOUT` aside) of an order of the resting
+ladder it covers, and then covers no order; an `OrderCanceled` of a covered
+order, and a list resolved with an order landed, end the row.
 
 **Suspensions and exit.** A suspension's start sends its one mass cancel
 (Suspension starts); while a suspension holds, no list is sent and, once no

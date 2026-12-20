@@ -16,10 +16,13 @@
   at its room to the inventory band's edge (the bid's at the far bid level's price) and, in `run`,
   at half the account's balance of its currency; a quote at or through the venue's opposite touch,
   or of a side the gate withholds, is taken out. A list refused whole is one refusal in
-  `rejects_in_row`, a list denied whole gives its transaction back, `no_answer` reads the list in
-  flight, and a list that lands after a suspension's mass cancel is mass cancelled once it has
-  landed. A refused mass cancel is sent again no sooner than `min_action_gap_ms` after it, and
-  each refused in a row counts toward `max_cancel_refused_in_row`. The numbers change while the quoter runs: a thread of its own reads `steer_file` (a JSON
+  `rejects_in_row`, a list denied whole gives its transaction back, and `no_answer` reads the list
+  in flight: past `answer_wait_s`, or landed with orders unanswered for `min_action_gap_ms`. A
+  list in flight when a suspension begins is mass cancelled once each of its orders has an
+  answer; one landed with orders unanswered stops the run, and the exit's mass cancels take it.
+  A refused mass cancel is sent again no sooner than `min_action_gap_ms` after it, and each
+  refused in a row counts toward `max_cancel_refused_in_row`. The numbers change while the quoter
+  runs: a thread of its own reads `steer_file` (a JSON
   document of the same numbers and a `seq`) every `steer_poll_ms`, and its last valid content is in
   force; a refused or removed file changes nothing. With the table, `quantity_sol`,
   `half_spread_bps`, `skew_bps` and `requote_by` refuse the config. Events: `ladder` per list

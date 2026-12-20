@@ -104,21 +104,7 @@ pub fn draw(
     step_at: &dyn Fn(i64) -> i64,
     min_at: &dyn Fn(i64) -> i64,
 ) -> Result<Drawn, DrawError> {
-    let total = bid.count.saturating_add(ask.count);
-    if total > MAX_QUOTES as u32 {
-        return Err(DrawError::TooManyQuotes(total));
-    }
-    for s in [bid, ask] {
-        if s.tilt > 2 * TILT_FLAT {
-            return Err(DrawError::Tilt(s.tilt));
-        }
-        if s.count >= 1 && (s.near == 0 || s.far < s.near) {
-            return Err(DrawError::Levels {
-                near: s.near,
-                far: s.far,
-            });
-        }
-    }
+    check_numbers(bid, ask)?;
     for step in [venue.price_step, venue.size_step] {
         if step <= 0 {
             return Err(DrawError::Step(step));
@@ -170,6 +156,29 @@ pub fn draw(
         }
     }
     Ok(drawn)
+}
+
+/// The refusals of [`draw`] that need no price, in its order: the two
+/// counts' sum above [`MAX_QUOTES`], then per side, the bid's before the
+/// ask's, a tilt above 2·[`TILT_FLAT`], then a count of at least 1 with
+/// `near` 0 or `far` < `near`.
+pub fn check_numbers(bid: Side, ask: Side) -> Result<(), DrawError> {
+    let total = bid.count.saturating_add(ask.count);
+    if total > MAX_QUOTES as u32 {
+        return Err(DrawError::TooManyQuotes(total));
+    }
+    for s in [bid, ask] {
+        if s.tilt > 2 * TILT_FLAT {
+            return Err(DrawError::Tilt(s.tilt));
+        }
+        if s.count >= 1 && (s.near == 0 || s.far < s.near) {
+            return Err(DrawError::Levels {
+                near: s.near,
+                far: s.far,
+            });
+        }
+    }
+    Ok(())
 }
 
 /// `count` levels equally spaced from `near` to `far`: none for a count of
@@ -664,6 +673,32 @@ mod tests {
             ),
             Err(DrawError::Levels { near: 5, far: 4 })
         );
+    }
+
+    /// [`check_numbers`] refuses what [`draw`] refuses before it prices a
+    /// level, with the same error, and accepts what it draws.
+    #[test]
+    fn check_numbers_refuses_what_draw_refuses_first() {
+        let bid = side(1, 16, 5_000, 37_970_000, 8);
+        let ask = side(1, 16, 15_000, 640_000_000, 8);
+        let refused = [
+            (side(1, 16, 5_000, 1, 17), side(1, 16, 5_000, 1, 16)),
+            (side(1, 16, 20_001, 1, 8), ask),
+            (bid, side(1, 16, 20_001, 1, 8)),
+            (side(0, 16, 5_000, 1, 1), ask),
+            (bid, side(3, 2, 5_000, 1, 2)),
+        ];
+        let drawn = |b: Side, a: Side| {
+            draw(55_002_000_000, b, a, venue(MIN, 1_000), &|_| STEP, &|_| MIN).map(|_| ())
+        };
+        for (b, a) in refused {
+            assert!(check_numbers(b, a).is_err(), "{b:?} {a:?}");
+            assert_eq!(check_numbers(b, a), drawn(b, a), "{b:?} {a:?}");
+        }
+        for (b, a) in [(bid, ask), (side(0, 0, TILT_FLAT, 0, 0), ask)] {
+            assert_eq!(check_numbers(b, a), Ok(()), "{b:?} {a:?}");
+            assert_eq!(drawn(b, a), Ok(()), "{b:?} {a:?}");
+        }
     }
 
     /// A budget of `i64::MIN`: every size is ≤ 0 before its floor to the size

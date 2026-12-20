@@ -2,11 +2,16 @@
 //! loss limits, the rebalance ceiling, the duration) has no default; every
 //! other key has one. An unknown key is refused.
 
+use std::path::PathBuf;
+
 use deriverse_nt::common::enums::Commitment;
 use deriverse_nt::config::DeriverseExecClientConfig;
 use deriverse_nt::execution::{BLOCKHASH_REFRESH_MS_MAX, BLOCKHASH_REFRESH_MS_MIN};
+use deriverse_nt::tx::build::qty_to_raw;
 use serde::Deserialize;
 
+use crate::cli::{ASSET_DECS, CRNCY_DECS};
+use crate::ladder;
 use crate::requote::RequoteBy;
 
 /// nano-SOL in a SOL.
@@ -36,6 +41,105 @@ pub const BASE_FEE_LAMPORTS: u64 = 5_000;
 /// The least `signature_poll_interval_ms` takes, ms: under it, the status of
 /// each transaction in flight could be read more than ten times a second.
 pub const MIN_SIGNATURE_POLL_INTERVAL_MS: u64 = 100;
+/// The most a bid side's ladder budget takes, USDC.
+pub const MAX_USDC: f64 = 1e9;
+/// The bounds of `steer_poll_ms`, ms.
+pub const MIN_STEER_POLL_MS: u64 = 10;
+pub const MAX_STEER_POLL_MS: u64 = 60_000;
+/// The keys a config with a `[ladder]` table refuses.
+pub const NOT_READ_IN_LADDER_MODE: [&str; 4] =
+    ["quantity_sol", "half_spread_bps", "skew_bps", "requote_by"];
+
+/// The numbers of a ladder: one [`ladder::Side`] a side, budgets raw (the
+/// bid's in 10⁻⁶ USDC, the ask's in nano-SOL).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Numbers {
+    pub bid: ladder::Side,
+    pub ask: ladder::Side,
+}
+
+/// One side of a ladder as written: levels, tilt and count as
+/// [`ladder::Side`]'s, the budget in display units (the bid's USDC, the
+/// ask's SOL). Every field required, an unknown one refused.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RawSide {
+    pub near: u32,
+    pub far: u32,
+    pub tilt: u32,
+    pub count: u32,
+    pub budget: f64,
+}
+
+/// The `[ladder]` table as read.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawLadder {
+    bid: RawSide,
+    ask: RawSide,
+    steer_file: Option<String>,
+    steer_poll_ms: Option<u64>,
+}
+
+/// The `[ladder]` table, validated: the numbers it gives, the steer file
+/// that may replace them while the quoter runs, and how often that file is
+/// read, ms.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LadderConfig {
+    pub numbers: Numbers,
+    pub steer_file: Option<PathBuf>,
+    pub steer_poll_ms: u64,
+}
+
+/// The numbers of `bid` and `ask`: each budget finite and ≥ 0, the bid's at
+/// most [`MAX_USDC`] and the ask's at most [`MAX_SOL`], made raw at the
+/// decimals of its currency; refused as [`ladder::check_numbers`] refuses
+/// them. The error quotes no budget.
+pub fn numbers(bid: &RawSide, ask: &RawSide) -> anyhow::Result<Numbers> {
+    let side = |key: &str, s: &RawSide, max: f64, decs: u32| -> anyhow::Result<ladder::Side> {
+        anyhow::ensure!(
+            s.budget.is_finite() && s.budget >= 0.0,
+            "{key} is not a finite number ≥ 0"
+        );
+        anyhow::ensure!(s.budget <= max, "{key} is above {max}");
+        Ok(ladder::Side {
+            near: s.near,
+            far: s.far,
+            tilt: s.tilt,
+            budget: qty_to_raw(s.budget, decs),
+            count: s.count,
+        })
+    };
+    let n = Numbers {
+        bid: side("ladder.bid.budget", bid, MAX_USDC, CRNCY_DECS)?,
+        ask: side("ladder.ask.budget", ask, MAX_SOL, ASSET_DECS)?,
+    };
+    ladder::check_numbers(n.bid, n.ask)
+        .map_err(|e| anyhow::anyhow!("ladder numbers refused: {e:?}"))?;
+    Ok(n)
+}
+
+/// The `[ladder]` table of `raw`, validated: its numbers, a `steer_file`
+/// not empty when given, a `steer_poll_ms` from [`MIN_STEER_POLL_MS`] to
+/// [`MAX_STEER_POLL_MS`] (default [`defaults::STEER_POLL_MS`]).
+fn ladder_config(raw: &RawLadder) -> anyhow::Result<LadderConfig> {
+    let numbers = numbers(&raw.bid, &raw.ask)?;
+    anyhow::ensure!(
+        raw.steer_file.as_ref().is_none_or(|f| !f.is_empty()),
+        "ladder.steer_file is empty"
+    );
+    let steer_poll_ms = raw.steer_poll_ms.unwrap_or(defaults::STEER_POLL_MS);
+    anyhow::ensure!(
+        (MIN_STEER_POLL_MS..=MAX_STEER_POLL_MS).contains(&steer_poll_ms),
+        "ladder.steer_poll_ms = {steer_poll_ms}: from {MIN_STEER_POLL_MS} to \
+         {MAX_STEER_POLL_MS} ms"
+    );
+    Ok(LadderConfig {
+        numbers,
+        steer_file: raw.steer_file.as_ref().map(PathBuf::from),
+        steer_poll_ms,
+    })
+}
 
 /// The config as read: every key optional, so a missing required one is
 /// named rather than a parse error.
@@ -76,6 +180,7 @@ struct Raw {
     skip_preflight: Option<bool>,
     commitment: Option<String>,
     data_commitment: Option<String>,
+    ladder: Option<RawLadder>,
 }
 
 /// The config, validated. Quantities nano-SOL.
@@ -128,6 +233,8 @@ pub struct Config {
     /// The data client's `commitment` for `dry-run` and `run`; `Confirmed`
     /// when the key is absent.
     pub data_commitment: Commitment,
+    /// The `[ladder]` table: the ladder mode when present.
+    pub ladder: Option<LadderConfig>,
 }
 
 impl Config {
@@ -172,6 +279,7 @@ pub mod defaults {
     pub const MAX_BASIS_BPS: f64 = 100.0;
     pub const MAX_FAIR_GAP_BPS: f64 = 15.0;
     pub const REQUOTE_BY: RequoteBy = RequoteBy::Replace;
+    pub const STEER_POLL_MS: u64 = 100;
 }
 
 /// nano-SOL of `sol`.
@@ -207,6 +315,23 @@ fn syntax_error(text: &str, e: &toml::de::Error) -> anyhow::Error {
 /// config, by its position and toml's message.
 pub fn parse(text: &str) -> anyhow::Result<Config> {
     let raw: Raw = toml::from_str(text).map_err(|e| syntax_error(text, &e))?;
+    // The keys a ladder does not read: refused with a `[ladder]` table, and
+    // `quantity_sol` not required there.
+    let unread: &[&str] = if raw.ladder.is_some() {
+        &NOT_READ_IN_LADDER_MODE
+    } else {
+        &[]
+    };
+    // In the order of `NOT_READ_IN_LADDER_MODE`.
+    let given = [
+        raw.quantity_sol.is_some(),
+        raw.half_spread_bps.is_some(),
+        raw.skew_bps.is_some(),
+        raw.requote_by.is_some(),
+    ];
+    for (key, given) in unread.iter().zip(given) {
+        anyhow::ensure!(!given, "{key} is not read in ladder mode");
+    }
     let required = [
         ("quantity_sol", raw.quantity_sol),
         ("target_sol", raw.target_sol),
@@ -218,7 +343,7 @@ pub fn parse(text: &str) -> anyhow::Result<Config> {
     ];
     let missing: Vec<&str> = required
         .iter()
-        .filter(|(_, v)| v.is_none())
+        .filter(|(k, v)| v.is_none() && !unread.contains(k))
         .map(|(k, _)| *k)
         .collect();
     anyhow::ensure!(
@@ -280,6 +405,7 @@ pub fn parse(text: &str) -> anyhow::Result<Config> {
         skip_preflight: raw.skip_preflight.unwrap_or(adapter.skip_preflight),
         commitment: exec_commitment,
         data_commitment,
+        ladder: raw.ladder.as_ref().map(ladder_config).transpose()?,
     };
     let floats = [
         ("quantity_sol", raw.quantity_sol),
@@ -306,7 +432,7 @@ pub fn parse(text: &str) -> anyhow::Result<Config> {
     ];
     for (key, v) in floats {
         anyhow::ensure!(
-            v.is_some_and(f64::is_finite),
+            v.is_some_and(f64::is_finite) || unread.contains(&key),
             "{key} is not a finite number"
         );
     }
@@ -341,7 +467,7 @@ pub fn parse(text: &str) -> anyhow::Result<Config> {
         anyhow::ensure!(v >= 0.0, "{key} = {v}: must not be below 0");
     }
     anyhow::ensure!(
-        c.quantity >= nano(MIN_QTY_SOL),
+        c.quantity >= nano(MIN_QTY_SOL) || unread.contains(&"quantity_sol"),
         "quantity_sol is under the venue's least minimum {MIN_QTY_SOL}"
     );
     anyhow::ensure!(
@@ -747,5 +873,146 @@ mod tests {
             assert_eq!(c.skip_preflight, skip);
         }
         assert!(parse(&format!("{MONEY}skip_preflight = 1\n")).is_err());
+    }
+
+    /// The two sides of the ladder of [`ladder_text`] by default.
+    const LADDER_BID: &str = "near = 1\nfar = 16\ntilt = 5000\ncount = 8\nbudget = 37.97\n";
+    const LADDER_ASK: &str = "near = 1\nfar = 16\ntilt = 15000\ncount = 8\nbudget = 0.64\n";
+
+    /// `MONEY` without its `quantity_sol` line, then a `[ladder]` table of
+    /// `table` and the two sides.
+    fn ladder_text(table: &str, bid: &str, ask: &str) -> String {
+        format!(
+            "{}[ladder]\n{table}[ladder.bid]\n{bid}[ladder.ask]\n{ask}",
+            MONEY.replace("quantity_sol = 0.02\n", "")
+        )
+    }
+
+    /// The ladder config of the tests.
+    fn ladder_toml() -> String {
+        ladder_text("steer_file = \"s.json\"\n", LADDER_BID, LADDER_ASK)
+    }
+
+    #[test]
+    fn a_ladder_table_switches_the_mode_and_its_budgets_are_raw() {
+        let c = parse(&ladder_toml()).expect("the ladder config parses");
+        assert_eq!(
+            c.ladder,
+            Some(LadderConfig {
+                numbers: Numbers {
+                    bid: ladder::Side {
+                        near: 1,
+                        far: 16,
+                        tilt: 5000,
+                        budget: 37_970_000,
+                        count: 8,
+                    },
+                    ask: ladder::Side {
+                        near: 1,
+                        far: 16,
+                        tilt: 15000,
+                        budget: 640_000_000,
+                        count: 8,
+                    },
+                },
+                steer_file: Some("s.json".into()),
+                steer_poll_ms: defaults::STEER_POLL_MS,
+            })
+        );
+        assert_eq!(defaults::STEER_POLL_MS, 100);
+        assert_eq!(c.quantity, 0);
+        // No steer file: the table's numbers alone.
+        let c = parse(&ladder_text("", LADDER_BID, LADDER_ASK)).expect("parses");
+        assert_eq!(c.ladder.map(|l| l.steer_file), Some(None));
+    }
+
+    #[test]
+    fn without_a_ladder_table_the_config_is_as_before() {
+        assert_eq!(parse(MONEY).expect("parses").ladder, None);
+        let e = parse(&MONEY.replace("quantity_sol = 0.02\n", "")).expect_err("refused");
+        assert!(format!("{e:#}").contains("quantity_sol"), "{e:#}");
+    }
+
+    #[test]
+    fn in_ladder_mode_the_four_keys_it_does_not_read_are_refused() {
+        for (key, line) in NOT_READ_IN_LADDER_MODE.iter().zip([
+            "quantity_sol = 0.02\n",
+            "half_spread_bps = 2.5\n",
+            "skew_bps = 1.5\n",
+            "requote_by = \"replace\"\n",
+        ]) {
+            assert!(line.starts_with(key), "{key}");
+            // Read without a `[ladder]` table.
+            assert!(
+                parse(&format!("{line}{}", MONEY.replace(line, ""))).is_ok(),
+                "{key}"
+            );
+            let e = parse(&format!("{line}{}", ladder_toml())).expect_err(key);
+            assert!(
+                format!("{e:#}").contains(&format!("{key} is not read in ladder mode")),
+                "{e:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn ladder_numbers_are_refused_as_draw_refuses_them() {
+        let side = |near: u32, far: u32, tilt: u32, count: u32, budget: &str| {
+            format!(
+                "near = {near}\nfar = {far}\ntilt = {tilt}\ncount = {count}\nbudget = {budget}\n"
+            )
+        };
+        let refused = |bid: &str, ask: &str, what: &str| {
+            let e = parse(&ladder_text("", bid, ask)).expect_err(what);
+            assert!(format!("{e:#}").contains(what), "{what}: {e:#}");
+        };
+        refused(
+            &side(1, 16, 5000, 17, "37.97"),
+            &side(1, 16, 15000, 16, "0.64"),
+            "TooManyQuotes(33)",
+        );
+        refused(&side(1, 16, 20001, 8, "1"), LADDER_ASK, "Tilt(20001)");
+        refused(LADDER_BID, &side(1, 16, 20001, 8, "1"), "Tilt(20001)");
+        refused(&side(0, 16, 5000, 1, "1"), LADDER_ASK, "Levels");
+        refused(LADDER_BID, &side(3, 2, 5000, 2, "1"), "Levels");
+        let none = side(0, 0, 10000, 0, "0");
+        let c = parse(&ladder_text("", &none, LADDER_ASK)).expect("a side of no quote");
+        assert_eq!(c.ladder.map(|l| l.numbers.bid.count), Some(0));
+        for budget in ["-0.1", "nan", "inf", "1e10"] {
+            refused(
+                &side(1, 16, 5000, 8, budget),
+                LADDER_ASK,
+                "ladder.bid.budget",
+            );
+            refused(
+                LADDER_BID,
+                &side(1, 16, 15000, 8, budget),
+                "ladder.ask.budget",
+            );
+        }
+        // An unknown key in a side.
+        let wide = format!("{LADDER_BID}width = 3\n");
+        assert!(parse(&ladder_text("", &wide, LADDER_ASK)).is_err());
+        let poll = |ms: u64| {
+            parse(&ladder_text(
+                &format!("steer_poll_ms = {ms}\n"),
+                LADDER_BID,
+                LADDER_ASK,
+            ))
+        };
+        for ms in [9, 60_001] {
+            let e = poll(ms).expect_err("out of range");
+            assert!(format!("{e:#}").contains("steer_poll_ms"), "{e:#}");
+        }
+        for ms in [MIN_STEER_POLL_MS, MAX_STEER_POLL_MS] {
+            assert_eq!(
+                poll(ms).expect("in range").ladder.map(|l| l.steer_poll_ms),
+                Some(ms)
+            );
+        }
+        assert_eq!((MIN_STEER_POLL_MS, MAX_STEER_POLL_MS), (10, 60_000));
+        let e = parse(&ladder_text("steer_file = \"\"\n", LADDER_BID, LADDER_ASK))
+            .expect_err("an empty path");
+        assert!(format!("{e:#}").contains("steer_file"), "{e:#}");
     }
 }

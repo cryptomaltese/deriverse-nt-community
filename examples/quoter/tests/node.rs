@@ -16,6 +16,7 @@ mod common;
 
 use std::any::Any;
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::str::FromStr;
@@ -24,7 +25,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
-use serde_json::Value;
+use serde_json::{json, Value};
 use solana_pubkey::Pubkey;
 
 use nautilus_common::cache::{Cache, CacheView};
@@ -38,7 +39,7 @@ use nautilus_common::messages::DataEvent;
 use nautilus_common::msgbus::{self, TypedHandler};
 use nautilus_core::time::get_atomic_clock_realtime;
 use nautilus_core::UnixNanos;
-use nautilus_live::config::LiveExecutionEngineConfig;
+use nautilus_live::config::{LiveExecutionEngineConfig, LiveRiskEngineConfig};
 use nautilus_live::node::LiveNode;
 use nautilus_model::data::{Data, QuoteTick};
 use nautilus_model::enums::OrderSide;
@@ -62,7 +63,9 @@ use deriverse_quoter::config::{self, Config};
 use deriverse_quoter::gate::AdmitAll;
 use deriverse_quoter::harness::INSTRUMENT_ID;
 use deriverse_quoter::inventory::Band;
-use deriverse_quoter::price::{desired_orders, Desired, QuoteInput};
+use deriverse_quoter::ladder::Quote;
+use deriverse_quoter::ladder_mode::{self, Balances, Inputs};
+use deriverse_quoter::price::{desired_orders, to_raw, Desired, QuoteInput};
 use deriverse_quoter::quoter::{Outcome, Quoter, QuoterArgs};
 use deriverse_quoter::reference::{
     HyperliquidPerp, RefQuote, Reference, HYPERLIQUID_CLIENT, REFERENCE_INSTRUMENT,
@@ -71,8 +74,9 @@ use deriverse_quoter::run::{strategy_core, QUOTER_ID};
 use deriverse_quoter::runlog::{RunLog, Writer};
 
 use common::{
-    account_id, confirmed_status, program_data_lines, script_order_state_holding, signing_key,
-    trader_id, HintFeed, Resting, ScriptedRpc, SendScript, Seq, BLOCKHASH_LVBH,
+    account_id, confirmed_status, mass_replace_lines, program_data_lines,
+    script_order_state_holding, signing_key, trader_id, HintFeed, Resting, ScriptedRpc, SendScript,
+    Seq, BLOCKHASH_LVBH,
 };
 
 use common::node::{
@@ -102,7 +106,12 @@ fn test_config(pause_move_bps: f64) -> Config {
 
 /// [`test_config`], requoting by `requote_by`.
 fn test_config_by(pause_move_bps: f64, requote_by: &str) -> Config {
-    let text = format!(
+    config::parse(&test_config_text(pause_move_bps, requote_by)).expect("the test config parses")
+}
+
+/// The text of [`test_config_by`].
+fn test_config_text(pause_move_bps: f64, requote_by: &str) -> String {
+    format!(
         "quantity_sol = 0.05\ntarget_sol = 1.0\nband_sol = 0.5\n\
          loss_total_usd = 100.0\nloss_hour_usd = 100.0\nrebalance_max_sol = 1.0\n\
          duration_s = 86400\nskew_bps = 0.0\nbasis_half_life_s = 1e9\nwarmup_s = 0.0\n\
@@ -111,8 +120,28 @@ fn test_config_by(pause_move_bps: f64, requote_by: &str) -> Config {
          ref_stale_s = 3600.0\nvenue_stale_s = 3600.0\nanswer_wait_s = 3600.0\n\
          tick_ms = 3600000\nexit_wait_s = 3600.0\nstart_wait_s = 3600.0\n\
          max_fair_gap_bps = 1000.0\n"
+    )
+}
+
+/// The ladder mode's config in these tests: [`test_config`]'s keys at a
+/// `pause_move_bps` of 1000 without the three the ladder mode refuses, then
+/// `extra`, then a `[ladder]` table of three bids of 4.8 USDC and three asks
+/// of 0.06 SOL, each side flat on levels 1 to 3.
+fn ladder_config(extra: &str) -> Config {
+    let mut text = test_config_text(1000.0, "replace");
+    for line in [
+        "quantity_sol = 0.05\n",
+        "skew_bps = 0.0\n",
+        "requote_by = \"replace\"\n",
+    ] {
+        assert!(text.contains(line), "{line}");
+        text = text.replace(line, "");
+    }
+    let text = format!(
+        "{text}{extra}[ladder]\n[ladder.bid]\nnear = 1\nfar = 3\ntilt = 10000\ncount = 3\n\
+         budget = 4.8\n[ladder.ask]\nnear = 1\nfar = 3\ntilt = 10000\ncount = 3\nbudget = 0.06\n"
     );
-    config::parse(&text).expect("the test config parses")
+    config::parse(&text).expect("the ladder config parses")
 }
 
 // ── The scripted data clients ──
@@ -384,6 +413,21 @@ async fn stage_ref(
     exec_engine: LiveExecutionEngineConfig,
     reference: Box<dyn Reference>,
 ) -> (LiveNode, Run) {
+    let risk = LiveRiskEngineConfig::default();
+    stage_full(test, cfg, sends, exec_engine, risk, false, reference).await
+}
+
+/// [`stage_ref`] with the node's risk engine at `risk`, the quoter in
+/// dry-run when `dry_run`.
+async fn stage_full(
+    test: &str,
+    cfg: Config,
+    sends: Vec<SendScript>,
+    exec_engine: LiveExecutionEngineConfig,
+    risk: LiveRiskEngineConfig,
+    dry_run: bool,
+    reference: Box<dyn Reference>,
+) -> (LiveNode, Run) {
     let rpc = Arc::new(ScriptedRpc::mainnet());
     let dir = resolve_directory(
         &ScriptedRpc::mainnet(),
@@ -427,6 +471,7 @@ async fn stage_ref(
     let mut node = LiveNode::builder(trader_id(), Environment::Live)
         .expect("builder")
         .with_exec_engine_config(exec_engine)
+        .with_risk_engine_config(risk)
         .add_data_client(Some("DERIVERSE".to_owned()), deriverse, deriverse_cfg)
         .expect("venue quotes")
         .add_data_client(
@@ -464,7 +509,7 @@ async fn stage_ref(
     node.add_strategy(Quoter::new(
         strategy_core(QUOTER_ID),
         QuoterArgs {
-            dry_run: false,
+            dry_run,
             cancel_resting: false,
             cfg: cfg.clone(),
             instrument_id,
@@ -1235,4 +1280,401 @@ async fn a_panic_in_the_reference_stops_the_run_with_one_mass_cancel() {
     assert_eq!(summary["mass_cancels"], 1);
     assert_eq!(summary["submits"], 2);
     assert_eq!(run.venue.rpc.sent().len(), 3);
+}
+
+// ── The ladder mode ──
+
+/// The wallet's balances when the node starts: `SOL0` and 12.34 USDC.
+const WALLET: Balances = Balances {
+    sol: SOL0,
+    usdc: 12_340_000,
+};
+
+/// The raw price of the venue's `p`.
+fn venue_raw(p: &str) -> i64 {
+    to_raw(Price::from(p).as_f64())
+}
+
+/// The ladder the quoter draws at fair value `f`, inventory `inventory`
+/// (raw) and `balances` (none in dry-run), on the venue's touch.
+fn drawn(cfg: &Config, f: f64, inventory: i64, balances: Option<Balances>) -> Vec<Quote> {
+    let ladder = cfg.ladder.as_ref().expect("a ladder config");
+    let d = ladder_mode::draw_ladder(&Inputs {
+        centre: to_raw(f),
+        venue_bid: venue_raw(VENUE_BID),
+        venue_ask: venue_raw(VENUE_ASK),
+        inventory,
+        band: Band {
+            target: cfg.target,
+            half_width: cfg.band,
+        },
+        balances,
+        numbers: ladder.numbers,
+    });
+    assert!(d.crossing.is_empty() && d.dropped.is_empty(), "{d:?}");
+    d.quotes
+}
+
+/// `quotes` as a mass replace places them, `(order_id, side, qty, price)`,
+/// venue order ids from `first`; also what an order-state read finds of
+/// them resting whole.
+fn placed(quotes: &[Quote], first: i64) -> Vec<Resting> {
+    quotes
+        .iter()
+        .zip(first..)
+        .map(|(q, id)| (id, q.side, q.size, q.price))
+        .collect()
+}
+
+/// The take-off lines of `orders`, each `(order_id, side, qty left)`.
+fn taken_off(orders: &[Resting]) -> Vec<(i64, u8, i64)> {
+    orders
+        .iter()
+        .map(|(id, side, qty, _)| (*id, *side, *qty))
+        .collect()
+}
+
+/// The logs of our mass cancel on instrument 0 that takes `orders`: its head
+/// line at `seq_no`, one take-off line per order, of its quantity left.
+fn ladder_cancel_logs(orders: &[Resting], seq_no: i64) -> Vec<String> {
+    mass_replace_lines(65, 0, &taken_off(orders), &[], seq_no)
+}
+
+/// Every order the quoter created, by client order id, in creation order.
+fn all_orders(seen: &Seen) -> Vec<String> {
+    let seen = seen.borrow();
+    seen.iter()
+        .filter_map(|e| match e {
+            OrderEventAny::Initialized(o) => Some(o.client_order_id.to_string()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The orders `from..from + n` the quoter created, once it created them.
+fn list_of(seen: &Seen, from: usize, n: usize) -> Option<Vec<String>> {
+    let ids = all_orders(seen);
+    (ids.len() >= from + n).then(|| ids[from..from + n].to_vec())
+}
+
+/// Whether the orders `from..from + n` the quoter created each had `kind`.
+fn each_had(seen: &Seen, from: usize, n: usize, kind: &str) -> bool {
+    list_of(seen, from, n).is_some_and(|ids| ids.iter().all(|id| kinds(seen, id).contains(&kind)))
+}
+
+/// The run's `ladder` events' triggers.
+fn triggers(run_dir: &Path) -> Vec<String> {
+    events_of(run_dir, "ladder")
+        .iter()
+        .map(|l| l["trigger"].as_str().expect("a trigger").to_owned())
+        .collect()
+}
+
+/// The quotes of a `ladder` event, raw.
+fn line_quotes(line: &Value) -> Vec<Quote> {
+    let quotes = line["quotes"].as_array().expect("quotes");
+    quotes
+        .iter()
+        .map(|q| Quote {
+            side: if q["side"] == "bid" { 0 } else { 1 },
+            price: to_raw(q["price"].as_f64().expect("a price")),
+            size: (q["size"].as_f64().expect("a size") * 1e9).round() as i64,
+        })
+        .collect()
+}
+
+/// R and the venue's touch, then decisions until the first `n` orders are
+/// accepted.
+async fn first_list_rests(run: &Run, ts0: u64, n: usize) {
+    let subscribed = || {
+        let seen = run.subscribed.0.borrow();
+        seen.iter().any(|(client, _)| client == HYPERLIQUID_CLIENT)
+    };
+    assert!(
+        until(subscribed).await,
+        "the strategy subscribed the reference"
+    );
+    reference_tick(R0, ts0);
+    assert!(
+        decide_until(|| each_had(&run.seen, 0, n, "Accepted")).await,
+        "the first list rests"
+    );
+}
+
+/// List A rests as one mass replace; R moves two steps and list B replaces
+/// it, one transaction, A's orders canceled by B's take-off lines; while
+/// nothing moves, no list; another trader's swap fills B's nearest bid whole
+/// and list C replaces B's other five; Ctrl-C's mass cancel takes C.
+#[tokio::test(start_paused = true)]
+async fn ladder_rests_as_one_list_and_a_centre_move_replaces_it_once() {
+    let _one_node = ONE_NODE.lock().await;
+    let cfg = ladder_config("");
+    let a = placed(&drawn(&cfg, R0, SOL0, Some(WALLET)), 801);
+    let b = placed(&drawn(&cfg, R0 + 0.01, SOL0, Some(WALLET)), 811);
+    assert_eq!((a.len(), b.len()), (6, 6));
+    // B's nearest bid: the first of its quotes.
+    let hit = b[0];
+    assert_eq!(hit.1, 0);
+    let sol1 = SOL0 + hit.2;
+    let c = placed(&drawn(&cfg, R0 + 0.01, sol1, Some(WALLET)), 821);
+    let b_left = b[1..].to_vec();
+    let sends = vec![
+        SendScript::confirmed(905, mass_replace_lines(65, 0, &[], &a, 5_001)),
+        SendScript::confirmed(915, mass_replace_lines(65, 0, &taken_off(&a), &b, 5_020)),
+        SendScript::confirmed(
+            925,
+            mass_replace_lines(65, 0, &taken_off(&b_left), &c, 5_060),
+        ),
+        SendScript::confirmed(935, ladder_cancel_logs(&c, 5_100)),
+    ];
+    let (mut node, mut run) = stage("ladder-replace", cfg, sends).await;
+    let ts0 = realtime_ns();
+
+    let ran = play(&mut node, async {
+        first_list_rests(&run, ts0, 6).await;
+        rests(&run.venue, 906, 5_014, &a, SOL0);
+        reference_tick(R0 + 0.01, ts0 + 500_000_000);
+        assert!(decide_until(|| each_had(&run.seen, 6, 6, "Accepted")).await);
+        rests(&run.venue, 916, 5_039, &b, SOL0);
+        for _ in 0..20 {
+            venue_quote();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(
+            all_orders(&run.seen).len(),
+            12,
+            "no list while nothing moves"
+        );
+        let swap = swap_logs_on(0, hit.0, hit.3, hit.2, 5_040);
+        run.venue.lands("SWAP-BID", 918, &swap);
+        rests(&run.venue, 919, 5_043, &b_left, sol1);
+        run.venue.hints("SWAP-BID", 918, &swap);
+        assert!(decide_until(|| each_had(&run.seen, 12, 6, "Accepted")).await);
+        rests(&run.venue, 926, 5_079, &c, sol1);
+        interrupt_and_exit(&run).await;
+        rests(&run.venue, 936, 5_107, &[], sol1);
+    })
+    .await;
+    ran.expect("node run");
+    let summary = ended(node, &mut run);
+    let (seen, run_dir) = (&run.seen, &run.run_dir);
+
+    let ids = all_orders(seen);
+    assert_eq!(ids.len(), 18, "{ids:?}");
+    let replaced = ["Initialized", "Submitted", "Accepted", "Canceled"];
+    for id in &ids[..6] {
+        assert_eq!(shown(seen, id), replaced, "{id}");
+    }
+    assert_eq!(
+        shown(seen, &ids[6]),
+        ["Initialized", "Submitted", "Accepted", "Filled"]
+    );
+    for id in ids[7..].iter() {
+        assert_eq!(shown(seen, id), replaced, "{id}");
+    }
+    assert_eq!(triggers(run_dir), ["nothing_rests", "centre", "closed"]);
+    let quotes: Vec<Vec<Quote>> = events_of(run_dir, "ladder")
+        .iter()
+        .map(line_quotes)
+        .collect();
+    let as_quotes = |p: &[Resting]| {
+        p.iter()
+            .map(|(_, side, size, price)| Quote {
+                side: *side,
+                price: *price,
+                size: *size,
+            })
+            .collect::<Vec<Quote>>()
+    };
+    assert_eq!(quotes, [as_quotes(&a), as_quotes(&b), as_quotes(&c)]);
+    assert_eq!(summary["reason"], "interrupted");
+    assert_eq!(summary["transactions"], 4);
+    assert_eq!(summary["ladder"]["lists"], 3);
+    assert_eq!(summary["ladder"]["quotes"], 18);
+    assert_eq!(summary["ladder"]["lists_refused"], 0);
+    assert_eq!(summary["buy"]["fills"], 1);
+    assert_eq!(summary["submits"], 0);
+    assert_eq!(summary["mass_cancels"], 1);
+    assert_eq!(summary["requote_by"], Value::Null);
+    let start = &events_of(run_dir, "start")[0];
+    assert_eq!(
+        (&start["ladder"], &start["requote_by"]),
+        (&json!(true), &Value::Null)
+    );
+    assert_eq!(run.venue.rpc.sent().len(), 4);
+}
+
+/// List A rests; R moves and list B is refused at its send (130): six
+/// `OrderRejected`, one refusal, A left resting. The next decision draws
+/// against A's list: list C, which takes A off.
+#[tokio::test(start_paused = true)]
+async fn ladder_a_refused_list_of_six_is_one_refusal_and_the_next_is_drawn_against_the_resting_ladder(
+) {
+    let _one_node = ONE_NODE.lock().await;
+    let cfg = ladder_config("");
+    let a = placed(&drawn(&cfg, R0, SOL0, Some(WALLET)), 801);
+    let c = placed(&drawn(&cfg, R0 + 0.01, SOL0, Some(WALLET)), 821);
+    let sends = vec![
+        SendScript::confirmed(905, mass_replace_lines(65, 0, &[], &a, 5_001)),
+        // B: refused at its send (`push_send` below), never confirmed.
+        SendScript::default(),
+        SendScript::confirmed(925, mass_replace_lines(65, 0, &taken_off(&a), &c, 5_020)),
+        SendScript::confirmed(935, ladder_cancel_logs(&c, 5_100)),
+    ];
+    let (mut node, mut run) = stage("ladder-refused", cfg, sends).await;
+    run.venue.rpc.push_send(Ok(()));
+    run.venue.rpc.push_send(Err(SendError::Definitive {
+        reason: "custom program error: 0x82".to_owned(),
+        err: Some(json!({"InstructionError": [2, {"Custom": 130}]})),
+    }));
+    let ts0 = realtime_ns();
+
+    let ran = play(&mut node, async {
+        first_list_rests(&run, ts0, 6).await;
+        rests(&run.venue, 906, 5_014, &a, SOL0);
+        reference_tick(R0 + 0.01, ts0 + 500_000_000);
+        assert!(decide_until(|| each_had(&run.seen, 6, 6, "Rejected")).await);
+        assert!(decide_until(|| each_had(&run.seen, 12, 6, "Accepted")).await);
+        rests(&run.venue, 926, 5_039, &c, SOL0);
+        interrupt_and_exit(&run).await;
+        rests(&run.venue, 936, 5_107, &[], SOL0);
+    })
+    .await;
+    ran.expect("node run");
+    let summary = ended(node, &mut run);
+    let (seen, run_dir) = (&run.seen, &run.run_dir);
+
+    let ids = all_orders(seen);
+    assert_eq!(ids.len(), 18, "{ids:?}");
+    for id in &ids[..6] {
+        assert_eq!(
+            shown(seen, id),
+            ["Initialized", "Submitted", "Accepted", "Canceled"],
+            "{id}"
+        );
+    }
+    for id in &ids[6..12] {
+        assert_eq!(
+            shown(seen, id),
+            ["Initialized", "Submitted", "Rejected"],
+            "{id}"
+        );
+    }
+    assert_eq!(triggers(run_dir), ["nothing_rests", "centre", "centre"]);
+    assert_eq!(summary["reason"], "interrupted");
+    assert_eq!(summary["rejected"], 6);
+    assert_eq!(summary["ladder"]["lists"], 3);
+    assert_eq!(summary["ladder"]["lists_refused"], 1);
+    assert_eq!(summary["transactions"], 4);
+}
+
+/// Each order of a list is above the node's notional limit per order: the
+/// node denies each list whole, nothing is sent; the second denied list is
+/// the second refusal in a row, past `max_rejects_in_row` = 1.
+#[tokio::test(start_paused = true)]
+async fn ladder_two_denied_lists_stop_the_run_with_no_transaction() {
+    let _one_node = ONE_NODE.lock().await;
+    let cfg = ladder_config("max_rejects_in_row = 1\n");
+    let risk = LiveRiskEngineConfig {
+        max_notional_per_order: HashMap::from([(INSTRUMENT_ID.to_owned(), "1.0".to_owned())]),
+        ..Default::default()
+    };
+    let engine = LiveExecutionEngineConfig::default();
+    let reference = Box::new(HyperliquidPerp::sol());
+    let (mut node, mut run) = stage_full(
+        "ladder-denied",
+        cfg,
+        Vec::new(),
+        engine,
+        risk,
+        false,
+        reference,
+    )
+    .await;
+    let ts0 = realtime_ns();
+
+    let ran = play(&mut node, async {
+        let subscribed = || {
+            let seen = run.subscribed.0.borrow();
+            seen.iter().any(|(client, _)| client == HYPERLIQUID_CLIENT)
+        };
+        assert!(until(subscribed).await);
+        reference_tick(R0, ts0);
+        assert!(
+            decide_until(|| run.outcome.borrow().done).await,
+            "the run stopped"
+        );
+    })
+    .await;
+    ran.expect("node run");
+    let summary = ended(node, &mut run);
+    let (seen, run_dir) = (&run.seen, &run.run_dir);
+
+    let ids = all_orders(seen);
+    assert_eq!(ids.len(), 12, "{ids:?}");
+    for id in &ids {
+        assert_eq!(shown(seen, id), ["Initialized", "Denied"], "{id}");
+    }
+    assert_eq!(summary["reason"], "rejects");
+    assert_eq!(summary["denied"], 12);
+    assert_eq!(summary["ladder"]["lists"], 2);
+    assert_eq!(summary["ladder"]["lists_refused"], 2);
+    assert_eq!(summary["transactions"], 0);
+    assert_eq!(triggers(run_dir), ["nothing_rests", "nothing_rests"]);
+    assert!(run.venue.rpc.sent().is_empty());
+}
+
+/// Dry-run: one `ladder` line per list a run would send, each list taken as
+/// resting at once; at I = T and no balance cap; nothing sent.
+#[tokio::test(start_paused = true)]
+async fn ladder_a_dry_run_writes_one_ladder_line_per_list_it_would_send() {
+    let _one_node = ONE_NODE.lock().await;
+    let cfg = ladder_config("");
+    let at_r0 = drawn(&cfg, R0, cfg.target, None);
+    let moved = drawn(&cfg, R0 + 0.01, cfg.target, None);
+    let engine = LiveExecutionEngineConfig::default();
+    let risk = LiveRiskEngineConfig::default();
+    let reference = Box::new(HyperliquidPerp::sol());
+    let (mut node, mut run) = stage_full(
+        "ladder-dry-run",
+        cfg,
+        Vec::new(),
+        engine,
+        risk,
+        true,
+        reference,
+    )
+    .await;
+    let ts0 = realtime_ns();
+
+    let ran = play(&mut node, async {
+        let subscribed = || {
+            let seen = run.subscribed.0.borrow();
+            seen.iter().any(|(client, _)| client == HYPERLIQUID_CLIENT)
+        };
+        assert!(until(subscribed).await);
+        reference_tick(R0, ts0);
+        for _ in 0..5 {
+            venue_quote();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        reference_tick(R0 + 0.01, ts0 + 500_000_000);
+        for _ in 0..5 {
+            venue_quote();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        interrupt_and_exit(&run).await;
+    })
+    .await;
+    ran.expect("node run");
+    let summary = ended(node, &mut run);
+    let run_dir = &run.run_dir;
+
+    let ladders = events_of(run_dir, "ladder");
+    assert_eq!(triggers(run_dir), ["nothing_rests", "centre"]);
+    let quotes: Vec<Vec<Quote>> = ladders.iter().map(line_quotes).collect();
+    assert_eq!(quotes, [at_r0, moved]);
+    assert_eq!(summary["mode"], "dry-run");
+    assert!(all_orders(&run.seen).is_empty());
+    assert!(run.venue.rpc.sent().is_empty());
 }

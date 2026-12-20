@@ -13,9 +13,10 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::Arc;
 
+use deriverse_nt::tx::build::qty_to_raw;
 use nautilus_common::actor::DataActor;
 use nautilus_common::timer::TimeEvent;
-use nautilus_core::UnixNanos;
+use nautilus_core::{Params, UnixNanos};
 use nautilus_model::data::QuoteTick;
 use nautilus_model::enums::{OrderSide, TimeInForce};
 use nautilus_model::events::{
@@ -31,11 +32,15 @@ use nautilus_trading::nautilus_strategy;
 use nautilus_trading::strategy::{Strategy, StrategyCore};
 use serde_json::{json, Value};
 
-use crate::config::{nano, Config, NANO_PER_SOL};
+use crate::cli::CRNCY_DECS;
+use crate::config::{nano, Config, LadderConfig, Numbers, NANO_PER_SOL};
 use crate::exit::{exit_step, ids, outstanding, ExitStep};
 use crate::fair::{basis_observation, fair_gap_bps, Basis, Observed};
 use crate::gate::{admitted, Admit, Proposal, QuoteGate};
 use crate::inventory::Band;
+use crate::ladder::{self, DrawError, Quote};
+use crate::ladder_list::{Act, Answer, ListState, Resolved, Sent};
+use crate::ladder_mode::{self, Balances, Drawing, Inputs};
 use crate::ledger::{fill_entry, Entry, Ledger, Side};
 use crate::markout::{FillMark, Markouts, HORIZONS_S};
 use crate::pause::{self, suspension, Edge, Hold, Kinds, Latch, Pause, Suspension};
@@ -254,6 +259,44 @@ struct Counters {
 const BID: usize = 0;
 const ASK: usize = 1;
 
+/// The ladder mode (a `[ladder]` table): its config, its lists, and what the
+/// summary counts of it.
+struct Ladder {
+    cfg: LadderConfig,
+    list: ListState,
+    /// The last decision's refusal by `draw`, for the `no_ladder` event when
+    /// it changes.
+    draw_error_last: Option<DrawError>,
+    /// Lists sent, the quotes they held, and lists refused whole.
+    lists: u64,
+    quotes: u64,
+    refused: u64,
+    /// Steer versions taken, steer contents refused.
+    steer_versions: u64,
+    steer_refused: u64,
+}
+
+impl Ladder {
+    fn new(cfg: LadderConfig) -> Self {
+        Self {
+            cfg,
+            list: ListState::default(),
+            draw_error_last: None,
+            lists: 0,
+            quotes: 0,
+            refused: 0,
+            steer_versions: 0,
+            steer_refused: 0,
+        }
+    }
+
+    /// The numbers in force, their version (0: the config's) and their
+    /// steer `seq` (none: the config's).
+    fn numbers(&self) -> (Numbers, u64, Option<u64>) {
+        (self.cfg.numbers, 0, None)
+    }
+}
+
 pub struct Quoter {
     core: StrategyCore,
     mode: Mode,
@@ -295,6 +338,8 @@ pub struct Quoter {
     last_f: Option<f64>,
     /// Dry-run's tuning summary.
     tuning: Tuning,
+    /// The ladder mode, when the config has a `[ladder]` table.
+    ladder: Option<Ladder>,
 }
 
 /// What `Quoter::new` takes.
@@ -314,6 +359,7 @@ pub struct QuoterArgs {
 impl Quoter {
     pub fn new(core: StrategyCore, a: QuoterArgs) -> Self {
         let requote_by = a.cfg.requote_by;
+        let ladder = a.cfg.ladder.clone().map(Ladder::new);
         Self {
             core,
             mode: if a.dry_run {
@@ -355,6 +401,7 @@ impl Quoter {
             specs: None,
             last_f: None,
             tuning: Tuning::new(requote_by),
+            ladder,
         }
     }
 
@@ -449,6 +496,12 @@ impl Quoter {
             .quote_currency();
         let account = self.cache().account(&self.account_id)?;
         account.balance(Some(quote)).map(|b| b.total.as_f64())
+    }
+
+    /// The quote currency's total in the node's account, 10⁻⁶ USDC (the
+    /// currency's precision: the total is a whole number of them).
+    fn account_usdc_raw(&self) -> Option<i64> {
+        self.account_usdc().map(|usdc| qty_to_raw(usdc, CRNCY_DECS))
     }
 
     fn open_orders(&self) -> Vec<OrderAny> {
@@ -873,8 +926,210 @@ impl Quoter {
                 Ok(())
             }
             Suspension::Hold(why) => self.cancel_strays(now, why),
+            Suspension::Quote if self.ladder.is_some() => self.quote_ladder(now),
             Suspension::Quote => self.quote(now),
         }
+    }
+
+    /// The ladder mode's decision: the ladder drawn around F, the gate, then
+    /// the list state's action (README, "Ladder mode").
+    fn quote_ladder(&mut self, now: u64) -> anyhow::Result<()> {
+        let (Some(venue), Some(r), Some(b)) =
+            (self.venue, self.fresh_reference(now), self.basis.value())
+        else {
+            return Ok(());
+        };
+        let Some((numbers, version, seq)) = self.ladder.as_ref().map(Ladder::numbers) else {
+            return Ok(());
+        };
+        let f = r.mid() + b;
+        let inventory = self.inventory();
+        // In `run` only: dry-run has no account (no balance cap).
+        let balances = self.live().then(|| Balances {
+            sol: self.account_sol().unwrap_or(0),
+            usdc: self.account_usdc_raw().unwrap_or(0),
+        });
+        let mut d = ladder_mode::draw_ladder(&Inputs {
+            centre: to_raw(f),
+            venue_bid: venue.bid,
+            venue_ask: venue.ask,
+            inventory,
+            band: Band {
+                target: self.cfg.target,
+                half_width: self.cfg.band,
+            },
+            balances,
+            numbers,
+        });
+        let changed = |l: &&mut Ladder| l.draw_error_last != d.error;
+        if let Some(l) = self.ladder.as_mut().filter(changed) {
+            l.draw_error_last = d.error;
+            let reason = d.error.map(|e| format!("{e:?}"));
+            self.event(json!({"ts": now, "kind": "no_ladder", "reason": reason}));
+        }
+        // The gate sees the nearest quote of each side.
+        let [bid, ask] = ladder_mode::nearest(&d);
+        let shown = |q: Quote| (from_raw(q.price), sol(q.size));
+        let proposal = Proposal {
+            now_ns: now,
+            fair: f,
+            reference: r,
+            venue_bid: from_raw(venue.bid),
+            venue_ask: from_raw(venue.ask),
+            inventory_sol: sol(inventory),
+            bid: bid.map(shown),
+            ask: ask.map(shown),
+        };
+        let admit = self.gate.admit(&proposal);
+        if self.gate_last != Some(admit) {
+            self.gate_last = Some(admit);
+            self.event(json!({"ts": now, "kind": "gate", "bid": admit.bid, "ask": admit.ask}));
+        }
+        ladder_mode::withhold(&mut d, admit);
+        let gap_ns = self.cfg.min_action_gap_ms * 1_000_000;
+        let requote_steps = self.cfg.requote_steps;
+        let Some(act) = self
+            .ladder
+            .as_ref()
+            .map(|l| l.list.act(now, &d, version, admit, requote_steps, gap_ns))
+        else {
+            return Ok(());
+        };
+        let live = self.live();
+        match act {
+            Act::None => Ok(()),
+            Act::MassCancel if live => self.mass_cancel(now, "ladder: nothing to quote").map(drop),
+            Act::MassCancel => {
+                self.tuning.mass_cancel(now);
+                if let Some(l) = self.ladder.as_mut() {
+                    l.list.assume_canceled(now);
+                }
+                Ok(())
+            }
+            Act::Send(trigger) => {
+                let sent = Sent {
+                    centre: d.centre,
+                    step: d.step,
+                    version,
+                    admit,
+                };
+                self.event(ladder_mode::ladder_line(now, &d, &numbers, trigger, seq));
+                if live {
+                    return self.send_list(now, &d, sent);
+                }
+                if let Some(l) = self.ladder.as_mut() {
+                    l.list.assume_rested(now, &d.quotes, sent);
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// `d`'s quotes, each a LIMIT GTC post-only order, in one
+    /// `submit_order_list` with `deriverse_mass_replace`: one transaction.
+    fn send_list(&mut self, now: u64, d: &Drawing, sent: Sent) -> anyhow::Result<()> {
+        let specs = self
+            .specs()
+            .ok_or_else(|| anyhow::anyhow!("no instrument specs"))?;
+        let mut orders = Vec::with_capacity(d.quotes.len());
+        let mut members = Vec::with_capacity(d.quotes.len());
+        for q in &d.quotes {
+            let price = Price::from_mantissa_exponent_checked(
+                q.price,
+                PRICE_EXPONENT,
+                specs.price_precision,
+            )
+            .map_err(|e| anyhow::anyhow!("price {}: {e}", q.price))?;
+            let quantity = Quantity::from_mantissa_exponent_checked(
+                u64::try_from(q.size)?,
+                PRICE_EXPONENT,
+                specs.size_precision,
+            )
+            .map_err(|e| anyhow::anyhow!("quantity {}: {e}", q.size))?;
+            let order_side = if q.side == ladder::BID {
+                OrderSide::Buy
+            } else {
+                OrderSide::Sell
+            };
+            let order = self.order().limit(
+                self.instrument_id,
+                order_side,
+                quantity,
+                price,
+                Some(TimeInForce::Gtc),
+                None,
+                Some(true),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            );
+            members.push((order.client_order_id(), *q));
+            orders.push(order);
+        }
+        let params = serde_json::from_value::<Params>(json!({"deriverse_mass_replace": true}))?;
+        // Set before the call, as in `submit`: a denial the call dispatches
+        // at once finds the list.
+        if let Some(l) = self.ladder.as_mut() {
+            l.list.sent(now, &members, sent);
+            l.lists += 1;
+            l.quotes += members.len() as u64;
+        }
+        if let Some(l) = self.ledger.as_mut() {
+            l.txs(1);
+        }
+        if let Err(e) = self.submit_order_list(orders, None, None, Some(params)) {
+            if let Some(l) = self.ladder.as_mut() {
+                l.list.unsent();
+            }
+            if let Some(l) = self.ledger.as_mut() {
+                l.untx();
+            }
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// A list resolved: one landed resets the refusals in a row; one refused
+    /// whole is one refusal, and when denied whole (nothing was sent) its
+    /// transaction is taken back.
+    fn list_resolved(&mut self, r: Resolved) {
+        if r.landed_any() {
+            self.rejects_in_row = 0;
+        } else if r.refusal() {
+            self.rejects_in_row += 1;
+            if let Some(l) = self.ladder.as_mut() {
+                l.refused += 1;
+            }
+            if r.all_denied() {
+                if let Some(l) = self.ledger.as_mut() {
+                    l.untx();
+                }
+            }
+        }
+    }
+
+    /// In ladder mode, an event of `id`, an order of the list in flight or
+    /// of the resting ladder: `f` on the list state, and the list's
+    /// resolution when it resolves. `false` when `id` is no such order (the
+    /// one-order handling then runs).
+    fn on_list(
+        &mut self,
+        id: &ClientOrderId,
+        f: impl FnOnce(&mut ListState) -> Option<Resolved>,
+    ) -> bool {
+        let Some(l) = self.ladder.as_mut().filter(|l| l.list.owns(id)) else {
+            return false;
+        };
+        if let Some(r) = f(&mut l.list) {
+            self.list_resolved(r);
+        }
+        true
     }
 
     /// The two quotes, and each side's action toward them.
@@ -1229,6 +1484,9 @@ impl Quoter {
         for s in &mut self.sides {
             s.mass_cancel_sent(now);
         }
+        if let Some(l) = self.ladder.as_mut() {
+            l.list.mass_cancel_sent(now);
+        }
         self.counters.mass_cancels += 1;
         if !open.is_empty() {
             if let Some(l) = self.ledger.as_mut() {
@@ -1382,11 +1640,11 @@ impl Quoter {
             });
             t
         });
-        json!({
+        let mut summary = json!({
             "mode": if self.live() { "run" } else { "dry-run" },
             "reason": reason.as_str(),
             "detail": detail,
-            "requote_by": self.cfg.requote_by.as_str(),
+            "requote_by": self.requote_by_word(),
             "reference": self.reference.name(),
             "started_ns": self.started_ns,
             "trading_ns": self.trading_ns,
@@ -1422,7 +1680,23 @@ impl Quoter {
                 "fees": {"commission": -s.commission, "network": -s.network},
             })),
             "tuning": tuning,
-        })
+        });
+        if let Some(l) = &self.ladder {
+            summary["ladder"] = json!({
+                "lists": l.lists,
+                "quotes": l.quotes,
+                "lists_refused": l.refused,
+                "steer_versions": l.steer_versions,
+                "steer_refused": l.steer_refused,
+            });
+        }
+        summary
+    }
+
+    /// `requote_by`'s word for the start line and the summary: none in
+    /// ladder mode, which does not read it.
+    fn requote_by_word(&self) -> Option<&'static str> {
+        self.ladder.is_none().then(|| self.cfg.requote_by.as_str())
     }
 
     fn write_fill(&mut self, fill: &FillMark) {
@@ -1510,6 +1784,10 @@ impl Quoter {
         self.event(line);
         self.rejects_in_row = 0;
         let price = self.cached_price(&e.client_order_id);
+        let id = e.client_order_id;
+        if self.on_list(&id, |l| l.accepted(&id, price)) {
+            return;
+        }
         if let Some(side) = self.side_of(&e.client_order_id) {
             self.sides[side].accepted(price);
         }
@@ -1533,6 +1811,18 @@ impl Quoter {
             json!({"reason": reason, "ts_event": ts_event.as_u64()}),
         );
         self.event(line);
+        // An order of a list: counted per order, refused per list.
+        if self.ladder.as_ref().is_some_and(|l| l.list.owns(id)) {
+            let how = if kind == "denied" {
+                self.counters.denied += 1;
+                Answer::Denied
+            } else {
+                self.counters.rejected += 1;
+                Answer::Rejected
+            };
+            self.on_list(id, |l| l.closed(id, how));
+            return;
+        }
         self.rejects_in_row += 1;
         if kind == "denied" {
             self.counters.denied += 1;
@@ -1562,6 +1852,13 @@ impl Quoter {
         let Some(new) = e.price.map(|p| to_raw(p.as_f64())) else {
             return;
         };
+        let updated = |l: &mut ListState| {
+            l.updated(&e.client_order_id, new);
+            None
+        };
+        if self.on_list(&e.client_order_id, updated) {
+            return;
+        }
         if let Some(side) = self.side_of(&e.client_order_id) {
             self.sides[side].updated(new);
         }
@@ -1575,6 +1872,10 @@ impl Quoter {
                    "reason": e.reason.map(|r| r.to_string())}),
         );
         self.event(line);
+        let id = e.client_order_id;
+        if self.on_list(&id, |l| l.closed(&id, Answer::Canceled)) {
+            return;
+        }
         if let Some(side) = self.side_of(&e.client_order_id) {
             self.sides[side].canceled();
         }
@@ -1694,6 +1995,12 @@ impl Quoter {
             marks: [None; 3],
         });
         let closed = self.is_closed(&e.client_order_id);
+        // An order of a list filled in full is a close of it.
+        let id = e.client_order_id;
+        let filled = |l: &mut ListState| closed.then(|| l.closed(&id, Answer::Filled)).flatten();
+        if self.on_list(&id, filled) {
+            return Ok(());
+        }
         if let Some(i) = self.side_of(&e.client_order_id) {
             self.sides[i].filled(closed);
         }
@@ -1805,6 +2112,10 @@ nautilus_strategy!(Quoter, {
                 json!({"ts_event": event.ts_event.as_u64()}),
             );
             s.event(line);
+            let id = event.client_order_id;
+            if s.on_list(&id, |l| l.closed(&id, Answer::Canceled)) {
+                return Ok(());
+            }
             if let Some(side) = s.side_of(&event.client_order_id) {
                 s.sides[side].ended();
             }
@@ -1893,13 +2204,16 @@ impl DataActor for Quoter {
         for (instrument_id, client_id) in self.reference.quote_subscriptions() {
             self.subscribe_quotes(instrument_id, client_id, None);
         }
-        let line = json!({
+        let mut line = json!({
             "ts": self.started_ns, "kind": "start",
             "mode": if self.live() { "run" } else { "dry-run" },
             "run_dir": self.log.dir().display().to_string(),
             "reference": self.reference.name(),
-            "requote_by": self.cfg.requote_by.as_str(),
+            "requote_by": self.requote_by_word(),
         });
+        if self.ladder.is_some() {
+            line["ladder"] = json!(true);
+        }
         self.event(line);
         self.arm_tick()
     }

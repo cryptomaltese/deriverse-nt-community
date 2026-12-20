@@ -2,18 +2,22 @@
 //! band and by half the account's balance, the ladder drawn as the `draw`
 //! command draws it around the fair price, then the quotes at or through
 //! the venue's opposite touch, and those of a side the gate withholds,
-//! taken out. Raw units as [`ladder`]'s. README, "Ladder mode".
+//! taken out; and the `ladder` event of a list. Raw units as [`ladder`]'s.
+//! README, "Ladder mode".
 
 use deriverse_nt::common::resting::{
     ask_on_step, bid_on_step, instr0_min_qty_raw, spot_price_step_raw,
 };
 use deriverse_nt::tx::build::qty_to_raw;
+use serde_json::{json, Value};
 
 use crate::cli::{ASSET_DECS, CRNCY_DECS, DRAW_SIZE_STEP_SOL};
 use crate::config::{Numbers, MIN_QTY_SOL};
 use crate::gate::Admit;
 use crate::inventory::Band;
 use crate::ladder::{self, DrawError, Quote, Side, Venue, ASK, BID};
+use crate::ladder_list::Trigger;
+use crate::price::from_raw;
 
 /// 10⁻¹⁸ USD (nano-SOL × a raw price) in 10⁻⁶ USDC.
 const NOTIONAL_PER_USDC_RAW: i128 = 1_000_000_000_000;
@@ -188,6 +192,51 @@ pub fn level_of(centre: i64, side: u8, s: &Side, step: i64, price: i64) -> Optio
 #[must_use]
 pub fn grid_index(centre: i64, step: i64) -> i64 {
     centre.div_euclid(step)
+}
+
+/// The `ladder` event of the list `d` of `numbers` that `trigger` sends,
+/// `seq` the steer file's (none: the config's numbers): the centre and its
+/// step (USD), the capped budgets (the bid's USDC, the ask's SOL), and each
+/// quote of `quotes`, `dropped`, `crossing` and `withheld` as its side, its
+/// level ([`level_of`]), its price (USD) and its size (SOL).
+#[must_use]
+pub fn ladder_line(
+    ts: u64,
+    d: &Drawing,
+    numbers: &Numbers,
+    trigger: Trigger,
+    seq: Option<u64>,
+) -> Value {
+    let display = |raw: i64, decs: u32| raw as f64 / 10_f64.powi(decs as i32);
+    let quotes = |qs: &[Quote]| -> Vec<Value> {
+        qs.iter()
+            .map(|q| {
+                let (word, s) = if q.side == BID {
+                    ("bid", &numbers.bid)
+                } else {
+                    ("ask", &numbers.ask)
+                };
+                json!({
+                    "side": word,
+                    "level": level_of(d.centre, q.side, s, d.step, q.price),
+                    "price": from_raw(q.price),
+                    "size": display(q.size, ASSET_DECS),
+                })
+            })
+            .collect()
+    };
+    json!({
+        "ts": ts, "kind": "ladder", "trigger": trigger.as_str(), "seq": seq,
+        "centre": from_raw(d.centre), "step": from_raw(d.step),
+        "budget": {
+            "bid": display(d.budgets[0], CRNCY_DECS),
+            "ask": display(d.budgets[1], ASSET_DECS),
+        },
+        "quotes": quotes(&d.quotes),
+        "dropped": quotes(&d.dropped),
+        "crossing": quotes(&d.crossing),
+        "withheld": quotes(&d.withheld),
+    })
 }
 
 #[cfg(test)]
@@ -596,6 +645,51 @@ mod tests {
         ));
         assert_eq!(d.error, Some(DrawError::NoPrice));
         assert!(d.quotes.is_empty() && d.dropped.is_empty() && d.crossing.is_empty());
+    }
+
+    #[test]
+    fn the_ladder_line_names_each_quote_s_level_and_the_trigger() {
+        let (centre, bid, ask, _) = draw_command("55.002", "2,2,10000,1.1,1", "1,3,5000,0.06,3");
+        let numbers = Numbers { bid, ask };
+        let d = draw_ladder(&Inputs {
+            centre,
+            venue_bid: px("54.90"),
+            venue_ask: px("55.10"),
+            inventory: sol("1"),
+            band: Band {
+                target: sol("1"),
+                half_width: sol("0.5"),
+            },
+            balances: None,
+            numbers,
+        });
+        let line = ladder_line(5, &d, &numbers, Trigger::Centre, None);
+        assert_eq!(
+            line["quotes"],
+            json!([
+                {"side": "bid", "level": 2, "price": 54.995, "size": 0.020001},
+                {"side": "ask", "level": 2, "price": 55.010, "size": 0.02},
+                {"side": "ask", "level": 3, "price": 55.015, "size": 0.03},
+            ])
+        );
+        assert_eq!(
+            line["dropped"],
+            json!([{"side": "ask", "level": 1, "price": 55.005, "size": 0.01}])
+        );
+        assert_eq!(line["crossing"], json!([]));
+        assert_eq!(line["withheld"], json!([]));
+        assert_eq!(line["trigger"], "centre");
+        assert_eq!(line["seq"], Value::Null);
+        assert_eq!(
+            (&line["ts"], &line["kind"], &line["centre"], &line["step"]),
+            (&json!(5), &json!("ladder"), &json!(55.002), &json!(0.005))
+        );
+        assert_eq!(line["budget"], json!({"bid": 1.1, "ask": 0.06}));
+        let line = ladder_line(5, &d, &numbers, Trigger::Numbers, Some(7));
+        assert_eq!(
+            (&line["trigger"], &line["seq"]),
+            (&json!("numbers"), &json!(7))
+        );
     }
 
     #[test]

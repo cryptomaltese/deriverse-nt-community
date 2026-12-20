@@ -12,6 +12,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::Arc;
+use std::time::Duration;
 
 use deriverse_nt::tx::build::qty_to_raw;
 use nautilus_common::actor::DataActor;
@@ -50,6 +51,7 @@ use crate::requote::{plan, Action, Replace};
 use crate::runlog::RunLog;
 use crate::side::{inflight_timed_out, most_refused_in_row, SideState};
 use crate::start::{basis_bps, basis_sane, start_step, Ready, StartStep};
+use crate::steer::{refused_line, steer_line, Note, SteerReader};
 use crate::stops::{stop_reason, Limits, PnlHistory, State, StopReason};
 use crate::tuning::Tuning;
 
@@ -269,11 +271,12 @@ struct Counters {
 const BID: usize = 0;
 const ASK: usize = 1;
 
-/// The ladder mode (a `[ladder]` table): its config, its lists, and what the
-/// summary counts of it.
+/// The ladder mode (a `[ladder]` table): its config, its lists, the steer
+/// file's reader once started, and what the summary counts of it.
 struct Ladder {
     cfg: LadderConfig,
     list: ListState,
+    steer: Option<SteerReader>,
     /// The last decision's refusal by `draw`, for the `no_ladder` event when
     /// it changes.
     draw_error_last: Option<DrawError>,
@@ -291,6 +294,7 @@ impl Ladder {
         Self {
             cfg,
             list: ListState::default(),
+            steer: None,
             draw_error_last: None,
             lists: 0,
             quotes: 0,
@@ -301,9 +305,13 @@ impl Ladder {
     }
 
     /// The numbers in force, their version (0: the config's) and their
-    /// steer `seq` (none: the config's).
+    /// steer `seq` (none: the config's): the steer file's last valid
+    /// numbers once there are some, a lock and no file access.
     fn numbers(&self) -> (Numbers, u64, Option<u64>) {
-        (self.cfg.numbers, 0, None)
+        match self.steer.as_ref().and_then(SteerReader::latest) {
+            Some(p) => (p.numbers, p.version, Some(p.seq)),
+            None => (self.cfg.numbers, 0, None),
+        }
     }
 }
 
@@ -582,6 +590,7 @@ impl Quoter {
 
     fn decide(&mut self) -> anyhow::Result<()> {
         let now = self.now();
+        self.steer_notes(now);
         // Exiting: the exit's step, which nothing may hold. A reference that
         // cannot be read leaves F undefined at this decision.
         if let Phase::Exiting {
@@ -617,6 +626,32 @@ impl Quoter {
                 sent,
             } => self.clearing(now, deadline_ns, &covered, sent),
             Phase::Warming | Phase::Trading => self.quoting(now),
+        }
+    }
+
+    /// In ladder mode, the steer file's notes since the last decision: a
+    /// `steer` event per version taken, a `steer_refused` per content
+    /// refused.
+    fn steer_notes(&mut self, now: u64) {
+        let Some(l) = self.ladder.as_mut() else {
+            return;
+        };
+        let notes = l.steer.as_ref().map(SteerReader::drain).unwrap_or_default();
+        let lines: Vec<Value> = notes
+            .into_iter()
+            .map(|note| match note {
+                Note::Accepted(p) => {
+                    l.steer_versions += 1;
+                    steer_line(now, &p)
+                }
+                Note::Refused(reason) => {
+                    l.steer_refused += 1;
+                    refused_line(now, &reason)
+                }
+            })
+            .collect();
+        for line in lines {
+            self.event(line);
         }
     }
 
@@ -2280,6 +2315,14 @@ impl DataActor for Quoter {
             line["ladder"] = json!(true);
         }
         self.event(line);
+        // The steer file's reader: a thread of its own, the only one that
+        // reads the file.
+        if let Some(l) = self.ladder.as_mut() {
+            if let Some(path) = l.cfg.steer_file.clone() {
+                let poll = Duration::from_millis(l.cfg.steer_poll_ms);
+                l.steer = Some(SteerReader::start(path, poll)?);
+            }
+        }
         self.arm_tick()
     }
 

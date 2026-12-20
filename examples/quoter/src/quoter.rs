@@ -2073,6 +2073,10 @@ impl Quoter {
         let f_fill = self.fair(now).or(self.last_f);
         if let Some(l) = self.ledger.as_mut() {
             l.fill(side, qty, px, commission_usd, f_fill.unwrap_or(px));
+            // Ladder mode: every fill booked, of any order, redraws.
+            if let Some(ladder) = self.ladder.as_mut() {
+                ladder.list.fill_booked();
+            }
         }
         // Horizons count from the fill's own time when it is plausible (not
         // ahead of the clock, at most `FILL_TS_TRUST_NS` behind it), else

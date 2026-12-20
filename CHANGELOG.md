@@ -10,7 +10,8 @@
   post-only quotes, drawn by `ladder::draw` around fair value at each decision and sent as one
   `submit_order_list` with `deriverse_mass_replace`. A list is sent when nothing rests, when fair
   value is `requote_steps` price steps from the resting ladder's centre, when the numbers or the
-  gate's answer change, or when an order of the resting ladder closes; none while a list is in
+  gate's answer change, or when an order of the resting ladder closes or a fill is booked since
+  the resting ladder's list was sent; none while a list is in
   flight or within `min_action_gap_ms` of the last list or mass cancel. Each side's budget is capped
   at its room to the inventory band's edge (the bid's at the far bid level's price) and, in `run`,
   at half the account's balance of its currency; a quote at or through the venue's opposite touch,

@@ -309,8 +309,8 @@ events: `steer` per version, `steer_refused` per refusal.
      nothing rests or there is no L (`nothing_rests`); |⌊c / σ_L⌋ − ⌊c_L /
      σ_L⌋| ≥ `requote_steps`, c_L and σ_L L's centre and step (`centre`); the
      numbers' version is not L's (`numbers`); the gate's answer is not L's
-     (`gate`); an order of the resting ladder closed since the last list
-     resolved (`closed`).
+     (`gate`); an order of the resting ladder closed, or a fill was booked,
+     since L was sent, as List state counts the closes (`closed`).
 
 **A list**: its quotes, bids then asks, nearest first, each a LIMIT GTC
 post-only order of its size at its price, in one `submit_order_list` with
@@ -323,13 +323,16 @@ has an answer: `OrderAccepted`, `OrderRejected`, `OrderDenied`,
 list in flight that is accepted, or filled whole, lands; at the list's first
 landing, the orders resting at its send leave the resting ladder. The
 resting ladder: the orders landed and not closed (filled whole, canceled,
-rejected, expired), each at its accepted price, moved by `OrderUpdated`. A
-list resolved with an order landed is the one the resting ladder comes from,
-and the closes counted since are its own orders' only; a list resolved with
-none leaves the resting ladder, L and the closes as they were. An order is
+rejected, expired), each at its accepted price, moved by `OrderUpdated`.
+Every fill booked (Inventory), partial or whole, of any order, counts as a
+close: toward the list in flight when there is one, else at once. A list
+resolved with an order landed is the one the resting ladder comes from, and
+the closes counted are its own orders' and the fills booked since its send;
+a list resolved with none leaves the resting ladder and L as they were and
+adds the fills booked since its send to the closes counted. An order is
 uncovered when no mass cancel sent since its acceptance covers it; a mass
-cancel covers every order resting when it is sent. A partial fill changes
-nothing here.
+cancel covers every order resting when it is sent. A partial fill closes no
+order.
 
 **Counters.** A list refused whole (each order rejected or denied) is one
 refusal in `rejects_in_row`; a list with an order landed resets it, as
@@ -624,11 +627,10 @@ With a `[ladder]` table (Ladder mode):
 10. A list holds 1 to 32 quotes; at most one list is in flight; no list is
     sent while a suspension holds, during the exit, or within
     `min_action_gap_ms` of the last list or mass cancel.
-11. With no list in flight, a side of the resting ladder filled whole leaves
-    I inside [T − W, T + W]; a side of the list in flight filled whole, with
-    the ladder it replaces taken off, likewise. A fill of the replaced
-    ladder that lands before the list lets I pass the edge by at most that
-    fill.
+11. With no list in flight and no fill booked since the resting ladder's
+    list was sent, a side filled whole leaves I inside [T − W, T + W]; a
+    fill booked after a list is sent makes the next decision outside the
+    action gap send a list drawn on I after the fill.
 12. In `run`, at the decision that sends a list, each of its sides is at
     most half of the account's total balance of its currency: the bids' Σ
     size · price in USDC, the asks' Σ size in SOL.

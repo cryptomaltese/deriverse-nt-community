@@ -111,15 +111,15 @@ struct Member {
 }
 
 /// The list in flight: when it was sent and from what, its orders, the
-/// resting orders it replaces (until it lands), and whether one of its
-/// orders closed after it landed.
+/// resting orders it replaces (until it lands), and whether a fill was
+/// booked, or an order of this list closed, since it was sent.
 #[derive(Debug)]
 struct InFlight {
     sent_ns: u64,
     sent: Sent,
     orders: HashMap<ClientOrderId, Member>,
     replaced: HashSet<ClientOrderId>,
-    own_closed: bool,
+    since_sent: bool,
 }
 
 /// The lists of the ladder mode.
@@ -133,7 +133,8 @@ pub struct ListState {
     covered: HashSet<ClientOrderId>,
     /// The list the resting ladder came from.
     ladder_of: Option<Sent>,
-    /// An order of the resting ladder closed since the last list resolved.
+    /// An order of the resting ladder closed, or a fill was booked, since
+    /// the resting ladder's list was sent.
     closed_since: bool,
     /// The last list or mass cancel sent.
     last_action_ns: Option<u64>,
@@ -147,8 +148,8 @@ impl ListState {
     /// nothing rests, when the centre is `requote_steps` or more grid steps
     /// (at the resting ladder's list's step) from that list's, when the
     /// version or the admission differs from that list's, or when an order
-    /// of the resting ladder closed since the last list resolved, in that
-    /// order.
+    /// of the resting ladder closed or a fill was booked since that list was
+    /// sent, in that order.
     #[must_use]
     pub fn act(
         &self,
@@ -208,9 +209,18 @@ impl ListState {
                 })
                 .collect(),
             replaced: self.resting.keys().copied().collect(),
-            own_closed: false,
+            since_sent: false,
         });
         self.last_action_ns = Some(now_ns);
+    }
+
+    /// A fill was booked, of any order, partial or whole: it counts as a
+    /// close, for the list in flight when there is one.
+    pub fn fill_booked(&mut self) {
+        match self.in_flight.as_mut() {
+            Some(f) => f.since_sent = true,
+            None => self.closed_since = true,
+        }
     }
 
     /// The list's call failed: no list in flight.
@@ -264,7 +274,7 @@ impl ListState {
             if how == Answer::Filled {
                 self.landed();
                 if let Some(f) = self.in_flight.as_mut() {
-                    f.own_closed = true;
+                    f.since_sent = true;
                 }
             }
             return self.resolve();
@@ -273,7 +283,7 @@ impl ListState {
             self.covered.remove(id);
             self.closed_since = true;
             if let Some(f) = self.in_flight.as_mut() {
-                f.own_closed |= f.orders.contains_key(id);
+                f.since_sent |= f.orders.contains_key(id);
             }
         }
         None
@@ -369,7 +379,8 @@ impl ListState {
 
     /// The list in flight once each of its orders has an answer: no longer
     /// in flight; when an order landed, the resting ladder is the list's and
-    /// a close counts from its own orders; else nothing else changes.
+    /// the closes counted are those since its send; else those since its
+    /// send are added to the closes counted.
     fn resolve(&mut self) -> Option<Resolved> {
         if !self
             .in_flight
@@ -390,7 +401,9 @@ impl ListState {
         };
         if r.landed_any() {
             self.ladder_of = Some(f.sent);
-            self.closed_since = f.own_closed;
+            self.closed_since = f.since_sent;
+        } else {
+            self.closed_since |= f.since_sent;
         }
         Some(r)
     }
@@ -671,10 +684,9 @@ mod tests {
         assert!(land(&mut s, 2).is_some_and(|r| r.landed_any()));
         assert_eq!(s.resting(), 6);
         assert_eq!(act_at(&s, T0 + 20 * S, moved), Act::None);
-        // A late fill of an old order.
+        // A late close of an old order is no longer the state's.
         assert_eq!(s.closed(&id("L1-2"), Answer::Filled), None);
         assert!(!s.owns(&id("L1-2")));
-        assert_eq!(act_at(&s, T0 + 20 * S, moved), Act::None);
         // An order of the new ladder filled whole.
         assert_eq!(s.closed(&id("L2-1"), Answer::Filled), None);
         assert_eq!(act_at(&s, T0 + 20 * S, moved), Act::Send(Trigger::Closed));
@@ -691,13 +703,56 @@ mod tests {
         assert!(land(&mut s, 2).is_some_and(|r| r.landed_any()));
         assert_eq!(s.resting(), 6);
         assert_eq!(act_at(&s, T0 + 20 * S, moved), Act::None);
-        // An old order filled while the new list is in flight: no trigger
-        // once it lands.
+    }
+
+    /// List 2 sent at the centre of list 1, which rests: the list is sent at
+    /// `T0 + 10 s`, and `before_landing` runs before it lands whole.
+    fn list_2_lands_after(before_landing: impl FnOnce(&mut ListState)) -> ListState {
         let mut s = resting_list_1();
-        s.sent(T0 + 10 * S, &list(2), b);
+        s.sent(T0 + 10 * S, &list(2), S0);
+        before_landing(&mut s);
+        assert!(land(&mut s, 2).is_some_and(|r| r.landed_any()));
+        assert_eq!(s.resting(), 6);
+        s
+    }
+
+    #[test]
+    fn a_fill_of_the_replaced_ladder_before_the_list_lands_redraws() {
+        let s = list_2_lands_after(|s| {
+            // The quoter books the fill, then the order closes; the venue
+            // takes the others off.
+            s.fill_booked();
+            assert_eq!(s.closed(&id("L1-1"), Answer::Filled), None);
+            for i in &ids(1)[1..] {
+                assert_eq!(s.closed(i, Answer::Canceled), None);
+            }
+        });
+        assert_eq!(act_at(&s, T0 + 10 * S + GAP - 1, S0.centre), Act::None);
+        assert_eq!(
+            act_at(&s, T0 + 10 * S + GAP, S0.centre),
+            Act::Send(Trigger::Closed)
+        );
+    }
+
+    #[test]
+    fn a_partial_fill_of_the_replaced_ladder_before_the_list_lands_redraws() {
+        let s = list_2_lands_after(|s| s.fill_booked());
+        assert_eq!(
+            act_at(&s, T0 + 10 * S + GAP, S0.centre),
+            Act::Send(Trigger::Closed)
+        );
+    }
+
+    #[test]
+    fn a_fill_booked_with_no_list_in_flight_redraws_whoever_owns_the_order() {
+        let mut s = list_2_lands_after(|_| {});
+        let now = T0 + 10 * S + GAP;
+        assert_eq!(act_at(&s, now, S0.centre), Act::None);
+        // A late fill of an order of list 1, which no longer rests.
+        assert!(!s.owns(&id("L1-1")));
+        s.fill_booked();
         assert_eq!(s.closed(&id("L1-1"), Answer::Filled), None);
-        assert!(land(&mut s, 2).is_some());
-        assert_eq!(act_at(&s, T0 + 20 * S, moved), Act::None);
+        assert_eq!(act_at(&s, now, S0.centre), Act::Send(Trigger::Closed));
     }
 
     #[test]

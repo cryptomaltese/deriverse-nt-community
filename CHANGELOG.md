@@ -18,7 +18,8 @@
   or of a side the gate withholds, is taken out. A list refused whole is one refusal in
   `rejects_in_row`, a list denied whole gives its transaction back, `no_answer` reads the list in
   flight, and a list that lands after a suspension's mass cancel is mass cancelled once it has
-  landed. The numbers change while the quoter runs: a thread of its own reads `steer_file` (a JSON
+  landed. A refused mass cancel is sent again no sooner than `min_action_gap_ms` after it, and
+  each refused in a row counts toward `max_cancel_refused_in_row`. The numbers change while the quoter runs: a thread of its own reads `steer_file` (a JSON
   document of the same numbers and a `seq`) every `steer_poll_ms`, and its last valid content is in
   force; a refused or removed file changes nothing. With the table, `quantity_sol`,
   `half_spread_bps`, `skew_bps` and `requote_by` refuse the config. Events: `ladder` per list

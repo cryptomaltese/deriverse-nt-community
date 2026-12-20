@@ -331,8 +331,8 @@ the closes counted are its own orders' and the fills booked since its send;
 a list resolved with none leaves the resting ladder and L as they were and
 adds the fills booked since its send to the closes counted. An order is
 uncovered when no mass cancel sent since its acceptance covers it; a mass
-cancel covers every order resting when it is sent. A partial fill closes no
-order.
+cancel covers every order resting when it is sent, until it is refused
+(Stops). A partial fill closes no order.
 
 **Counters.** A list refused whole (each order rejected or denied) is one
 refusal in `rejects_in_row`; a list with an order landed resets it, as
@@ -341,13 +341,20 @@ list denied whole gives it back. `rejected` and `denied` count orders.
 
 **Stops.** `rejects` counts as Counters says; `no_answer`: a list in flight
 for more than `answer_wait_s` since its send, the detail naming its orders
-and how many are unanswered.
+and how many are unanswered; `cancel_refused`: c is the larger of either
+side's and the mass cancels refused in a row. A mass cancel is refused at
+the first `OrderCancelRejected` or `OrderCancelDenied` (`INFLIGHT_TIMEOUT`
+aside) of an order of the resting ladder it covers, and then covers no
+order; an `OrderCanceled` of a covered order, and a list resolved with an
+order landed, end the row.
 
 **Suspensions and exit.** A suspension's start sends its one mass cancel
 (Suspension starts); while a suspension holds, no list is sent and, once no
 list is in flight, an uncovered order of the resting ladder gets one mass
-cancel, under no gap. The exit is Exit's: an order of a list that lands after
-the stop's mass cancel is open and uncovered, and the exit sends another.
+cancel: under no gap while no mass cancel is refused in a row, else no
+sooner than `min_action_gap_ms` after the last list or mass cancel. The exit
+is Exit's: an order of a list that lands after the stop's mass cancel is
+open and uncovered, and the exit sends another.
 
 **Basis observation.** In `run`, the strategy's live order of a side (Basis
 and fair value) is the side's nearest order of the resting ladder.

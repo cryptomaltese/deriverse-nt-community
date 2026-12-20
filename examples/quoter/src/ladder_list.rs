@@ -160,11 +160,7 @@ impl ListState {
         requote_steps: u32,
         gap_ns: u64,
     ) -> Act {
-        if self.in_flight.is_some()
-            || self
-                .last_action_ns
-                .is_some_and(|last| now_ns.saturating_sub(last) < gap_ns)
-        {
+        if self.in_flight.is_some() || self.within_gap(now_ns, gap_ns) {
             return Act::None;
         }
         if d.quotes.is_empty() {
@@ -232,6 +228,40 @@ impl ListState {
     pub fn mass_cancel_sent(&mut self, now_ns: u64) {
         self.covered.extend(self.resting.keys().copied());
         self.last_action_ns = Some(now_ns);
+    }
+
+    /// A refused cancel of `id`. When `id` rests and a mass cancel covers
+    /// it, that mass cancel is refused: no resting order is covered any
+    /// more, and `true` (the mass cancel's first refusal); else `false`.
+    pub fn cancel_refused(&mut self, id: &ClientOrderId) -> bool {
+        if !(self.resting.contains_key(id) && self.covered.contains(id)) {
+            return false;
+        }
+        self.covered.clear();
+        true
+    }
+
+    /// `id` rests and a mass cancel sent since its acceptance covers it.
+    #[must_use]
+    pub fn is_covered(&self, id: &ClientOrderId) -> bool {
+        self.resting.contains_key(id) && self.covered.contains(id)
+    }
+
+    /// While a suspension holds: a mass cancel is due at `now_ns` when no
+    /// list is in flight and a resting order is uncovered, and, after a
+    /// refused mass cancel (`refused`), `gap_ns` has passed since the last
+    /// list or mass cancel.
+    #[must_use]
+    pub fn stray_mass_cancel_due(&self, now_ns: u64, gap_ns: u64, refused: bool) -> bool {
+        self.in_flight.is_none()
+            && self.uncovered()
+            && !(refused && self.within_gap(now_ns, gap_ns))
+    }
+
+    /// `now_ns` is within `gap_ns` of the last list or mass cancel sent.
+    fn within_gap(&self, now_ns: u64, gap_ns: u64) -> bool {
+        self.last_action_ns
+            .is_some_and(|last| now_ns.saturating_sub(last) < gap_ns)
     }
 
     /// `id` accepted at `price` (none: its sent price). An order of the list
@@ -770,6 +800,60 @@ mod tests {
         assert_eq!(s.resting(), 5);
         assert_eq!(s.covered.len(), 5);
         assert!(!s.uncovered());
+    }
+
+    #[test]
+    fn a_refused_mass_cancel_uncovers_the_resting_ladder_at_its_first_refusal() {
+        let mut s = resting_list_1();
+        let all = ids(1);
+        // Nothing covered: no refusal of a mass cancel.
+        assert!(!s.cancel_refused(&all[0]));
+        s.mass_cancel_sent(T0 + 10 * S);
+        assert!(!s.uncovered());
+        assert!(all.iter().all(|i| s.is_covered(i)));
+        // One refusal per order: the first is the mass cancel's refusal.
+        assert!(s.cancel_refused(&all[0]));
+        assert!(s.uncovered());
+        assert!(all.iter().all(|i| !s.is_covered(i)));
+        for i in &all[1..] {
+            assert!(!s.cancel_refused(i));
+        }
+        assert!(!s.cancel_refused(&id("X-1")));
+        assert_eq!(s.resting(), 6);
+        // An empty drawing sends it again, after the gap.
+        let empty = Drawing {
+            centre: S0.centre,
+            step: STEP,
+            ..Drawing::default()
+        };
+        let at = |s: &ListState, now: u64| s.act(now, &empty, 0, BOTH, 2, GAP);
+        assert_eq!(at(&s, T0 + 10 * S + GAP - 1), Act::None);
+        assert_eq!(at(&s, T0 + 10 * S + GAP), Act::MassCancel);
+        // Sent again and refused again: one more.
+        s.mass_cancel_sent(T0 + 20 * S);
+        assert!(s.cancel_refused(&all[3]));
+        assert!(s.uncovered());
+    }
+
+    #[test]
+    fn a_stray_mass_cancel_waits_the_gap_only_after_a_refused_one() {
+        let mut s = resting_list_1();
+        // List 1 sent at T0 rests uncovered.
+        assert!(s.stray_mass_cancel_due(T0 + 1, GAP, false));
+        assert!(!s.stray_mass_cancel_due(T0 + GAP - 1, GAP, true));
+        assert!(s.stray_mass_cancel_due(T0 + GAP, GAP, true));
+        // Covered: none.
+        s.mass_cancel_sent(T0 + 10 * S);
+        assert!(!s.stray_mass_cancel_due(T0 + 20 * S, GAP, false));
+        assert!(!s.stray_mass_cancel_due(T0 + 20 * S, GAP, true));
+        // Refused: again, no sooner than the gap after it was sent.
+        assert!(s.cancel_refused(&ids(1)[0]));
+        assert!(!s.stray_mass_cancel_due(T0 + 10 * S + GAP - 1, GAP, true));
+        assert!(s.stray_mass_cancel_due(T0 + 10 * S + GAP, GAP, true));
+        // A list in flight: none.
+        s.sent(T0 + 30 * S, &list(2), S0);
+        assert!(!s.stray_mass_cancel_due(T0 + 40 * S, GAP, false));
+        assert!(!s.stray_mass_cancel_due(T0 + 40 * S, GAP, true));
     }
 
     #[test]

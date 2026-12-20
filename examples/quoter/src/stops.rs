@@ -14,7 +14,7 @@ pub enum StopReason {
     /// More than `max_rejects_in_row` `OrderRejected` / `OrderDenied` in a row.
     Rejects,
     /// More than `max_cancel_refused_in_row` refused cancels in a row of one
-    /// order the node holds open.
+    /// order the node holds open, or refused mass cancels of the ladder mode.
     CancelRefused,
     /// A side waited longer than `answer_wait_s` for the answer to its
     /// submit or its cancel.
@@ -79,7 +79,8 @@ pub struct State {
     /// Over the trailing hour, USD.
     pub pnl_hour: f64,
     pub rejects_in_row: u32,
-    /// The most refused cancels in a row of one order the node holds open.
+    /// The most refused cancels in a row of one order the node holds open,
+    /// or of the ladder mode's mass cancels.
     pub cancel_refused_in_row: u32,
     /// The longest a side has waited for the answer to its submit or its
     /// cancel, s (0 when none waits).

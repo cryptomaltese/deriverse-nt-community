@@ -287,6 +287,9 @@ struct Ladder {
     /// Steer versions taken, steer contents refused.
     steer_versions: u64,
     steer_refused: u64,
+    /// Mass cancels refused in a row: a covered order's cancel and a list
+    /// resolved with an order landed end the row.
+    cancel_refused_in_row: u32,
 }
 
 impl Ladder {
@@ -301,6 +304,7 @@ impl Ladder {
             refused: 0,
             steer_versions: 0,
             steer_refused: 0,
+            cancel_refused_in_row: 0,
         }
     }
 
@@ -924,7 +928,8 @@ impl Quoter {
             pnl,
             pnl_hour,
             rejects_in_row: self.rejects_in_row,
-            cancel_refused_in_row: most_refused_in_row(&self.sides),
+            cancel_refused_in_row: most_refused_in_row(&self.sides)
+                .max(self.ladder.as_ref().map_or(0, |l| l.cancel_refused_in_row)),
             waiting_s: waiting.map_or(0.0, |w| w.1),
             elapsed_s,
         };
@@ -1185,6 +1190,9 @@ impl Quoter {
     fn list_resolved(&mut self, r: Resolved) {
         if r.landed_any() {
             self.rejects_in_row = 0;
+            if let Some(l) = self.ladder.as_mut() {
+                l.cancel_refused_in_row = 0;
+            }
         } else if r.refusal() {
             self.rejects_in_row += 1;
             if let Some(l) = self.ladder.as_mut() {
@@ -1556,19 +1564,28 @@ impl Quoter {
         Ok(())
     }
 
-    /// While a suspension holds in ladder mode (`run`): one mass cancel,
-    /// under no gap, when no list is in flight and an order of the resting
-    /// ladder is uncovered (its list landed after the suspension's mass
-    /// cancel).
+    /// While a suspension holds in ladder mode (`run`): one mass cancel when
+    /// no list is in flight and an order of the resting ladder is uncovered
+    /// (its list landed after the suspension's mass cancel, or that mass
+    /// cancel was refused): under no gap while no mass cancel is refused in
+    /// a row, else no sooner than `min_action_gap_ms` after the last list or
+    /// mass cancel.
     fn ladder_strays(&mut self, now: u64, why: &str) -> anyhow::Result<()> {
-        let due = self
-            .ladder
-            .as_ref()
-            .is_some_and(|l| l.list.waiting().is_none() && l.list.uncovered());
+        let gap_ns = self.cfg.min_action_gap_ms * 1_000_000;
+        let Some((due, refused)) = self.ladder.as_ref().map(|l| {
+            let refused = l.cancel_refused_in_row > 0;
+            (l.list.stray_mass_cancel_due(now, gap_ns, refused), refused)
+        }) else {
+            return Ok(());
+        };
         if !self.live() || !due {
             return Ok(());
         }
-        let why = format!("{why}: a list landed after the mass cancel");
+        let why = if refused {
+            format!("{why}: a mass cancel was refused")
+        } else {
+            format!("{why}: a list landed after the mass cancel")
+        };
         self.mass_cancel(now, &why).map(drop)
     }
 
@@ -1973,6 +1990,10 @@ impl Quoter {
         );
         self.event(line);
         let id = e.client_order_id;
+        // Ladder mode: a covered order's cancel answers a mass cancel.
+        if let Some(l) = self.ladder.as_mut().filter(|l| l.list.is_covered(&id)) {
+            l.cancel_refused_in_row = 0;
+        }
         if self.on_list(&id, |l| l.closed(&id, Answer::Canceled)) {
             return;
         }
@@ -1984,7 +2005,9 @@ impl Quoter {
     /// `OrderCancelRejected` (`kind` "cancel_rejected") or
     /// `OrderCancelDenied` ("cancel_denied"). The node's in-flight time-out
     /// answers nothing: the side stays cancelling, its wait counted from the
-    /// cancel. Any other: a refusal (`SideState::cancel_refused`).
+    /// cancel. Any other: a refusal (`SideState::cancel_refused`); in ladder
+    /// mode, the first refusal of an order a mass cancel covers is that mass
+    /// cancel's (`ListState::cancel_refused`), one more in a row.
     fn on_cancel_refused(&mut self, kind: &str, id: &ClientOrderId, reason: &str, ts: UnixNanos) {
         if inflight_timed_out(kind == "cancel_rejected", reason) {
             let line = self.order_line(
@@ -2003,6 +2026,11 @@ impl Quoter {
             // Denied locally: nothing was sent.
             if let Some(l) = self.ledger.as_mut() {
                 l.untx();
+            }
+        }
+        if let Some(l) = self.ladder.as_mut() {
+            if l.list.cancel_refused(id) {
+                l.cancel_refused_in_row += 1;
             }
         }
         let closed = self.is_closed(id);

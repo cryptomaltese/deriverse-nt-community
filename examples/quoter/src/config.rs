@@ -1015,4 +1015,109 @@ mod tests {
             .expect_err("an empty path");
         assert!(format!("{e:#}").contains("steer_file"), "{e:#}");
     }
+
+    const LADDER_EXAMPLE: &str = include_str!("../config/ladder.toml");
+
+    /// The key of each `key = value` line of `text` before its first table.
+    fn top_level_keys(text: &str) -> Vec<&str> {
+        text.lines()
+            .take_while(|l| !l.starts_with('['))
+            .filter(|l| !l.starts_with('#'))
+            .filter_map(|l| l.split_once(" = ").map(|(k, _)| k.trim()))
+            .collect()
+    }
+
+    #[test]
+    fn the_ladder_example_holds_every_ladder_key_and_parses() {
+        let c = parse(LADDER_EXAMPLE).expect("the ladder example parses");
+        let l = c.ladder.as_ref().expect("a ladder table");
+        assert_eq!((c.target, c.band), (100_000_000, 60_000_000));
+        assert_eq!(l.steer_file, Some(PathBuf::from("steer.json")));
+        assert_eq!(l.steer_poll_ms, defaults::STEER_POLL_MS);
+        let side = |budget: i64| ladder::Side {
+            near: 1,
+            far: 2,
+            tilt: ladder::TILT_FLAT,
+            budget,
+            count: 2,
+        };
+        assert_eq!(
+            l.numbers,
+            Numbers {
+                bid: side(2_500_000),
+                ask: side(50_000_000),
+            }
+        );
+        let example = top_level_keys(EXAMPLE);
+        let keys = top_level_keys(LADDER_EXAMPLE);
+        assert!(example.len() > 30, "{example:?}");
+        for key in &example {
+            assert_eq!(
+                keys.contains(key),
+                !NOT_READ_IN_LADDER_MODE.contains(key),
+                "{key}"
+            );
+        }
+        assert_eq!(keys.len(), example.len() - NOT_READ_IN_LADDER_MODE.len());
+        for key in [
+            "steer_file",
+            "steer_poll_ms",
+            "near",
+            "far",
+            "tilt",
+            "count",
+            "budget",
+        ] {
+            assert!(
+                LADDER_EXAMPLE
+                    .lines()
+                    .any(|l| l.starts_with(&format!("{key} ="))),
+                "{key}"
+            );
+        }
+    }
+
+    /// The example's ladder at 59.34, the venue's touch 59.335/59.35, at its
+    /// target, with an account of 0.661 SOL and 113.25 USDC: two quotes a
+    /// side, 1.25 USDC each bid and 0.025 SOL each ask.
+    #[test]
+    fn the_ladder_example_draws_two_quotes_a_side_at_59_34() {
+        use crate::ladder::{Quote, ASK, BID};
+        use crate::ladder_mode::{draw_ladder, Balances, Inputs};
+        use crate::price::to_raw;
+
+        let c = parse(LADDER_EXAMPLE).expect("the ladder example parses");
+        let numbers = c.ladder.expect("a ladder table").numbers;
+        let d = draw_ladder(&Inputs {
+            centre: to_raw(59.34),
+            venue_bid: to_raw(59.335),
+            venue_ask: to_raw(59.35),
+            inventory: c.target,
+            band: crate::inventory::Band {
+                target: c.target,
+                half_width: c.band,
+            },
+            balances: Some(Balances {
+                sol: 661_000_000,
+                usdc: 113_250_000,
+            }),
+            numbers,
+        });
+        let quote = |side: u8, price: f64, size: i64| Quote {
+            side,
+            price: to_raw(price),
+            size,
+        };
+        assert_eq!(
+            d.quotes,
+            [
+                quote(BID, 59.335, 21_066_000),
+                quote(BID, 59.33, 21_068_000),
+                quote(ASK, 59.345, 25_000_000),
+                quote(ASK, 59.35, 25_000_000),
+            ]
+        );
+        assert!(d.dropped.is_empty() && d.crossing.is_empty(), "{d:?}");
+        assert_eq!(d.budgets, [2_500_000, 50_000_000]);
+    }
 }

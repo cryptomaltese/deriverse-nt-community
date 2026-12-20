@@ -1,0 +1,62 @@
+# drv-quoter config of the ladder mode: every key it reads, each with one line on what it is. The
+# [ladder] table switches the mode on: each decision draws a ladder of post-only quotes around fair
+# value and sends it as one mass replace list. quantity_sol, half_spread_bps, skew_bps and requote_by
+# are not read in this mode, and a config with the table refuses them. The keys under "Required"
+# bound money and have no default. Endpoints are command-line flags (--rpc-url, --ws-url,
+# --api-key-file, --send-rpc-url, --send-api-key-file), not keys here.
+#
+# These values are a dust ladder: two quotes a side, 2.5 USDC of bids and 0.05 SOL of asks (each quote
+# at least the venue's minimum of 0.02 SOL above 50 USDC), about 0.1 SOL and a few USDC on the venue
+# account.
+
+# Required
+target_sol = 0.1           # the SOL holding the strategy steers to
+band_sol = 0.06            # half-width of the inventory band around the target, SOL; target - band >= 0; a side's budget is capped at its room to the band's edge
+loss_total_usd = 0.5       # stop when profit and loss since start falls below minus this
+loss_hour_usd = 0.5        # stop when profit and loss over the trailing hour falls below minus this
+rebalance_max_sol = 0.08   # rebalance refuses a move larger than this, SOL
+duration_s = 900           # the run ends after this many seconds
+
+# Defaults
+basis_half_life_s = 300    # half-life of the average of (venue mid - reference), s
+warmup_s = 60              # nothing is quoted until that average has had observations this long, s
+requote_steps = 2          # a new list is sent when fair value is this many price steps from the resting ladder's centre
+min_action_gap_ms = 2000   # least time between two lists or mass cancels, ms
+pause_move_bps = 5.0       # a reference move larger than this within the window pauses quoting, bps
+pause_window_s = 2.0       # the window of that move, s
+pause_calm_s = 10.0        # quoting resumes after the reference move, or the fair-value gap, has stayed within its bound this long, s
+ref_stale_s = 5.0          # a reference older than this suspends quoting until it is fresh again, s
+venue_stale_s = 30.0       # a venue quote older than this is no observation for the average, and suspends quoting until a fresh one, s
+max_rejects_in_row = 5     # stop after more than this many lists refused whole in a row (every order rejected or denied)
+max_cancel_refused_in_row = 5  # stop after more than this many refused cancels in a row of one order; the ladder sends no single cancel
+answer_wait_s = 420        # stop (no_answer) when a list has waited longer than this for an answer to each of its orders, s (default 120)
+tick_ms = 500              # decision timer, ms
+exit_wait_s = 60.0         # how long an exit waits for its mass cancel to be answered, s
+start_wait_s = 120.0       # how long the start waits for the instrument, the account's balances (run), a fresh venue quote and a fresh reference, s
+max_basis_bps = 100.0      # at the end of warm-up, a basis |venue mid - reference| / reference above this ends the run (bad_reference), bps
+max_fair_gap_bps = 15.0    # while |fair value - venue mid| / venue mid is above this, quoting pauses, bps
+compute_unit_limit = 400000        # run: compute units each transaction asks for; one that uses more fails
+priority_fee_microlamports = 1000  # run: priority fee per unit asked; a transaction pays 5000 + limit x this / 1e6 lamports
+blockhash_refresh_ms = 0           # run: 0 reads a blockhash for each transaction; 100 to 2500, the client reads one this many ms after each read ends, and a transaction is signed against the latest
+signature_poll_interval_ms = 500   # run: the client's pause between a transaction's send and its first status read, and between two status reads after (a log notification of it ends the pause early), two reads of a hinted one and two hand-overs of the take-off wait, ms; at least 100
+skip_preflight = false             # run: true sends each transaction's first send without the endpoint's simulation; a transaction the venue refuses then lands, fails and pays its fee
+commitment = "confirmed"           # run: the execution client's commitment, the level of its reads, its log subscription and its first send's preflight (processed, confirmed or finalized); the adapter refuses processed
+data_commitment = "confirmed"      # dry-run and run: the data client's commitment (its quotes)
+
+[ladder]
+steer_file = "steer.json"  # a JSON file of the same numbers and a seq, read while the quoter runs; its last valid content is in force; absent, the numbers below
+steer_poll_ms = 100        # how often the steer file is read, ms (10 to 60000)
+
+[ladder.bid]
+near = 1                   # the nearest level, in price steps below fair value (at least 1 when count >= 1)
+far = 2                    # the farthest level, in price steps below fair value (at least near)
+tilt = 10000               # sizes from the nearest level to the farthest: 10000 flat, below it smaller near, above it larger near (0 to 20000)
+count = 2                  # quotes on this side; 0, none (both sides together at most 32)
+budget = 2.5               # USDC across this side's quotes; capped at the band's room above the inventory at the far level's price, and at half the account's USDC
+
+[ladder.ask]
+near = 1                   # the nearest level, in price steps above fair value (at least 1 when count >= 1)
+far = 2                    # the farthest level, in price steps above fair value (at least near)
+tilt = 10000               # sizes from the nearest level to the farthest: 10000 flat, below it smaller near, above it larger near (0 to 20000)
+count = 2                  # quotes on this side; 0, none (both sides together at most 32)
+budget = 0.05              # SOL across this side's quotes; capped at the band's room below the inventory, and at half the account's SOL

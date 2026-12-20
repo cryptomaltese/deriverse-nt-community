@@ -2102,3 +2102,152 @@ async fn ladder_a_fill_of_the_replaced_ladder_before_the_list_lands_redraws_on_t
     assert_eq!(summary["sell"]["fills"], 1);
     assert_eq!(summary["ladder"]["lists"], 3);
 }
+
+/// The venue's refusal of a mass cancel at its send: one
+/// `OrderCancelRejected` per order it covered.
+fn mass_cancel_refused() -> Result<(), SendError> {
+    Err(SendError::Definitive {
+        reason: "custom program error: 0x65".to_owned(),
+        err: Some(json!({"InstructionError": [2, {"Custom": 101}]})),
+    })
+}
+
+/// List A rests; R moves past `pause_move_bps`, and the pause's mass cancel
+/// is refused at its send. The next decision under the pause sends it again
+/// (no gap here), and that one takes A; nothing more while the pause holds.
+#[tokio::test(start_paused = true)]
+async fn ladder_a_refused_mass_cancel_under_a_pause_is_sent_again() {
+    let _one_node = ONE_NODE.lock().await;
+    let mut cfg = ladder_config("");
+    cfg.pause_move_bps = 5.0;
+    let a = placed(&drawn(&cfg, R0, SOL0, Some(WALLET)), 801);
+    let sends = vec![
+        SendScript::confirmed(905, mass_replace_lines(65, 0, &[], &a, 5_001)),
+        // The pause's mass cancel: refused at its send (`push_send` below).
+        SendScript::default(),
+        SendScript::confirmed(910, ladder_cancel_logs(&a, 5_020)),
+    ];
+    let (mut node, mut run) = stage("ladder-mass-cancel-refused", cfg, sends).await;
+    run.venue.rpc.push_send(Ok(()));
+    run.venue.rpc.push_send(mass_cancel_refused());
+    let ts0 = realtime_ns();
+
+    let ran = play(&mut node, async {
+        first_list_rests(&run, ts0, 6).await;
+        rests(&run.venue, 906, 5_014, &a, SOL0);
+        // One decision: the pause, and its mass cancel.
+        reference_tick(R0 + 0.1, ts0 + 500_000_000);
+        venue_quote();
+        assert!(
+            until(|| each_had(&run.seen, 0, 6, "CancelRejected")).await,
+            "the mass cancel refused"
+        );
+        assert!(
+            decide_until(|| each_had(&run.seen, 0, 6, "Canceled")).await,
+            "the mass cancel sent again"
+        );
+        rests(&run.venue, 911, 5_027, &[], SOL0);
+        for _ in 0..5 {
+            venue_quote();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        interrupt_and_exit(&run).await;
+    })
+    .await;
+    ran.expect("node run");
+    let summary = ended(node, &mut run);
+    let (seen, run_dir) = (&run.seen, &run.run_dir);
+
+    let ids = all_orders(seen);
+    assert_eq!(ids.len(), 6, "{ids:?}");
+    for id in &ids {
+        assert_eq!(
+            shown(seen, id),
+            [
+                "Initialized",
+                "Submitted",
+                "Accepted",
+                "CancelRejected",
+                "Canceled"
+            ],
+            "{id}"
+        );
+    }
+    let whys: Vec<Value> = events_of(run_dir, "mass_cancel")
+        .iter()
+        .map(|m| m["why"].clone())
+        .collect();
+    assert_eq!(
+        whys,
+        ["pause", "pause: a mass cancel was refused", "interrupted"]
+    );
+    assert_eq!(summary["reason"], "interrupted");
+    assert_eq!(summary["cancels_refused"], 6);
+    assert_eq!(summary["mass_cancels"], 3);
+    assert_eq!(run.venue.rpc.sent().len(), 3);
+}
+
+/// `max_cancel_refused_in_row` = 1: the pause's mass cancel is refused, and
+/// so is the one the next decision sends; the decision after stops the run
+/// with `cancel_refused`, and the exit's mass cancel takes A.
+#[tokio::test(start_paused = true)]
+async fn ladder_more_refused_mass_cancels_in_a_row_than_the_limit_stop_the_run() {
+    let _one_node = ONE_NODE.lock().await;
+    let mut cfg = ladder_config("max_cancel_refused_in_row = 1\n");
+    cfg.pause_move_bps = 5.0;
+    let a = placed(&drawn(&cfg, R0, SOL0, Some(WALLET)), 801);
+    let sends = vec![
+        SendScript::confirmed(905, mass_replace_lines(65, 0, &[], &a, 5_001)),
+        // Two mass cancels refused at their send (`push_send` below).
+        SendScript::default(),
+        SendScript::default(),
+        SendScript::confirmed(910, ladder_cancel_logs(&a, 5_020)),
+    ];
+    let (mut node, mut run) = stage("ladder-cancel-refused-stop", cfg, sends).await;
+    run.venue.rpc.push_send(Ok(()));
+    run.venue.rpc.push_send(mass_cancel_refused());
+    run.venue.rpc.push_send(mass_cancel_refused());
+    let ts0 = realtime_ns();
+
+    let ran = play(&mut node, async {
+        first_list_rests(&run, ts0, 6).await;
+        rests(&run.venue, 906, 5_014, &a, SOL0);
+        reference_tick(R0 + 0.1, ts0 + 500_000_000);
+        assert!(
+            decide_until(|| each_had(&run.seen, 0, 6, "Canceled")).await,
+            "the exit's mass cancel takes A"
+        );
+        rests(&run.venue, 911, 5_027, &[], SOL0);
+        assert!(
+            decide_until(|| run.outcome.borrow().done).await,
+            "the exit ended"
+        );
+    })
+    .await;
+    ran.expect("node run");
+    let summary = ended(node, &mut run);
+    let (seen, run_dir) = (&run.seen, &run.run_dir);
+
+    for id in &all_orders(seen) {
+        let refused = kinds(seen, id)
+            .iter()
+            .filter(|k| **k == "CancelRejected")
+            .count();
+        assert_eq!(refused, 2, "{id}");
+    }
+    let whys: Vec<Value> = events_of(run_dir, "mass_cancel")
+        .iter()
+        .map(|m| m["why"].clone())
+        .collect();
+    assert_eq!(
+        whys,
+        [
+            "pause",
+            "pause: a mass cancel was refused",
+            "cancel_refused"
+        ]
+    );
+    assert_eq!(summary["reason"], "cancel_refused");
+    assert_eq!(summary["cancels_refused"], 12);
+    assert_eq!(events_of(run_dir, "exit_clear").len(), 1);
+}

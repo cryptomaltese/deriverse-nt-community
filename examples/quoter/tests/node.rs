@@ -1304,6 +1304,10 @@ fn drawn(cfg: &Config, f: f64, inventory: i64, balances: Option<Balances>) -> Ve
         centre: to_raw(f),
         venue_bid: venue_raw(VENUE_BID),
         venue_ask: venue_raw(VENUE_ASK),
+        venue_bid_size: 1_000_000_000,
+        venue_ask_size: 1_000_000_000,
+        own_bid: None,
+        own_ask: None,
         inventory,
         band: Band {
             target: cfg.target,
@@ -2323,4 +2327,106 @@ async fn ladder_a_list_landed_in_part_stops_the_run_without_waiting_for_its_answ
         "{whys:?}"
     );
     assert_eq!(run.venue.rpc.sent().len(), 2);
+}
+
+/// The venue's quote of instrument 0 at `bid` and `ask`, of `bid_size` and
+/// `ask_size`: a decision of the quoter.
+fn venue_quote_at(bid: &str, ask: &str, bid_size: &str, ask_size: &str) {
+    let now = UnixNanos::from(realtime_ns());
+    send_quote(QuoteTick::new(
+        InstrumentId::from(INSTRUMENT_ID),
+        Price::from(bid),
+        Price::from(ask),
+        Quantity::from(bid_size),
+        Quantity::from(ask_size),
+        now,
+        now,
+    ));
+}
+
+/// [`decide_until`], each decision on the venue quote `quote` sends.
+async fn decide_on_until(quote: impl Fn(), mut cond: impl FnMut() -> bool) -> bool {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    while !cond() {
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        quote();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    true
+}
+
+/// `near` = 1 and `requote_steps` = 2. List A rests; the venue's ask is then
+/// A's nearest ask alone, 76.755. R moves two steps up, toward it: list B's
+/// nearest bid is at 76.755, where the list takes A's ask off first, and
+/// stays; B's `ladder` event has no quote taken out as crossing.
+#[tokio::test(start_paused = true)]
+async fn ladder_a_bid_at_our_own_ask_alone_at_the_touch_is_not_taken_out_as_crossing() {
+    let _one_node = ONE_NODE.lock().await;
+    let mut cfg = ladder_config("");
+    cfg.requote_steps = 2;
+    let a = placed(&drawn(&cfg, R0, SOL0, Some(WALLET)), 801);
+    // A's nearest ask: the first of its asks.
+    let own = a[3];
+    assert_eq!((own.1, own.3), (1, venue_raw("76.755000000")));
+    let ladder = cfg.ladder.as_ref().expect("a ladder config");
+    let d = ladder_mode::draw_ladder(&Inputs {
+        centre: to_raw(R0 + 0.01),
+        venue_bid: venue_raw(VENUE_BID),
+        venue_ask: own.3,
+        venue_bid_size: 1_000_000_000,
+        venue_ask_size: own.2,
+        own_bid: Some((a[0].3, a[0].2)),
+        own_ask: Some((own.3, own.2)),
+        inventory: SOL0,
+        band: Band {
+            target: cfg.target,
+            half_width: cfg.band,
+        },
+        balances: Some(WALLET),
+        numbers: ladder.numbers,
+    });
+    assert!(d.crossing.is_empty() && d.dropped.is_empty(), "{d:?}");
+    let b = placed(&d.quotes, 811);
+    // B's three bids, the nearest at A's ask.
+    assert_eq!(b.iter().filter(|o| o.1 == 0).count(), 3);
+    assert_eq!(b[0].3, own.3);
+    let sends = vec![
+        SendScript::confirmed(905, mass_replace_lines(65, 0, &[], &a, 5_001)),
+        SendScript::confirmed(915, mass_replace_lines(65, 0, &taken_off(&a), &b, 5_020)),
+        SendScript::confirmed(925, ladder_cancel_logs(&b, 5_050)),
+    ];
+    let (mut node, mut run) = stage("ladder-own-touch", cfg, sends).await;
+    let ts0 = realtime_ns();
+    let own_touch = || venue_quote_at(VENUE_BID, "76.755000000", "1.000000000", "0.020000000");
+
+    let ran = play(&mut node, async {
+        first_list_rests(&run, ts0, 6).await;
+        rests(&run.venue, 906, 5_014, &a, SOL0);
+        for _ in 0..5 {
+            own_touch();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(all_orders(&run.seen).len(), 6, "no list while R holds");
+        reference_tick(R0 + 0.01, ts0 + 500_000_000);
+        assert!(
+            decide_on_until(own_touch, || each_had(&run.seen, 6, 6, "Accepted")).await,
+            "list B rests"
+        );
+        rests(&run.venue, 916, 5_039, &b, SOL0);
+        interrupt_and_exit(&run).await;
+        rests(&run.venue, 926, 5_057, &[], SOL0);
+    })
+    .await;
+    ran.expect("node run");
+    let summary = ended(node, &mut run);
+    let run_dir = &run.run_dir;
+
+    assert_eq!(triggers(run_dir), ["nothing_rests", "centre"]);
+    let ladders = events_of(run_dir, "ladder");
+    assert_eq!(ladders[1]["crossing"], json!([]));
+    assert_eq!(line_quotes(&ladders[1]), quotes_of(&b));
+    assert_eq!(summary["reason"], "interrupted");
+    assert_eq!(summary["ladder"]["lists"], 2);
 }

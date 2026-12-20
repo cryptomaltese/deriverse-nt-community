@@ -296,7 +296,9 @@ events: `steer` per version, `steer_refused` per refusal.
    `no_ladder` event (`reason`: the refusal, or null when it clears) is
    written when the refusal changes, from none at the start.
 3. Crossing: each bid ≥ a_v and each ask ≤ b_v (the touch as last seen) is
-   taken out.
+   taken out; at a side of the touch that is the strategy's alone (as Basis
+   and fair value says, its live order as Basis observation below says),
+   which the list takes off first, only a bid > a_v, or an ask < b_v.
 4. The gate sees the proposal of Gate with each side's nearest quote (its
    highest bid, its lowest ask); each quote of a side it withholds is taken
    out. A `gate` event as in Gate.
@@ -310,7 +312,8 @@ events: `steer` per version, `steer_refused` per refusal.
      σ_L⌋| ≥ `requote_steps`, c_L and σ_L L's centre and step (`centre`); the
      numbers' version is not L's (`numbers`); the gate's answer is not L's
      (`gate`); an order of the resting ladder closed, or a fill was booked,
-     since L was sent, as List state counts the closes (`closed`).
+     since L was sent, as List state counts the closes (`closed`); fewer
+     quotes taken out as crossing than at L's decision (`touch`).
 
 **A list**: its quotes, bids then asks, nearest first, each a LIMIT GTC
 post-only order of its size at its price, in one `submit_order_list` with
@@ -599,7 +602,8 @@ refusals that precede the levels.
 **Ladder mode** (the library's modules `ladder_mode`, `ladder_list` and
 `steer`; Ladder mode, above): `ladder_mode::draw_ladder(&Inputs) -> Drawing`
 (a decision's steps 1 to 3; `Inputs { centre, venue_bid, venue_ask,
-inventory, band, balances, numbers }`, `Drawing { centre, step, budgets,
+venue_bid_size, venue_ask_size, own_bid, own_ask, inventory, band, balances,
+numbers }`, `Drawing { centre, step, budgets,
 quotes, dropped, crossing, withheld, error }`), `caps`, `nearest`, `withhold`,
 `level_of`, `grid_index` and `ladder_line` (the `ladder` event);
 `ladder_list::ListState` (List state; `act` gives step 5's `Act`: `None`,
@@ -650,7 +654,9 @@ With a `[ladder]` table (Ladder mode):
 14. A steer file refused, or removed, changes neither the numbers in force
     nor what rests.
 15. No quote of a list is at or through the venue's opposite touch as last
-    seen: every bid below a_v, every ask above b_v.
+    seen but at a side of it that is the strategy's alone: every bid below
+    a_v, or at a_v when that side is the strategy's alone; every ask above
+    b_v, or at b_v when that side is the strategy's alone.
 16. Without a `[ladder]` table, no rule of Ladder mode applies: no list, no
     steer file, and the run directory as without it.
 

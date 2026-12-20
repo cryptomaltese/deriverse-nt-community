@@ -13,13 +13,15 @@ use crate::ladder::{Quote, BID};
 use crate::ladder_mode::{grid_index, Drawing};
 
 /// What a list was sent from: the centre and its step, the numbers'
-/// version, the gate's admission.
+/// version, the gate's admission, and how many quotes its drawing took out
+/// as crossing the touch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Sent {
     pub centre: i64,
     pub step: i64,
     pub version: u64,
     pub admit: Admit,
+    pub crossing: usize,
 }
 
 /// Why a list is sent.
@@ -30,6 +32,7 @@ pub enum Trigger {
     Numbers,
     Gate,
     Closed,
+    Touch,
 }
 
 impl Trigger {
@@ -41,6 +44,7 @@ impl Trigger {
             Self::Numbers => "numbers",
             Self::Gate => "gate",
             Self::Closed => "closed",
+            Self::Touch => "touch",
         }
     }
 }
@@ -147,9 +151,10 @@ impl ListState {
     /// mass cancel when a resting order is uncovered; else a list when
     /// nothing rests, when the centre is `requote_steps` or more grid steps
     /// (at the resting ladder's list's step) from that list's, when the
-    /// version or the admission differs from that list's, or when an order
-    /// of the resting ladder closed or a fill was booked since that list was
-    /// sent, in that order.
+    /// version or the admission differs from that list's, when an order of
+    /// the resting ladder closed or a fill was booked since that list was
+    /// sent, or when the drawing takes out fewer quotes as crossing than
+    /// that list's did, in that order.
     #[must_use]
     pub fn act(
         &self,
@@ -182,6 +187,8 @@ impl ListState {
             Act::Send(Trigger::Gate)
         } else if self.closed_since {
             Act::Send(Trigger::Closed)
+        } else if d.crossing.len() < l.crossing {
+            Act::Send(Trigger::Touch)
         } else {
             Act::None
         }
@@ -468,6 +475,7 @@ mod tests {
         step: STEP,
         version: 0,
         admit: BOTH,
+        crossing: 0,
     };
 
     fn id(text: &str) -> ClientOrderId {
@@ -610,12 +618,45 @@ mod tests {
             Trigger::Numbers,
             Trigger::Gate,
             Trigger::Closed,
+            Trigger::Touch,
         ]
         .map(Trigger::as_str);
         assert_eq!(
             names,
-            ["nothing_rests", "centre", "numbers", "gate", "closed"]
+            [
+                "nothing_rests",
+                "centre",
+                "numbers",
+                "gate",
+                "closed",
+                "touch"
+            ]
         );
+    }
+
+    #[test]
+    fn a_drawing_taking_out_fewer_quotes_as_crossing_than_the_resting_list_s_sends_a_list() {
+        let now = T0 + 10 * S;
+        let crossing = |n: usize| Drawing {
+            crossing: quotes()[..n].to_vec(),
+            ..drawing(S0.centre)
+        };
+        let at = |s: &ListState, n: usize| s.act(now, &crossing(n), 0, BOTH, 2, GAP);
+        let mut s = ListState::default();
+        s.sent(T0, &list(1), Sent { crossing: 2, ..S0 });
+        assert!(land(&mut s, 1).is_some_and(|r| r.landed_any()));
+        assert_eq!(at(&s, 2), Act::None);
+        assert_eq!(at(&s, 3), Act::None);
+        assert_eq!(at(&s, 1), Act::Send(Trigger::Touch));
+        assert_eq!(at(&s, 0), Act::Send(Trigger::Touch));
+        // Last of the triggers.
+        assert_eq!(s.closed(&id("L1-1"), Answer::Filled), None);
+        assert_eq!(at(&s, 0), Act::Send(Trigger::Closed));
+        // Dry-run's list carries it too.
+        let mut dry = ListState::default();
+        dry.assume_rested(T0, &quotes(), Sent { crossing: 1, ..S0 });
+        assert_eq!(at(&dry, 1), Act::None);
+        assert_eq!(at(&dry, 0), Act::Send(Trigger::Touch));
     }
 
     #[test]

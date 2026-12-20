@@ -10,12 +10,14 @@
   post-only quotes, drawn by `ladder::draw` around fair value at each decision and sent as one
   `submit_order_list` with `deriverse_mass_replace`. A list is sent when nothing rests, when fair
   value is `requote_steps` price steps from the resting ladder's centre, when the numbers or the
-  gate's answer change, or when an order of the resting ladder closes or a fill is booked since
-  the resting ladder's list was sent; none while a list is in
+  gate's answer change, when an order of the resting ladder closes or a fill is booked since
+  the resting ladder's list was sent, or when fewer quotes cross the venue's touch than at that
+  list; none while a list is in
   flight or within `min_action_gap_ms` of the last list or mass cancel. Each side's budget is capped
   at its room to the inventory band's edge (the bid's at the far bid level's price) and, in `run`,
-  at half the account's balance of its currency; a quote at or through the venue's opposite touch,
-  or of a side the gate withholds, is taken out. A list refused whole is one refusal in
+  at half the account's balance of its currency; a quote at or through the venue's opposite touch
+  (only through it, where that side of the touch is the strategy's own quote alone), or of a side
+  the gate withholds, is taken out. A list refused whole is one refusal in
   `rejects_in_row`, a list denied whole gives its transaction back, and `no_answer` reads the list
   in flight: past `answer_wait_s`, or landed with orders unanswered for `min_action_gap_ms`. A
   list in flight when a suspension begins is mass cancelled once each of its orders has an

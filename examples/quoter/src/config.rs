@@ -1092,6 +1092,10 @@ mod tests {
             centre: to_raw(59.34),
             venue_bid: to_raw(59.335),
             venue_ask: to_raw(59.35),
+            venue_bid_size: 1_000_000_000,
+            venue_ask_size: 1_000_000_000,
+            own_bid: None,
+            own_ask: None,
             inventory: c.target,
             band: crate::inventory::Band {
                 target: c.target,

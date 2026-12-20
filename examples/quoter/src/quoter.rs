@@ -1222,6 +1222,8 @@ impl Quoter {
         if let Err(e) = self.submit_order_list(orders, None, None, Some(params)) {
             if let Some(l) = self.ladder.as_mut() {
                 l.list.unsent();
+                l.lists = l.lists.saturating_sub(1);
+                l.quotes = l.quotes.saturating_sub(members.len() as u64);
             }
             if let Some(l) = self.ledger.as_mut() {
                 l.untx();
@@ -1233,7 +1235,8 @@ impl Quoter {
 
     /// A list resolved: one landed resets the refusals in a row; one refused
     /// whole is one refusal, and when denied whole (nothing was sent) its
-    /// transaction is taken back.
+    /// transaction, and its count as a list sent with its quotes, are taken
+    /// back.
     fn list_resolved(&mut self, r: Resolved) {
         if r.landed_any() {
             self.rejects_in_row = 0;
@@ -1248,6 +1251,10 @@ impl Quoter {
             if r.all_denied() {
                 if let Some(l) = self.ledger.as_mut() {
                     l.untx();
+                }
+                if let Some(l) = self.ladder.as_mut() {
+                    l.lists = l.lists.saturating_sub(1);
+                    l.quotes = l.quotes.saturating_sub(r.orders as u64);
                 }
             }
         }

@@ -28,8 +28,9 @@
   document of the same numbers and a `seq`) every `steer_poll_ms`, and its last valid content is in
   force; a refused or removed file changes nothing. With the table, `quantity_sol`,
   `half_spread_bps`, `skew_bps` and `requote_by` refuse the config. Events: `ladder` per list
-  sent, `no_ladder`, `steer`, `steer_refused`; the start line adds `ladder` and the summary a
-  `ladder` object, with `requote_by` null in both. `config/ladder.toml` is a dust ladder. Without
+  decided, before its send, `no_ladder`, `steer`, `steer_refused`; the start line adds `ladder`
+  and the summary a `ladder` object (its `lists` and `quotes` count lists sent), with
+  `requote_by` null in both. `config/ladder.toml` is a dust ladder. Without
   the table nothing changes. In the API: `ladder::check_numbers`, the modules `ladder_mode`,
   `ladder_list` and `steer`, `config::Numbers` and `config::LadderConfig`; `cli::ASSET_DECS`,
   `cli::CRNCY_DECS` and `cli::DRAW_SIZE_STEP_SOL` are public.

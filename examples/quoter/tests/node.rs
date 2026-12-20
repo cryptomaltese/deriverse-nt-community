@@ -1622,7 +1622,9 @@ async fn ladder_two_denied_lists_stop_the_run_with_no_transaction() {
     }
     assert_eq!(summary["reason"], "rejects");
     assert_eq!(summary["denied"], 12);
-    assert_eq!(summary["ladder"]["lists"], 2);
+    // Denied whole: not sent.
+    assert_eq!(summary["ladder"]["lists"], 0);
+    assert_eq!(summary["ladder"]["quotes"], 0);
     assert_eq!(summary["ladder"]["lists_refused"], 2);
     assert_eq!(summary["transactions"], 0);
     assert_eq!(triggers(run_dir), ["nothing_rests", "nothing_rests"]);

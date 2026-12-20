@@ -1,0 +1,783 @@
+//! The ladder mode's lists: the list in flight and the resting ladder, fed
+//! by the order events, and a decision's action (nothing, one mass cancel,
+//! or a list and its trigger). A list is in flight from its send until each
+//! of its orders has an answer; the resting ladder is the orders accepted
+//! and not closed. README, "Ladder mode".
+
+use std::collections::{HashMap, HashSet};
+
+use nautilus_model::identifiers::ClientOrderId;
+
+use crate::gate::Admit;
+use crate::ladder::{Quote, BID};
+use crate::ladder_mode::{grid_index, Drawing};
+
+/// What a list was sent from: the centre and its step, the numbers'
+/// version, the gate's admission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Sent {
+    pub centre: i64,
+    pub step: i64,
+    pub version: u64,
+    pub admit: Admit,
+}
+
+/// Why a list is sent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Trigger {
+    NothingRests,
+    Centre,
+    Numbers,
+    Gate,
+    Closed,
+}
+
+impl Trigger {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NothingRests => "nothing_rests",
+            Self::Centre => "centre",
+            Self::Numbers => "numbers",
+            Self::Gate => "gate",
+            Self::Closed => "closed",
+        }
+    }
+}
+
+/// A decision's action.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Act {
+    None,
+    MassCancel,
+    Send(Trigger),
+}
+
+/// An order's close: refused by the venue, denied by the node, canceled,
+/// filled in full.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Answer {
+    Rejected,
+    Denied,
+    Canceled,
+    Filled,
+}
+
+/// A list's answers once each of its orders has one: how many orders,
+/// landed (accepted or filled), rejected, denied.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Resolved {
+    pub orders: usize,
+    pub landed: usize,
+    pub rejected: usize,
+    pub denied: usize,
+}
+
+impl Resolved {
+    /// An order of the list landed.
+    #[must_use]
+    pub fn landed_any(&self) -> bool {
+        self.landed > 0
+    }
+
+    /// Every order of the list was refused (rejected or denied).
+    #[must_use]
+    pub fn refusal(&self) -> bool {
+        self.rejected + self.denied == self.orders
+    }
+
+    /// Every order of the list was denied.
+    #[must_use]
+    pub fn all_denied(&self) -> bool {
+        self.denied == self.orders
+    }
+}
+
+/// An order's answer as a list counts it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Got {
+    Landed,
+    Rejected,
+    Denied,
+    Canceled,
+}
+
+/// One order of the list in flight: its side, its sent price, its answer.
+#[derive(Debug)]
+struct Member {
+    side: u8,
+    price: i64,
+    got: Option<Got>,
+}
+
+/// The list in flight: when it was sent and from what, its orders, the
+/// resting orders it replaces (until it lands), and whether one of its
+/// orders closed after it landed.
+#[derive(Debug)]
+struct InFlight {
+    sent_ns: u64,
+    sent: Sent,
+    orders: HashMap<ClientOrderId, Member>,
+    replaced: HashSet<ClientOrderId>,
+    own_closed: bool,
+}
+
+/// The lists of the ladder mode.
+#[derive(Debug, Default)]
+pub struct ListState {
+    in_flight: Option<InFlight>,
+    /// The resting ladder: side and price of each order accepted and not
+    /// closed.
+    resting: HashMap<ClientOrderId, (u8, i64)>,
+    /// The resting orders a mass cancel sent since their acceptance covers.
+    covered: HashSet<ClientOrderId>,
+    /// The list the resting ladder came from.
+    ladder_of: Option<Sent>,
+    /// An order of the resting ladder closed since the last list resolved.
+    closed_since: bool,
+    /// The last list or mass cancel sent.
+    last_action_ns: Option<u64>,
+}
+
+impl ListState {
+    /// The action at `now_ns` for the drawing `d` of the numbers' `version`
+    /// and the gate's `admit`: none while a list is in flight or within
+    /// `gap_ns` of the last list or mass cancel; for an empty drawing, one
+    /// mass cancel when a resting order is uncovered; else a list when
+    /// nothing rests, when the centre is `requote_steps` or more grid steps
+    /// (at the resting ladder's list's step) from that list's, when the
+    /// version or the admission differs from that list's, or when an order
+    /// of the resting ladder closed since the last list resolved, in that
+    /// order.
+    #[must_use]
+    pub fn act(
+        &self,
+        now_ns: u64,
+        d: &Drawing,
+        version: u64,
+        admit: Admit,
+        requote_steps: u32,
+        gap_ns: u64,
+    ) -> Act {
+        if self.in_flight.is_some()
+            || self
+                .last_action_ns
+                .is_some_and(|last| now_ns.saturating_sub(last) < gap_ns)
+        {
+            return Act::None;
+        }
+        if d.quotes.is_empty() {
+            return if self.uncovered() {
+                Act::MassCancel
+            } else {
+                Act::None
+            };
+        }
+        let Some(l) = self.ladder_of.filter(|_| !self.resting.is_empty()) else {
+            return Act::Send(Trigger::NothingRests);
+        };
+        let steps = (grid_index(d.centre, l.step) - grid_index(l.centre, l.step)).unsigned_abs();
+        if steps >= u64::from(requote_steps) {
+            Act::Send(Trigger::Centre)
+        } else if version != l.version {
+            Act::Send(Trigger::Numbers)
+        } else if admit != l.admit {
+            Act::Send(Trigger::Gate)
+        } else if self.closed_since {
+            Act::Send(Trigger::Closed)
+        } else {
+            Act::None
+        }
+    }
+
+    /// The list of `orders` sent at `now_ns` from `sent`: in flight, each
+    /// order unanswered, replacing the resting ladder.
+    pub fn sent(&mut self, now_ns: u64, orders: &[(ClientOrderId, Quote)], sent: Sent) {
+        self.in_flight = Some(InFlight {
+            sent_ns: now_ns,
+            sent,
+            orders: orders
+                .iter()
+                .map(|(id, q)| {
+                    let member = Member {
+                        side: q.side,
+                        price: q.price,
+                        got: None,
+                    };
+                    (*id, member)
+                })
+                .collect(),
+            replaced: self.resting.keys().copied().collect(),
+            own_closed: false,
+        });
+        self.last_action_ns = Some(now_ns);
+    }
+
+    /// The list's call failed: no list in flight.
+    pub fn unsent(&mut self) {
+        self.in_flight = None;
+    }
+
+    /// A mass cancel sent at `now_ns`: it covers every resting order.
+    pub fn mass_cancel_sent(&mut self, now_ns: u64) {
+        self.covered.extend(self.resting.keys().copied());
+        self.last_action_ns = Some(now_ns);
+    }
+
+    /// `id` accepted at `price` (none: its sent price). An order of the list
+    /// in flight rests, and at the list's first acceptance the ladder it
+    /// replaces leaves the resting ladder; a resting order's price is
+    /// updated. `Some` when this answer resolves the list.
+    pub fn accepted(&mut self, id: &ClientOrderId, price: Option<i64>) -> Option<Resolved> {
+        if let Some(m) = self.unanswered(id) {
+            let rests = (m.side, price.unwrap_or(m.price));
+            m.got = Some(Got::Landed);
+            self.landed();
+            self.resting.insert(*id, rests);
+            return self.resolve();
+        }
+        if let (Some(p), Some(r)) = (price, self.resting.get_mut(id)) {
+            r.1 = p;
+        }
+        None
+    }
+
+    /// A resting order's price, `price`.
+    pub fn updated(&mut self, id: &ClientOrderId, price: i64) {
+        if let Some(r) = self.resting.get_mut(id) {
+            r.1 = price;
+        }
+    }
+
+    /// `id` closed `how`. An unanswered order of the list in flight takes
+    /// it as its answer (filled: landed, and closed); a resting order leaves
+    /// the resting ladder, which counts as a close. `Some` when this answer
+    /// resolves the list.
+    pub fn closed(&mut self, id: &ClientOrderId, how: Answer) -> Option<Resolved> {
+        if let Some(m) = self.unanswered(id) {
+            m.got = Some(match how {
+                Answer::Rejected => Got::Rejected,
+                Answer::Denied => Got::Denied,
+                Answer::Canceled => Got::Canceled,
+                Answer::Filled => Got::Landed,
+            });
+            if how == Answer::Filled {
+                self.landed();
+                if let Some(f) = self.in_flight.as_mut() {
+                    f.own_closed = true;
+                }
+            }
+            return self.resolve();
+        }
+        if self.resting.remove(id).is_some() {
+            self.covered.remove(id);
+            self.closed_since = true;
+            if let Some(f) = self.in_flight.as_mut() {
+                f.own_closed |= f.orders.contains_key(id);
+            }
+        }
+        None
+    }
+
+    /// `id` is an order of the list in flight or of the resting ladder.
+    #[must_use]
+    pub fn owns(&self, id: &ClientOrderId) -> bool {
+        self.resting.contains_key(id)
+            || self
+                .in_flight
+                .as_ref()
+                .is_some_and(|f| f.orders.contains_key(id))
+    }
+
+    /// While a list is in flight: when it was sent, its orders, how many
+    /// have an answer.
+    #[must_use]
+    pub fn waiting(&self) -> Option<(u64, usize, usize)> {
+        self.in_flight.as_ref().map(|f| {
+            let answered = f.orders.values().filter(|m| m.got.is_some()).count();
+            (f.sent_ns, f.orders.len(), answered)
+        })
+    }
+
+    /// The nearest resting order of `side` and its price: the highest bid,
+    /// the lowest ask.
+    #[must_use]
+    pub fn nearest(&self, side: u8) -> Option<(ClientOrderId, i64)> {
+        let of = self.resting.iter().filter(|(_, (s, _))| *s == side);
+        let nearest = if side == BID {
+            of.max_by_key(|(_, (_, p))| *p)
+        } else {
+            of.min_by_key(|(_, (_, p))| *p)
+        };
+        nearest.map(|(id, (_, p))| (*id, *p))
+    }
+
+    /// A resting order that no mass cancel sent since its acceptance covers.
+    #[must_use]
+    pub fn uncovered(&self) -> bool {
+        self.resting.keys().any(|id| !self.covered.contains(id))
+    }
+
+    /// How many orders rest.
+    #[must_use]
+    pub fn resting(&self) -> usize {
+        self.resting.len()
+    }
+
+    /// Dry-run: `quotes` sent at `now_ns` from `sent`, accepted whole at
+    /// once (ids `DRY-1`, `DRY-2`, …).
+    pub fn assume_rested(&mut self, now_ns: u64, quotes: &[Quote], sent: Sent) {
+        self.resting = quotes
+            .iter()
+            .enumerate()
+            .map(|(k, q)| {
+                let id = ClientOrderId::from(format!("DRY-{}", k + 1).as_str());
+                (id, (q.side, q.price))
+            })
+            .collect();
+        self.covered.clear();
+        self.ladder_of = Some(sent);
+        self.closed_since = false;
+        self.last_action_ns = Some(now_ns);
+    }
+
+    /// Dry-run: a mass cancel sent at `now_ns`, answered at once.
+    pub fn assume_canceled(&mut self, now_ns: u64) {
+        self.resting.clear();
+        self.covered.clear();
+        self.last_action_ns = Some(now_ns);
+    }
+
+    /// `id`'s member of the list in flight when it has no answer yet.
+    fn unanswered(&mut self, id: &ClientOrderId) -> Option<&mut Member> {
+        self.in_flight
+            .as_mut()
+            .and_then(|f| f.orders.get_mut(id))
+            .filter(|m| m.got.is_none())
+    }
+
+    /// The list in flight landed: the ladder it replaces leaves the resting
+    /// ladder (the venue took it off), once.
+    fn landed(&mut self) {
+        if let Some(f) = self.in_flight.as_mut() {
+            for id in f.replaced.drain() {
+                self.resting.remove(&id);
+                self.covered.remove(&id);
+            }
+        }
+    }
+
+    /// The list in flight once each of its orders has an answer: no longer
+    /// in flight; when an order landed, the resting ladder is the list's and
+    /// a close counts from its own orders; else nothing else changes.
+    fn resolve(&mut self) -> Option<Resolved> {
+        if !self
+            .in_flight
+            .as_ref()?
+            .orders
+            .values()
+            .all(|m| m.got.is_some())
+        {
+            return None;
+        }
+        let f = self.in_flight.take()?;
+        let count = |got: Got| f.orders.values().filter(|m| m.got == Some(got)).count();
+        let r = Resolved {
+            orders: f.orders.len(),
+            landed: count(Got::Landed),
+            rejected: count(Got::Rejected),
+            denied: count(Got::Denied),
+        };
+        if r.landed_any() {
+            self.ladder_of = Some(f.sent);
+            self.closed_since = f.own_closed;
+        }
+        Some(r)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ladder::ASK;
+
+    const STEP: i64 = 5_000_000;
+    const T0: u64 = 1_000_000_000_000;
+    const S: u64 = 1_000_000_000;
+    /// The action gap of the tests: 2 s.
+    const GAP: u64 = 2 * S;
+    const BOTH: Admit = Admit {
+        bid: true,
+        ask: true,
+    };
+    const S0: Sent = Sent {
+        centre: 59_340_000_000,
+        step: STEP,
+        version: 0,
+        admit: BOTH,
+    };
+
+    fn id(text: &str) -> ClientOrderId {
+        ClientOrderId::from(text)
+    }
+
+    /// Three bids and three asks around 59.34.
+    fn quotes() -> Vec<Quote> {
+        [
+            (BID, 59_335_000_000),
+            (BID, 59_330_000_000),
+            (BID, 59_325_000_000),
+            (ASK, 59_345_000_000),
+            (ASK, 59_350_000_000),
+            (ASK, 59_355_000_000),
+        ]
+        .map(|(side, price)| Quote {
+            side,
+            price,
+            size: 20_000_000,
+        })
+        .to_vec()
+    }
+
+    /// List `n`: ids `L<n>-1` to `L<n>-6` over [`quotes`].
+    fn list(n: u32) -> Vec<(ClientOrderId, Quote)> {
+        quotes()
+            .into_iter()
+            .enumerate()
+            .map(|(k, q)| (id(&format!("L{n}-{}", k + 1)), q))
+            .collect()
+    }
+
+    fn ids(n: u32) -> Vec<ClientOrderId> {
+        list(n).into_iter().map(|(id, _)| id).collect()
+    }
+
+    /// A drawing of [`quotes`] around `centre`.
+    fn drawing(centre: i64) -> Drawing {
+        Drawing {
+            centre,
+            step: STEP,
+            quotes: quotes(),
+            ..Drawing::default()
+        }
+    }
+
+    /// Each order of list `n` accepted at its price: the last call's
+    /// answer.
+    fn land(s: &mut ListState, n: u32) -> Option<Resolved> {
+        ids(n).iter().map(|i| s.accepted(i, None)).last().flatten()
+    }
+
+    /// A state resting list 1, sent at `T0` from `S0`.
+    fn resting_list_1() -> ListState {
+        let mut s = ListState::default();
+        s.sent(T0, &list(1), S0);
+        assert!(land(&mut s, 1).is_some_and(|r| r.landed_any()));
+        s
+    }
+
+    /// `s.act` at `now` on a drawing around `centre`, version 0, both sides
+    /// admitted, 2 steps, the gap.
+    fn act_at(s: &ListState, now: u64, centre: i64) -> Act {
+        s.act(now, &drawing(centre), 0, BOTH, 2, GAP)
+    }
+
+    #[test]
+    fn nothing_is_sent_while_a_list_is_in_flight_or_inside_the_gap() {
+        let mut s = ListState::default();
+        s.sent(T0, &list(1), S0);
+        let far = S0.centre + 3 * STEP;
+        assert_eq!(act_at(&s, T0 + 10 * S, far), Act::None);
+        assert_eq!(
+            s.act(T0 + 10 * S, &drawing(far), 1, BOTH, 2, GAP),
+            Act::None
+        );
+        assert!(land(&mut s, 1).is_some_and(|r| r.landed_any()));
+        assert_eq!(act_at(&s, T0 + GAP - 1, far), Act::None);
+        assert_eq!(act_at(&s, T0 + GAP, far), Act::Send(Trigger::Centre));
+    }
+
+    #[test]
+    fn an_empty_drawing_mass_cancels_once_what_rests() {
+        let mut s = resting_list_1();
+        let empty = Drawing {
+            centre: S0.centre,
+            step: STEP,
+            ..Drawing::default()
+        };
+        let at = |s: &ListState, now: u64| s.act(now, &empty, 0, BOTH, 2, GAP);
+        assert_eq!(at(&s, T0 + 10 * S), Act::MassCancel);
+        s.mass_cancel_sent(T0 + 10 * S);
+        assert_eq!(at(&s, T0 + 20 * S), Act::None);
+        // A later list landed: its orders are not covered.
+        s.sent(T0 + 30 * S, &list(2), S0);
+        assert!(land(&mut s, 2).is_some_and(|r| r.landed_any()));
+        assert_eq!(at(&s, T0 + 40 * S), Act::MassCancel);
+        // Nothing rests: nothing to cancel.
+        let mut none = ListState::default();
+        assert_eq!(at(&none, T0), Act::None);
+        none.mass_cancel_sent(T0);
+        assert_eq!(at(&none, T0 + 10 * S), Act::None);
+    }
+
+    #[test]
+    fn the_triggers_fire_in_the_design_s_order() {
+        let now = T0 + 10 * S;
+        assert_eq!(
+            act_at(&ListState::default(), now, S0.centre),
+            Act::Send(Trigger::NothingRests)
+        );
+        let mut s = resting_list_1();
+        // 59.350 is index 11 870 on 0.005, 59.34 is 11 868.
+        assert_eq!(act_at(&s, now, 59_350_000_000), Act::Send(Trigger::Centre));
+        assert_eq!(act_at(&s, now, 59_345_000_000), Act::None);
+        let at = |s: &ListState, centre: i64, version: u64, admit: Admit| {
+            s.act(now, &drawing(centre), version, admit, 2, GAP)
+        };
+        let only_ask = Admit {
+            bid: false,
+            ask: true,
+        };
+        assert_eq!(at(&s, S0.centre, 1, BOTH), Act::Send(Trigger::Numbers));
+        assert_eq!(at(&s, S0.centre, 0, only_ask), Act::Send(Trigger::Gate));
+        assert_eq!(at(&s, S0.centre, 0, BOTH), Act::None);
+        // An order of the resting ladder filled whole.
+        assert_eq!(s.closed(&id("L1-1"), Answer::Filled), None);
+        assert_eq!(at(&s, S0.centre, 0, BOTH), Act::Send(Trigger::Closed));
+        // Each trigger before the next.
+        assert_eq!(
+            at(&s, 59_350_000_000, 1, only_ask),
+            Act::Send(Trigger::Centre)
+        );
+        assert_eq!(at(&s, S0.centre, 1, only_ask), Act::Send(Trigger::Numbers));
+        assert_eq!(at(&s, S0.centre, 0, only_ask), Act::Send(Trigger::Gate));
+        let names = [
+            Trigger::NothingRests,
+            Trigger::Centre,
+            Trigger::Numbers,
+            Trigger::Gate,
+            Trigger::Closed,
+        ]
+        .map(Trigger::as_str);
+        assert_eq!(
+            names,
+            ["nothing_rests", "centre", "numbers", "gate", "closed"]
+        );
+    }
+
+    #[test]
+    fn the_centre_trigger_counts_steps_at_the_last_sent_centre_s_step() {
+        let resting_from = |centre: i64, step: i64| {
+            let mut s = ListState::default();
+            let sent = Sent { centre, step, ..S0 };
+            s.sent(T0, &list(1), sent);
+            assert!(land(&mut s, 1).is_some());
+            s
+        };
+        let now = T0 + 10 * S;
+        // On 0.002: 49.999 is index 24 999, 50.003 is 25 001, 50.0005 is
+        // 25 000.
+        let s = resting_from(49_999_000_000, 2_000_000);
+        assert_eq!(act_at(&s, now, 50_003_000_000), Act::Send(Trigger::Centre));
+        assert_eq!(act_at(&s, now, 50_000_500_000), Act::None);
+        // On 0.005: 50.004 is index 10 000, 49.996 is 9 999, 49.994 is 9 998.
+        let s = resting_from(50_004_000_000, 5_000_000);
+        assert_eq!(act_at(&s, now, 49_996_000_000), Act::None);
+        assert_eq!(act_at(&s, now, 49_994_000_000), Act::Send(Trigger::Centre));
+    }
+
+    #[test]
+    fn a_refused_list_is_one_refusal_and_a_denied_one_gives_its_transaction_back() {
+        let answers = |how: Answer| {
+            let mut s = ListState::default();
+            s.sent(T0, &list(1), S0);
+            ids(1)
+                .iter()
+                .map(|i| s.closed(i, how))
+                .collect::<Vec<Option<Resolved>>>()
+        };
+        let rejected = answers(Answer::Rejected);
+        assert_eq!(rejected[..5], [None; 5]);
+        let r = rejected[5].expect("resolved");
+        assert_eq!(
+            r,
+            Resolved {
+                orders: 6,
+                landed: 0,
+                rejected: 6,
+                denied: 0
+            }
+        );
+        assert!(r.refusal() && !r.all_denied() && !r.landed_any());
+        let denied = answers(Answer::Denied);
+        assert_eq!(denied[..5], [None; 5]);
+        let r = denied[5].expect("resolved");
+        assert!(r.refusal() && r.all_denied() && !r.landed_any());
+        // One order accepted.
+        let mut s = ListState::default();
+        s.sent(T0, &list(1), S0);
+        let all = ids(1);
+        assert_eq!(s.accepted(&all[0], None), None);
+        for i in &all[1..5] {
+            assert_eq!(s.closed(i, Answer::Rejected), None);
+        }
+        let r = s.closed(&all[5], Answer::Rejected).expect("resolved");
+        assert!(r.landed_any() && !r.refusal() && !r.all_denied());
+        // An expired list: neither landed nor refused.
+        let canceled = answers(Answer::Canceled);
+        let r = canceled[5].expect("resolved");
+        assert!(!r.landed_any() && !r.refusal());
+    }
+
+    #[test]
+    fn a_refused_list_leaves_the_triggers_on_the_resting_ladder() {
+        let mut s = resting_list_1();
+        let moved = S0.centre + 2 * STEP;
+        assert_eq!(act_at(&s, T0 + 10 * S, moved), Act::Send(Trigger::Centre));
+        s.sent(
+            T0 + 10 * S,
+            &list(2),
+            Sent {
+                centre: moved,
+                ..S0
+            },
+        );
+        let last = ids(2)
+            .iter()
+            .map(|i| s.closed(i, Answer::Rejected))
+            .last()
+            .flatten();
+        assert!(last.is_some_and(|r| r.refusal()));
+        assert_eq!(act_at(&s, T0 + 20 * S, moved), Act::Send(Trigger::Centre));
+        assert!(ids(1).iter().all(|i| s.owns(i)));
+        assert!(ids(2).iter().all(|i| !s.owns(i)));
+        assert_eq!(s.resting(), 6);
+    }
+
+    #[test]
+    fn the_new_list_takes_the_old_ladder_off_and_its_cancels_trigger_nothing() {
+        let moved = S0.centre + 2 * STEP;
+        let b = Sent {
+            centre: moved,
+            ..S0
+        };
+        // The old ladder's cancels before the new list's acceptances.
+        let mut s = resting_list_1();
+        s.sent(T0 + 10 * S, &list(2), b);
+        for i in &ids(1) {
+            assert!(s.owns(i));
+            assert_eq!(s.closed(i, Answer::Canceled), None);
+        }
+        assert!(land(&mut s, 2).is_some_and(|r| r.landed_any()));
+        assert_eq!(s.resting(), 6);
+        assert_eq!(act_at(&s, T0 + 20 * S, moved), Act::None);
+        // A late fill of an old order.
+        assert_eq!(s.closed(&id("L1-2"), Answer::Filled), None);
+        assert!(!s.owns(&id("L1-2")));
+        assert_eq!(act_at(&s, T0 + 20 * S, moved), Act::None);
+        // An order of the new ladder filled whole.
+        assert_eq!(s.closed(&id("L2-1"), Answer::Filled), None);
+        assert_eq!(act_at(&s, T0 + 20 * S, moved), Act::Send(Trigger::Closed));
+        // The old ladder taken off at the new list's first acceptance, its
+        // cancels after.
+        let mut s = resting_list_1();
+        s.sent(T0 + 10 * S, &list(2), b);
+        assert_eq!(s.accepted(&id("L2-1"), None), None);
+        assert_eq!(s.resting(), 1);
+        assert!(ids(1).iter().all(|i| !s.owns(i)));
+        for i in &ids(1) {
+            assert_eq!(s.closed(i, Answer::Canceled), None);
+        }
+        assert!(land(&mut s, 2).is_some_and(|r| r.landed_any()));
+        assert_eq!(s.resting(), 6);
+        assert_eq!(act_at(&s, T0 + 20 * S, moved), Act::None);
+        // An old order filled while the new list is in flight: no trigger
+        // once it lands.
+        let mut s = resting_list_1();
+        s.sent(T0 + 10 * S, &list(2), b);
+        assert_eq!(s.closed(&id("L1-1"), Answer::Filled), None);
+        assert!(land(&mut s, 2).is_some());
+        assert_eq!(act_at(&s, T0 + 20 * S, moved), Act::None);
+    }
+
+    #[test]
+    fn a_list_that_lands_after_a_mass_cancel_rests_uncovered() {
+        let mut s = ListState::default();
+        s.sent(T0, &list(1), S0);
+        s.mass_cancel_sent(T0 + S);
+        assert!(!s.uncovered());
+        assert!(land(&mut s, 1).is_some());
+        assert!(s.uncovered());
+        s.mass_cancel_sent(T0 + 2 * S);
+        assert!(!s.uncovered());
+        assert_eq!(s.covered.len(), 6);
+        assert_eq!(s.closed(&id("L1-3"), Answer::Filled), None);
+        assert_eq!(s.resting(), 5);
+        assert_eq!(s.covered.len(), 5);
+        assert!(!s.uncovered());
+    }
+
+    #[test]
+    fn a_list_waits_from_its_send_until_every_order_has_an_answer() {
+        let mut s = ListState::default();
+        assert_eq!(s.waiting(), None);
+        s.sent(T0, &list(1), S0);
+        assert_eq!(s.waiting(), Some((T0, 6, 0)));
+        let all = ids(1);
+        assert_eq!(s.accepted(&all[0], None), None);
+        assert_eq!(s.closed(&all[1], Answer::Rejected), None);
+        assert_eq!(s.closed(&all[2], Answer::Canceled), None);
+        assert_eq!(s.waiting(), Some((T0, 6, 3)));
+        // A second answer of one order is no answer.
+        assert_eq!(s.accepted(&all[0], None), None);
+        assert_eq!(s.waiting(), Some((T0, 6, 3)));
+        for i in &all[3..] {
+            s.accepted(i, None);
+        }
+        assert_eq!(s.waiting(), None);
+        // A failed call: no list in flight.
+        s.sent(T0 + 10 * S, &list(2), S0);
+        s.unsent();
+        assert_eq!(s.waiting(), None);
+        assert!(ids(2).iter().all(|i| !s.owns(i)));
+    }
+
+    #[test]
+    fn the_nearest_resting_quote_of_each_side() {
+        let mut s = ListState::default();
+        assert_eq!((s.nearest(BID), s.nearest(ASK)), (None, None));
+        s.sent(T0, &list(1), S0);
+        // In flight: nothing rests.
+        assert_eq!(s.nearest(BID), None);
+        let all = ids(1);
+        // An order accepted at another price than sent.
+        s.accepted(&all[0], Some(59_320_000_000));
+        for i in &all[1..] {
+            s.accepted(i, None);
+        }
+        assert_eq!(s.nearest(BID), Some((all[1], 59_330_000_000)));
+        assert_eq!(s.nearest(ASK), Some((all[3], 59_345_000_000)));
+        s.updated(&all[2], 59_336_000_000);
+        s.updated(&all[3], 59_360_000_000);
+        assert_eq!(s.nearest(BID), Some((all[2], 59_336_000_000)));
+        assert_eq!(s.nearest(ASK), Some((all[4], 59_350_000_000)));
+    }
+
+    #[test]
+    fn a_dry_run_list_rests_at_once_and_a_mass_cancel_clears_it() {
+        let mut s = ListState::default();
+        s.assume_rested(T0, &quotes(), S0);
+        assert_eq!(s.resting(), 6);
+        assert_eq!(s.waiting(), None);
+        assert_eq!(act_at(&s, T0 + 10 * S, S0.centre), Act::None);
+        assert!(s.uncovered());
+        s.assume_canceled(T0 + 10 * S);
+        assert_eq!(s.resting(), 0);
+        assert!(!s.uncovered());
+        assert_eq!(act_at(&s, T0 + 11 * S, S0.centre), Act::None);
+        assert_eq!(
+            act_at(&s, T0 + 12 * S, S0.centre),
+            Act::Send(Trigger::NothingRests)
+        );
+    }
+}

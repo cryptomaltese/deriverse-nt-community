@@ -22,8 +22,10 @@
   in flight: past `answer_wait_s`, or landed with orders unanswered for 1 000 ms. A
   list in flight when a suspension begins is mass cancelled once each of its orders has an
   answer; one landed with orders unanswered stops the run, and the exit's mass cancels take it.
-  A refused mass cancel is sent again no sooner than `min_action_gap_ms` after it, and each
-  refused in a row counts toward `max_cancel_refused_in_row`. The numbers change while the quoter
+  A mass cancel refused under a suspension or after an empty drawing is sent again no sooner
+  than `min_action_gap_ms` after it, and each refused in a row counts toward
+  `max_cancel_refused_in_row`; at the exit a refused mass cancel is not sent again, in either
+  mode. The numbers change while the quoter
   runs: a thread of its own reads `steer_file` (a JSON
   document of the same numbers and a `seq`) every `steer_poll_ms`, and its last valid content is in
   force; a refused or removed file changes nothing. With the table, `quantity_sol`,

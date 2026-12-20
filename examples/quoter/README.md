@@ -194,7 +194,8 @@ adapter's `SpotMassCancel`), then at each decision, before its markouts and
 equity line: nothing outstanding → end; an order open that no mass cancel
 sent yet covered → another mass cancel (up to the mass cancels per exit,
 Constants); `exit_wait_s` after the
-stop → end. Outstanding: every order of the strategy on the instrument that
+stop → end. A refused mass cancel is not sent again: its orders stay
+covered, and the exit ends at `exit_wait_s` with them open. Outstanding: every order of the strategy on the instrument that
 the node's cache does not hold as closed (`INITIALIZED` and `SUBMITTED`
 included), and every order open or in flight on the instrument. The node
 then stops. A stop whose exit returns an error or panics → phase

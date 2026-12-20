@@ -72,6 +72,7 @@ use deriverse_quoter::reference::{
 };
 use deriverse_quoter::run::{strategy_core, QUOTER_ID};
 use deriverse_quoter::runlog::{RunLog, Writer};
+use deriverse_quoter::steer::parse_steer;
 
 use common::{
     account_id, confirmed_status, mass_replace_lines, program_data_lines,
@@ -1839,4 +1840,138 @@ async fn ladder_a_stop_with_a_list_in_flight_cancels_the_list_once_it_lands() {
     assert_eq!(summary["mass_cancels"], 2);
     assert_eq!(summary["transactions"], 2);
     assert_eq!(run.venue.rpc.sent().len(), 2);
+}
+
+/// Pushes a venue quote (one decision), then sleeps 100 ms of the node's
+/// clock and 20 ms of real time, until `cond` holds, 10 s of real time at
+/// most; whether it did. The steer file's reader and the run log's writer
+/// are threads of real time.
+async fn decide_until_real(mut cond: impl FnMut() -> bool) -> bool {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !cond() {
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        venue_quote();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    true
+}
+
+/// `bytes` written to `path` by a temp file renamed onto it, as a writer of
+/// the steer file writes it.
+fn put(path: &Path, bytes: &[u8]) {
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, bytes).expect("the temp file");
+    std::fs::rename(&tmp, path).expect("the rename");
+}
+
+/// The steer document of the test: the config's numbers but two asks.
+const STEER_7: &str = r#"{"seq": 7,
+  "bid": {"near": 1, "far": 3, "tilt": 10000, "count": 3, "budget": 4.8},
+  "ask": {"near": 1, "far": 3, "tilt": 10000, "count": 2, "budget": 0.06}}"#;
+
+/// No steer file: list A of the config's numbers. A valid steer document
+/// (seq 7): one `steer` event and one list, B, of its numbers. A document
+/// cut short: one `steer_refused` event and no list. The file removed: no
+/// event and no list.
+#[tokio::test(start_paused = true)]
+async fn ladder_a_steer_file_version_sends_one_list_and_a_refused_one_changes_nothing() {
+    let _one_node = ONE_NODE.lock().await;
+    let test = "ladder-steer";
+    let steer_file = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join("quoter-node")
+        .join(test)
+        .join("steer.json");
+    let mut cfg = ladder_config("");
+    if let Some(l) = cfg.ladder.as_mut() {
+        l.steer_file = Some(steer_file.clone());
+        l.steer_poll_ms = 10;
+    }
+    let (seq, numbers) = parse_steer(STEER_7.as_bytes()).expect("the steer document");
+    assert_eq!(seq, 7);
+    let mut steered = cfg.clone();
+    if let Some(l) = steered.ladder.as_mut() {
+        l.numbers = numbers;
+    }
+    let a = placed(&drawn(&cfg, R0, SOL0, Some(WALLET)), 801);
+    let b = placed(&drawn(&steered, R0, SOL0, Some(WALLET)), 811);
+    assert_eq!(b.iter().filter(|q| q.1 == 0).count(), 3);
+    assert_eq!(b.iter().filter(|q| q.1 == 1).count(), 2);
+    let sends = vec![
+        SendScript::confirmed(905, mass_replace_lines(65, 0, &[], &a, 5_001)),
+        SendScript::confirmed(915, mass_replace_lines(65, 0, &taken_off(&a), &b, 5_020)),
+        SendScript::confirmed(925, ladder_cancel_logs(&b, 5_050)),
+    ];
+    let (mut node, mut run) = stage(test, cfg, sends).await;
+    let ts0 = realtime_ns();
+    let rounds = || async {
+        for _ in 0..20 {
+            venue_quote();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+
+    let ran = play(&mut node, async {
+        first_list_rests(&run, ts0, 6).await;
+        rests(&run.venue, 906, 5_014, &a, SOL0);
+        put(&steer_file, STEER_7.as_bytes());
+        assert!(
+            decide_until_real(|| each_had(&run.seen, 6, 5, "Accepted")).await,
+            "list B rests"
+        );
+        rests(&run.venue, 916, 5_037, &b, SOL0);
+        put(&steer_file, b"{\"seq\": 8, \"bid\": ");
+        assert!(
+            decide_until_real(|| !events_of(&run.run_dir, "steer_refused").is_empty()).await,
+            "the cut document refused"
+        );
+        rounds().await;
+        assert_eq!(
+            all_orders(&run.seen).len(),
+            11,
+            "no list for a refused document"
+        );
+        std::fs::remove_file(&steer_file).expect("removed");
+        rounds().await;
+        assert_eq!(
+            all_orders(&run.seen).len(),
+            11,
+            "no list for a removed file"
+        );
+        interrupt_and_exit(&run).await;
+        rests(&run.venue, 926, 5_056, &[], SOL0);
+    })
+    .await;
+    ran.expect("node run");
+    let summary = ended(node, &mut run);
+    let run_dir = &run.run_dir;
+
+    let steers = events_of(run_dir, "steer");
+    assert_eq!(steers.len(), 1, "{steers:?}");
+    assert_eq!(steers[0]["seq"], 7);
+    assert_eq!(steers[0]["ask"]["count"], 2);
+    assert_eq!(events_of(run_dir, "steer_refused").len(), 1);
+    let ladders = events_of(run_dir, "ladder");
+    let seqs: Vec<Value> = ladders.iter().map(|l| l["seq"].clone()).collect();
+    assert_eq!(seqs, [Value::Null, json!(7)]);
+    assert_eq!(triggers(run_dir), ["nothing_rests", "numbers"]);
+    let as_quotes = |p: &[Resting]| {
+        p.iter()
+            .map(|(_, side, size, price)| Quote {
+                side: *side,
+                price: *price,
+                size: *size,
+            })
+            .collect::<Vec<Quote>>()
+    };
+    let quotes: Vec<Vec<Quote>> = ladders.iter().map(line_quotes).collect();
+    assert_eq!(quotes, [as_quotes(&a), as_quotes(&b)]);
+    assert_eq!(summary["reason"], "interrupted");
+    assert_eq!(summary["ladder"]["lists"], 2);
+    assert_eq!(summary["ladder"]["steer_versions"], 1);
+    assert_eq!(summary["ladder"]["steer_refused"], 1);
+    assert_eq!(run.venue.rpc.sent().len(), 3);
 }

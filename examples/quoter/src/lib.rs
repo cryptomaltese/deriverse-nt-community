@@ -37,6 +37,7 @@ pub mod run;
 pub mod runlog;
 pub mod side;
 pub mod start;
+pub mod steer;
 pub mod stops;
 pub mod tuning;
 

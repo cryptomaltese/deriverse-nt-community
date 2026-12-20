@@ -39,10 +39,10 @@ const VALUE_FLAGS: &[(&str, Takes)] = &[
 const SWITCHES: &[&str] = &["--cancel-resting"];
 
 /// `draw`'s decimals: WSOL's (the asset) and USDC's (the quote currency).
-const ASSET_DECS: u32 = 9;
-const CRNCY_DECS: u32 = 6;
+pub const ASSET_DECS: u32 = 9;
+pub const CRNCY_DECS: u32 = 6;
 /// `draw`'s size step when `--size-step` is not given, SOL.
-const DRAW_SIZE_STEP_SOL: f64 = 0.000_001;
+pub const DRAW_SIZE_STEP_SOL: f64 = 0.000_001;
 
 /// The send endpoint's flags: the execution client's `send_rpc_url`
 /// (`--send-rpc-url <url>`) and `send_api_key_path` (`--send-api-key-file

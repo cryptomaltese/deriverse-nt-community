@@ -24,6 +24,7 @@ pub mod gate;
 pub mod harness;
 pub mod inventory;
 pub mod ladder;
+pub mod ladder_mode;
 pub mod ledger;
 pub mod markout;
 pub mod oneshot;

@@ -152,6 +152,16 @@ fn no_mass_cancel_detail(detail: Option<&str>, why: &str) -> String {
     }
 }
 
+/// The `no_answer` detail of a list of `orders` that waited `waited_s`,
+/// `answered` of them answered, against `answer_wait_s`.
+fn list_wait_detail(waited_s: f64, orders: usize, answered: usize, answer_wait_s: f64) -> String {
+    format!(
+        "the list of {orders} orders waited {waited_s:.1} s, {} unanswered \
+         (answer_wait_s {answer_wait_s})",
+        orders.saturating_sub(answered)
+    )
+}
+
 /// Runs `f`; a panic in it comes back as its text.
 fn caught<T>(f: impl FnOnce() -> T) -> Result<T, String> {
     catch_unwind(AssertUnwindSafe(f)).map_err(|panic| panic_text(&*panic))
@@ -540,7 +550,22 @@ impl Quoter {
     /// The side's live order: its live price, raw, and the node's leaves
     /// quantity of it, nano-SOL (`i64::MAX` when the cache holds no such
     /// order: any level at its price is taken as the order's alone).
+    /// In ladder mode, the side's nearest resting quote in `run` (dry-run's
+    /// lists rest nowhere: none).
     fn own_order(&self, side: usize) -> Option<(i64, i64)> {
+        if let Some(l) = &self.ladder {
+            let of = if side == BID {
+                ladder::BID
+            } else {
+                ladder::ASK
+            };
+            let (id, price) = l.list.nearest(of).filter(|_| self.live())?;
+            let left = self
+                .cache()
+                .order(&id)
+                .map_or(i64::MAX, |o| nano(o.leaves_qty().as_f64()));
+            return Some((price, left));
+        }
         let price = self.sides[side].live_price()?;
         let left = self.sides[side]
             .order
@@ -850,7 +875,16 @@ impl Quoter {
                 Some((side, now.saturating_sub(since) as f64 / 1e9, what))
             })
             .max_by(|a, b| a.1.total_cmp(&b.1));
-        let state = State {
+        // Ladder mode: the list in flight (s, orders, answered).
+        let list_waiting =
+            self.ladder
+                .as_ref()
+                .and_then(|l| l.list.waiting())
+                .map(|(since, orders, answered)| {
+                    let waited_s = now.saturating_sub(since) as f64 / 1e9;
+                    (waited_s, orders, answered)
+                });
+        let mut state = State {
             interrupted: self.interrupt.load(Relaxed),
             pnl,
             pnl_hour,
@@ -859,6 +893,9 @@ impl Quoter {
             waiting_s: waiting.map_or(0.0, |w| w.1),
             elapsed_s,
         };
+        if let Some((waited_s, ..)) = list_waiting {
+            state.waiting_s = waited_s;
+        }
         let limits = Limits {
             loss_total_usd: self.cfg.loss_total_usd,
             loss_hour_usd: self.cfg.loss_hour_usd,
@@ -868,6 +905,13 @@ impl Quoter {
             duration_s: self.cfg.duration_s,
         };
         if let Some(reason) = stop_reason(&state, &limits) {
+            if let (StopReason::NoAnswer, Some((waited_s, orders, answered))) =
+                (&reason, list_waiting)
+            {
+                let wait = self.cfg.answer_wait_s;
+                let detail = list_wait_detail(waited_s, orders, answered, wait);
+                return self.stop(reason, Some(detail));
+            }
             let detail = match (&reason, waiting) {
                 (StopReason::NoAnswer, Some((side, waited_s, what))) => format!(
                     "the {} order {} waited {waited_s:.1} s for the answer to its {what} \
@@ -922,9 +966,14 @@ impl Quoter {
                     self.mass_cancel(now, why)?;
                 } else {
                     self.tuning.mass_cancel(now);
+                    // Dry-run's ladder: the mass cancel answered at once.
+                    if let Some(l) = self.ladder.as_mut() {
+                        l.list.assume_canceled(now);
+                    }
                 }
                 Ok(())
             }
+            Suspension::Hold(why) if self.ladder.is_some() => self.ladder_strays(now, why),
             Suspension::Hold(why) => self.cancel_strays(now, why),
             Suspension::Quote if self.ladder.is_some() => self.quote_ladder(now),
             Suspension::Quote => self.quote(now),
@@ -1470,6 +1519,22 @@ impl Quoter {
             }
         }
         Ok(())
+    }
+
+    /// While a suspension holds in ladder mode (`run`): one mass cancel,
+    /// under no gap, when no list is in flight and an order of the resting
+    /// ladder is uncovered (its list landed after the suspension's mass
+    /// cancel).
+    fn ladder_strays(&mut self, now: u64, why: &str) -> anyhow::Result<()> {
+        let due = self
+            .ladder
+            .as_ref()
+            .is_some_and(|l| l.list.waiting().is_none() && l.list.uncovered());
+        if !self.live() || !due {
+            return Ok(());
+        }
+        let why = format!("{why}: a list landed after the mass cancel");
+        self.mass_cancel(now, &why).map(drop)
     }
 
     /// One `cancel_all_orders` of the instrument, no side: the adapter's
@@ -2595,6 +2660,14 @@ mod tests {
         // An answer for an order with no modify out gives nothing back.
         assert!(!calls.answered(&a, true));
         assert!(calls.is_empty());
+    }
+
+    #[test]
+    fn a_list_s_wait_names_its_orders_and_the_bound() {
+        assert_eq!(
+            list_wait_detail(130.04, 6, 2, 120.0),
+            "the list of 6 orders waited 130.0 s, 4 unanswered (answer_wait_s 120)"
+        );
     }
 
     #[test]

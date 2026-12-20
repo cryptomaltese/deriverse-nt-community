@@ -1678,3 +1678,165 @@ async fn ladder_a_dry_run_writes_one_ladder_line_per_list_it_would_send() {
     assert!(all_orders(&run.seen).is_empty());
     assert!(run.venue.rpc.sent().is_empty());
 }
+
+/// `logs` confirmed at `slot` at the script's third status read: the list
+/// stays in flight for two of the client's polls.
+fn held(slot: u64, logs: Vec<String>) -> SendScript {
+    SendScript {
+        status: Seq::of([None, None, Some(confirmed_status(slot, None))]),
+        ..SendScript::confirmed(slot, logs)
+    }
+}
+
+/// Once the strategy subscribed the reference: R at `R0`.
+async fn reference_at_r0(run: &Run, ts0: u64) {
+    let subscribed = || {
+        let seen = run.subscribed.0.borrow();
+        seen.iter().any(|(client, _)| client == HYPERLIQUID_CLIENT)
+    };
+    assert!(
+        until(subscribed).await,
+        "the strategy subscribed the reference"
+    );
+    reference_tick(R0, ts0);
+}
+
+/// List A is in flight when R moves past `pause_move_bps`: the pause's mass
+/// cancel covers none of it (the adapter's table holds no order of it, and
+/// nothing is sent). A then lands and rests uncovered; the pause's next
+/// decision mass cancels it. No list is sent while the pause holds.
+#[tokio::test(start_paused = true)]
+async fn ladder_a_list_in_flight_when_a_pause_begins_is_cancelled_once_it_lands() {
+    let _one_node = ONE_NODE.lock().await;
+    let mut cfg = ladder_config("");
+    cfg.pause_move_bps = 5.0;
+    let a = placed(&drawn(&cfg, R0, SOL0, Some(WALLET)), 801);
+    let sends = vec![
+        held(905, mass_replace_lines(65, 0, &[], &a, 5_001)),
+        SendScript::confirmed(910, ladder_cancel_logs(&a, 5_020)),
+    ];
+    let (mut node, mut run) = stage("ladder-pause", cfg, sends).await;
+    let ts0 = realtime_ns();
+
+    let ran = play(&mut node, async {
+        reference_at_r0(&run, ts0).await;
+        assert!(decide_until(|| each_had(&run.seen, 0, 6, "Submitted")).await);
+        // One decision: the pause, and its mass cancel.
+        reference_tick(R0 + 0.1, ts0 + 500_000_000);
+        venue_quote();
+        assert!(
+            until(|| each_had(&run.seen, 0, 6, "Accepted")).await,
+            "list A lands"
+        );
+        rests(&run.venue, 906, 5_014, &a, SOL0);
+        assert!(decide_until(|| each_had(&run.seen, 0, 6, "Canceled")).await);
+        rests(&run.venue, 911, 5_027, &[], SOL0);
+        for _ in 0..5 {
+            venue_quote();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        interrupt_and_exit(&run).await;
+    })
+    .await;
+    ran.expect("node run");
+    let summary = ended(node, &mut run);
+    let (seen, run_dir) = (&run.seen, &run.run_dir);
+
+    let ids = all_orders(seen);
+    assert_eq!(ids.len(), 6, "{ids:?}");
+    for id in &ids {
+        assert_eq!(
+            shown(seen, id),
+            ["Initialized", "Submitted", "Accepted", "Canceled"],
+            "{id}"
+        );
+    }
+    let whys: Vec<Value> = events_of(run_dir, "mass_cancel")
+        .iter()
+        .map(|m| m["why"].clone())
+        .collect();
+    assert_eq!(
+        whys,
+        [
+            "pause",
+            "pause: a list landed after the mass cancel",
+            "interrupted"
+        ]
+    );
+    let ladders = events_of(run_dir, "ladder");
+    assert_eq!(ladders.len(), 1);
+    let paused_at = events_of(run_dir, "pause")[0]["ts"].as_u64().expect("ts");
+    assert!(ladders[0]["ts"].as_u64().expect("ts") < paused_at);
+    assert_eq!(summary["pauses"], 1);
+    assert_eq!(summary["transactions"], 2);
+    assert_eq!(run.venue.rpc.sent().len(), 2);
+}
+
+/// Ctrl-C while list A is in flight: the stop's mass cancel covers none of
+/// it; once A lands, its orders are open and uncovered, and the exit sends
+/// one more mass cancel, which takes them. The exit ends with nothing
+/// outstanding.
+#[tokio::test(start_paused = true)]
+async fn ladder_a_stop_with_a_list_in_flight_cancels_the_list_once_it_lands() {
+    let _one_node = ONE_NODE.lock().await;
+    let cfg = ladder_config("");
+    let a = placed(&drawn(&cfg, R0, SOL0, Some(WALLET)), 801);
+    let sends = vec![
+        held(905, mass_replace_lines(65, 0, &[], &a, 5_001)),
+        SendScript::confirmed(910, ladder_cancel_logs(&a, 5_020)),
+    ];
+    let (mut node, mut run) = stage("ladder-stop-in-flight", cfg, sends).await;
+    let ts0 = realtime_ns();
+
+    let ran = play(&mut node, async {
+        reference_at_r0(&run, ts0).await;
+        assert!(decide_until(|| each_had(&run.seen, 0, 6, "Submitted")).await);
+        // One decision: the stop, and its mass cancel.
+        run.interrupt.store(true, Relaxed);
+        venue_quote();
+        assert!(
+            until(|| each_had(&run.seen, 0, 6, "Accepted")).await,
+            "list A lands"
+        );
+        rests(&run.venue, 906, 5_014, &a, SOL0);
+        assert!(
+            decide_until(|| run.outcome.borrow().done).await,
+            "the exit ended"
+        );
+        rests(&run.venue, 911, 5_027, &[], SOL0);
+    })
+    .await;
+    ran.expect("node run");
+    let open = node
+        .kernel()
+        .cache()
+        .borrow()
+        .orders_open(None, None, None, None, None)
+        .len();
+    let summary = ended(node, &mut run);
+    let (seen, run_dir) = (&run.seen, &run.run_dir);
+
+    assert_eq!(open, 0);
+    let ids = all_orders(seen);
+    assert_eq!(ids.len(), 6, "{ids:?}");
+    for id in &ids {
+        assert_eq!(
+            shown(seen, id),
+            ["Initialized", "Submitted", "Accepted", "Canceled"],
+            "{id}"
+        );
+    }
+    let whys: Vec<Value> = events_of(run_dir, "mass_cancel")
+        .iter()
+        .map(|m| m["why"].clone())
+        .collect();
+    assert_eq!(
+        whys,
+        ["interrupted", "exit: an order rested after the last"]
+    );
+    assert_eq!(events_of(run_dir, "exit_clear").len(), 1);
+    assert_eq!(summary["reason"], "interrupted");
+    assert_eq!(summary["mass_cancels"], 2);
+    assert_eq!(summary["transactions"], 2);
+    assert_eq!(run.venue.rpc.sent().len(), 2);
+}

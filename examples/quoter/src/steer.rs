@@ -1,0 +1,446 @@
+//! The steer file: a JSON document of a ladder's numbers and a `seq`, read
+//! by a thread of its own every poll. The last valid numbers are published
+//! behind a lock; the strategy reads them at a decision with no file access.
+//! README, "Ladder mode".
+
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use crate::cli::{ASSET_DECS, CRNCY_DECS};
+use crate::config::{self, Numbers, RawSide};
+use crate::ladder::Side;
+
+/// The most bytes a steer file holds.
+pub const MAX_STEER_BYTES: u64 = 65_536;
+
+/// Numbers in force: `version` counts the published `(seq, numbers)`
+/// from 1, `seq` is the document's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Published {
+    pub version: u64,
+    pub seq: u64,
+    pub numbers: Numbers,
+}
+
+/// What one poll changed: numbers published, or a content refused (its
+/// reason quotes nothing of the file).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Note {
+    Accepted(Published),
+    Refused(String),
+}
+
+/// One read of the steer file: no file, a read that failed (its reason),
+/// or its bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Read {
+    Missing,
+    Failed(String),
+    Bytes(Vec<u8>),
+}
+
+/// The steer document: `seq` and the two sides as the `[ladder]` table
+/// writes them. An unknown field is refused.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Doc {
+    seq: u64,
+    bid: RawSide,
+    ask: RawSide,
+}
+
+/// The `seq` and the numbers of a steer document, validated as the
+/// `[ladder]` table is (`config::numbers`). A document that is no JSON of
+/// it is refused by its position and serde's category, never its text.
+pub fn parse_steer(bytes: &[u8]) -> Result<(u64, Numbers), String> {
+    let doc: Doc = serde_json::from_slice(bytes).map_err(|e| {
+        format!(
+            "JSON at line {}, column {}: {:?}",
+            e.line(),
+            e.column(),
+            e.classify()
+        )
+    })?;
+    let numbers = config::numbers(&doc.bid, &doc.ask).map_err(|e| format!("{e:#}"))?;
+    Ok((doc.seq, numbers))
+}
+
+/// The steer file at `path`: `Missing` when there is none, `Failed` with
+/// the error's kind, or with "larger than [`MAX_STEER_BYTES`] bytes".
+pub fn read_steer(path: &Path) -> Read {
+    let file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Read::Missing,
+        Err(e) => return Read::Failed(e.kind().to_string()),
+    };
+    let mut bytes = Vec::new();
+    if let Err(e) = file.take(MAX_STEER_BYTES + 1).read_to_end(&mut bytes) {
+        return Read::Failed(e.kind().to_string());
+    }
+    if bytes.len() as u64 > MAX_STEER_BYTES {
+        return Read::Failed(format!("larger than {MAX_STEER_BYTES} bytes"));
+    }
+    Read::Bytes(bytes)
+}
+
+/// The reader's state between polls: the last read and the numbers
+/// published.
+#[derive(Debug, Default)]
+pub struct Watch {
+    last: Option<Read>,
+    published: Option<Published>,
+}
+
+impl Watch {
+    /// The note of one poll's `read`: none when it equals the previous
+    /// poll's, when there is no file (the published numbers stay), or when
+    /// it parses to the published `(seq, numbers)`; `Refused` for a failed
+    /// read or a content [`parse_steer`] refuses; else the next version,
+    /// `Accepted`.
+    pub fn step(&mut self, read: Read) -> Option<Note> {
+        if self.last.as_ref() == Some(&read) {
+            return None;
+        }
+        let note = match &read {
+            Read::Missing => None,
+            Read::Failed(reason) => Some(Note::Refused(reason.clone())),
+            Read::Bytes(bytes) => match parse_steer(bytes) {
+                Err(reason) => Some(Note::Refused(reason)),
+                Ok((seq, numbers)) => {
+                    if self
+                        .published
+                        .is_some_and(|p| p.seq == seq && p.numbers == numbers)
+                    {
+                        None
+                    } else {
+                        let p = Published {
+                            version: self.published.map_or(1, |p| p.version + 1),
+                            seq,
+                            numbers,
+                        };
+                        self.published = Some(p);
+                        Some(Note::Accepted(p))
+                    }
+                }
+            },
+        };
+        self.last = Some(read);
+        note
+    }
+
+    #[must_use]
+    pub fn published(&self) -> Option<Published> {
+        self.published
+    }
+}
+
+/// What the reader thread hands the strategy.
+#[derive(Debug, Default)]
+struct Shared {
+    latest: Option<Published>,
+    notes: Vec<Note>,
+}
+
+/// The reader thread of one steer file: it reads the file at once and then
+/// every poll, and publishes each note and the numbers in force. Dropping
+/// it stops the thread at its next poll.
+pub struct SteerReader {
+    shared: Arc<Mutex<Shared>>,
+    stop: Arc<AtomicBool>,
+}
+
+impl SteerReader {
+    /// Starts the thread reading `path` every `poll`.
+    pub fn start(path: PathBuf, poll: Duration) -> std::io::Result<Self> {
+        let shared = Arc::new(Mutex::new(Shared::default()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (to, stopped) = (shared.clone(), stop.clone());
+        std::thread::Builder::new()
+            .name("drv-quoter-steer".to_owned())
+            .spawn(move || {
+                let mut watch = Watch::default();
+                while !stopped.load(Ordering::Acquire) {
+                    if let Some(note) = watch.step(read_steer(&path)) {
+                        let mut s = lock(&to);
+                        if let Note::Accepted(p) = note {
+                            s.latest = Some(p);
+                        }
+                        s.notes.push(note);
+                    }
+                    std::thread::sleep(poll);
+                }
+            })?;
+        Ok(Self { shared, stop })
+    }
+
+    /// The numbers in force, none before a first valid content.
+    #[must_use]
+    pub fn latest(&self) -> Option<Published> {
+        lock(&self.shared).latest
+    }
+
+    /// The notes since the last call, oldest first.
+    #[must_use]
+    pub fn drain(&self) -> Vec<Note> {
+        std::mem::take(&mut lock(&self.shared).notes)
+    }
+}
+
+impl Drop for SteerReader {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+    }
+}
+
+/// The shared state; a poisoned lock is taken as it is (each write leaves
+/// it whole).
+fn lock(shared: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
+    shared.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The `steer` event of `p`: its `seq` and its numbers, budgets in display
+/// units (the bid's USDC, the ask's SOL).
+#[must_use]
+pub fn steer_line(ts: u64, p: &Published) -> Value {
+    let side = |s: &Side, decs: u32| {
+        json!({
+            "near": s.near, "far": s.far, "tilt": s.tilt, "count": s.count,
+            "budget": s.budget as f64 / 10_f64.powi(decs as i32),
+        })
+    };
+    json!({
+        "ts": ts, "kind": "steer", "seq": p.seq,
+        "bid": side(&p.numbers.bid, CRNCY_DECS),
+        "ask": side(&p.numbers.ask, ASSET_DECS),
+    })
+}
+
+/// The `steer_refused` event of `reason`.
+#[must_use]
+pub fn refused_line(ts: u64, reason: &str) -> Value {
+    json!({"ts": ts, "kind": "steer_refused", "reason": reason})
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use super::*;
+
+    const DOC: &str = r#"{"seq":7,"bid":{"near":1,"far":8,"tilt":10000,"count":4,"budget":2.5},"ask":{"near":1,"far":8,"tilt":10000,"count":4,"budget":0.08}}"#;
+
+    /// `DOC`'s numbers, raw.
+    fn doc_numbers() -> Numbers {
+        let side = |budget: i64| Side {
+            near: 1,
+            far: 8,
+            tilt: 10_000,
+            budget,
+            count: 4,
+        };
+        Numbers {
+            bid: side(2_500_000),
+            ask: side(80_000_000),
+        }
+    }
+
+    /// `DOC` with each `(from, to)` of `edits` applied, each found in it.
+    fn edited(edits: &[(&str, &str)]) -> Vec<u8> {
+        let mut text = DOC.to_owned();
+        for (from, to) in edits {
+            assert!(text.contains(from), "{from}");
+            text = text.replace(from, to);
+        }
+        text.into_bytes()
+    }
+
+    fn bytes(text: &str) -> Read {
+        Read::Bytes(text.as_bytes().to_vec())
+    }
+
+    /// A watch that has published `DOC`.
+    fn watching_doc() -> Watch {
+        let mut w = Watch::default();
+        assert!(matches!(w.step(bytes(DOC)), Some(Note::Accepted(_))));
+        w
+    }
+
+    #[test]
+    fn a_steer_document_parses_to_its_seq_and_numbers() {
+        assert_eq!(parse_steer(DOC.as_bytes()), Ok((7, doc_numbers())));
+    }
+
+    #[test]
+    fn a_steer_document_is_validated_as_the_config_is() {
+        for bad in [
+            edited(&[("\"seq\":7,", "")]),
+            edited(&[("\"seq\":7", "\"seq\":-1")]),
+            edited(&[("\"seq\":7", "\"seq\":7,\"width\":3")]),
+            edited(&[("\"budget\":2.5", "\"budget\":2.5,\"width\":3")]),
+            edited(&[
+                ("\"count\":4,\"budget\":2.5", "\"count\":17,\"budget\":2.5"),
+                (
+                    "\"count\":4,\"budget\":0.08",
+                    "\"count\":16,\"budget\":0.08",
+                ),
+            ]),
+            edited(&[(
+                "\"tilt\":10000,\"count\":4,\"budget\":2.5",
+                "\"tilt\":20001,\"count\":4,\"budget\":2.5",
+            )]),
+            edited(&[("\"budget\":2.5", "\"budget\":-1")]),
+        ] {
+            let text = String::from_utf8(bad.clone()).expect("utf-8");
+            assert!(parse_steer(&bad).is_err(), "{text}");
+        }
+        // A refusal quotes nothing of the file.
+        let secret = edited(&[("\"seq\":7", "\"seq\":\"SECRET-77\"")]);
+        let e = parse_steer(&secret).expect_err("a string seq");
+        assert!(!e.contains("SECRET-77"), "{e}");
+        assert!(e.starts_with("JSON at line 1, column "), "{e}");
+    }
+
+    #[test]
+    fn a_new_valid_content_publishes_one_version() {
+        let mut w = Watch::default();
+        assert_eq!(w.published(), None);
+        let first = Published {
+            version: 1,
+            seq: 7,
+            numbers: doc_numbers(),
+        };
+        assert_eq!(w.step(bytes(DOC)), Some(Note::Accepted(first)));
+        assert_eq!(w.step(bytes(DOC)), None);
+        // Another content of the same seq and numbers.
+        let spaced = edited(&[(",", ", "), (":", ": ")]);
+        assert_eq!(w.step(Read::Bytes(spaced)), None);
+        assert_eq!(w.published(), Some(first));
+        // A new seq of the same numbers.
+        let second = Published {
+            version: 2,
+            seq: 8,
+            ..first
+        };
+        let eight = edited(&[("\"seq\":7", "\"seq\":8")]);
+        assert_eq!(w.step(Read::Bytes(eight)), Some(Note::Accepted(second)));
+        assert_eq!(w.published(), Some(second));
+    }
+
+    #[test]
+    fn an_invalid_content_is_refused_once_and_changes_nothing() {
+        let mut w = watching_doc();
+        let half = "{\"seq\": 8, \"bid\": ";
+        assert!(matches!(w.step(bytes(half)), Some(Note::Refused(_))));
+        assert_eq!(w.step(bytes(half)), None);
+        let p = w.published().expect("published");
+        assert_eq!((p.version, p.seq), (1, 7));
+    }
+
+    #[test]
+    fn a_missing_or_removed_file_keeps_the_numbers_in_force() {
+        let mut w = watching_doc();
+        let before = w.published();
+        assert_eq!(w.step(Read::Missing), None);
+        assert_eq!(w.published(), before);
+        assert_eq!(w.step(bytes(DOC)), None);
+        let denied = Read::Failed("permission denied".to_owned());
+        assert_eq!(
+            w.step(denied.clone()),
+            Some(Note::Refused("permission denied".to_owned()))
+        );
+        assert_eq!(w.step(denied), None);
+        assert_eq!(w.published(), before);
+    }
+
+    #[test]
+    fn an_oversized_file_is_refused() {
+        let path = std::env::temp_dir().join(format!(
+            "drv-quoter-steer-size-test-{}.json",
+            std::process::id()
+        ));
+        let size = usize::try_from(MAX_STEER_BYTES).expect("a usize");
+        std::fs::write(&path, vec![b' '; size + 1]).expect("the test file");
+        let over = read_steer(&path);
+        std::fs::write(&path, vec![b' '; size]).expect("the test file");
+        let at = read_steer(&path);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(over, Read::Failed("larger than 65536 bytes".to_owned()));
+        assert_eq!(at, Read::Bytes(vec![b' '; size]));
+        assert_eq!(read_steer(&path), Read::Missing);
+    }
+
+    /// `bytes` written to `path` by a temp file renamed onto it.
+    fn put(path: &Path, bytes: &[u8]) {
+        let tmp = path.with_extension("tmp");
+        std::fs::write(&tmp, bytes).expect("the temp file");
+        std::fs::rename(&tmp, path).expect("the rename");
+    }
+
+    /// Waits until `done`, 5 s of real time at most.
+    fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
+        let until = Instant::now() + Duration::from_secs(5);
+        while !done() {
+            assert!(Instant::now() < until, "{what}: not within 5 s");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn the_reader_thread_publishes_what_the_file_holds() {
+        let path = std::env::temp_dir().join(format!(
+            "drv-quoter-steer-thread-test-{}.json",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let reader = SteerReader::start(path.clone(), Duration::from_millis(10)).expect("started");
+        assert_eq!(reader.latest(), None);
+        put(&path, DOC.as_bytes());
+        wait_for("the document", || reader.latest().is_some());
+        let first = Published {
+            version: 1,
+            seq: 7,
+            numbers: doc_numbers(),
+        };
+        assert_eq!(reader.latest(), Some(first));
+        assert_eq!(reader.drain(), vec![Note::Accepted(first)]);
+        put(&path, b"{\"seq\": 8, \"bid\": ");
+        let mut notes = Vec::new();
+        wait_for("the refusal", || {
+            notes.extend(reader.drain());
+            !notes.is_empty()
+        });
+        assert!(matches!(notes.as_slice(), [Note::Refused(_)]), "{notes:?}");
+        assert_eq!(reader.latest(), Some(first));
+        std::fs::remove_file(&path).expect("removed");
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(reader.drain(), vec![]);
+        assert_eq!(reader.latest(), Some(first));
+    }
+
+    #[test]
+    fn the_steer_lines_carry_the_seq_and_the_reason() {
+        let p = Published {
+            version: 1,
+            seq: 7,
+            numbers: doc_numbers(),
+        };
+        assert_eq!(
+            steer_line(5, &p),
+            json!({
+                "ts": 5, "kind": "steer", "seq": 7,
+                "bid": {"near": 1, "far": 8, "tilt": 10000, "count": 4, "budget": 2.5},
+                "ask": {"near": 1, "far": 8, "tilt": 10000, "count": 4, "budget": 0.08},
+            })
+        );
+        assert_eq!(
+            refused_line(5, "r"),
+            json!({"ts": 5, "kind": "steer_refused", "reason": "r"})
+        );
+    }
+}

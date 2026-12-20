@@ -1975,3 +1975,130 @@ async fn ladder_a_steer_file_version_sends_one_list_and_a_refused_one_changes_no
     assert_eq!(summary["ladder"]["steer_refused"], 1);
     assert_eq!(run.venue.rpc.sent().len(), 3);
 }
+
+/// `logs` confirmed at `slot` at the script's ninth status read: the list
+/// stays in flight for eight of the client's polls.
+fn held_long(slot: u64, logs: Vec<String>) -> SendScript {
+    let mut statuses = vec![None; 8];
+    statuses.push(Some(confirmed_status(slot, None)));
+    SendScript {
+        status: Seq::of(statuses),
+        ..SendScript::confirmed(slot, logs)
+    }
+}
+
+/// The quotes of `orders`.
+fn quotes_of(orders: &[Resting]) -> Vec<Quote> {
+    orders
+        .iter()
+        .map(|(_, side, size, price)| Quote {
+            side: *side,
+            price: *price,
+            size: *size,
+        })
+        .collect()
+}
+
+/// A band of 0.09 SOL: the asks are capped at the room above its lower edge.
+/// List A rests; R moves two steps and list B is sent, drawn at that
+/// inventory. While B is in flight another trader's swap fills A's nearest
+/// ask whole, and the fill is booked. B lands sized for the inventory before
+/// the fill; the next decision sends list C (`closed`), whose asks sum to at
+/// most the room at the inventory after the fill.
+#[tokio::test(start_paused = true)]
+async fn ladder_a_fill_of_the_replaced_ladder_before_the_list_lands_redraws_on_the_inventory_after_it(
+) {
+    let _one_node = ONE_NODE.lock().await;
+    let mut cfg = ladder_config("");
+    cfg.band = 90_000_000;
+    if let Some(l) = cfg.ladder.as_mut() {
+        l.numbers.ask.budget = 120_000_000;
+    }
+    let room = |inventory: i64| inventory - (cfg.target - cfg.band);
+    let asks = |qs: &[Quote]| -> i64 { qs.iter().filter(|q| q.side == 1).map(|q| q.size).sum() };
+    let a = placed(&drawn(&cfg, R0, SOL0, Some(WALLET)), 801);
+    let b = placed(&drawn(&cfg, R0 + 0.01, SOL0, Some(WALLET)), 811);
+    // A's nearest ask: the first of its asks.
+    let hit = a[3];
+    assert_eq!(hit.1, 1);
+    let a_left: Vec<Resting> = a.iter().copied().filter(|o| o.0 != hit.0).collect();
+    let sol1 = SOL0 - hit.2;
+    let c = placed(&drawn(&cfg, R0 + 0.01, sol1, Some(WALLET)), 821);
+    assert_eq!(
+        asks(&quotes_of(&b)),
+        room(SOL0),
+        "B fills the room before the fill"
+    );
+    assert!(asks(&quotes_of(&b)) > room(sol1));
+    let room_after = room(sol1);
+    let sends = vec![
+        SendScript::confirmed(905, mass_replace_lines(65, 0, &[], &a, 5_001)),
+        held_long(
+            915,
+            mass_replace_lines(65, 0, &taken_off(&a_left), &b, 5_020),
+        ),
+        SendScript::confirmed(925, mass_replace_lines(65, 0, &taken_off(&b), &c, 5_040)),
+        SendScript::confirmed(935, ladder_cancel_logs(&c, 5_100)),
+    ];
+    let (mut node, mut run) = stage("ladder-fill-in-flight", cfg, sends).await;
+    let ts0 = realtime_ns();
+
+    let ran = play(&mut node, async {
+        first_list_rests(&run, ts0, 6).await;
+        rests(&run.venue, 906, 5_014, &a, SOL0);
+        reference_tick(R0 + 0.01, ts0 + 500_000_000);
+        // One decision: list B, in flight.
+        venue_quote();
+        assert!(
+            until(|| each_had(&run.seen, 6, 6, "Submitted")).await,
+            "list B is sent"
+        );
+        let ask = all_orders(&run.seen)[3].clone();
+        let swap = swap_logs_on(1, hit.0, hit.3, hit.2, 5_015);
+        run.venue.lands("SWAP-ASK", 908, &swap);
+        rests(&run.venue, 909, 5_018, &a_left, sol1);
+        run.venue.hints("SWAP-ASK", 908, &swap);
+        assert!(
+            until(|| kinds(&run.seen, &ask).contains(&"Filled")).await,
+            "A's ask filled"
+        );
+        assert!(!each_had(&run.seen, 6, 6, "Accepted"), "B not landed yet");
+        assert!(
+            until(|| each_had(&run.seen, 6, 6, "Accepted")).await,
+            "list B lands"
+        );
+        rests(&run.venue, 916, 5_038, &b, sol1);
+        assert!(
+            decide_until(|| each_had(&run.seen, 12, 6, "Accepted")).await,
+            "list C rests"
+        );
+        rests(&run.venue, 926, 5_059, &c, sol1);
+        interrupt_and_exit(&run).await;
+        rests(&run.venue, 936, 5_107, &[], sol1);
+    })
+    .await;
+    ran.expect("node run");
+    let summary = ended(node, &mut run);
+    let (seen, run_dir) = (&run.seen, &run.run_dir);
+
+    let ids = all_orders(seen);
+    assert_eq!(ids.len(), 18, "{ids:?}");
+    assert_eq!(
+        shown(seen, &ids[3]),
+        ["Initialized", "Submitted", "Accepted", "Filled"]
+    );
+    assert_eq!(triggers(run_dir), ["nothing_rests", "centre", "closed"]);
+    let quotes: Vec<Vec<Quote>> = events_of(run_dir, "ladder")
+        .iter()
+        .map(line_quotes)
+        .collect();
+    assert_eq!(quotes, [quotes_of(&a), quotes_of(&b), quotes_of(&c)]);
+    assert!(
+        asks(&quotes[2]) <= room_after,
+        "{} > {room_after}",
+        asks(&quotes[2])
+    );
+    assert_eq!(summary["reason"], "interrupted");
+    assert_eq!(summary["sell"]["fills"], 1);
+    assert_eq!(summary["ladder"]["lists"], 3);
+}

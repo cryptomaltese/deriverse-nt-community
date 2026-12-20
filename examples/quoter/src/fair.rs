@@ -67,15 +67,20 @@ pub struct Observed {
     pub own_ask: Option<(i64, i64)>,
 }
 
+/// A side of the venue's touch at `price` of `size` holds only the
+/// strategy's own order `own` (price, remaining quantity): at its price
+/// with a size no more than its remaining quantity.
+#[must_use]
+pub(crate) fn only_own(own: Option<(i64, i64)>, price: i64, size: i64) -> bool {
+    own.is_some_and(|(p, left)| p == price && size <= left)
+}
+
 /// venue mid − R, when R is fresh (age ≤ `ref_stale_s`), the venue's quote
 /// is fresh (age ≤ `venue_stale_s`) and two-sided (bid under ask), and
-/// neither side of the touch holds only the strategy's own order: at its
-/// price with a size no more than its remaining quantity.
+/// neither side of the touch holds only the strategy's own order
+/// ([`only_own`]).
 #[must_use]
 pub fn basis_observation(o: &Observed, ref_stale_s: f64, venue_stale_s: f64) -> Option<f64> {
-    let only_own = |own: Option<(i64, i64)>, price: i64, size: i64| {
-        own.is_some_and(|(p, left)| p == price && size <= left)
-    };
     let own_touch = only_own(o.own_bid, o.venue_bid, o.venue_bid_size)
         || only_own(o.own_ask, o.venue_ask, o.venue_ask_size);
     let usable = o.r_age_s <= ref_stale_s

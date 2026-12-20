@@ -13,6 +13,7 @@ use serde_json::{json, Value};
 
 use crate::cli::{ASSET_DECS, CRNCY_DECS, DRAW_SIZE_STEP_SOL};
 use crate::config::{Numbers, MIN_QTY_SOL};
+use crate::fair::only_own;
 use crate::gate::Admit;
 use crate::inventory::Band;
 use crate::ladder::{self, DrawError, Quote, Side, Venue, ASK, BID};
@@ -30,13 +31,19 @@ pub struct Balances {
 }
 
 /// What a decision draws from: the fair price (the centre), the venue's
-/// touch as last seen, the inventory and its band (nano-SOL), the balances
-/// (none: no balance cap), and the numbers in force.
+/// touch as last seen and the size at each side of it (nano-SOL), each
+/// side's nearest resting quote of the strategy (price, remaining quantity
+/// in nano-SOL; none in dry-run), the inventory and its band (nano-SOL), the
+/// balances (none: no balance cap), and the numbers in force.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Inputs {
     pub centre: i64,
     pub venue_bid: i64,
     pub venue_ask: i64,
+    pub venue_bid_size: i64,
+    pub venue_ask_size: i64,
+    pub own_bid: Option<(i64, i64)>,
+    pub own_ask: Option<(i64, i64)>,
     pub inventory: i64,
     pub band: Band,
     pub balances: Option<Balances>,
@@ -104,7 +111,10 @@ pub fn caps(i: &Inputs, step: i64) -> [i64; 2] {
 /// The ladder of `i`: [`caps`] on the venue's step at the centre, then
 /// [`ladder::draw`] on [`ladder_venue`] with the venue's step and minimum
 /// functions, then each bid at or above the venue's ask and each ask at or
-/// below its bid moved to `crossing`, order kept.
+/// below its bid moved to `crossing`, order kept. A side of the touch that
+/// holds only the strategy's own quote ([`only_own`]), which the list takes
+/// off first, is crossed only through: a bid above that ask, an ask below
+/// that bid.
 #[must_use]
 pub fn draw_ladder(i: &Inputs) -> Drawing {
     let venue = ladder_venue(i.centre);
@@ -134,11 +144,14 @@ pub fn draw_ladder(i: &Inputs) -> Drawing {
         Err(e) => d.error = Some(e),
         Ok(drawn) => {
             d.dropped = drawn.dropped;
+            let own_ask = only_own(i.own_ask, i.venue_ask, i.venue_ask_size);
+            let own_bid = only_own(i.own_bid, i.venue_bid, i.venue_bid_size);
             for q in drawn.quotes {
-                let crosses = if q.side == BID {
-                    q.price >= i.venue_ask
-                } else {
-                    q.price <= i.venue_bid
+                let crosses = match (q.side == BID, own_ask, own_bid) {
+                    (true, true, _) => q.price > i.venue_ask,
+                    (true, false, _) => q.price >= i.venue_ask,
+                    (false, _, true) => q.price < i.venue_bid,
+                    (false, _, false) => q.price <= i.venue_bid,
                 };
                 if crosses {
                     d.crossing.push(q);
@@ -289,13 +302,17 @@ mod tests {
         }
     }
 
-    /// Inputs around `centre` with a touch that nothing crosses, a band of
-    /// ±500 SOL at its target and no balance.
+    /// Inputs around `centre` with a touch that nothing crosses and no own
+    /// quote at it, a band of ±500 SOL at its target and no balance.
     fn inputs(centre: &str, bid: Side, ask: Side) -> Inputs {
         Inputs {
             centre: px(centre),
             venue_bid: 1,
             venue_ask: i64::MAX,
+            venue_bid_size: sol("1"),
+            venue_ask_size: sol("1"),
+            own_bid: None,
+            own_ask: None,
             inventory: sol("500"),
             band: Band {
                 target: sol("500"),
@@ -361,6 +378,7 @@ mod tests {
             },
             balances: None,
             numbers: Numbers { bid, ask },
+            ..inputs("55.002", bid, ask)
         };
         let d = draw_ladder(&i);
         assert_eq!(
@@ -567,6 +585,53 @@ mod tests {
     }
 
     #[test]
+    fn a_quote_at_a_touch_that_is_only_our_own_resting_quote_stays() {
+        let prices = |qs: &[Quote]| qs.iter().map(|q| q.price).collect::<Vec<i64>>();
+        // Our ask alone at the venue's ask, 59.33: the list takes it off
+        // first, so a bid there crosses nothing; a bid above it may.
+        let ours = Inputs {
+            venue_bid: px("59.28"),
+            venue_ask: px("59.33"),
+            venue_ask_size: sol("0.02"),
+            own_ask: Some((px("59.33"), sol("0.02"))),
+            ..inputs("59.34", side(1, 4, 10_000, usdc("4.8"), 4), NONE)
+        };
+        let d = draw_ladder(&ours);
+        assert_eq!(prices(&d.crossing), [px("59.335")]);
+        assert_eq!(prices(&d.quotes), [px("59.33"), px("59.325"), px("59.32")]);
+        // Another participant there too: more than our leaves.
+        let shared = Inputs {
+            venue_ask_size: sol("0.02") + 1,
+            ..ours
+        };
+        let d = draw_ladder(&shared);
+        assert_eq!(prices(&d.crossing), [px("59.335"), px("59.33")]);
+        // Our nearest ask elsewhere: the touch is another participant's.
+        let elsewhere = Inputs {
+            own_ask: Some((px("59.34"), sol("1"))),
+            ..ours
+        };
+        assert_eq!(prices(&draw_ladder(&elsewhere).crossing).len(), 2);
+        // The mirror: our bid alone at the venue's bid, 59.35.
+        let ours = Inputs {
+            venue_bid: px("59.35"),
+            venue_ask: px("59.40"),
+            venue_bid_size: sol("0.02"),
+            own_bid: Some((px("59.35"), sol("0.02"))),
+            ..inputs("59.34", NONE, side(1, 4, 10_000, sol("0.08"), 4))
+        };
+        let d = draw_ladder(&ours);
+        assert_eq!(prices(&d.crossing), [px("59.345")]);
+        assert_eq!(prices(&d.quotes), [px("59.35"), px("59.355"), px("59.36")]);
+        let shared = Inputs {
+            venue_bid_size: sol("0.02") + 1,
+            ..ours
+        };
+        let d = draw_ladder(&shared);
+        assert_eq!(prices(&d.crossing), [px("59.345"), px("59.35")]);
+    }
+
+    #[test]
     fn the_gate_sees_the_nearest_and_a_withheld_side_is_taken_out() {
         let i = Inputs {
             venue_bid: px("59.35"),
@@ -662,6 +727,7 @@ mod tests {
             },
             balances: None,
             numbers,
+            ..inputs("55.002", bid, ask)
         });
         let line = ladder_line(5, &d, &numbers, Trigger::Centre, None);
         assert_eq!(

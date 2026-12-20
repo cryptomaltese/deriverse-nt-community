@@ -1084,6 +1084,10 @@ impl Quoter {
             centre: to_raw(f),
             venue_bid: venue.bid,
             venue_ask: venue.ask,
+            venue_bid_size: venue.bid_size,
+            venue_ask_size: venue.ask_size,
+            own_bid: self.own_order(BID),
+            own_ask: self.own_order(ASK),
             inventory,
             band: Band {
                 target: self.cfg.target,
@@ -1143,6 +1147,7 @@ impl Quoter {
                     step: d.step,
                     version,
                     admit,
+                    crossing: d.crossing.len(),
                 };
                 self.event(ladder_mode::ladder_line(now, &d, &numbers, trigger, seq));
                 if live {

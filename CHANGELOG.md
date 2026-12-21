@@ -207,6 +207,20 @@
 
 ### Fixed
 
+- **`examples/quoter`, ladder mode: a side whose capped budget puts a quote under the venue's
+  minimum is drawn at a count the capped budget funds**
+  ([#98](https://github.com/cryptomaltese/deriverse-nt-community/issues/98)), where its quotes
+  under the minimum were dropped: once the capped budget was under `count` times the minimum,
+  a flat side went from `count` quotes to none in one decision (seen on mainnet on 2026-12-20:
+  six asks of 0.135 SOL capped at 0.113 SOL by the band, each share 0.018837 SOL, no ask at 170
+  lists in a row). A side whose budget is capped under its budget in force (by the band, or by
+  half the account's balance) and of which a quote is dropped is drawn at the largest count below
+  its own at which none of its quotes is dropped, over the same `near` and `far` (five asks of
+  0.0226 SOL there); with no such count it has no quote. A side not capped is drawn as before,
+  its dropped quotes included, and the other side is unchanged. The `ladder` event names each
+  quote's level at the count drawn. In the example's library, `ladder_mode::Drawing` gains
+  `counts`, the count each side is drawn at.
+
 - **`examples/quoter`, `drv-quoter draw`, `drv-node` and `drv-exec-live` size each order to the
   venue's minimum quantity at that order's own price** (`common::resting::instr0_min_qty_raw`:
   0.05 WSOL at a price of 50 USDC or less, 0.02 above), where they took 0.02 at every price, which

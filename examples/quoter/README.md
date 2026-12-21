@@ -293,7 +293,11 @@ events: `steer` per version, `steer_refused` per refusal.
    locked), raw; 0 when the node holds no such balance.
 2. The ladder: Ladder at c of the capped numbers, with s = σ, z = 0.000001
    SOL, z_min = 0.02 SOL, d_a = 9, d_c = 6, σ the venue's step and m its
-   minimum order (Constants), as `draw` draws it. A refusal is no quote; a
+   minimum order (Constants), as `draw` draws it; a side whose capped budget
+   is under its budget in force and of which a quote is dropped is drawn at
+   the largest count below its own at which Ladder of that side alone drops
+   none of its quotes, else at count 1, where its one quote is dropped. A
+   refusal is no quote; a
    `no_ladder` event (`reason`: the refusal, or null when it clears) is
    written when the refusal changes, from none at the start.
 3. Crossing: each bid ≥ a_v and each ask ≤ b_v (the touch as last seen) is
@@ -441,7 +445,8 @@ working directory, holding:
   table's numbers), `centre` and `step` (USD), `budget` (`bid` in USDC and
   `ask` in SOL, capped), and `quotes`, `dropped`, `crossing` and `withheld`,
   each a list of `{side, level, price, size}`, `level` the first level of its
-  side whose grid price is the quote's), per change of the ladder's refusal
+  side at the count drawn (Ladder mode, a decision, step 2) whose grid price
+  is the quote's), per change of the ladder's refusal
   (`no_ladder`: `reason`), per steer version (`steer`: `seq`, `bid`, `ask`,
   each side's five numbers, budgets in USDC and SOL) and per steer refusal
   (`steer_refused`: `reason`);
@@ -606,7 +611,7 @@ refusals that precede the levels.
 `steer`; Ladder mode, above): `ladder_mode::draw_ladder(&Inputs) -> Drawing`
 (a decision's steps 1 to 3; `Inputs { centre, venue_bid, venue_ask,
 venue_bid_size, venue_ask_size, own_bid, own_ask, inventory, band, balances,
-numbers }`, `Drawing { centre, step, budgets,
+numbers }`, `Drawing { centre, step, budgets, counts,
 quotes, dropped, crossing, withheld, error }`), `caps`, `nearest`, `withhold`,
 `level_of`, `grid_index` and `ladder_line` (the `ladder` event);
 `ladder_list::ListState` (List state; `act` gives step 5's `Act`: `None`,

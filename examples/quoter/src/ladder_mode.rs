@@ -1,9 +1,10 @@
 //! The ladder mode's drawing at a decision: each side's budget capped by the
 //! band and by half the account's balance, the ladder drawn as the `draw`
-//! command draws it around the fair price, then the quotes at or through
-//! the venue's opposite touch, and those of a side the gate withholds,
-//! taken out; and the `ladder` event of a list. Raw units as [`ladder`]'s.
-//! README, "Ladder mode".
+//! command draws it around the fair price (a capped side with a quote under
+//! its minimum at a lower count), then the quotes at or through the venue's
+//! opposite touch, and those of a side the gate withholds, taken out; and
+//! the `ladder` event of a list. Raw units as [`ladder`]'s. README, "Ladder
+//! mode".
 
 use deriverse_nt::common::resting::{
     ask_on_step, bid_on_step, instr0_min_qty_raw, spot_price_step_raw,
@@ -51,15 +52,16 @@ pub struct Inputs {
 }
 
 /// One decision's ladder: the centre and its step, each side's capped
-/// budget (the bid's 10⁻⁶ USDC, the ask's nano-SOL), the quotes to send, the
-/// quotes under their minimum, those taken out as crossing the touch or as
-/// of a side the gate withholds, each bids then asks, nearest first; and
-/// `draw`'s refusal, with no quote.
+/// budget (the bid's 10⁻⁶ USDC, the ask's nano-SOL) and the count it is
+/// drawn at, the quotes to send, the quotes under their minimum, those taken
+/// out as crossing the touch or as of a side the gate withholds, each bids
+/// then asks, nearest first; and `draw`'s refusal, with no quote.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Drawing {
     pub centre: i64,
     pub step: i64,
     pub budgets: [i64; 2],
+    pub counts: [u32; 2],
     pub quotes: Vec<Quote>,
     pub dropped: Vec<Quote>,
     pub crossing: Vec<Quote>,
@@ -108,39 +110,96 @@ pub fn caps(i: &Inputs, step: i64) -> [i64; 2] {
     [bid_cap as i64, ask_cap as i64]
 }
 
+/// The count side `k` (0 the bid, 1 the ask) of `sides`, the numbers at
+/// their capped budgets, is drawn at, `dropped` the quotes [`ladder::draw`]
+/// drops at their own counts: its own count, unless its budget is under
+/// `in_force` (its budget in force) and a quote of it is dropped; then the
+/// largest count below its own at which [`ladder::draw`] of the side alone
+/// drops none of its quotes, else 1 (where its one quote is dropped).
+fn count_drawn(
+    centre: i64,
+    sides: [Side; 2],
+    k: usize,
+    in_force: i64,
+    dropped: &[Quote],
+    venue: Venue,
+) -> u32 {
+    let side = if k == 0 { BID } else { ASK };
+    let own = sides[k].count;
+    if sides[k].budget >= in_force || !dropped.iter().any(|q| q.side == side) {
+        return own;
+    }
+    let funds = |count: u32| {
+        let mut alone = sides.map(|s| Side { count: 0, ..s });
+        alone[k].count = count;
+        ladder::draw(
+            centre,
+            alone[0],
+            alone[1],
+            venue,
+            &spot_price_step_raw,
+            &instr0_min_qty_raw,
+        )
+        .is_ok_and(|d| d.dropped.is_empty())
+    };
+    (1..own).rev().find(|count| funds(*count)).unwrap_or(1)
+}
+
 /// The ladder of `i`: [`caps`] on the venue's step at the centre, then
 /// [`ladder::draw`] on [`ladder_venue`] with the venue's step and minimum
-/// functions, then each bid at or above the venue's ask and each ask at or
-/// below its bid moved to `crossing`, order kept. A side of the touch that
-/// holds only the strategy's own quote ([`only_own`]), which the list takes
-/// off first, is crossed only through: a bid above that ask, an ask below
-/// that bid.
+/// functions, each side at [`count_drawn`], then each bid at or above the
+/// venue's ask and each ask at or below its bid moved to `crossing`, order
+/// kept. A side of the touch that holds only the strategy's own quote
+/// ([`only_own`]), which the list takes off first, is crossed only through:
+/// a bid above that ask, an ask below that bid.
 #[must_use]
 pub fn draw_ladder(i: &Inputs) -> Drawing {
     let venue = ladder_venue(i.centre);
     let budgets = caps(i, venue.price_step);
+    let in_force = [i.numbers.bid, i.numbers.ask];
+    let mut sides = [0, 1].map(|k| Side {
+        budget: budgets[k],
+        ..in_force[k]
+    });
+    let draw = |s: [Side; 2]| {
+        ladder::draw(
+            i.centre,
+            s[0],
+            s[1],
+            venue,
+            &spot_price_step_raw,
+            &instr0_min_qty_raw,
+        )
+    };
+    let mut drawn = draw(sides);
+    let counts = match &drawn {
+        Ok(first) => [0, 1].map(|k| {
+            count_drawn(
+                i.centre,
+                sides,
+                k,
+                in_force[k].budget,
+                &first.dropped,
+                venue,
+            )
+        }),
+        Err(_) => sides.map(|s| s.count),
+    };
+    if counts != sides.map(|s| s.count) {
+        sides = [0, 1].map(|k| Side {
+            count: counts[k],
+            ..sides[k]
+        });
+        drawn = draw(sides);
+    }
     let mut d = Drawing {
         centre: i.centre,
         step: venue.price_step,
         budgets,
+        counts,
         ..Drawing::default()
     };
-    let bid = Side {
-        budget: budgets[0],
-        ..i.numbers.bid
-    };
-    let ask = Side {
-        budget: budgets[1],
-        ..i.numbers.ask
-    };
-    match ladder::draw(
-        i.centre,
-        bid,
-        ask,
-        venue,
-        &spot_price_step_raw,
-        &instr0_min_qty_raw,
-    ) {
+    match drawn {
         Err(e) => d.error = Some(e),
         Ok(drawn) => {
             d.dropped = drawn.dropped;
@@ -211,7 +270,8 @@ pub fn grid_index(centre: i64, step: i64) -> i64 {
 /// `seq` the steer file's (none: the config's numbers): the centre and its
 /// step (USD), the capped budgets (the bid's USDC, the ask's SOL), and each
 /// quote of `quotes`, `dropped`, `crossing` and `withheld` as its side, its
-/// level ([`level_of`]), its price (USD) and its size (SOL).
+/// level ([`level_of`], its side at the count `d` draws it at), its price
+/// (USD) and its size (SOL).
 #[must_use]
 pub fn ladder_line(
     ts: u64,
@@ -225,13 +285,17 @@ pub fn ladder_line(
         qs.iter()
             .map(|q| {
                 let (word, s) = if q.side == BID {
-                    ("bid", &numbers.bid)
+                    ("bid", numbers.bid)
                 } else {
-                    ("ask", &numbers.ask)
+                    ("ask", numbers.ask)
+                };
+                let drawn = Side {
+                    count: d.counts[usize::from(q.side)],
+                    ..s
                 };
                 json!({
                     "side": word,
-                    "level": level_of(d.centre, q.side, s, d.step, q.price),
+                    "level": level_of(d.centre, q.side, &drawn, d.step, q.price),
                     "price": from_raw(q.price),
                     "size": display(q.size, ASSET_DECS),
                 })
@@ -468,6 +532,210 @@ mod tests {
         assert_eq!(d.quotes.len(), 4);
         let no_bid = at(band.target, side(1, 4, 10_000, usdc("4.8"), 0));
         assert_eq!(caps(&no_bid, 5_000_000)[0], 0);
+    }
+
+    /// Inputs around 59.34, where the venue's minimum is 0.02 SOL at every
+    /// level, on a band of ±0.5 SOL at 1 SOL with `room` SOL left before the
+    /// edge `side` moves toward: that side's cap is `room` (a bid's at its
+    /// far level's grid price).
+    fn room_left(side: u8, room: &str, bid: Side, ask: Side) -> Inputs {
+        let band = Band {
+            target: sol("1"),
+            half_width: sol("0.5"),
+        };
+        let inventory = if side == ASK {
+            band.lower() + sol(room)
+        } else {
+            band.upper() - sol(room)
+        };
+        Inputs {
+            inventory,
+            band,
+            ..inputs("59.34", bid, ask)
+        }
+    }
+
+    /// The levels the `ladder` event of `d` names for its quotes.
+    fn line_levels(d: &Drawing, numbers: &Numbers) -> Value {
+        let line = ladder_line(0, d, numbers, Trigger::NothingRests, None);
+        let quotes = line["quotes"].as_array().expect("quotes");
+        Value::Array(quotes.iter().map(|q| q["level"].clone()).collect())
+    }
+
+    /// The ask on level `k` of `i` on `step`.
+    fn ask_on(i: &Inputs, k: u32, step: i64, size: &str) -> Quote {
+        Quote {
+            side: ASK,
+            price: ask_on_step(ladder::level_price(i.centre, ASK, k, step)),
+            size: sol(size),
+        }
+    }
+
+    /// Six asks on levels 3 to 8, flat, of 0.135 SOL, capped at 0.113: each
+    /// of six shares, 0.018833, is under the minimum. Five asks of 0.0226,
+    /// on levels 3, 4, 5, 6 and 8, none dropped.
+    #[test]
+    fn a_capped_side_whose_quotes_fall_under_the_minimum_is_drawn_at_a_count_it_funds() {
+        let ask = side(3, 8, 10_000, sol("0.135"), 6);
+        let i = room_left(ASK, "0.113", NONE, ask);
+        let d = draw_ladder(&i);
+        assert_eq!(d.budgets[1], sol("0.113"));
+        let five: Vec<Quote> = [3, 4, 5, 6, 8]
+            .into_iter()
+            .map(|k| ask_on(&i, k, d.step, "0.0226"))
+            .collect();
+        assert_eq!(d.quotes, five);
+        assert!(d.dropped.is_empty(), "{d:?}");
+        assert_eq!(line_levels(&d, &i.numbers), json!([3, 4, 5, 6, 8]));
+    }
+
+    /// The bids of the same numbers, in USDC: 0.135 and 0.113 SOL at the far
+    /// bid level's grid price. Six bids at the cap are each under the
+    /// minimum; five are drawn, on levels 3, 4, 5, 6 and 8, as `ladder::draw`
+    /// draws five at the cap, each of at least 0.02 SOL.
+    #[test]
+    fn a_capped_bid_side_is_drawn_at_a_count_it_funds_in_usdc() {
+        let centre = px("59.34");
+        let step = spot_price_step_raw(centre);
+        let far = i128::from(bid_on_step(ladder::level_price(centre, BID, 8, step)));
+        let usdc_at_far = |nano: i64| (i128::from(nano) * far / NOTIONAL_PER_USDC_RAW) as i64;
+        let bid = side(3, 8, 10_000, usdc_at_far(sol("0.135")), 6);
+        let i = room_left(BID, "0.113", bid, NONE);
+        let cap = usdc_at_far(sol("0.113"));
+        assert_eq!(caps(&i, step)[0], cap);
+        let at_cap = |count: u32| {
+            let capped = Side {
+                budget: cap,
+                count,
+                ..bid
+            };
+            let v = ladder_venue(centre);
+            ladder::draw(
+                centre,
+                capped,
+                NONE,
+                v,
+                &spot_price_step_raw,
+                &instr0_min_qty_raw,
+            )
+            .expect("drawn")
+        };
+        assert!(at_cap(6).quotes.is_empty());
+        assert_eq!(at_cap(6).dropped.len(), 6);
+        let five = at_cap(5);
+        assert!(five.dropped.is_empty());
+        let d = draw_ladder(&i);
+        assert_eq!(d.quotes, five.quotes);
+        assert!(d.dropped.is_empty(), "{d:?}");
+        assert!(
+            d.quotes
+                .iter()
+                .all(|q| q.side == BID && q.size >= sol("0.02")),
+            "{d:?}"
+        );
+        assert_eq!(line_levels(&d, &i.numbers), json!([3, 4, 5, 6, 8]));
+    }
+
+    /// A cap of 0.02 SOL over six asks funds one: one ask, on `near`, of
+    /// 0.02.
+    #[test]
+    fn a_cap_that_funds_one_quote_gives_one_quote_at_near() {
+        let ask = side(3, 8, 10_000, sol("0.135"), 6);
+        let i = room_left(ASK, "0.02", NONE, ask);
+        let d = draw_ladder(&i);
+        assert_eq!(d.quotes, [ask_on(&i, 3, d.step, "0.02")]);
+        assert!(d.dropped.is_empty(), "{d:?}");
+        assert_eq!(line_levels(&d, &i.numbers), json!([3]));
+    }
+
+    /// A cap of 0.019 SOL funds no ask: the asks drawn at one, of the whole
+    /// cap, under the minimum; the bids as drawn with no ask side.
+    #[test]
+    fn a_cap_under_one_minimum_gives_no_quote_on_that_side_and_the_other_side_whole() {
+        let bid = side(1, 3, 10_000, usdc("4.8"), 3);
+        let ask = side(3, 8, 10_000, sol("0.135"), 6);
+        let i = room_left(ASK, "0.019", bid, ask);
+        let d = draw_ladder(&i);
+        assert_eq!(d.budgets, [bid.budget, sol("0.019")]);
+        let bids_alone = draw_ladder(&Inputs {
+            numbers: Numbers { bid, ask: NONE },
+            ..i
+        });
+        assert_eq!(bids_alone.quotes.len(), 3);
+        assert_eq!(d.quotes, bids_alone.quotes);
+        assert_eq!(d.dropped, [ask_on(&i, 3, d.step, "0.019")]);
+    }
+
+    /// Six asks of 0.06 SOL, each under the minimum: uncapped (a band
+    /// wider than the budget, or room equal to it), the side is drawn at its
+    /// count as `ladder::draw` draws it, every quote dropped.
+    #[test]
+    fn an_uncapped_side_whose_budget_does_not_fund_its_count_is_drawn_at_its_count() {
+        let ask = side(3, 8, 10_000, sol("0.06"), 6);
+        let drawn = ladder::draw(
+            px("59.34"),
+            NONE,
+            ask,
+            ladder_venue(px("59.34")),
+            &spot_price_step_raw,
+            &instr0_min_qty_raw,
+        )
+        .expect("drawn");
+        assert!(drawn.quotes.is_empty());
+        assert_eq!(drawn.dropped.len(), 6);
+        for i in [
+            inputs("59.34", NONE, ask),
+            room_left(ASK, "0.06", NONE, ask),
+        ] {
+            let d = draw_ladder(&i);
+            assert_eq!(d.budgets[1], ask.budget);
+            assert!(d.quotes.is_empty(), "{d:?}");
+            assert_eq!(d.dropped, drawn.dropped);
+            let line = ladder_line(0, &d, &i.numbers, Trigger::NothingRests, None);
+            let levels: Vec<Value> = line["dropped"]
+                .as_array()
+                .expect("dropped")
+                .iter()
+                .map(|q| q["level"].clone())
+                .collect();
+            assert_eq!(Value::Array(levels), json!([3, 4, 5, 6, 7, 8]));
+        }
+    }
+
+    /// The asks of the live case tilted to `near`, 1.5 × the flat share
+    /// there and 0.5 × at `far`: at six, five, four and three asks a share
+    /// is under the minimum (at six: 0.016950, 0.013183, 0.009416); at two,
+    /// none: 0.08475 on level 3 and 0.02825 on level 8.
+    #[test]
+    fn a_tilted_capped_side_is_drawn_at_the_largest_count_with_no_quote_dropped() {
+        let ask = side(3, 8, 15_000, sol("0.135"), 6);
+        let i = room_left(ASK, "0.113", NONE, ask);
+        let d = draw_ladder(&i);
+        assert_eq!(
+            d.quotes,
+            [
+                ask_on(&i, 3, d.step, "0.08475"),
+                ask_on(&i, 8, d.step, "0.02825")
+            ]
+        );
+        assert!(d.dropped.is_empty(), "{d:?}");
+        assert_eq!(line_levels(&d, &i.numbers), json!([3, 8]));
+    }
+
+    /// Four asks on levels 1, 4, 7 and 10, flat, of 0.1 SOL, capped at 0.07:
+    /// three of 0.023333, on levels 1, 5 and 10. The `ladder` event names
+    /// level 5, which four asks do not hold.
+    #[test]
+    fn the_ladder_line_names_each_quote_s_level_at_the_count_it_was_drawn_at() {
+        let ask = side(1, 10, 10_000, sol("0.1"), 4);
+        let i = room_left(ASK, "0.07", NONE, ask);
+        let d = draw_ladder(&i);
+        let three: Vec<Quote> = [1, 5, 10]
+            .into_iter()
+            .map(|k| ask_on(&i, k, d.step, "0.023333"))
+            .collect();
+        assert_eq!(d.quotes, three);
+        assert_eq!(line_levels(&d, &i.numbers), json!([1, 5, 10]));
     }
 
     /// Every ladder of the sweep at `inventory` on `band`, each side alone:

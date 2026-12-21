@@ -2433,3 +2433,66 @@ async fn ladder_a_bid_at_our_own_ask_alone_at_the_touch_is_not_taken_out_as_cros
     assert_eq!(summary["reason"], "interrupted");
     assert_eq!(summary["ladder"]["lists"], 2);
 }
+
+/// A target 0.455 SOL above the wallet's SOL: 0.045 SOL of room above the
+/// band's lower edge caps the three asks of 0.06 SOL, whose shares, 0.015,
+/// are each under the minimum. Far from the upper edge and under half the
+/// USDC, the bids are not capped. List A, of the three bids whole and fewer
+/// asks than three, rests; Ctrl-C's mass cancel takes it.
+#[tokio::test(start_paused = true)]
+async fn ladder_a_capped_side_under_the_minimum_at_its_count_rests_fewer_quotes() {
+    let _one_node = ONE_NODE.lock().await;
+    let mut cfg = ladder_config("");
+    cfg.target = SOL0 + 455_000_000;
+    let count = cfg
+        .ladder
+        .as_ref()
+        .expect("a ladder config")
+        .numbers
+        .ask
+        .count;
+    let quotes = drawn(&cfg, R0, SOL0, Some(WALLET));
+    let of = |qs: &[Quote], side: u8| -> Vec<Quote> {
+        qs.iter().copied().filter(|q| q.side == side).collect()
+    };
+    let asks = of(&quotes, 1).len();
+    assert!(asks >= 1 && asks < count as usize, "{quotes:?}");
+    // The bids of the config's own target, where no side is capped.
+    let whole = of(&drawn(&ladder_config(""), R0, SOL0, Some(WALLET)), 0);
+    assert_eq!(whole.len(), 3);
+    assert_eq!(of(&quotes, 0), whole);
+    let a = placed(&quotes, 801);
+    let sends = vec![
+        SendScript::confirmed(905, mass_replace_lines(65, 0, &[], &a, 5_001)),
+        SendScript::confirmed(935, ladder_cancel_logs(&a, 5_100)),
+    ];
+    let (mut node, mut run) = stage("ladder-capped-side", cfg, sends).await;
+    let ts0 = realtime_ns();
+
+    let ran = play(&mut node, async {
+        first_list_rests(&run, ts0, a.len()).await;
+        rests(&run.venue, 906, 5_014, &a, SOL0);
+        interrupt_and_exit(&run).await;
+        rests(&run.venue, 936, 5_107, &[], SOL0);
+    })
+    .await;
+    ran.expect("node run");
+    let summary = ended(node, &mut run);
+    let (seen, run_dir) = (&run.seen, &run.run_dir);
+
+    assert_eq!(orders_on(seen, OrderSide::Buy).len(), 3);
+    assert_eq!(orders_on(seen, OrderSide::Sell).len(), asks);
+    for id in &all_orders(seen) {
+        assert_eq!(
+            shown(seen, id),
+            ["Initialized", "Submitted", "Accepted", "Canceled"],
+            "{id}"
+        );
+    }
+    let ladders = events_of(run_dir, "ladder");
+    assert_eq!(ladders.len(), 1);
+    assert_eq!(line_quotes(&ladders[0]), quotes);
+    assert_eq!(ladders[0]["dropped"], json!([]));
+    assert_eq!(summary["reason"], "interrupted");
+    assert_eq!(summary["ladder"]["quotes"], 3 + asks);
+}

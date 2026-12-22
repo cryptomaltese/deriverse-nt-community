@@ -341,13 +341,23 @@ impl Ladder {
         }
     }
 
-    /// The numbers in force, their version (0: the config's) and their
-    /// steer `seq` (none: the config's): the steer file's last valid
-    /// numbers once there are some, a lock and no file access.
-    fn numbers(&self) -> (Numbers, u64, Option<u64>) {
+    /// The numbers in force, their version (0: the config's), their steer
+    /// `seq` (none: the config's), and the `requote_steps` and
+    /// `min_action_gap_ms` in force: the steer file's last valid document
+    /// once there is one, else `cfg`'s; a lock and no file access.
+    fn in_force(&self, cfg: &Config) -> (Numbers, u64, Option<u64>, u32, u64) {
         match self.steer.as_ref().and_then(SteerReader::latest) {
-            Some(p) => (p.numbers, p.version, Some(p.seq)),
-            None => (self.cfg.numbers, 0, None),
+            Some(p) => {
+                let (requote_steps, gap_ms) = p.settings(cfg);
+                (p.numbers, p.version, Some(p.seq), requote_steps, gap_ms)
+            }
+            None => (
+                self.cfg.numbers,
+                0,
+                None,
+                cfg.requote_steps,
+                cfg.min_action_gap_ms,
+            ),
         }
     }
 }
@@ -679,7 +689,7 @@ impl Quoter {
             .map(|note| match note {
                 Note::Accepted(p) => {
                     l.steer_versions += 1;
-                    steer_line(now, &p)
+                    steer_line(now, &p, &self.cfg)
                 }
                 Note::Refused(reason) => {
                     l.steer_refused += 1;
@@ -1071,7 +1081,9 @@ impl Quoter {
         else {
             return Ok(());
         };
-        let Some((numbers, version, seq)) = self.ladder.as_ref().map(Ladder::numbers) else {
+        let Some((numbers, version, seq, requote_steps, gap_ms)) =
+            self.ladder.as_ref().map(|l| l.in_force(&self.cfg))
+        else {
             return Ok(());
         };
         let f = r.mid() + b;
@@ -1122,13 +1134,13 @@ impl Quoter {
             self.event(json!({"ts": now, "kind": "gate", "bid": admit.bid, "ask": admit.ask}));
         }
         ladder_mode::withhold(&mut d, admit);
-        let gap_ns = self.cfg.min_action_gap_ms * 1_000_000;
-        let requote_steps = self.cfg.requote_steps;
-        let Some(act) = self
-            .ladder
-            .as_ref()
-            .map(|l| l.list.act(now, &d, version, admit, requote_steps, gap_ns))
-        else {
+        let config_ns = self.cfg.min_action_gap_ms * 1_000_000;
+        let Some(act) = self.ladder.as_ref().map(|l| {
+            let gap_ns = l
+                .list
+                .gap_ns(&d, version, admit, config_ns, gap_ms * 1_000_000);
+            l.list.act(now, &d, version, admit, requote_steps, gap_ns)
+        }) else {
             return Ok(());
         };
         let live = self.live();
@@ -1623,8 +1635,8 @@ impl Quoter {
     /// no list is in flight and an order of the resting ladder is uncovered
     /// (its list landed after the suspension's mass cancel, or that mass
     /// cancel was refused): under no gap while no mass cancel is refused in
-    /// a row, else no sooner than `min_action_gap_ms` after the last list or
-    /// mass cancel.
+    /// a row, else no sooner than the config's `min_action_gap_ms` after the
+    /// last list or mass cancel.
     fn ladder_strays(&mut self, now: u64, why: &str) -> anyhow::Result<()> {
         let gap_ns = self.cfg.min_action_gap_ms * 1_000_000;
         let Some((due, refused)) = self.ladder.as_ref().map(|l| {

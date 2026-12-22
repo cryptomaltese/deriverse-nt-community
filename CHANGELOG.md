@@ -37,6 +37,12 @@
   `ladder_list` and `steer`, `config::Numbers` and `config::LadderConfig`; `cli::ASSET_DECS`,
   `cli::CRNCY_DECS` and `cli::DRAW_SIZE_STEP_SOL` are public.
 
+- **`examples/quoter`: the steer file takes `requote_steps` and `min_action_gap_ms`**, each
+  optional and within the bounds of the config's key of that name; absent, the config's value is in
+  force. The steered gap holds only a redraw of a resting ladder of the same version and gate
+  answer: a mass cancel and every other list take the lesser of it and the config's. A change of
+  either is a new version, and the `steer` event has the two values in force.
+
 - **`examples/quoter`: the config keys `commitment` and `data_commitment`**, each `processed`,
   `confirmed` or `finalized`, `confirmed` when absent; any other word refuses the config, naming
   the key. `commitment` is the execution client's `commitment`, given to the execution client of

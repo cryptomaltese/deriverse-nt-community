@@ -265,6 +265,28 @@ impl ListState {
             && !(refused && self.within_gap(now_ns, gap_ns))
     }
 
+    /// The gap [`ListState::act`] takes for the drawing `d` of the numbers'
+    /// `version` under the gate's `admit`: `in_force_ns` while a ladder of
+    /// that version and that admission rests and `d` has a quote; else the
+    /// lesser of it and `config_ns`, the config's.
+    #[must_use]
+    pub fn gap_ns(
+        &self,
+        d: &Drawing,
+        version: u64,
+        admit: Admit,
+        config_ns: u64,
+        in_force_ns: u64,
+    ) -> u64 {
+        let rests = self.ladder_of.filter(|_| !self.resting.is_empty());
+        let same = rests.is_some_and(|l| l.version == version && l.admit == admit);
+        if same && !d.quotes.is_empty() {
+            in_force_ns
+        } else {
+            config_ns.min(in_force_ns)
+        }
+    }
+
     /// `now_ns` is within `gap_ns` of the last list or mass cancel sent.
     fn within_gap(&self, now_ns: u64, gap_ns: u64) -> bool {
         self.last_action_ns
@@ -556,6 +578,36 @@ mod tests {
         assert!(land(&mut s, 1).is_some_and(|r| r.landed_any()));
         assert_eq!(act_at(&s, T0 + GAP - 1, far), Act::None);
         assert_eq!(act_at(&s, T0 + GAP, far), Act::Send(Trigger::Centre));
+    }
+
+    #[test]
+    fn the_gap_in_force_holds_only_a_redraw_of_a_resting_ladder_of_the_same_version_and_admission()
+    {
+        let mut s = resting_list_1();
+        let full = drawing(S0.centre);
+        let gap = |s: &ListState, d: &Drawing, version: u64, admit: Admit| {
+            s.gap_ns(d, version, admit, GAP, 10 * GAP)
+        };
+        assert_eq!(gap(&s, &full, S0.version, BOTH), 10 * GAP);
+        assert_eq!(gap(&s, &full, S0.version + 1, BOTH), GAP);
+        assert_eq!(gap(&s, &Drawing::default(), S0.version, BOTH), GAP);
+        let only_ask = Admit {
+            bid: false,
+            ask: true,
+        };
+        assert_eq!(gap(&s, &full, S0.version, only_ask), GAP);
+        // A gap in force under the config's holds every action.
+        let short = GAP / 10;
+        assert_eq!(s.gap_ns(&full, S0.version, BOTH, GAP, short), short);
+        assert_eq!(s.gap_ns(&full, S0.version, only_ask, GAP, short), short);
+        assert_eq!(gap(&ListState::default(), &full, S0.version, BOTH), GAP);
+        // A mass cancel took the ladder off: nothing rests.
+        s.mass_cancel_sent(T0 + 10 * S);
+        for i in ids(1) {
+            s.closed(&i, Answer::Canceled);
+        }
+        assert_eq!(s.resting(), 0);
+        assert_eq!(gap(&s, &full, S0.version, BOTH), GAP);
     }
 
     #[test]

@@ -1,7 +1,8 @@
-//! The steer file: a JSON document of a ladder's numbers and a `seq`, read
-//! by a thread of its own every poll. The last valid numbers are published
-//! behind a lock; the strategy reads them at a decision with no file access.
-//! README, "Ladder mode".
+//! The steer file: a JSON document of a ladder's numbers, a `seq` and,
+//! optionally, `requote_steps` and `min_action_gap_ms`, read by a thread of
+//! its own every poll. The last valid document is published behind a lock;
+//! the strategy reads it at a decision with no file access. README, "Ladder
+//! mode".
 
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
@@ -13,19 +14,33 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::cli::{ASSET_DECS, CRNCY_DECS};
-use crate::config::{self, Numbers, RawSide};
+use crate::config::{self, Config, Numbers, RawSide};
 use crate::ladder::Side;
 
 /// The most bytes a steer file holds.
 pub const MAX_STEER_BYTES: u64 = 65_536;
 
-/// Numbers in force: `version` counts the published `(seq, numbers)`
-/// from 1, `seq` is the document's.
+/// A steer document in force: `version` counts the published documents from
+/// 1, the rest is the document's (`None`: a field it does not have).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Published {
     pub version: u64,
     pub seq: u64,
     pub numbers: Numbers,
+    pub requote_steps: Option<u32>,
+    pub min_action_gap_ms: Option<u64>,
+}
+
+impl Published {
+    /// The `requote_steps` and `min_action_gap_ms` in force under this
+    /// version: each the document's when it has it, else `cfg`'s.
+    #[must_use]
+    pub fn settings(&self, cfg: &Config) -> (u32, u64) {
+        (
+            self.requote_steps.unwrap_or(cfg.requote_steps),
+            self.min_action_gap_ms.unwrap_or(cfg.min_action_gap_ms),
+        )
+    }
 }
 
 /// What one poll changed: numbers published, or a content refused (its
@@ -45,20 +60,23 @@ pub enum Read {
     Bytes(Vec<u8>),
 }
 
-/// The steer document: `seq` and the two sides as the `[ladder]` table
-/// writes them. An unknown field is refused.
+/// The steer document: `seq`, the two sides as the `[ladder]` table writes
+/// them, and two of the config's keys, optional. An unknown field is refused.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Doc {
     seq: u64,
     bid: RawSide,
     ask: RawSide,
+    requote_steps: Option<u32>,
+    min_action_gap_ms: Option<u64>,
 }
 
-/// The `seq` and the numbers of a steer document, validated as the
-/// `[ladder]` table is (`config::numbers`). A document that is no JSON of
-/// it is refused by its position and serde's category, never its text.
-pub fn parse_steer(bytes: &[u8]) -> Result<(u64, Numbers), String> {
+/// The `seq`, the numbers, `requote_steps` and `min_action_gap_ms` of a
+/// steer document, validated as the config's are (`config::numbers`,
+/// `config::check_requote`). A document that is no JSON of it is refused by
+/// its position and serde's category, never its text.
+pub fn parse_steer(bytes: &[u8]) -> Result<(u64, Numbers, Option<u32>, Option<u64>), String> {
     let doc: Doc = serde_json::from_slice(bytes).map_err(|e| {
         format!(
             "JSON at line {}, column {}: {:?}",
@@ -68,7 +86,9 @@ pub fn parse_steer(bytes: &[u8]) -> Result<(u64, Numbers), String> {
         )
     })?;
     let numbers = config::numbers(&doc.bid, &doc.ask).map_err(|e| format!("{e:#}"))?;
-    Ok((doc.seq, numbers))
+    config::check_requote(doc.requote_steps, doc.min_action_gap_ms)
+        .map_err(|e| format!("{e:#}"))?;
+    Ok((doc.seq, numbers, doc.requote_steps, doc.min_action_gap_ms))
 }
 
 /// The steer file at `path`: `Missing` when there is none, `Failed` with
@@ -100,9 +120,8 @@ pub struct Watch {
 impl Watch {
     /// The note of one poll's `read`: none when it equals the previous
     /// poll's, when there is no file (the published numbers stay), or when
-    /// it parses to the published `(seq, numbers)`; `Refused` for a failed
-    /// read or a content [`parse_steer`] refuses; else the next version,
-    /// `Accepted`.
+    /// it parses to the published document; `Refused` for a failed read or a
+    /// content [`parse_steer`] refuses; else the next version, `Accepted`.
     pub fn step(&mut self, read: Read) -> Option<Note> {
         if self.last.as_ref() == Some(&read) {
             return None;
@@ -112,17 +131,21 @@ impl Watch {
             Read::Failed(reason) => Some(Note::Refused(reason.clone())),
             Read::Bytes(bytes) => match parse_steer(bytes) {
                 Err(reason) => Some(Note::Refused(reason)),
-                Ok((seq, numbers)) => {
-                    if self
-                        .published
-                        .is_some_and(|p| p.seq == seq && p.numbers == numbers)
-                    {
+                Ok((seq, numbers, requote_steps, min_action_gap_ms)) => {
+                    if self.published.is_some_and(|p| {
+                        p.seq == seq
+                            && p.numbers == numbers
+                            && p.requote_steps == requote_steps
+                            && p.min_action_gap_ms == min_action_gap_ms
+                    }) {
                         None
                     } else {
                         let p = Published {
                             version: self.published.map_or(1, |p| p.version + 1),
                             seq,
                             numbers,
+                            requote_steps,
+                            min_action_gap_ms,
                         };
                         self.published = Some(p);
                         Some(Note::Accepted(p))
@@ -204,10 +227,12 @@ fn lock(shared: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
     shared.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The `steer` event of `p`: its `seq` and its numbers, budgets in display
-/// units (the bid's USDC, the ask's SOL).
+/// The `steer` event of `p`: its `seq`, its numbers, budgets in display
+/// units (the bid's USDC, the ask's SOL), and its [`Published::settings`]
+/// over `cfg`.
 #[must_use]
-pub fn steer_line(ts: u64, p: &Published) -> Value {
+pub fn steer_line(ts: u64, p: &Published, cfg: &Config) -> Value {
+    let (requote_steps, min_action_gap_ms) = p.settings(cfg);
     let side = |s: &Side, decs: u32| {
         json!({
             "near": s.near, "far": s.far, "tilt": s.tilt, "count": s.count,
@@ -218,6 +243,7 @@ pub fn steer_line(ts: u64, p: &Published) -> Value {
         "ts": ts, "kind": "steer", "seq": p.seq,
         "bid": side(&p.numbers.bid, CRNCY_DECS),
         "ask": side(&p.numbers.ask, ASSET_DECS),
+        "requote_steps": requote_steps, "min_action_gap_ms": min_action_gap_ms,
     })
 }
 
@@ -260,6 +286,11 @@ mod tests {
         text.into_bytes()
     }
 
+    /// `DOC` with `fields` after its `seq`.
+    fn with(fields: &str) -> Vec<u8> {
+        edited(&[("\"seq\":7", &format!("\"seq\":7,{fields}"))])
+    }
+
     fn bytes(text: &str) -> Read {
         Read::Bytes(text.as_bytes().to_vec())
     }
@@ -273,7 +304,60 @@ mod tests {
 
     #[test]
     fn a_steer_document_parses_to_its_seq_and_numbers() {
-        assert_eq!(parse_steer(DOC.as_bytes()), Ok((7, doc_numbers())));
+        assert_eq!(
+            parse_steer(DOC.as_bytes()),
+            Ok((7, doc_numbers(), None, None))
+        );
+    }
+
+    #[test]
+    fn a_steer_document_may_have_requote_steps_and_min_action_gap_ms() {
+        let parsed = |fields: &str| parse_steer(&with(fields));
+        let n = doc_numbers();
+        for (fields, steps, gap_ms) in [
+            ("\"requote_steps\":3", Some(3), None),
+            ("\"min_action_gap_ms\":0", None, Some(0)),
+            ("\"min_action_gap_ms\":86400000", None, Some(86_400_000)),
+            (
+                "\"requote_steps\":1,\"min_action_gap_ms\":500",
+                Some(1),
+                Some(500),
+            ),
+            // A null is a field absent.
+            (
+                "\"requote_steps\":null,\"min_action_gap_ms\":null",
+                None,
+                None,
+            ),
+        ] {
+            assert_eq!(parsed(fields), Ok((7, n, steps, gap_ms)), "{fields}");
+        }
+        // Out of the config's bounds: refused by the key, never the value.
+        for (fields, key, value) in [
+            ("\"requote_steps\":0", "requote_steps", None),
+            (
+                "\"min_action_gap_ms\":86400001",
+                "min_action_gap_ms",
+                Some("86400001"),
+            ),
+        ] {
+            let e = parsed(fields).expect_err(fields);
+            assert!(e.starts_with(key), "{e}");
+            assert!(value.is_none_or(|v| !e.contains(v)), "{e}");
+        }
+        // No whole number of its width, or a field that is neither.
+        for fields in [
+            "\"requote_steps\":\"3\"",
+            "\"requote_steps\":2.5",
+            "\"requote_steps\":-1",
+            "\"requote_steps\":4294967296",
+            "\"min_action_gap_ms\":true",
+            "\"min_action_gap_ms\":\"500\"",
+            "\"requote_steps\":3,\"requote_step\":3",
+        ] {
+            let e = parsed(fields).expect_err(fields);
+            assert!(e.starts_with("JSON at line 1, column "), "{e}");
+        }
     }
 
     #[test]
@@ -314,6 +398,8 @@ mod tests {
             version: 1,
             seq: 7,
             numbers: doc_numbers(),
+            requote_steps: None,
+            min_action_gap_ms: None,
         };
         assert_eq!(w.step(bytes(DOC)), Some(Note::Accepted(first)));
         assert_eq!(w.step(bytes(DOC)), None);
@@ -330,6 +416,51 @@ mod tests {
         let eight = edited(&[("\"seq\":7", "\"seq\":8")]);
         assert_eq!(w.step(Read::Bytes(eight)), Some(Note::Accepted(second)));
         assert_eq!(w.published(), Some(second));
+    }
+
+    #[test]
+    fn a_changed_requote_steps_or_min_action_gap_ms_publishes_the_next_version() {
+        let mut w = watching_doc();
+        let first = w.published().expect("published");
+        let mut last = first;
+        for (fields, requote_steps, min_action_gap_ms) in [
+            ("\"requote_steps\":3", Some(3), None),
+            ("\"requote_steps\":4", Some(4), None),
+            (
+                "\"requote_steps\":4,\"min_action_gap_ms\":500",
+                Some(4),
+                Some(500),
+            ),
+            ("\"min_action_gap_ms\":500", None, Some(500)),
+        ] {
+            let next = Published {
+                version: last.version + 1,
+                requote_steps,
+                min_action_gap_ms,
+                ..first
+            };
+            let doc = with(fields);
+            assert_eq!(
+                w.step(Read::Bytes(doc.clone())),
+                Some(Note::Accepted(next)),
+                "{fields}"
+            );
+            // The same content, then another content of the same fields.
+            assert_eq!(w.step(Read::Bytes(doc.clone())), None, "{fields}");
+            let spaced = [doc.as_slice(), b"\n"].concat();
+            assert_eq!(w.step(Read::Bytes(spaced)), None, "{fields}");
+            last = next;
+        }
+        // Both fields removed.
+        let none = Published {
+            version: last.version + 1,
+            ..first
+        };
+        assert_eq!(w.step(bytes(DOC)), Some(Note::Accepted(none)));
+        // A value refused changes nothing.
+        let refused = w.step(Read::Bytes(with("\"requote_steps\":0")));
+        assert!(matches!(refused, Some(Note::Refused(_))), "{refused:?}");
+        assert_eq!(w.published(), Some(none));
     }
 
     #[test]
@@ -406,6 +537,8 @@ mod tests {
             version: 1,
             seq: 7,
             numbers: doc_numbers(),
+            requote_steps: None,
+            min_action_gap_ms: None,
         };
         assert_eq!(reader.latest(), Some(first));
         assert_eq!(reader.drain(), vec![Note::Accepted(first)]);
@@ -429,15 +562,30 @@ mod tests {
             version: 1,
             seq: 7,
             numbers: doc_numbers(),
+            requote_steps: None,
+            min_action_gap_ms: None,
         };
-        assert_eq!(
-            steer_line(5, &p),
+        let cfg = config::parse(include_str!("../config/ladder.toml")).expect("the ladder example");
+        assert_eq!((cfg.requote_steps, cfg.min_action_gap_ms), (2, 2_000));
+        let line = |requote_steps: u32, min_action_gap_ms: u64| {
             json!({
                 "ts": 5, "kind": "steer", "seq": 7,
                 "bid": {"near": 1, "far": 8, "tilt": 10000, "count": 4, "budget": 2.5},
                 "ask": {"near": 1, "far": 8, "tilt": 10000, "count": 4, "budget": 0.08},
+                "requote_steps": requote_steps, "min_action_gap_ms": min_action_gap_ms,
             })
-        );
+        };
+        assert_eq!(steer_line(5, &p, &cfg), line(2, 2_000));
+        let steps = Published {
+            requote_steps: Some(3),
+            ..p
+        };
+        assert_eq!(steer_line(5, &steps, &cfg), line(3, 2_000));
+        let gap = Published {
+            min_action_gap_ms: Some(0),
+            ..p
+        };
+        assert_eq!(steer_line(5, &gap, &cfg), line(2, 0));
         assert_eq!(
             refused_line(5, "r"),
             json!({"ts": 5, "kind": "steer_refused", "reason": "r"})

@@ -119,6 +119,23 @@ pub fn numbers(bid: &RawSide, ask: &RawSide) -> anyhow::Result<Numbers> {
     Ok(n)
 }
 
+/// `requote_steps` at least 1 and `min_action_gap_ms` at most
+/// [`MAX_WAIT_MS`], each when given. The error quotes neither value.
+pub fn check_requote(
+    requote_steps: Option<u32>,
+    min_action_gap_ms: Option<u64>,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        requote_steps.is_none_or(|n| n >= 1),
+        "requote_steps must be at least 1"
+    );
+    anyhow::ensure!(
+        min_action_gap_ms.is_none_or(|ms| ms <= MAX_WAIT_MS),
+        "min_action_gap_ms is above {MAX_WAIT_MS} ms"
+    );
+    Ok(())
+}
+
 /// The `[ladder]` table of `raw`, validated: its numbers, a `steer_file`
 /// not empty when given, a `steer_poll_ms` from [`MIN_STEER_POLL_MS`] to
 /// [`MAX_STEER_POLL_MS`] (default [`defaults::STEER_POLL_MS`]).
@@ -475,7 +492,7 @@ pub fn parse(text: &str) -> anyhow::Result<Config> {
         "target_sol - band_sol is below 0: an ask at the band's lower edge would sell SOL \
          the account does not hold"
     );
-    anyhow::ensure!(c.requote_steps >= 1, "requote_steps must be at least 1");
+    check_requote(Some(c.requote_steps), Some(c.min_action_gap_ms))?;
     anyhow::ensure!(c.tick_ms >= 1, "tick_ms must be at least 1");
     for (key, s) in [
         ("exit_wait_s", c.exit_wait_s),
@@ -491,12 +508,11 @@ pub fn parse(text: &str) -> anyhow::Result<Config> {
     ] {
         anyhow::ensure!(sol <= MAX_SOL, "{key} = {sol}: at most {MAX_SOL} SOL");
     }
-    for (key, ms) in [
-        ("tick_ms", c.tick_ms),
-        ("min_action_gap_ms", c.min_action_gap_ms),
-    ] {
-        anyhow::ensure!(ms <= MAX_WAIT_MS, "{key} = {ms}: at most {MAX_WAIT_MS} ms");
-    }
+    anyhow::ensure!(
+        c.tick_ms <= MAX_WAIT_MS,
+        "tick_ms = {}: at most {MAX_WAIT_MS} ms",
+        c.tick_ms
+    );
     anyhow::ensure!(
         (1..=MAX_COMPUTE_UNIT_LIMIT).contains(&c.compute_unit_limit),
         "compute_unit_limit = {}: from 1 to {MAX_COMPUTE_UNIT_LIMIT}",

@@ -1895,7 +1895,7 @@ async fn ladder_a_steer_file_version_sends_one_list_and_a_refused_one_changes_no
         l.steer_file = Some(steer_file.clone());
         l.steer_poll_ms = 10;
     }
-    let (seq, numbers) = parse_steer(STEER_7.as_bytes()).expect("the steer document");
+    let (seq, numbers, ..) = parse_steer(STEER_7.as_bytes()).expect("the steer document");
     assert_eq!(seq, 7);
     let mut steered = cfg.clone();
     if let Some(l) = steered.ladder.as_mut() {
@@ -1980,6 +1980,269 @@ async fn ladder_a_steer_file_version_sends_one_list_and_a_refused_one_changes_no
     assert_eq!(summary["ladder"]["steer_versions"], 1);
     assert_eq!(summary["ladder"]["steer_refused"], 1);
     assert_eq!(run.venue.rpc.sent().len(), 3);
+}
+
+/// `cfg` with the steer file of `test`, read every 10 ms; the file's path;
+/// and that config with the numbers of [`STEER_7`] as its table's.
+fn steered_by(test: &str, mut cfg: Config) -> (Config, PathBuf, Config) {
+    let steer_file = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join("quoter-node")
+        .join(test)
+        .join("steer.json");
+    let ladder = cfg.ladder.as_mut().expect("a ladder config");
+    ladder.steer_file = Some(steer_file.clone());
+    ladder.steer_poll_ms = 10;
+    let mut steered = cfg.clone();
+    let (_, numbers, ..) = parse_steer(STEER_7.as_bytes()).expect("the steer document");
+    steered.ladder.as_mut().expect("a ladder config").numbers = numbers;
+    (cfg, steer_file, steered)
+}
+
+/// [`STEER_7`] with `field` after its `seq`.
+fn steer_7_with(field: &str) -> Vec<u8> {
+    let text = STEER_7.replace("\"seq\": 7,", &format!("\"seq\": 7, {field},"));
+    assert_ne!(text, STEER_7);
+    text.into_bytes()
+}
+
+/// Twenty decisions, over 400 ms of real time.
+async fn decide_twenty_real() {
+    for _ in 0..20 {
+        venue_quote();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// `(requote_steps, min_action_gap_ms)` of each `steer` event.
+fn steered_settings(run_dir: &Path) -> Vec<(Value, Value)> {
+    events_of(run_dir, "steer")
+        .iter()
+        .map(|s| (s["requote_steps"].clone(), s["min_action_gap_ms"].clone()))
+        .collect()
+}
+
+/// The config's `requote_steps` is 1. List A rests; a steer document with
+/// `requote_steps` 3: list B, of its numbers. R moves two steps: no list.
+/// The same document without the field: list C, for the centre.
+#[tokio::test(start_paused = true)]
+async fn ladder_a_steered_requote_steps_is_in_force_until_a_document_without_it() {
+    let _one_node = ONE_NODE.lock().await;
+    let test = "ladder-steer-steps";
+    let (cfg, steer_file, steered) = steered_by(test, ladder_config(""));
+    let a = placed(&drawn(&cfg, R0, SOL0, Some(WALLET)), 801);
+    let b = placed(&drawn(&steered, R0, SOL0, Some(WALLET)), 811);
+    let c = placed(&drawn(&steered, R0 + 0.01, SOL0, Some(WALLET)), 821);
+    assert_eq!((a.len(), b.len(), c.len()), (6, 5, 5));
+    let sends = vec![
+        SendScript::confirmed(905, mass_replace_lines(65, 0, &[], &a, 5_001)),
+        SendScript::confirmed(915, mass_replace_lines(65, 0, &taken_off(&a), &b, 5_020)),
+        SendScript::confirmed(925, mass_replace_lines(65, 0, &taken_off(&b), &c, 5_040)),
+        SendScript::confirmed(935, ladder_cancel_logs(&c, 5_060)),
+    ];
+    let (mut node, mut run) = stage(test, cfg, sends).await;
+    let ts0 = realtime_ns();
+
+    let ran = play(&mut node, async {
+        first_list_rests(&run, ts0, 6).await;
+        rests(&run.venue, 906, 5_014, &a, SOL0);
+        put(&steer_file, &steer_7_with("\"requote_steps\": 3"));
+        assert!(
+            decide_until_real(|| each_had(&run.seen, 6, 5, "Accepted")).await,
+            "list B rests"
+        );
+        rests(&run.venue, 916, 5_037, &b, SOL0);
+        reference_tick(R0 + 0.01, ts0 + 500_000_000);
+        decide_twenty_real().await;
+        assert_eq!(all_orders(&run.seen).len(), 11, "no list two steps away");
+        put(&steer_file, STEER_7.as_bytes());
+        assert!(
+            decide_until_real(|| each_had(&run.seen, 11, 5, "Accepted")).await,
+            "list C rests"
+        );
+        rests(&run.venue, 926, 5_056, &c, SOL0);
+        interrupt_and_exit(&run).await;
+        rests(&run.venue, 936, 5_066, &[], SOL0);
+    })
+    .await;
+    ran.expect("node run");
+    let summary = ended(node, &mut run);
+    let run_dir = &run.run_dir;
+
+    assert_eq!(triggers(run_dir), ["nothing_rests", "numbers", "centre"]);
+    assert_eq!(
+        steered_settings(run_dir),
+        [(json!(3), json!(0)), (json!(1), json!(0))]
+    );
+    assert_eq!(summary["reason"], "interrupted");
+    assert_eq!(summary["ladder"]["lists"], 3);
+    assert_eq!(summary["ladder"]["steer_versions"], 2);
+}
+
+/// The config's `min_action_gap_ms` is 0. List A rests; a steer document
+/// with a gap of a day: list B, of its numbers, at once. R moves two steps:
+/// no list. The same document without the field: list C.
+#[tokio::test(start_paused = true)]
+async fn ladder_a_steered_min_action_gap_ms_holds_a_redraw_until_a_document_without_it() {
+    let _one_node = ONE_NODE.lock().await;
+    let test = "ladder-steer-gap";
+    let (cfg, steer_file, steered) = steered_by(test, ladder_config(""));
+    let a = placed(&drawn(&cfg, R0, SOL0, Some(WALLET)), 801);
+    let b = placed(&drawn(&steered, R0, SOL0, Some(WALLET)), 811);
+    let c = placed(&drawn(&steered, R0 + 0.01, SOL0, Some(WALLET)), 821);
+    let sends = vec![
+        SendScript::confirmed(905, mass_replace_lines(65, 0, &[], &a, 5_001)),
+        SendScript::confirmed(915, mass_replace_lines(65, 0, &taken_off(&a), &b, 5_020)),
+        SendScript::confirmed(925, mass_replace_lines(65, 0, &taken_off(&b), &c, 5_040)),
+        SendScript::confirmed(935, ladder_cancel_logs(&c, 5_060)),
+    ];
+    let (mut node, mut run) = stage(test, cfg, sends).await;
+    let ts0 = realtime_ns();
+
+    let ran = play(&mut node, async {
+        first_list_rests(&run, ts0, 6).await;
+        rests(&run.venue, 906, 5_014, &a, SOL0);
+        put(
+            &steer_file,
+            &steer_7_with("\"min_action_gap_ms\": 86400000"),
+        );
+        assert!(
+            decide_until_real(|| each_had(&run.seen, 6, 5, "Accepted")).await,
+            "list B rests"
+        );
+        rests(&run.venue, 916, 5_037, &b, SOL0);
+        reference_tick(R0 + 0.01, ts0 + 500_000_000);
+        decide_twenty_real().await;
+        assert_eq!(all_orders(&run.seen).len(), 11, "no redraw within the gap");
+        put(&steer_file, STEER_7.as_bytes());
+        assert!(
+            decide_until_real(|| each_had(&run.seen, 11, 5, "Accepted")).await,
+            "list C rests"
+        );
+        rests(&run.venue, 926, 5_056, &c, SOL0);
+        interrupt_and_exit(&run).await;
+        rests(&run.venue, 936, 5_066, &[], SOL0);
+    })
+    .await;
+    ran.expect("node run");
+    let summary = ended(node, &mut run);
+    let run_dir = &run.run_dir;
+
+    assert_eq!(triggers(run_dir), ["nothing_rests", "numbers", "centre"]);
+    assert_eq!(
+        steered_settings(run_dir),
+        [(json!(1), json!(86_400_000)), (json!(1), json!(0))]
+    );
+    assert_eq!(summary["reason"], "interrupted");
+    assert_eq!(summary["ladder"]["lists"], 3);
+}
+
+/// The config's `min_action_gap_ms` is 0. List A rests; a steer document of
+/// both counts 0 and a gap of a day: one mass cancel, at once.
+#[tokio::test(start_paused = true)]
+async fn ladder_counts_of_0_mass_cancel_under_a_steered_min_action_gap_ms_of_a_day() {
+    let _one_node = ONE_NODE.lock().await;
+    let test = "ladder-steer-gap-pull";
+    let (cfg, steer_file, _) = steered_by(test, ladder_config(""));
+    let a = placed(&drawn(&cfg, R0, SOL0, Some(WALLET)), 801);
+    let sends = vec![
+        SendScript::confirmed(905, mass_replace_lines(65, 0, &[], &a, 5_001)),
+        SendScript::confirmed(915, ladder_cancel_logs(&a, 5_020)),
+    ];
+    let (mut node, mut run) = stage(test, cfg, sends).await;
+    let ts0 = realtime_ns();
+
+    let ran = play(&mut node, async {
+        first_list_rests(&run, ts0, 6).await;
+        rests(&run.venue, 906, 5_014, &a, SOL0);
+        let pull = String::from_utf8(steer_7_with("\"min_action_gap_ms\": 86400000"))
+            .expect("utf-8")
+            .replace("\"count\": 3", "\"count\": 0")
+            .replace("\"count\": 2", "\"count\": 0");
+        put(&steer_file, pull.as_bytes());
+        assert!(
+            decide_until_real(|| each_had(&run.seen, 0, 6, "Canceled")).await,
+            "the mass cancel takes A"
+        );
+        rests(&run.venue, 916, 5_027, &[], SOL0);
+        interrupt_and_exit(&run).await;
+    })
+    .await;
+    ran.expect("node run");
+    let summary = ended(node, &mut run);
+    let run_dir = &run.run_dir;
+
+    let whys: Vec<Value> = events_of(run_dir, "mass_cancel")
+        .iter()
+        .map(|m| m["why"].clone())
+        .collect();
+    assert_eq!(whys, ["ladder: nothing to quote", "interrupted"]);
+    assert_eq!(triggers(run_dir), ["nothing_rests"]);
+    assert_eq!(steered_settings(run_dir), [(json!(1), json!(86_400_000))]);
+    assert_eq!(summary["reason"], "interrupted");
+}
+
+/// The config's `min_action_gap_ms` is 0. List A rests, and a steer document
+/// of the config's numbers has a gap of a day; R moves past
+/// `pause_move_bps`, and the pause's mass cancel is refused at its send:
+/// sent again at once, and that one takes the ladder.
+#[tokio::test(start_paused = true)]
+async fn ladder_a_refused_mass_cancel_does_not_wait_the_steered_min_action_gap_ms() {
+    let _one_node = ONE_NODE.lock().await;
+    let test = "ladder-steer-gap-refused";
+    let (mut cfg, steer_file, steered) = steered_by(test, ladder_config(""));
+    cfg.pause_move_bps = 5.0;
+    let a = placed(&drawn(&cfg, R0, SOL0, Some(WALLET)), 801);
+    let b = placed(&drawn(&steered, R0, SOL0, Some(WALLET)), 811);
+    let sends = vec![
+        SendScript::confirmed(905, mass_replace_lines(65, 0, &[], &a, 5_001)),
+        SendScript::confirmed(915, mass_replace_lines(65, 0, &taken_off(&a), &b, 5_020)),
+        // The pause's mass cancel: refused at its send (`push_send` below).
+        SendScript::default(),
+        SendScript::confirmed(920, ladder_cancel_logs(&b, 5_040)),
+    ];
+    let (mut node, mut run) = stage(test, cfg, sends).await;
+    run.venue.rpc.push_send(Ok(()));
+    run.venue.rpc.push_send(Ok(()));
+    run.venue.rpc.push_send(mass_cancel_refused());
+    let ts0 = realtime_ns();
+
+    let ran = play(&mut node, async {
+        first_list_rests(&run, ts0, 6).await;
+        rests(&run.venue, 906, 5_014, &a, SOL0);
+        put(
+            &steer_file,
+            &steer_7_with("\"min_action_gap_ms\": 86400000"),
+        );
+        assert!(
+            decide_until_real(|| each_had(&run.seen, 6, 5, "Accepted")).await,
+            "list B rests, under the gap of a day"
+        );
+        rests(&run.venue, 916, 5_037, &b, SOL0);
+        reference_tick(R0 + 0.1, ts0 + 500_000_000);
+        assert!(
+            decide_until_real(|| each_had(&run.seen, 6, 5, "Canceled")).await,
+            "the mass cancel sent again"
+        );
+        rests(&run.venue, 921, 5_047, &[], SOL0);
+        interrupt_and_exit(&run).await;
+    })
+    .await;
+    ran.expect("node run");
+    let summary = ended(node, &mut run);
+    let run_dir = &run.run_dir;
+
+    let whys: Vec<Value> = events_of(run_dir, "mass_cancel")
+        .iter()
+        .map(|m| m["why"].clone())
+        .collect();
+    assert_eq!(
+        whys,
+        ["pause", "pause: a mass cancel was refused", "interrupted"]
+    );
+    assert_eq!(triggers(run_dir), ["nothing_rests", "numbers"]);
+    assert_eq!(summary["reason"], "interrupted");
+    assert_eq!(run.venue.rpc.sent().len(), 4);
 }
 
 /// `logs` confirmed at `slot` at the script's ninth status read: the list

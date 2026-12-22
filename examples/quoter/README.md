@@ -271,19 +271,28 @@ as `ladder::check_numbers` gives them. A count of 0: no quote on that side.
 
 **Numbers in force.** The steer file's version in force once it has one, else
 the table's (version 0). The steer file (`steer_file`), a JSON document of
-`seq` (u64) and `bid` and `ask`, each of the five fields above (Interfaces),
-is read by a thread of the quoter at the strategy's start and every
-`steer_poll_ms`. Per read, in this order: equal to the previous read, or no
-file → nothing; a read that fails, more than the steer file's most bytes
-(Constants), a document not of that shape, or numbers refused → one refusal;
-the seq and numbers in force → nothing; else the next version (1, 2, …) is in
-force. A document that is not JSON of that shape is refused by its position
-and serde's category, never its text; a budget refused names its key, never
-its value. The strategy reads the version in force under a lock. At
-each decision, in every phase, the thread's notes since the previous one are
-events: `steer` per version, `steer_refused` per refusal.
+`seq` (u64), `bid` and `ask`, each of the five fields above, and optionally
+`requote_steps` and `min_action_gap_ms` (Interfaces), is read by a thread of
+the quoter at the strategy's start and every `steer_poll_ms`. Per read, in
+this order: equal to the previous read, or no file → nothing; a read that
+fails, more than the steer file's most bytes (Constants), a document not of
+that shape, numbers refused, or either optional field outside the config's
+bounds for its key → one refusal; the version in force's seq, numbers and
+optional fields → nothing; else the next version (1, 2, …) is in force. A
+document that is not JSON of that shape is refused by its position and
+serde's category, never its text; a budget or an optional field refused names
+its key, never its value. The strategy reads the version in force under a
+lock. At each decision, in every phase, the thread's notes since the previous
+one are events: `steer` per version, `steer_refused` per refusal.
 
-**A decision**, while trading with no suspension, its numbers those in force:
+**Settings in force.** In Ladder mode `requote_steps` and `min_action_gap_ms`
+are, each, the version in force's when it has the field, else the config's.
+The `min_action_gap_ms` in force holds only a list that redraws a resting
+ladder of the same version and the same gate answer; every other action of a
+decision takes the lesser of it and the config's.
+
+**A decision**, while trading with no suspension, its numbers and settings
+those in force, of one version:
 
 1. Caps. c = F raw, to the nearest unit; σ = step(c); g_far = the grid price
    of the bid level `far` on σ (Ladder). The ask's budget is at most max(0, I
@@ -307,15 +316,17 @@ events: `steer` per version, `steer_refused` per refusal.
 4. The gate sees the proposal of Gate with each side's nearest quote (its
    highest bid, its lowest ask); each quote of a side it withholds is taken
    out. A `gate` event as in Gate.
-5. Action. L = the list the resting ladder came from; gap =
-   `min_action_gap_ms` from the last list or mass cancel sent.
+5. Action. L = the list the resting ladder came from; gap, from the last list
+   or mass cancel sent = the `min_action_gap_ms` in force when a quote is
+   left, an order of the resting ladder rests, and the version in force and
+   the gate's answer are L's; else the lesser of it and the config's.
    - A list in flight, or within the gap: none.
    - No quote left: one mass cancel when an order of the resting ladder is
      uncovered, else none.
    - Else a list, by the first of these triggers that holds, else none:
      nothing rests or there is no L (`nothing_rests`); |⌊c / σ_L⌋ − ⌊c_L /
      σ_L⌋| ≥ `requote_steps`, c_L and σ_L L's centre and step (`centre`); the
-     numbers' version is not L's (`numbers`); the gate's answer is not L's
+     version in force is not L's (`numbers`); the gate's answer is not L's
      (`gate`); an order of the resting ladder closed, or a fill was booked,
      since L was sent, as List state counts the closes (`closed`); fewer
      quotes taken out as crossing than at L's decision (`touch`).
@@ -365,7 +376,8 @@ order, and a list resolved with an order landed, end the row.
 (Suspension starts); while a suspension holds, no list is sent and, once no
 list is in flight, an uncovered order of the resting ladder gets one mass
 cancel: under no gap while no mass cancel is refused in a row, else no
-sooner than `min_action_gap_ms` after the last list or mass cancel. The exit
+sooner than the config's `min_action_gap_ms` after the last list or mass
+cancel. The exit
 is Exit's: an order of a list that lands after the stop's mass cancel is
 open and uncovered, and the exit sends another.
 
@@ -448,7 +460,8 @@ working directory, holding:
   side at the count drawn (Ladder mode, a decision, step 2) whose grid price
   is the quote's), per change of the ladder's refusal
   (`no_ladder`: `reason`), per steer version (`steer`: `seq`, `bid`, `ask`,
-  each side's five numbers, budgets in USDC and SOL) and per steer refusal
+  each side's five numbers, budgets in USDC and SOL, and the `requote_steps`
+  and `min_action_gap_ms` in force under it) and per steer refusal
   (`steer_refused`: `reason`);
 - `fills.jsonl`: one line per fill, written when its last horizon passes or at
   the end: side, price, quantity, F and m_v at the fill, and per horizon the
@@ -573,7 +586,9 @@ SOL), every one required, refused as Numbers refuses them. With the table,
 (`<key> is not read in ladder mode`) and `quantity_sol` is not required; every
 other key is read as without it. The steer file is a JSON document of the
 same shape, `{"seq": <u64>, "bid": {near, far, tilt, count, budget}, "ask":
-{…}}`, every field required, an unknown one refused.
+{…}, "requote_steps": <u32>, "min_action_gap_ms": <u64>}`, the last two
+optional (null is absent) and within the bounds of the config's keys of those
+names, every other field required, an unknown one refused.
 
 **Seams** (the library `deriverse_quoter`). A binary calls
 `run_cli(argv, Seams { reference, gate })`; `drv-quoter` passes
@@ -648,8 +663,9 @@ and `config::LadderConfig` (the table, validated).
 With a `[ladder]` table (Ladder mode):
 
 10. A list holds 1 to 32 quotes; at most one list is in flight; no list is
-    sent while a suspension holds, during the exit, or within
-    `min_action_gap_ms` of the last list or mass cancel.
+    sent while a suspension holds, during the exit, or within its gap (A
+    decision, step 5) of the last list or mass cancel. No mass cancel waits
+    longer than the config's `min_action_gap_ms`.
 11. With no list in flight and no fill booked since the resting ladder's
     list was sent, a side filled whole leaves I inside [T − W, T + W]; a
     fill booked after a list is sent makes the next decision outside the
@@ -659,8 +675,8 @@ With a `[ladder]` table (Ladder mode):
     size · price in USDC, the asks' Σ size in SOL.
 13. The node's thread reads no file for the steer file: its thread alone
     does.
-14. A steer file refused, or removed, changes neither the numbers in force
-    nor what rests.
+14. A steer file refused, or removed, changes neither the numbers and
+    settings in force nor what rests.
 15. No quote of a list is at or through the venue's opposite touch as last
     seen but at a side of it that is the strategy's alone: every bid below
     a_v, or at a_v when that side is the strategy's alone; every ask above

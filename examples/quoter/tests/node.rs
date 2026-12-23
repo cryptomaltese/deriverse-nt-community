@@ -1895,11 +1895,11 @@ async fn ladder_a_steer_file_version_sends_one_list_and_a_refused_one_changes_no
         l.steer_file = Some(steer_file.clone());
         l.steer_poll_ms = 10;
     }
-    let (seq, numbers, ..) = parse_steer(STEER_7.as_bytes()).expect("the steer document");
-    assert_eq!(seq, 7);
+    let doc = parse_steer(STEER_7.as_bytes()).expect("the steer document");
+    assert_eq!(doc.seq, 7);
     let mut steered = cfg.clone();
     if let Some(l) = steered.ladder.as_mut() {
-        l.numbers = numbers;
+        l.numbers = doc.numbers;
     }
     let a = placed(&drawn(&cfg, R0, SOL0, Some(WALLET)), 801);
     let b = placed(&drawn(&steered, R0, SOL0, Some(WALLET)), 811);
@@ -1993,8 +1993,8 @@ fn steered_by(test: &str, mut cfg: Config) -> (Config, PathBuf, Config) {
     ladder.steer_file = Some(steer_file.clone());
     ladder.steer_poll_ms = 10;
     let mut steered = cfg.clone();
-    let (_, numbers, ..) = parse_steer(STEER_7.as_bytes()).expect("the steer document");
-    steered.ladder.as_mut().expect("a ladder config").numbers = numbers;
+    let doc = parse_steer(STEER_7.as_bytes()).expect("the steer document");
+    steered.ladder.as_mut().expect("a ladder config").numbers = doc.numbers;
     (cfg, steer_file, steered)
 }
 
@@ -2180,6 +2180,158 @@ async fn ladder_counts_of_0_mass_cancel_under_a_steered_min_action_gap_ms_of_a_d
     assert_eq!(triggers(run_dir), ["nothing_rests"]);
     assert_eq!(steered_settings(run_dir), [(json!(1), json!(86_400_000))]);
     assert_eq!(summary["reason"], "interrupted");
+}
+
+/// The price step is 0.005. List A rests; a steer document with a range up to
+/// 76.77, levels 1 to 3: list B, of its numbers alone. R moves to 0.004 from
+/// the max, nearer than level 1: one mass cancel. R goes back and forth
+/// between there and 0.01, nearer than level 3: nothing more. R moves to 0.02
+/// from the max: list C, B's quotes.
+#[tokio::test(start_paused = true)]
+async fn ladder_a_range_pauses_at_the_nearest_level_and_resumes_at_the_farthest() {
+    let _one_node = ONE_NODE.lock().await;
+    let test = "ladder-range";
+    let (cfg, steer_file, steered) = steered_by(test, ladder_config(""));
+    let a = placed(&drawn(&cfg, R0, SOL0, Some(WALLET)), 801);
+    let b = placed(&drawn(&steered, R0, SOL0, Some(WALLET)), 811);
+    let c = placed(&drawn(&steered, R0, SOL0, Some(WALLET)), 821);
+    let sends = vec![
+        SendScript::confirmed(905, mass_replace_lines(65, 0, &[], &a, 5_001)),
+        SendScript::confirmed(915, mass_replace_lines(65, 0, &taken_off(&a), &b, 5_020)),
+        SendScript::confirmed(925, ladder_cancel_logs(&b, 5_040)),
+        SendScript::confirmed(935, mass_replace_lines(65, 0, &[], &c, 5_060)),
+        SendScript::confirmed(945, ladder_cancel_logs(&c, 5_080)),
+    ];
+    let (mut node, mut run) = stage(test, cfg, sends).await;
+    let ts0 = realtime_ns();
+
+    let ran = play(&mut node, async {
+        first_list_rests(&run, ts0, 6).await;
+        rests(&run.venue, 906, 5_014, &a, SOL0);
+        put(&steer_file, &steer_7_with("\"range\": {\"max\": 76.77}"));
+        assert!(
+            decide_until_real(|| each_had(&run.seen, 6, 5, "Accepted")).await,
+            "list B rests"
+        );
+        rests(&run.venue, 916, 5_037, &b, SOL0);
+        let mut ts = ts0;
+        let mut to = |mid| {
+            ts += 200_000_000;
+            reference_tick(mid, ts);
+        };
+        to(76.766);
+        assert!(
+            decide_until_real(|| each_had(&run.seen, 6, 5, "Canceled")).await,
+            "the mass cancel takes B"
+        );
+        rests(&run.venue, 926, 5_046, &[], SOL0);
+        for _ in 0..3 {
+            to(76.76);
+            decide_twenty_real().await;
+            to(76.766);
+            decide_twenty_real().await;
+        }
+        assert_eq!(all_orders(&run.seen).len(), 11, "no list while paused");
+        to(R0);
+        assert!(
+            decide_until_real(|| each_had(&run.seen, 11, 5, "Accepted")).await,
+            "list C rests"
+        );
+        rests(&run.venue, 936, 5_077, &c, SOL0);
+        interrupt_and_exit(&run).await;
+        rests(&run.venue, 946, 5_086, &[], SOL0);
+    })
+    .await;
+    ran.expect("node run");
+    let summary = ended(node, &mut run);
+    let run_dir = &run.run_dir;
+
+    let whys: Vec<Value> = events_of(run_dir, "mass_cancel")
+        .iter()
+        .map(|m| m["why"].clone())
+        .collect();
+    assert_eq!(whys, ["range", "interrupted"]);
+    assert_eq!(
+        triggers(run_dir),
+        ["nothing_rests", "numbers", "nothing_rests"]
+    );
+    let range = json!({"min": null, "max": 76.77});
+    assert_eq!(events_of(run_dir, "steer")[0]["range"], range);
+    for (kind, centre) in [("range_pause", 76.766), ("range_resume", R0)] {
+        let events = events_of(run_dir, kind);
+        assert_eq!(events.len(), 1, "{kind}: {events:?}");
+        assert_eq!(events[0]["centre"], centre);
+        assert_eq!(events[0]["range"], range);
+        assert_eq!(events[0]["pause_steps"], 1);
+        assert_eq!(events[0]["resume_steps"], 3);
+    }
+    assert_eq!(summary["reason"], "interrupted");
+    assert_eq!(summary["ladder"]["lists"], 3);
+    assert_eq!(summary["ladder"]["range_pauses"], 1);
+}
+
+/// The range of the test above, paused; R moves to 0.01 from the max, where a
+/// paused ladder stays paused. The same document under a new `seq`: list C.
+#[tokio::test(start_paused = true)]
+async fn ladder_a_new_version_between_the_range_s_two_lines_resumes() {
+    let _one_node = ONE_NODE.lock().await;
+    let test = "ladder-range-version";
+    let (cfg, steer_file, steered) = steered_by(test, ladder_config(""));
+    let a = placed(&drawn(&cfg, R0, SOL0, Some(WALLET)), 801);
+    let b = placed(&drawn(&steered, R0, SOL0, Some(WALLET)), 811);
+    let c = placed(&drawn(&steered, 76.76, SOL0, Some(WALLET)), 821);
+    let sends = vec![
+        SendScript::confirmed(905, mass_replace_lines(65, 0, &[], &a, 5_001)),
+        SendScript::confirmed(915, mass_replace_lines(65, 0, &taken_off(&a), &b, 5_020)),
+        SendScript::confirmed(925, ladder_cancel_logs(&b, 5_040)),
+        SendScript::confirmed(935, mass_replace_lines(65, 0, &[], &c, 5_060)),
+        SendScript::confirmed(945, ladder_cancel_logs(&c, 5_080)),
+    ];
+    let (mut node, mut run) = stage(test, cfg, sends).await;
+    let ts0 = realtime_ns();
+
+    let ran = play(&mut node, async {
+        first_list_rests(&run, ts0, 6).await;
+        rests(&run.venue, 906, 5_014, &a, SOL0);
+        let doc = steer_7_with("\"range\": {\"max\": 76.77}");
+        put(&steer_file, &doc);
+        assert!(
+            decide_until_real(|| each_had(&run.seen, 6, 5, "Accepted")).await,
+            "list B rests"
+        );
+        rests(&run.venue, 916, 5_037, &b, SOL0);
+        reference_tick(76.766, ts0 + 200_000_000);
+        assert!(
+            decide_until_real(|| each_had(&run.seen, 6, 5, "Canceled")).await,
+            "the mass cancel takes B"
+        );
+        rests(&run.venue, 926, 5_046, &[], SOL0);
+        reference_tick(76.76, ts0 + 400_000_000);
+        decide_twenty_real().await;
+        assert_eq!(all_orders(&run.seen).len(), 11, "no list while paused");
+        let next = String::from_utf8(doc).expect("utf-8");
+        put(
+            &steer_file,
+            next.replace("\"seq\": 7", "\"seq\": 8").as_bytes(),
+        );
+        assert!(
+            decide_until_real(|| each_had(&run.seen, 11, 5, "Accepted")).await,
+            "list C rests"
+        );
+        rests(&run.venue, 936, 5_077, &c, SOL0);
+        interrupt_and_exit(&run).await;
+        rests(&run.venue, 946, 5_086, &[], SOL0);
+    })
+    .await;
+    ran.expect("node run");
+    let summary = ended(node, &mut run);
+
+    for kind in ["range_pause", "range_resume"] {
+        assert_eq!(events_of(&run.run_dir, kind).len(), 1, "{kind}");
+    }
+    assert_eq!(summary["reason"], "interrupted");
+    assert_eq!(summary["ladder"]["lists"], 3);
+    assert_eq!(summary["ladder"]["steer_versions"], 2);
 }
 
 /// The config's `min_action_gap_ms` is 0. List A rests, and a steer document

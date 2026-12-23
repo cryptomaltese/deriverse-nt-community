@@ -1,6 +1,6 @@
 //! The steer file: a JSON document of a ladder's numbers, a `seq` and,
-//! optionally, `requote_steps` and `min_action_gap_ms`, read by a thread of
-//! its own every poll. The last valid document is published behind a lock;
+//! optionally, `requote_steps`, `min_action_gap_ms` and a price `range`, read
+//! by a thread of its own every poll. The last valid document is published behind a lock;
 //! the strategy reads it at a decision with no file access. README, "Ladder
 //! mode".
 
@@ -16,12 +16,15 @@ use serde_json::{json, Value};
 use crate::cli::{ASSET_DECS, CRNCY_DECS};
 use crate::config::{self, Config, Numbers, RawSide};
 use crate::ladder::Side;
+use crate::price::from_raw;
+use crate::range::Range;
 
 /// The most bytes a steer file holds.
 pub const MAX_STEER_BYTES: u64 = 65_536;
 
-/// A steer document in force: `version` counts the published documents from
-/// 1, the rest is the document's (`None`: a field it does not have).
+/// A steer document: `version` counts the published ones from 1 (0: not
+/// published), the rest is the document's (`None`: a field it does not have;
+/// a `range` it does not have is one of no limit).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Published {
     pub version: u64,
@@ -29,6 +32,7 @@ pub struct Published {
     pub numbers: Numbers,
     pub requote_steps: Option<u32>,
     pub min_action_gap_ms: Option<u64>,
+    pub range: Range,
 }
 
 impl Published {
@@ -61,7 +65,8 @@ pub enum Read {
 }
 
 /// The steer document: `seq`, the two sides as the `[ladder]` table writes
-/// them, and two of the config's keys, optional. An unknown field is refused.
+/// them, two of the config's keys and a price range, the three optional. An
+/// unknown field is refused.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Doc {
@@ -70,13 +75,23 @@ struct Doc {
     ask: RawSide,
     requote_steps: Option<u32>,
     min_action_gap_ms: Option<u64>,
+    range: Option<RawRange>,
 }
 
-/// The `seq`, the numbers, `requote_steps` and `min_action_gap_ms` of a
-/// steer document, validated as the config's are (`config::numbers`,
-/// `config::check_requote`). A document that is no JSON of it is refused by
-/// its position and serde's category, never its text.
-pub fn parse_steer(bytes: &[u8]) -> Result<(u64, Numbers, Option<u32>, Option<u64>), String> {
+/// The document's `range`: two prices in USD, each optional.
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawRange {
+    min: Option<f64>,
+    max: Option<f64>,
+}
+
+/// A steer document, version 0: its numbers, `requote_steps` and
+/// `min_action_gap_ms` validated as the config's are (`config::numbers`,
+/// `config::check_requote`), its range by [`Range::new`]. A document that is
+/// no JSON of it is refused by its position and serde's category, never its
+/// text.
+pub fn parse_steer(bytes: &[u8]) -> Result<Published, String> {
     let doc: Doc = serde_json::from_slice(bytes).map_err(|e| {
         format!(
             "JSON at line {}, column {}: {:?}",
@@ -88,7 +103,15 @@ pub fn parse_steer(bytes: &[u8]) -> Result<(u64, Numbers, Option<u32>, Option<u6
     let numbers = config::numbers(&doc.bid, &doc.ask).map_err(|e| format!("{e:#}"))?;
     config::check_requote(doc.requote_steps, doc.min_action_gap_ms)
         .map_err(|e| format!("{e:#}"))?;
-    Ok((doc.seq, numbers, doc.requote_steps, doc.min_action_gap_ms))
+    let RawRange { min, max } = doc.range.unwrap_or_default();
+    Ok(Published {
+        version: 0,
+        seq: doc.seq,
+        numbers,
+        requote_steps: doc.requote_steps,
+        min_action_gap_ms: doc.min_action_gap_ms,
+        range: Range::new(min, max)?,
+    })
 }
 
 /// The steer file at `path`: `Missing` when there is none, `Failed` with
@@ -131,21 +154,14 @@ impl Watch {
             Read::Failed(reason) => Some(Note::Refused(reason.clone())),
             Read::Bytes(bytes) => match parse_steer(bytes) {
                 Err(reason) => Some(Note::Refused(reason)),
-                Ok((seq, numbers, requote_steps, min_action_gap_ms)) => {
-                    if self.published.is_some_and(|p| {
-                        p.seq == seq
-                            && p.numbers == numbers
-                            && p.requote_steps == requote_steps
-                            && p.min_action_gap_ms == min_action_gap_ms
-                    }) {
+                Ok(doc) => {
+                    let version = self.published.map_or(0, |p| p.version);
+                    if self.published == Some(Published { version, ..doc }) {
                         None
                     } else {
                         let p = Published {
-                            version: self.published.map_or(1, |p| p.version + 1),
-                            seq,
-                            numbers,
-                            requote_steps,
-                            min_action_gap_ms,
+                            version: version + 1,
+                            ..doc
                         };
                         self.published = Some(p);
                         Some(Note::Accepted(p))
@@ -228,8 +244,8 @@ fn lock(shared: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
 }
 
 /// The `steer` event of `p`: its `seq`, its numbers, budgets in display
-/// units (the bid's USDC, the ask's SOL), and its [`Published::settings`]
-/// over `cfg`.
+/// units (the bid's USDC, the ask's SOL), its [`Published::settings`] over
+/// `cfg`, and its range in USD (null: no limit).
 #[must_use]
 pub fn steer_line(ts: u64, p: &Published, cfg: &Config) -> Value {
     let (requote_steps, min_action_gap_ms) = p.settings(cfg);
@@ -244,7 +260,14 @@ pub fn steer_line(ts: u64, p: &Published, cfg: &Config) -> Value {
         "bid": side(&p.numbers.bid, CRNCY_DECS),
         "ask": side(&p.numbers.ask, ASSET_DECS),
         "requote_steps": requote_steps, "min_action_gap_ms": min_action_gap_ms,
+        "range": range_usd(&p.range),
     })
+}
+
+/// `range` in USD, a null for an edge it does not have.
+#[must_use]
+pub fn range_usd(range: &Range) -> Value {
+    json!({"min": range.min.map(from_raw), "max": range.max.map(from_raw)})
 }
 
 /// The `steer_refused` event of `reason`.
@@ -273,6 +296,18 @@ mod tests {
         Numbers {
             bid: side(2_500_000),
             ask: side(80_000_000),
+        }
+    }
+
+    /// `DOC` as the first version.
+    fn first_doc() -> Published {
+        Published {
+            version: 1,
+            seq: 7,
+            numbers: doc_numbers(),
+            requote_steps: None,
+            min_action_gap_ms: None,
+            range: Range::default(),
         }
     }
 
@@ -306,15 +341,17 @@ mod tests {
     fn a_steer_document_parses_to_its_seq_and_numbers() {
         assert_eq!(
             parse_steer(DOC.as_bytes()),
-            Ok((7, doc_numbers(), None, None))
+            Ok(Published {
+                version: 0,
+                ..first_doc()
+            })
         );
     }
 
     #[test]
     fn a_steer_document_may_have_requote_steps_and_min_action_gap_ms() {
         let parsed = |fields: &str| parse_steer(&with(fields));
-        let n = doc_numbers();
-        for (fields, steps, gap_ms) in [
+        for (fields, requote_steps, min_action_gap_ms) in [
             ("\"requote_steps\":3", Some(3), None),
             ("\"min_action_gap_ms\":0", None, Some(0)),
             ("\"min_action_gap_ms\":86400000", None, Some(86_400_000)),
@@ -330,7 +367,13 @@ mod tests {
                 None,
             ),
         ] {
-            assert_eq!(parsed(fields), Ok((7, n, steps, gap_ms)), "{fields}");
+            let doc = Published {
+                version: 0,
+                requote_steps,
+                min_action_gap_ms,
+                ..first_doc()
+            };
+            assert_eq!(parsed(fields), Ok(doc), "{fields}");
         }
         // Out of the config's bounds: refused by the key, never the value.
         for (fields, key, value) in [
@@ -358,6 +401,61 @@ mod tests {
             let e = parsed(fields).expect_err(fields);
             assert!(e.starts_with("JSON at line 1, column "), "{e}");
         }
+    }
+
+    #[test]
+    fn a_steer_document_may_have_a_price_range() {
+        let parsed = |fields: &str| parse_steer(&with(fields)).map(|p| p.range);
+        let usd = |p: i64| p * 1_000_000_000;
+        for (fields, min, max) in [
+            ("\"range\":{\"min\":56.0,\"max\":64}", Some(56), Some(64)),
+            ("\"range\":{\"min\":56}", Some(56), None),
+            ("\"range\":{\"min\":null,\"max\":64}", None, Some(64)),
+            ("\"range\":{}", None, None),
+            ("\"range\":null", None, None),
+        ] {
+            let range = Range {
+                min: min.map(usd),
+                max: max.map(usd),
+            };
+            assert_eq!(parsed(fields), Ok(range), "{fields}");
+        }
+        // Refused by the key, never the value.
+        for (fields, key) in [
+            ("\"range\":{\"min\":0}", "range.min"),
+            ("\"range\":{\"max\":-64.5}", "range.max"),
+            ("\"range\":{\"min\":64.5,\"max\":56}", "range.min"),
+        ] {
+            let e = parsed(fields).expect_err(fields);
+            assert!(e.starts_with(key) && !e.contains("64.5"), "{e}");
+        }
+        for fields in [
+            "\"range\":64",
+            "\"range\":{\"min\":\"56\"}",
+            "\"range\":{\"mim\":56}",
+        ] {
+            let e = parsed(fields).expect_err(fields);
+            assert!(e.starts_with("JSON at line 1, column "), "{e}");
+        }
+    }
+
+    #[test]
+    fn a_changed_range_publishes_the_next_version() {
+        let mut w = watching_doc();
+        let mut step = |fields: &str| match w.step(Read::Bytes(with(fields))) {
+            Some(Note::Accepted(p)) => Some((p.version, p.range.min, p.range.max)),
+            None => None,
+            refused => panic!("{refused:?}"),
+        };
+        let (a, b) = (56_000_000_000, 64_000_000_000);
+        assert_eq!(step("\"range\":{}"), None);
+        assert_eq!(step("\"range\":{\"min\":56}"), Some((2, Some(a), None)));
+        assert_eq!(step("\"range\":{\"min\":56.0}"), None);
+        assert_eq!(
+            step("\"range\":{\"min\":56,\"max\":64}"),
+            Some((3, Some(a), Some(b)))
+        );
+        assert_eq!(step("\"range\":null"), Some((4, None, None)));
     }
 
     #[test]
@@ -394,13 +492,7 @@ mod tests {
     fn a_new_valid_content_publishes_one_version() {
         let mut w = Watch::default();
         assert_eq!(w.published(), None);
-        let first = Published {
-            version: 1,
-            seq: 7,
-            numbers: doc_numbers(),
-            requote_steps: None,
-            min_action_gap_ms: None,
-        };
+        let first = first_doc();
         assert_eq!(w.step(bytes(DOC)), Some(Note::Accepted(first)));
         assert_eq!(w.step(bytes(DOC)), None);
         // Another content of the same seq and numbers.
@@ -533,13 +625,7 @@ mod tests {
         assert_eq!(reader.latest(), None);
         put(&path, DOC.as_bytes());
         wait_for("the document", || reader.latest().is_some());
-        let first = Published {
-            version: 1,
-            seq: 7,
-            numbers: doc_numbers(),
-            requote_steps: None,
-            min_action_gap_ms: None,
-        };
+        let first = first_doc();
         assert_eq!(reader.latest(), Some(first));
         assert_eq!(reader.drain(), vec![Note::Accepted(first)]);
         put(&path, b"{\"seq\": 8, \"bid\": ");
@@ -558,34 +644,41 @@ mod tests {
 
     #[test]
     fn the_steer_lines_carry_the_seq_and_the_reason() {
-        let p = Published {
-            version: 1,
-            seq: 7,
-            numbers: doc_numbers(),
-            requote_steps: None,
-            min_action_gap_ms: None,
-        };
+        let p = first_doc();
         let cfg = config::parse(include_str!("../config/ladder.toml")).expect("the ladder example");
         assert_eq!((cfg.requote_steps, cfg.min_action_gap_ms), (2, 2_000));
-        let line = |requote_steps: u32, min_action_gap_ms: u64| {
+        let line = |requote_steps: u32, min_action_gap_ms: u64, range: Value| {
             json!({
                 "ts": 5, "kind": "steer", "seq": 7,
                 "bid": {"near": 1, "far": 8, "tilt": 10000, "count": 4, "budget": 2.5},
                 "ask": {"near": 1, "far": 8, "tilt": 10000, "count": 4, "budget": 0.08},
                 "requote_steps": requote_steps, "min_action_gap_ms": min_action_gap_ms,
+                "range": range,
             })
         };
-        assert_eq!(steer_line(5, &p, &cfg), line(2, 2_000));
+        let no_limit = || json!({"min": null, "max": null});
+        assert_eq!(steer_line(5, &p, &cfg), line(2, 2_000, no_limit()));
         let steps = Published {
             requote_steps: Some(3),
             ..p
         };
-        assert_eq!(steer_line(5, &steps, &cfg), line(3, 2_000));
+        assert_eq!(steer_line(5, &steps, &cfg), line(3, 2_000, no_limit()));
         let gap = Published {
             min_action_gap_ms: Some(0),
             ..p
         };
-        assert_eq!(steer_line(5, &gap, &cfg), line(2, 0));
+        assert_eq!(steer_line(5, &gap, &cfg), line(2, 0, no_limit()));
+        let range = Published {
+            range: Range {
+                min: Some(56_000_000_000),
+                max: None,
+            },
+            ..p
+        };
+        assert_eq!(
+            steer_line(5, &range, &cfg),
+            line(2, 2_000, json!({"min": 56.0, "max": null}))
+        );
         assert_eq!(
             refused_line(5, "r"),
             json!({"ts": 5, "kind": "steer_refused", "reason": "r"})

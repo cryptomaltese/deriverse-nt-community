@@ -49,6 +49,14 @@
   answer: a mass cancel and every other list take the lesser of it and the config's. A change of
   either is a new version, and the `steer` event has the two values in force.
 
+- **`examples/quoter`: the steer file takes a price `range`**, `{"min": <USD>, "max": <USD>}`, it
+  and each of its prices optional. Fair value nearer to a limit than the nearest level suspends the
+  ladder with one mass cancel; it is sent again once fair value is as far inside as the farthest
+  level (with one level, `requote_steps` further than it). The range moves no quote and takes none
+  out. Events `range_pause` and `range_resume`; `range` in the `steer` event; `range_pauses` in the
+  summary's `ladder`. In the API: the module `range`, `pause::Kinds::range`,
+  `steer::Published::range`; `steer::parse_steer` returns a `Published`.
+
 - **`examples/quoter`: the config keys `commitment` and `data_commitment`**, each `processed`,
   `confirmed` or `finalized`, `confirmed` when absent; any other word refuses the config, naming
   the key. `commitment` is the execution client's `commitment`, given to the execution client of

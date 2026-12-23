@@ -32,6 +32,7 @@ pub mod oneshot;
 pub mod pause;
 pub mod price;
 pub mod quoter;
+pub mod range;
 pub mod rebalance;
 pub mod reference;
 pub mod requote;

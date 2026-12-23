@@ -53,6 +53,7 @@ use crate::runlog::RunLog;
 use crate::side::{inflight_timed_out, most_refused_in_row, SideState};
 use crate::start::{basis_bps, basis_sane, start_step, Ready, StartStep};
 use crate::steer::{range_usd, refused_line, steer_line, Note, SteerReader};
+use crate::stop_after::{count_file, StopAfter, Tally};
 use crate::stops::{stop_reason, Limits, PnlHistory, State, StopReason};
 use crate::tuning::Tuning;
 
@@ -320,6 +321,8 @@ struct Ladder {
     /// The range's suspension, and its starts.
     range: RangePause,
     range_pauses: u64,
+    /// What the fills traded of the total amounts in force.
+    tally: Tally,
     /// Mass cancels refused in a row: a covered order's cancel and a list
     /// resolved with an order landed end the row.
     cancel_refused_in_row: u32,
@@ -329,7 +332,7 @@ struct Ladder {
 }
 
 impl Ladder {
-    fn new(cfg: LadderConfig) -> Self {
+    fn new(cfg: LadderConfig, tally: Tally) -> Self {
         Self {
             cfg,
             list: ListState::default(),
@@ -342,6 +345,7 @@ impl Ladder {
             steer_refused: 0,
             range: RangePause::default(),
             range_pauses: 0,
+            tally,
             cancel_refused_in_row: 0,
             part_since: None,
         }
@@ -360,6 +364,7 @@ impl Ladder {
                     requote_steps,
                     gap_ms,
                     range: p.range,
+                    stop_after: p.stop_after,
                 }
             }
             None => InForce {
@@ -369,6 +374,7 @@ impl Ladder {
                 requote_steps: cfg.requote_steps,
                 gap_ms: cfg.min_action_gap_ms,
                 range: Range::default(),
+                stop_after: None,
             },
         }
     }
@@ -376,7 +382,8 @@ impl Ladder {
 
 /// What one decision of the ladder mode reads, all of one version: the
 /// numbers, their `version` (0: the config's), their steer `seq` (none: the
-/// config's), the `requote_steps` and `min_action_gap_ms`, and the range.
+/// config's), the `requote_steps` and `min_action_gap_ms`, the range, and the
+/// total amounts.
 #[derive(Clone, Copy, Debug)]
 struct InForce {
     numbers: Numbers,
@@ -385,6 +392,7 @@ struct InForce {
     requote_steps: u32,
     gap_ms: u64,
     range: Range,
+    stop_after: Option<StopAfter>,
 }
 
 pub struct Quoter {
@@ -444,12 +452,14 @@ pub struct QuoterArgs {
     pub interrupt: Arc<AtomicBool>,
     pub outcome: Rc<RefCell<Outcome>>,
     pub log: RunLog,
+    /// Ladder mode: the count a run goes on from (`stop_after::saved`).
+    pub count: Tally,
 }
 
 impl Quoter {
     pub fn new(core: StrategyCore, a: QuoterArgs) -> Self {
         let requote_by = a.cfg.requote_by;
-        let ladder = a.cfg.ladder.clone().map(Ladder::new);
+        let ladder = a.cfg.ladder.clone().map(|c| Ladder::new(c, a.count));
         Self {
             core,
             mode: if a.dry_run {
@@ -1044,6 +1054,11 @@ impl Quoter {
             };
             return self.stop(reason, Some(detail));
         }
+        // Ladder mode: a lost write of the count of the total amounts.
+        if self.log.replace_lost() {
+            let detail = "the count of the total amounts could not be written to its file";
+            return self.stop(StopReason::CountUnsaved, Some(detail.to_owned()));
+        }
 
         // R or the venue quote stale.
         let ref_age = r.map(|r| r.age_s(now));
@@ -1066,8 +1081,12 @@ impl Quoter {
             Edge::Steady => {}
         }
 
-        // Ladder mode: the range, under what this decision reads.
+        // Ladder mode: the total amounts and the range, under what this
+        // decision reads.
         let in_force = self.ladder.as_ref().map(|l| l.in_force(&self.cfg));
+        if let Some(i) = in_force {
+            self.on_tally(now, |t| t.take(i.stop_after));
+        }
         let range_edge = in_force.map_or(Edge::Steady, |i| self.range_edge(now, &i));
 
         // The suspensions that began on this decision: one mass cancel;
@@ -1132,6 +1151,34 @@ impl Quoter {
         edge
     }
 
+    /// Ladder mode: `f` on the count of the total amounts, and its line when
+    /// it changed the count.
+    fn on_tally<T>(&mut self, now: u64, f: impl FnOnce(&mut Tally) -> T) -> Option<T> {
+        let l = self.ladder.as_mut()?;
+        let before = l.tally;
+        let out = f(&mut l.tally);
+        if l.tally != before {
+            self.write_tally(now);
+        }
+        Some(out)
+    }
+
+    /// Ladder mode: the count's line, once there is a count: an event and,
+    /// in `run`, the count's file.
+    fn write_tally(&mut self, now: u64) {
+        let live = self.live();
+        let Some(l) = self.ladder.as_ref() else {
+            return;
+        };
+        let file = l.cfg.steer_file.as_deref().filter(|_| live).map(count_file);
+        if let Some(line) = l.tally.line(now) {
+            if let Some(path) = file {
+                self.log.replace(&path, &line);
+            }
+            self.event(line);
+        }
+    }
+
     /// The ladder mode's decision under `i`: the ladder drawn around F, the
     /// gate, then the list state's action (README, "Ladder mode").
     fn quote_ladder(&mut self, now: u64, i: &InForce) -> anyhow::Result<()> {
@@ -1155,8 +1202,14 @@ impl Quoter {
             sol: self.account_sol().unwrap_or(0),
             usdc: self.account_usdc_raw().unwrap_or(0),
         });
+        let centre = to_raw(f);
+        let counts = [numbers.bid.count, numbers.ask.count];
+        let funds = |k: usize, left: i64| ladder_mode::funds_one(centre, &numbers, k, left);
+        let left = self
+            .on_tally(now, |t| t.judge(counts, funds))
+            .unwrap_or_default();
         let mut d = ladder_mode::draw_ladder(&Inputs {
-            centre: to_raw(f),
+            centre,
             venue_bid: venue.bid,
             venue_ask: venue.ask,
             venue_bid_size: venue.bid_size,
@@ -1169,6 +1222,7 @@ impl Quoter {
                 half_width: self.cfg.band,
             },
             balances,
+            left,
             numbers,
         });
         let changed = |l: &&mut Ladder| l.draw_error_last != d.error;
@@ -1197,10 +1251,19 @@ impl Quoter {
         }
         ladder_mode::withhold(&mut d, admit);
         let config_ns = self.cfg.min_action_gap_ms * 1_000_000;
+        // An order of dry-run's ladder is not in the cache: nothing left.
+        let leaves = |id: &ClientOrderId| {
+            let cache = self.cache();
+            cache.order(id).map_or(0, |o| nano(o.leaves_qty().as_f64()))
+        };
         let Some(act) = self.ladder.as_ref().map(|l| {
+            let rests = l.list.rests(leaves);
+            let over = [BID, ASK]
+                .into_iter()
+                .any(|k| left[k].is_some_and(|may| rests[k] > may));
             let gap_ns = l
                 .list
-                .gap_ns(&d, version, admit, config_ns, gap_ms * 1_000_000);
+                .gap_ns(&d, version, admit, over, config_ns, gap_ms * 1_000_000);
             l.list.act(now, &d, version, admit, requote_steps, gap_ns)
         }) else {
             return Ok(());
@@ -1862,6 +1925,10 @@ impl Quoter {
         if let Err(p) = caught(|| self.write_equity(now)) {
             failed("the equity line", p);
         }
+        // A lost write of the count, once more.
+        if self.log.replace_lost() {
+            self.write_tally(now);
+        }
         match caught(|| self.summary(now, &reason, detail.as_deref())) {
             Ok(summary) => self.outcome.borrow_mut().summary = Some(summary),
             Err(p) => failed("the summary", p),
@@ -2235,6 +2302,7 @@ impl Quoter {
             if let Some(ladder) = self.ladder.as_mut() {
                 ladder.list.fill_booked();
             }
+            self.on_tally(now, |t| t.fill(side, qty, px));
         }
         // Horizons count from the fill's own time when it is plausible (not
         // ahead of the clock, at most `FILL_TS_TRUST_NS` behind it), else

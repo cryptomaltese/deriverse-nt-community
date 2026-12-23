@@ -1121,6 +1121,7 @@ mod tests {
                 sol: 661_000_000,
                 usdc: 113_250_000,
             }),
+            left: [None; 2],
             numbers,
         });
         let quote = |side: u8, price: f64, size: i64| Quote {

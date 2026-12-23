@@ -73,6 +73,7 @@ use deriverse_quoter::reference::{
 use deriverse_quoter::run::{strategy_core, QUOTER_ID};
 use deriverse_quoter::runlog::{RunLog, Writer};
 use deriverse_quoter::steer::parse_steer;
+use deriverse_quoter::stop_after::{count_file, saved, Tally};
 
 use common::{
     account_id, confirmed_status, mass_replace_lines, program_data_lines,
@@ -507,6 +508,8 @@ async fn stage_full(
     let run_dir = log.dir().to_path_buf();
     let interrupt = Arc::new(AtomicBool::new(false));
     let outcome = Rc::new(RefCell::new(Outcome::default()));
+    let steer_file = cfg.ladder.as_ref().and_then(|l| l.steer_file.as_deref());
+    let count = steer_file.map_or_else(Tally::default, |p| saved(&count_file(p)).expect("a count"));
     node.add_strategy(Quoter::new(
         strategy_core(QUOTER_ID),
         QuoterArgs {
@@ -520,6 +523,7 @@ async fn stage_full(
             interrupt: interrupt.clone(),
             outcome: outcome.clone(),
             log,
+            count,
         },
     ))
     .expect("strategy");
@@ -1314,6 +1318,7 @@ fn drawn(cfg: &Config, f: f64, inventory: i64, balances: Option<Balances>) -> Ve
             half_width: cfg.band,
         },
         balances,
+        left: [None; 2],
         numbers: ladder.numbers,
     });
     assert!(d.crossing.is_empty() && d.dropped.is_empty(), "{d:?}");
@@ -2334,6 +2339,354 @@ async fn ladder_a_new_version_between_the_range_s_two_lines_resumes() {
     assert_eq!(summary["ladder"]["steer_versions"], 2);
 }
 
+/// A steer document of one ask of 0.06 SOL on level 1 and no bid, `seq` and
+/// the `stop_after` given.
+fn one_ask(seq: u64, stop_after: &str) -> Vec<u8> {
+    format!(
+        "{{\"seq\": {seq}, \"stop_after\": {stop_after},\n\
+         \"bid\": {{\"near\": 1, \"far\": 1, \"tilt\": 10000, \"count\": 0, \"budget\": 4.8}},\n\
+         \"ask\": {{\"near\": 1, \"far\": 1, \"tilt\": 10000, \"count\": 1, \"budget\": 0.06}}}}"
+    )
+    .into_bytes()
+}
+
+/// The one ask of [`one_ask`] at `R0` when its budget is `size` nano-SOL.
+fn the_ask(cfg: &Config, inventory: i64, size: i64) -> Vec<Quote> {
+    let mut cfg = cfg.clone();
+    let mut numbers = parse_steer(&one_ask(1, "null"))
+        .expect("a document")
+        .numbers;
+    numbers.ask.budget = size;
+    cfg.ladder.as_mut().expect("a ladder config").numbers = numbers;
+    let quotes = drawn(&cfg, R0, inventory, Some(WALLET));
+    assert_eq!(quotes.iter().map(|q| q.size).collect::<Vec<_>>(), [size]);
+    quotes
+}
+
+/// The run's `stop_after` events: each `(id, sol, sold, used_up.ask, done)`.
+fn counts_of(run_dir: &Path) -> Vec<Value> {
+    events_of(run_dir, "stop_after")
+        .iter()
+        .map(|e| json!([e["id"], e["sol"], e["sold"], e["used_up"]["ask"], e["done"]]))
+        .collect()
+}
+
+/// The count's file holds one line, the run's last `stop_after` event.
+fn file_is_the_last_count(steer_file: &Path, run_dir: &Path) {
+    let text = std::fs::read_to_string(count_file(steer_file)).expect("the count's file");
+    let line: Value = serde_json::from_str(&text).expect("one JSON line");
+    assert_eq!(Some(&line), events_of(run_dir, "stop_after").last());
+}
+
+/// List A rests; a steer document of one ask of 0.06 SOL that may sell 0.05
+/// in all: list B, one ask of 0.05. Its whole fill leaves nothing to sell:
+/// done, and no list. The same count with 0.1 SOL: list C, one ask of the
+/// 0.05 left.
+#[tokio::test(start_paused = true)]
+async fn ladder_a_side_that_sold_its_total_amount_rests_nothing_until_it_has_more() {
+    let _one_node = ONE_NODE.lock().await;
+    let test = "ladder-stop-after";
+    let (cfg, steer_file, _) = steered_by(test, ladder_config(""));
+    let a = placed(&drawn(&cfg, R0, SOL0, Some(WALLET)), 801);
+    let b = placed(&the_ask(&cfg, SOL0, Q), 811);
+    let hit = b[0];
+    let sol1 = SOL0 - Q;
+    let c = placed(&the_ask(&cfg, sol1, Q), 821);
+    let sends = vec![
+        SendScript::confirmed(905, mass_replace_lines(65, 0, &[], &a, 5_001)),
+        SendScript::confirmed(915, mass_replace_lines(65, 0, &taken_off(&a), &b, 5_020)),
+        SendScript::confirmed(925, mass_replace_lines(65, 0, &[], &c, 5_040)),
+        SendScript::confirmed(935, ladder_cancel_logs(&c, 5_050)),
+    ];
+    let (mut node, mut run) = stage(test, cfg, sends).await;
+    let ts0 = realtime_ns();
+
+    let ran = play(&mut node, async {
+        first_list_rests(&run, ts0, 6).await;
+        rests(&run.venue, 906, 5_014, &a, SOL0);
+        put(&steer_file, &one_ask(1, "{\"id\": 1, \"sol\": 0.05}"));
+        assert!(
+            decide_until_real(|| each_had(&run.seen, 6, 1, "Accepted")).await,
+            "list B rests"
+        );
+        rests(&run.venue, 916, 5_029, &b, SOL0);
+        let swap = swap_logs_on(1, hit.0, hit.3, hit.2, 5_030);
+        run.venue.lands("SWAP-ASK", 918, &swap);
+        rests(&run.venue, 919, 5_033, &[], sol1);
+        run.venue.hints("SWAP-ASK", 918, &swap);
+        assert!(
+            until(|| each_had(&run.seen, 6, 1, "Filled")).await,
+            "B's ask filled"
+        );
+        decide_twenty_real().await;
+        assert_eq!(all_orders(&run.seen).len(), 7, "no list once sold");
+        put(&steer_file, &one_ask(2, "{\"id\": 1, \"sol\": 0.1}"));
+        assert!(
+            decide_until_real(|| each_had(&run.seen, 7, 1, "Accepted")).await,
+            "list C rests"
+        );
+        rests(&run.venue, 926, 5_043, &c, sol1);
+        interrupt_and_exit(&run).await;
+        rests(&run.venue, 936, 5_052, &[], sol1);
+    })
+    .await;
+    ran.expect("node run");
+    let summary = ended(node, &mut run);
+    let run_dir = &run.run_dir;
+
+    let quotes: Vec<Vec<Quote>> = events_of(run_dir, "ladder")
+        .iter()
+        .map(line_quotes)
+        .collect();
+    assert_eq!(quotes, [quotes_of(&a), quotes_of(&b), quotes_of(&c)]);
+    assert_eq!(
+        counts_of(run_dir),
+        [
+            json!([1, 0.05, 0.0, false, false]),
+            json!([1, 0.05, 0.05, false, false]),
+            json!([1, 0.05, 0.05, true, true]),
+            json!([1, 0.1, 0.05, true, true]),
+            json!([1, 0.1, 0.05, false, false]),
+        ]
+    );
+    let last = events_of(run_dir, "stop_after").pop().expect("an event");
+    let got = (hit.3 as f64 * Q as f64 / 1e12).round() / 1e6;
+    assert_eq!((&last["got"], &last["paid"]), (&json!(got), &json!(0.0)));
+    file_is_the_last_count(&steer_file, run_dir);
+    assert_eq!(summary["reason"], "interrupted");
+    assert_eq!(summary["sell"]["fills"], 1);
+    assert_eq!(summary["mass_cancels"], 1);
+}
+
+/// The config's `min_action_gap_ms` is 0. List A rests; a steer document of
+/// one bid and one ask of 0.06 SOL that may sell 0.06 in all, with a gap of a
+/// day: list B. A fill of 0.05 of the ask leaves 0.01, under one minimum
+/// order: list C, the bid alone, without waiting that gap.
+#[tokio::test(start_paused = true)]
+async fn ladder_a_side_used_up_leaves_the_book_without_waiting_the_steered_gap() {
+    let _one_node = ONE_NODE.lock().await;
+    let test = "ladder-stop-after-gap";
+    let (cfg, steer_file, _) = steered_by(test, ladder_config(""));
+    let doc = "{\"seq\": 1, \"min_action_gap_ms\": 86400000,\n\
+         \"stop_after\": {\"id\": 1, \"sol\": 0.06},\n\
+         \"bid\": {\"near\": 1, \"far\": 1, \"tilt\": 10000, \"count\": 1, \"budget\": 4.8},\n\
+         \"ask\": {\"near\": 1, \"far\": 1, \"tilt\": 10000, \"count\": 1, \"budget\": 0.06}}";
+    let mut steered = cfg.clone();
+    let numbers = parse_steer(doc.as_bytes()).expect("a document").numbers;
+    steered.ladder.as_mut().expect("a ladder config").numbers = numbers;
+    let a = placed(&drawn(&cfg, R0, SOL0, Some(WALLET)), 801);
+    let b = placed(&drawn(&steered, R0, SOL0, Some(WALLET)), 811);
+    assert_eq!(b.iter().map(|o| o.1).collect::<Vec<_>>(), [0, 1]);
+    let hit = b[1];
+    let left = [b[0], (hit.0, hit.1, hit.2 - Q, hit.3)];
+    let c = [(821, b[0].1, b[0].2, b[0].3)];
+    let sol1 = SOL0 - Q;
+    let sends = vec![
+        SendScript::confirmed(905, mass_replace_lines(65, 0, &[], &a, 5_001)),
+        SendScript::confirmed(915, mass_replace_lines(65, 0, &taken_off(&a), &b, 5_020)),
+        SendScript::confirmed(925, mass_replace_lines(65, 0, &taken_off(&left), &c, 5_040)),
+        SendScript::confirmed(935, ladder_cancel_logs(&c, 5_050)),
+    ];
+    let (mut node, mut run) = stage(test, cfg, sends).await;
+    let ts0 = realtime_ns();
+
+    let ran = play(&mut node, async {
+        first_list_rests(&run, ts0, 6).await;
+        rests(&run.venue, 906, 5_014, &a, SOL0);
+        put(&steer_file, doc.as_bytes());
+        assert!(
+            decide_until_real(|| each_had(&run.seen, 6, 2, "Accepted")).await,
+            "list B rests"
+        );
+        rests(&run.venue, 916, 5_031, &b, SOL0);
+        let swap = swap_logs_on(1, hit.0, hit.3, Q, 5_032);
+        run.venue.lands("SWAP-ASK", 918, &swap);
+        rests(&run.venue, 919, 5_035, &left, sol1);
+        run.venue.hints("SWAP-ASK", 918, &swap);
+        assert!(
+            decide_until_real(|| each_had(&run.seen, 8, 1, "Accepted")).await,
+            "list C rests"
+        );
+        rests(&run.venue, 926, 5_044, &c, sol1);
+        interrupt_and_exit(&run).await;
+        rests(&run.venue, 936, 5_052, &[], sol1);
+    })
+    .await;
+    ran.expect("node run");
+    let summary = ended(node, &mut run);
+    let run_dir = &run.run_dir;
+
+    assert_eq!(triggers(run_dir), ["nothing_rests", "numbers", "closed"]);
+    let last = events_of(run_dir, "ladder").pop().expect("a list");
+    assert_eq!(line_quotes(&last), quotes_of(&c));
+    assert_eq!(
+        counts_of(run_dir),
+        [
+            json!([1, 0.06, 0.0, false, false]),
+            json!([1, 0.06, 0.05, false, false]),
+            json!([1, 0.06, 0.05, true, false]),
+        ]
+    );
+    assert_eq!(summary["reason"], "interrupted");
+    assert_eq!(summary["ladder"]["lists"], 3);
+}
+
+/// List A rests; a steer document of one ask of 0.05 SOL that may sell 0.1 in
+/// all: list B. The count's file can then not be written: the ask's whole
+/// fill changes the count, and the run stops, saying so; the file holds the
+/// count from before the fill.
+#[tokio::test(start_paused = true)]
+async fn ladder_a_count_that_cannot_be_written_stops_the_run() {
+    let _one_node = ONE_NODE.lock().await;
+    let test = "ladder-stop-after-unsaved";
+    let (cfg, steer_file, _) = steered_by(test, ladder_config(""));
+    let a = placed(&drawn(&cfg, R0, SOL0, Some(WALLET)), 801);
+    let b = placed(&the_ask(&cfg, SOL0, Q), 811);
+    let hit = b[0];
+    let sends = vec![
+        SendScript::confirmed(905, mass_replace_lines(65, 0, &[], &a, 5_001)),
+        SendScript::confirmed(915, mass_replace_lines(65, 0, &taken_off(&a), &b, 5_020)),
+    ];
+    let (mut node, mut run) = stage(test, cfg, sends).await;
+    let ts0 = realtime_ns();
+    let file = count_file(&steer_file);
+
+    let ran = play(&mut node, async {
+        first_list_rests(&run, ts0, 6).await;
+        rests(&run.venue, 906, 5_014, &a, SOL0);
+        put(&steer_file, &one_ask(1, "{\"id\": 1, \"sol\": 0.05}"));
+        assert!(
+            decide_until_real(|| each_had(&run.seen, 6, 1, "Accepted")).await,
+            "list B rests"
+        );
+        rests(&run.venue, 916, 5_029, &b, SOL0);
+        assert!(decide_until_real(|| file.exists()).await, "a first count");
+        // The file is first written beside itself, where a directory now is.
+        let mut beside = file.clone().into_os_string();
+        beside.push(".tmp");
+        std::fs::create_dir(&beside).expect("the directory");
+        let swap = swap_logs_on(1, hit.0, hit.3, hit.2, 5_030);
+        run.venue.lands("SWAP-ASK", 918, &swap);
+        rests(&run.venue, 919, 5_033, &[], SOL0 - Q);
+        run.venue.hints("SWAP-ASK", 918, &swap);
+        assert!(
+            decide_until_real(|| run.outcome.borrow().done).await,
+            "the run stopped"
+        );
+    })
+    .await;
+    ran.expect("node run");
+    node.dispose();
+    drop(node);
+    assert!(!run.writer.close(Duration::from_secs(10)), "a write failed");
+    assert!(!run.writer.replaced());
+    let summary = run.outcome.borrow().summary.clone().expect("a summary");
+
+    assert_eq!(summary["reason"], "count_unsaved");
+    assert_eq!(summary["sell"]["fills"], 1);
+    let held = saved(&file).expect("a count").line(0).expect("a line");
+    assert_eq!((&held["id"], &held["sold"]), (&json!(1), &json!(0.0)));
+    let last = events_of(&run.run_dir, "stop_after").pop();
+    assert_eq!(last.expect("an event")["sold"], 0.05);
+}
+
+/// The count's file, of an earlier run, holds 0.03 SOL sold under id 1. A
+/// steer document of that id and 0.06 SOL: list B, one ask of the 0.03 left.
+/// Another id: list C, one ask of the whole 0.06.
+#[tokio::test(start_paused = true)]
+async fn ladder_a_run_goes_on_from_the_count_s_file_until_another_id() {
+    let _one_node = ONE_NODE.lock().await;
+    let test = "ladder-stop-after-saved";
+    // Beside the run's directory, which `stage` empties.
+    let (cfg, steer_file, _) = steered_by("ladder-stop-after-saved-steer", ladder_config(""));
+    let dir = steer_file.parent().expect("a directory");
+    let _ = std::fs::remove_dir_all(dir);
+    std::fs::create_dir_all(dir).expect("the directory");
+    let earlier = "{\"id\": 1, \"paid\": 0, \"got\": 2.3, \"bought\": 0, \"sold\": 0.03}";
+    put(&count_file(&steer_file), earlier.as_bytes());
+    let a = placed(&drawn(&cfg, R0, SOL0, Some(WALLET)), 801);
+    let b = placed(&the_ask(&cfg, SOL0, 30_000_000), 811);
+    let c = placed(&the_ask(&cfg, SOL0, 60_000_000), 821);
+    let sends = vec![
+        SendScript::confirmed(905, mass_replace_lines(65, 0, &[], &a, 5_001)),
+        SendScript::confirmed(915, mass_replace_lines(65, 0, &taken_off(&a), &b, 5_020)),
+        SendScript::confirmed(925, mass_replace_lines(65, 0, &taken_off(&b), &c, 5_040)),
+        SendScript::confirmed(935, ladder_cancel_logs(&c, 5_050)),
+    ];
+    let (mut node, mut run) = stage(test, cfg, sends).await;
+    let ts0 = realtime_ns();
+
+    let ran = play(&mut node, async {
+        first_list_rests(&run, ts0, 6).await;
+        rests(&run.venue, 906, 5_014, &a, SOL0);
+        put(&steer_file, &one_ask(1, "{\"id\": 1, \"sol\": 0.06}"));
+        assert!(
+            decide_until_real(|| each_had(&run.seen, 6, 1, "Accepted")).await,
+            "list B rests"
+        );
+        rests(&run.venue, 916, 5_029, &b, SOL0);
+        put(&steer_file, &one_ask(2, "{\"id\": 2, \"sol\": 0.06}"));
+        assert!(
+            decide_until_real(|| each_had(&run.seen, 7, 1, "Accepted")).await,
+            "list C rests"
+        );
+        rests(&run.venue, 926, 5_044, &c, SOL0);
+        interrupt_and_exit(&run).await;
+        rests(&run.venue, 936, 5_052, &[], SOL0);
+    })
+    .await;
+    ran.expect("node run");
+    let summary = ended(node, &mut run);
+    let run_dir = &run.run_dir;
+
+    let quotes: Vec<Vec<Quote>> = events_of(run_dir, "ladder")
+        .iter()
+        .map(line_quotes)
+        .collect();
+    assert_eq!(quotes, [quotes_of(&a), quotes_of(&b), quotes_of(&c)]);
+    assert_eq!(
+        counts_of(run_dir),
+        [
+            json!([1, 0.06, 0.03, false, false]),
+            json!([2, 0.06, 0.0, false, false]),
+        ]
+    );
+    file_is_the_last_count(&steer_file, run_dir);
+    assert_eq!(summary["reason"], "interrupted");
+}
+
+/// Dry-run under a steer document with a total amount: the ladder is drawn
+/// within it, and the count's file, a run's, is not written.
+#[tokio::test(start_paused = true)]
+async fn ladder_a_dry_run_does_not_write_the_count_s_file() {
+    let _one_node = ONE_NODE.lock().await;
+    let test = "ladder-stop-after-dry-run";
+    let (cfg, steer_file, _) = steered_by(test, ladder_config(""));
+    let ask = the_ask(&cfg, cfg.target, Q);
+    let engine = LiveExecutionEngineConfig::default();
+    let risk = LiveRiskEngineConfig::default();
+    let reference = Box::new(HyperliquidPerp::sol());
+    let (mut node, mut run) =
+        stage_full(test, cfg, Vec::new(), engine, risk, true, reference).await;
+    let ts0 = realtime_ns();
+
+    let ran = play(&mut node, async {
+        reference_at_r0(&run, ts0).await;
+        put(&steer_file, &one_ask(1, "{\"id\": 1, \"sol\": 0.05}"));
+        decide_twenty_real().await;
+        interrupt_and_exit(&run).await;
+    })
+    .await;
+    ran.expect("node run");
+    ended(node, &mut run);
+    let run_dir = &run.run_dir;
+
+    let ladders = events_of(run_dir, "ladder");
+    assert_eq!(ladders.last().map(line_quotes), Some(ask));
+    assert_eq!(counts_of(run_dir), [json!([1, 0.05, 0.0, false, false])]);
+    assert!(!count_file(&steer_file).exists());
+}
+
 /// The config's `min_action_gap_ms` is 0. List A rests, and a steer document
 /// of the config's numbers has a gap of a day; R moves past
 /// `pause_move_bps`, and the pause's mass cancel is refused at its send:
@@ -2803,6 +3156,7 @@ async fn ladder_a_bid_at_our_own_ask_alone_at_the_touch_is_not_taken_out_as_cros
             half_width: cfg.band,
         },
         balances: Some(WALLET),
+        left: [None; 2],
         numbers: ladder.numbers,
     });
     assert!(d.crossing.is_empty() && d.dropped.is_empty(), "{d:?}");

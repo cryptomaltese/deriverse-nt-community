@@ -44,7 +44,7 @@ commitment = "confirmed"           # run: the execution client's commitment, the
 data_commitment = "confirmed"      # dry-run and run: the data client's commitment (its quotes)
 
 [ladder]
-steer_file = "steer.json"  # a JSON file of the same numbers, a seq and, optionally, requote_steps, min_action_gap_ms and a price range, read while the quoter runs; its last valid content is in force; absent, the numbers below
+steer_file = "steer.json"  # a JSON file of the same numbers, a seq and, optionally, requote_steps, min_action_gap_ms, a price range and total amounts, read while the quoter runs; its last valid content is in force; absent, the numbers below
 steer_poll_ms = 100        # how often the steer file is read, ms (10 to 60000)
 
 [ladder.bid]

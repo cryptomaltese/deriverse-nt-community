@@ -1,8 +1,9 @@
 //! The ladder mode's drawing at a decision: each side's budget capped by the
-//! band and by half the account's balance, the ladder drawn as the `draw`
-//! command draws it around the fair price (a capped side with a quote under
-//! its minimum at a lower count), then the quotes at or through the venue's
-//! opposite touch, and those of a side the gate withholds, taken out; and
+//! band, by half the account's balance and by what is left of its total
+//! amount, the ladder drawn as the `draw` command draws it around the fair
+//! price (a capped side with a quote under its minimum at a lower count), then
+//! the quotes at or through the venue's opposite touch, and those of a side
+//! the gate withholds, taken out; and
 //! the `ladder` event of a list. Raw units as [`ladder`]'s. README, "Ladder
 //! mode".
 
@@ -17,7 +18,7 @@ use crate::config::{Numbers, MIN_QTY_SOL};
 use crate::fair::only_own;
 use crate::gate::Admit;
 use crate::inventory::Band;
-use crate::ladder::{self, DrawError, Quote, Side, Venue, ASK, BID};
+use crate::ladder::{self, DrawError, Drawn, Quote, Side, Venue, ASK, BID};
 use crate::ladder_list::Trigger;
 use crate::price::from_raw;
 
@@ -35,7 +36,8 @@ pub struct Balances {
 /// touch as last seen and the size at each side of it (nano-SOL), each
 /// side's nearest resting quote of the strategy (price, remaining quantity
 /// in nano-SOL; none in dry-run), the inventory and its band (nano-SOL), the
-/// balances (none: no balance cap), and the numbers in force.
+/// balances (none: no balance cap), what each side, bid then ask, may still
+/// trade (10⁻⁶ USDC, nano-SOL; none: no limit), and the numbers in force.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Inputs {
     pub centre: i64,
@@ -48,6 +50,7 @@ pub struct Inputs {
     pub inventory: i64,
     pub band: Band,
     pub balances: Option<Balances>,
+    pub left: [Option<i64>; 2],
     pub numbers: Numbers,
 }
 
@@ -86,7 +89,8 @@ pub fn ladder_venue(centre: i64) -> Venue {
 /// the band's lower edge, max(0, I − (T − W)); the bid's at the room below
 /// its upper edge, max(0, T + W − I), priced at the far bid level's grid
 /// price on `step` (0 when that price is ≤ 0, or the bid's count is 0); each
-/// at half its currency's balance when there are balances.
+/// at half its currency's balance when there are balances, and at what the
+/// side may still trade when that is limited.
 #[must_use]
 pub fn caps(i: &Inputs, step: i64) -> [i64; 2] {
     let (bid, ask) = (i.numbers.bid, i.numbers.ask);
@@ -106,8 +110,40 @@ pub fn caps(i: &Inputs, step: i64) -> [i64; 2] {
         bid_cap = bid_cap.min(half(b.usdc));
         ask_cap = ask_cap.min(half(b.sol));
     }
+    let [bid_left, ask_left] = i.left.map(|l| l.map_or(i128::MAX, i128::from));
     // Each at most its budget, an `i64`.
-    [bid_cap as i64, ask_cap as i64]
+    [bid_cap.min(bid_left) as i64, ask_cap.min(ask_left) as i64]
+}
+
+/// [`ladder::draw`] around `centre` on [`ladder_venue`], with the venue's step
+/// and minimum functions.
+fn draw(centre: i64, [bid, ask]: [Side; 2]) -> Result<Drawn, DrawError> {
+    let venue = ladder_venue(centre);
+    ladder::draw(
+        centre,
+        bid,
+        ask,
+        venue,
+        &spot_price_step_raw,
+        &instr0_min_qty_raw,
+    )
+}
+
+/// `sides` with side `k` alone, at `count` quotes.
+fn alone(sides: [Side; 2], k: usize, count: u32) -> [Side; 2] {
+    let mut alone = sides.map(|s| Side { count: 0, ..s });
+    alone[k].count = count;
+    alone
+}
+
+/// Whether `budget` funds one quote of side `k` (0 the bid, 1 the ask) of
+/// `numbers` around `centre`, at its nearest level; so too when no ladder can
+/// be drawn there.
+#[must_use]
+pub fn funds_one(centre: i64, numbers: &Numbers, k: usize, budget: i64) -> bool {
+    let mut one = alone([numbers.bid, numbers.ask], k, 1);
+    one[k].budget = budget;
+    draw(centre, one).map_or(true, |d| !d.quotes.is_empty())
 }
 
 /// The count side `k` (0 the bid, 1 the ask) of `sides`, the numbers at
@@ -116,38 +152,19 @@ pub fn caps(i: &Inputs, step: i64) -> [i64; 2] {
 /// `in_force` (its budget in force) and a quote of it is dropped; then the
 /// largest count below its own at which [`ladder::draw`] of the side alone
 /// drops none of its quotes, else 1 (where its one quote is dropped).
-fn count_drawn(
-    centre: i64,
-    sides: [Side; 2],
-    k: usize,
-    in_force: i64,
-    dropped: &[Quote],
-    venue: Venue,
-) -> u32 {
+fn count_drawn(centre: i64, sides: [Side; 2], k: usize, in_force: i64, dropped: &[Quote]) -> u32 {
     let side = if k == 0 { BID } else { ASK };
     let own = sides[k].count;
     if sides[k].budget >= in_force || !dropped.iter().any(|q| q.side == side) {
         return own;
     }
-    let funds = |count: u32| {
-        let mut alone = sides.map(|s| Side { count: 0, ..s });
-        alone[k].count = count;
-        ladder::draw(
-            centre,
-            alone[0],
-            alone[1],
-            venue,
-            &spot_price_step_raw,
-            &instr0_min_qty_raw,
-        )
-        .is_ok_and(|d| d.dropped.is_empty())
-    };
+    let funds =
+        |count: u32| draw(centre, alone(sides, k, count)).is_ok_and(|d| d.dropped.is_empty());
     (1..own).rev().find(|count| funds(*count)).unwrap_or(1)
 }
 
 /// The ladder of `i`: [`caps`] on the venue's step at the centre, then
-/// [`ladder::draw`] on [`ladder_venue`] with the venue's step and minimum
-/// functions, each side at [`count_drawn`], then each bid at or above the
+/// [`draw`], each side at [`count_drawn`], then each bid at or above the
 /// venue's ask and each ask at or below its bid moved to `crossing`, order
 /// kept. A side of the touch that holds only the strategy's own quote
 /// ([`only_own`]), which the list takes off first, is crossed only through:
@@ -161,28 +178,11 @@ pub fn draw_ladder(i: &Inputs) -> Drawing {
         budget: budgets[k],
         ..in_force[k]
     });
-    let draw = |s: [Side; 2]| {
-        ladder::draw(
-            i.centre,
-            s[0],
-            s[1],
-            venue,
-            &spot_price_step_raw,
-            &instr0_min_qty_raw,
-        )
-    };
-    let mut drawn = draw(sides);
+    let mut drawn = draw(i.centre, sides);
     let counts = match &drawn {
-        Ok(first) => [0, 1].map(|k| {
-            count_drawn(
-                i.centre,
-                sides,
-                k,
-                in_force[k].budget,
-                &first.dropped,
-                venue,
-            )
-        }),
+        Ok(first) => {
+            [0, 1].map(|k| count_drawn(i.centre, sides, k, in_force[k].budget, &first.dropped))
+        }
         Err(_) => sides.map(|s| s.count),
     };
     if counts != sides.map(|s| s.count) {
@@ -190,7 +190,7 @@ pub fn draw_ladder(i: &Inputs) -> Drawing {
             count: counts[k],
             ..sides[k]
         });
-        drawn = draw(sides);
+        drawn = draw(i.centre, sides);
     }
     let mut d = Drawing {
         centre: i.centre,
@@ -383,6 +383,7 @@ mod tests {
                 half_width: sol("500"),
             },
             balances: None,
+            left: [None; 2],
             numbers: Numbers { bid, ask },
         }
     }
@@ -441,6 +442,7 @@ mod tests {
                 half_width: sol("0.5"),
             },
             balances: None,
+            left: [None; 2],
             numbers: Numbers { bid, ask },
             ..inputs("55.002", bid, ask)
         };
@@ -497,6 +499,14 @@ mod tests {
             ..i
         };
         assert_eq!(caps(&i, 5_000_000), [40_830_140, 511_000_000]);
+        // What each side may still trade, where it is the least.
+        for (left, capped) in [
+            ([Some(40_000_000), None], [40_000_000, 511_000_000]),
+            ([None, Some(0)], [40_830_140, 0]),
+            ([Some(i64::MAX); 2], [40_830_140, 511_000_000]),
+        ] {
+            assert_eq!(caps(&Inputs { left, ..i }, 5_000_000), capped, "{left:?}");
+        }
         // The budget when it is the least.
         let small = Inputs {
             numbers: Numbers {
@@ -994,6 +1004,7 @@ mod tests {
                 half_width: sol("0.5"),
             },
             balances: None,
+            left: [None; 2],
             numbers,
             ..inputs("55.002", bid, ask)
         });

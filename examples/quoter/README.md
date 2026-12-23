@@ -272,13 +272,13 @@ as `ladder::check_numbers` gives them. A count of 0: no quote on that side.
 **Numbers in force.** The steer file's version in force once it has one, else
 the table's (version 0). The steer file (`steer_file`), a JSON document of
 `seq` (u64), `bid` and `ask`, each of the five fields above, and optionally
-`requote_steps`, `min_action_gap_ms` and `range` (Interfaces), is read by a
-thread of the quoter at the strategy's start and every `steer_poll_ms`. Per read, in
-this order: equal to the previous read, or no file → nothing; a read that
+`requote_steps`, `min_action_gap_ms`, `range` and `stop_after` (Interfaces), is
+read by a thread of the quoter at the strategy's start and every
+`steer_poll_ms`. Per read, in this order: equal to the previous read, or no file → nothing; a read that
 fails, more than the steer file's most bytes (Constants), a document not of
 that shape, numbers refused, `requote_steps` or `min_action_gap_ms` outside
-the config's bounds for its key, or a range refused → one refusal; the version in force's seq, numbers and
-optional fields → nothing; else the next version (1, 2, …) is in force. A
+the config's bounds for its key, or a range or an amount refused → one
+refusal; the version in force's seq, numbers and optional fields → nothing; else the next version (1, 2, …) is in force. A
 document that is not JSON of that shape is refused by its position and
 serde's category, never its text; a budget or an optional field refused names
 its key, never its value. The strategy reads the version in force under a
@@ -288,8 +288,9 @@ one are events: `steer` per version, `steer_refused` per refusal.
 **Settings in force.** In Ladder mode `requote_steps` and `min_action_gap_ms`
 are, each, the version in force's when it has the field, else the config's.
 The `min_action_gap_ms` in force holds only a list that redraws a resting
-ladder of the same version and the same gate answer; every other action of a
-decision takes the lesser of it and the config's.
+ladder of the same version and the same gate answer, no side of which rests
+more than it may (Total amounts); every other action of a decision takes the
+lesser of it and the config's.
 
 **Price range.** The version in force's `range`: `min` and `max` in USD, each
 optional (absent: no limit; the table has none), made raw to the nearest unit.
@@ -303,6 +304,46 @@ the last such decision and that one read the same version; else, and with no
 limit or no side with a count > 0, it does not. So a range under 2 · resume · σ
 wide, once it holds, holds until the next version.
 
+**Total amounts.** The version in force's `stop_after`: `id` (u64), `usdc`,
+the most the bids spend in all, and `sol`, the most the asks sell in all, each
+amount optional (absent, or no `stop_after`: no limit; the table has none) and
+made raw as a budget is. Refused: an amount not finite, ≤ 0 (once raw too), or
+above its side's most budget. The count: an id and four sums over the fills
+booked (Inventory) since it began, paid and got (price · quantity of the buys
+and of the sells, each fill's to the nearest raw USDC), bought and sold
+(quantity, SOL).
+
+- At each decision while trading, before the suspensions are read: a
+  `stop_after` whose id is not the count's begins a count of that id, its
+  sums 0. Any other version leaves the sums as they are. No fill is counted
+  before a first count.
+- Left: max(0, `usdc` − max(0, paid − got)) for the bids, max(0, `sol` −
+  max(0, sold − bought)) for the asks; no limit without the amount. So what
+  comes back is left again, and never more than the amount.
+- At A decision's step 1, a side with a count > 0 and an amount is used up
+  when what is left funds none of its quotes: Ladder at c of that side alone,
+  its count 1 and its budget what is left, gives no quote and is not refused.
+  While it has both
+  and the run goes on, it stays used up until more is left than when it was
+  found so. A side used up may rest 0, any other what is left. A side rests
+  what its resting orders trade when filled whole: the bids' Σ price ·
+  quantity left, rounded down to the raw USDC, the asks' Σ quantity left; in
+  `dry-run`, 0.
+- Done: a side has a count > 0, and each that has is used up. Nothing rests
+  then, and the run goes on: a version with more left or another id quotes
+  again.
+- The count's file, `<steer_file>.spent`, holds the last `stop_after` event
+  (Interfaces) of `run`, written at each change of the count, its amounts,
+  its sides used up or done, to `<steer_file>.spent.tmp`, renamed onto it.
+  `dry-run` and `run` read it before the node is built and go on from its id
+  and sums; without the file there is no count yet; a file that cannot be read
+  or is no count refuses the command (exit 2). `dry-run` does not write it.
+  A write of it lost (its queue full, or the write failed: Interfaces) with
+  no later one written stops the run (`count_unsaved`), which writes the event
+  and the file once more at its end. A run that dies, or whose last write is
+  lost, leaves out of the file's count the fills since the last one written,
+  and a run that dies those of the orders it left resting.
+
 **A decision**, while trading with no suspension, its numbers and settings
 those in force, of one version, which is the one Price range read:
 
@@ -311,7 +352,8 @@ those in force, of one version, which is the one Price range read:
    − (T − W)); the bid's at most ⌊max(0, T + W − I) · g_far / 10¹²⌋ in raw
    USDC (0 when the bid's count is 0 or g_far ≤ 0). In `run`, each is at most
    ⌊B / 2⌋, B the account's total balance of its currency (free plus
-   locked), raw; 0 when the node holds no such balance.
+   locked), raw; 0 when the node holds no such balance. Each is at most what
+   its side may rest (Total amounts).
 2. The ladder: Ladder at c of the capped numbers, with s = σ, z = 0.000001
    SOL, z_min = 0.02 SOL, d_a = 9, d_c = 6, σ the venue's step and m its
    minimum order (Constants), as `draw` draws it; a side whose capped budget
@@ -330,8 +372,9 @@ those in force, of one version, which is the one Price range read:
    out. A `gate` event as in Gate.
 5. Action. L = the list the resting ladder came from; gap, from the last list
    or mass cancel sent = the `min_action_gap_ms` in force when a quote is
-   left, an order of the resting ladder rests, and the version in force and
-   the gate's answer are L's; else the lesser of it and the config's.
+   left, an order of the resting ladder rests, no side rests more than it may
+   (Total amounts), and the version in force and the gate's answer are L's;
+   else the lesser of it and the config's.
    - A list in flight, or within the gap: none.
    - No quote left: one mass cancel when an order of the resting ladder is
      uncovered, else none.
@@ -383,6 +426,8 @@ mass cancel is refused at the first `OrderCancelRejected` or
 `OrderCancelDenied` (`INFLIGHT_TIMEOUT` aside) of an order of the resting
 ladder it covers, and then covers no order; an `OrderCanceled` of a covered
 order, and a list resolved with an order landed, end the row.
+`count_unsaved`, read after every other stop: a write of the count's file is
+lost (Total amounts).
 
 **Suspensions and exit.** The `range` suspension is one of Suspension starts,
 logged and counted as the others. A suspension's start sends its one mass cancel
@@ -474,8 +519,12 @@ working directory, holding:
   is the quote's), per change of the ladder's refusal
   (`no_ladder`: `reason`), per steer version (`steer`: `seq`, `bid`, `ask`,
   each side's five numbers, budgets in USDC and SOL, the `requote_steps` and
-  `min_action_gap_ms` in force under it, and `range`: `min` and `max` in USD,
-  null for no limit), per steer refusal (`steer_refused`: `reason`), and per
+  `min_action_gap_ms` in force under it, `range`: `min` and `max` in USD, null
+  for no limit, and `stop_after`: `id`, `usdc` and `sol`, null for none), per
+  steer refusal (`steer_refused`: `reason`), per change of the count
+  (`stop_after`: `id`, the amounts in force `usdc` and `sol` (null for no
+  limit), `paid` and `got` in USDC, `bought` and `sold` in SOL, `used_up`:
+  `bid` and `ask`, and `done`; Total amounts), and per
   start and end of the `range` suspension (`range_pause`, `range_resume`:
   `centre` in USD, `range`, `pause_steps` = near and `resume_steps` = resume,
   both null when no side has a count > 0);
@@ -526,7 +575,8 @@ working directory, holding:
 In Ladder mode, no decision enters `decisions`, the two shares or the three
 `*_live` counts.
 
-The strategy queues each line of the three `.jsonl` files into a bounded queue
+The strategy queues each line of the three `.jsonl` files, and each write of
+the count's file (Total amounts), into a bounded queue
 (the run log queue, Constants) and never waits on it; a writer thread writes
 and flushes each line. A full queue drops the line and counts it
 (`log_dropped`), and so does a write that fails. At the end the process waits
@@ -534,12 +584,16 @@ at most the writer wait (Constants) for the writer to write what is queued
 and flush (`log_flushed`: it did, and no write or
 flush failed).
 
-A `dry-run` or `run` whose config is refused writes the refusal to stderr and
-exits 2. The last stdout line of every other `dry-run` and `run` is
+A `dry-run` or `run` whose config or whose count's file is refused writes the
+refusal to stderr and exits 2. The last stdout line of every other `dry-run`
+and `run` is
 `QUOTER <reason> pnl_usd=<x> fills=<n>`, followed by ` log_dropped=<n>` when
-n > 0 and by ` summary=unwritten` when `summary.json` could not be written;
+n > 0, by ` summary=unwritten` when `summary.json` could not be written and by
+` count=unsaved` when the last write of the count's file is not in it (stderr
+names the file);
 exit 0 iff the reason is `duration` or `interrupted`, nothing is outstanding
-at the end, the node stopped clean and the summary was written. A run that
+at the end, the node stopped clean, the summary was written and the last write
+of the count's file, if any, is in it. A run that
 ends before its run directory or its node exists prints
 `QUOTER error pnl_usd=0 fills=0` and writes no summary.
 
@@ -603,10 +657,11 @@ SOL), every one required, refused as Numbers refuses them. With the table,
 other key is read as without it. The steer file is a JSON document of the
 same shape, `{"seq": <u64>, "bid": {near, far, tilt, count, budget}, "ask":
 {…}, "requote_steps": <u32>, "min_action_gap_ms": <u64>, "range": {"min":
-<USD>, "max": <USD>}}`, the last three and each price of `range` optional (null
-is absent), the first two of them within the bounds of the config's keys of
-those names, `range` as Price range says, every other field required, an
-unknown one refused.
+<USD>, "max": <USD>}, "stop_after": {"id": <u64>, "usdc": <USDC>, "sol":
+<SOL>}}`, the last four, each price of `range` and each amount of `stop_after`
+optional (null is absent), the first two of them within the bounds of the
+config's keys of those names, `range` as Price range says and `stop_after` as
+Total amounts says, every other field required, an unknown one refused.
 
 **Seams** (the library `deriverse_quoter`). A binary calls
 `run_cli(argv, Seams { reference, gate })`; `drv-quoter` passes
@@ -640,17 +695,20 @@ venue's; `DrawError` `TooManyQuotes(sum)`, `Tilt(t)`, `Levels { near, far }`,
 `shares(budget, n, tilt)`, its formulas; `check_numbers(bid, ask)`, its
 refusals that precede the levels.
 
-**Ladder mode** (the library's modules `ladder_mode`, `ladder_list`, `range`
-and `steer`; Ladder mode, above): `ladder_mode::draw_ladder(&Inputs) -> Drawing`
+**Ladder mode** (the library's modules `ladder_mode`, `ladder_list`, `range`,
+`stop_after` and `steer`; Ladder mode, above): `ladder_mode::draw_ladder(&Inputs) -> Drawing`
 (a decision's steps 1 to 3; `Inputs { centre, venue_bid, venue_ask,
 venue_bid_size, venue_ask_size, own_bid, own_ask, inventory, band, balances,
-numbers }`, `Drawing { centre, step, budgets, counts,
-quotes, dropped, crossing, withheld, error }`), `caps`, `nearest`, `withhold`,
+left, numbers }`, `left` what each side may rest, `Drawing { centre, step, budgets, counts,
+quotes, dropped, crossing, withheld, error }`), `caps`, `funds_one` (whether a
+budget funds one quote of a side), `nearest`, `withhold`,
 `level_of`, `grid_index` and `ladder_line` (the `ladder` event);
 `ladder_list::ListState` (List state; `act` gives step 5's `Act`: `None`,
 `MassCancel` or `Send(Trigger)`); `range::Range`, `range::Lines` (near and
-resume) and `range::RangePause` (`judge`: Price range); `steer::SteerReader` (the steer file's
-thread: `start(path, poll)`, `latest()`, `drain()`), `steer::parse_steer`,
+resume) and `range::RangePause` (`judge`: Price range); `stop_after::StopAfter`
+(the amounts and their id), `stop_after::Tally` (the count: `take`, `fill`,
+`left`, `judge`, `line`), `stop_after::count_file` and `stop_after::saved` (its
+file); `steer::SteerReader` (the steer file's thread: `start(path, poll)`, `latest()`, `drain()`), `steer::parse_steer`,
 `steer::read_steer`, `steer::Watch` (one read's rule); `config::Numbers`
 and `config::LadderConfig` (the table, validated).
 
@@ -694,13 +752,16 @@ With a `[ladder]` table (Ladder mode):
     size · price in USDC, the asks' Σ size in SOL.
 13. The node's thread reads no file for the steer file: its thread alone
     does.
-14. A steer file refused, or removed, changes neither the numbers, settings
-    and range in force nor what rests.
+14. A steer file refused, or removed, changes neither the numbers, settings,
+    range and amounts in force nor what rests.
 15. No quote of a list is at or through the venue's opposite touch as last
     seen but at a side of it that is the strategy's alone: every bid below
     a_v, or at a_v when that side is the strategy's alone; every ask above
     b_v, or at b_v when that side is the strategy's alone.
-16. Without a `[ladder]` table, no rule of Ladder mode applies: no list, no
+16. At the decision that sends a list, the bids' Σ size · price is at most
+    what the bids may still spend and the asks' Σ size what the asks may still
+    sell (Total amounts), over the fills booked by then.
+17. Without a `[ladder]` table, no rule of Ladder mode applies: no list, no
     steer file, and the run directory as without it.
 
 ## Constants
@@ -744,7 +805,7 @@ replace, cancel and mass cancel, fill reports, account state) is the root
 In: the five commands above on mainnet `WSOL-USDC.DERIVERSE`, Ladder mode of
 `dry-run` and `run`. Out: other instruments, perpetuals, deposits and
 withdrawals (a first deposit is `drv-setup init-deposit`), restart recovery of
-a run's state, any change to the adapter, a list sent while an earlier one is
+a run's state other than the count of Total amounts, any change to the adapter, a list sent while an earlier one is
 in flight, a rule that changes a ladder's numbers by itself.
 
 ## Build

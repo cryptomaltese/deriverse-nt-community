@@ -465,6 +465,16 @@ impl DeriverseDataClient {
         self.config.effective_program_version()
     }
 
+    /// The id of the venue's instrument `instr_id`, from the directory the
+    /// last `connect` read.
+    #[must_use]
+    pub fn instrument_id(&self, instr_id: u32) -> Option<InstrumentId> {
+        let dir = self.directory.read().expect("directory lock");
+        let dir = dir.as_ref()?;
+        let meta = dir.instruments.get(&instr_id)?;
+        instrument_from_meta(meta, dir, UnixNanos::default()).map(|(id, _)| id)
+    }
+
     /// One instrument's quote subscription: its drain, on its directory row.
     /// A subscription already held keeps its one drain.
     fn subscribe_one(&self, id: InstrumentId) -> anyhow::Result<()> {

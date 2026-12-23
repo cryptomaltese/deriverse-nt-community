@@ -457,13 +457,14 @@ The unit of `perp_funding_rate`: Invariant 9; the emitted unit: §6.
   is `connect`'s `Err`: the client is not connected and has started no
   task. Any other read that fails is logged at `error`.
 
-Instrument provider: `getProgramAccounts` filtered to
+Instrument provider: one `getProgramAccounts` filtered to
 the `Instr` discriminator (§1.3) → decode headers → one
 `CurrencyPair` per `Instr` account, whatever its `mask`; the token registry (`state/token.rs` / kit
 `TokenStateModel`) resolves `asset_token_id` / `crncy_token_id` to mint +
-decimals. An `Instr` account over a token the
-registry does not hold is skipped, one `warn`; a registry with no token, and a
-directory with no instrument, are `connect`'s `Err`. Price precision 9, from `DF`, and
+decimals: the registry accounts of the headers' `asset_mint` and `crncy_mint`, each at its mint's
+address (kit `getTokenAccount`), read by `getMultipleAccounts`, at most 100 a call. An `Instr`
+account over a token with no registry account is skipped, one `warn`; a
+directory with no instrument is `connect`'s `Err`. Price precision 9, from `DF`, and
 `price_increment` = `1/DF`; size precision `min(asset_token_decs_count, 9)`
 and `size_increment` = one unit of it; no quantity, notional or price limit
 is set. Symbol grammar: `Symbol` =

@@ -23,7 +23,7 @@ use nautilus_model::identifiers::ClientId;
 
 use deriverse_nt::common::consts::{PROGRAM_ID, PROGRAM_VERSION};
 use deriverse_nt::config::{CliArgs, DeriverseDataClientConfig, Takes};
-use deriverse_nt::data::{instrument_from_meta, DeriverseDataClient, FeedFreshness};
+use deriverse_nt::data::{DeriverseDataClient, FeedFreshness};
 use deriverse_nt::decode::instr::decode_instr_account;
 use deriverse_nt::rpc::SolanaRpc;
 use deriverse_nt::tx::accounts::resolve_directory;
@@ -79,16 +79,6 @@ async fn main() -> anyhow::Result<()> {
         "soak" => {
             let minutes = cli.u64("--minutes").unwrap_or(5);
             let instr_id = cli.u32("--instr").unwrap_or(0);
-            // The id the data client builds for instrument `instr_id`.
-            let rpc = cfg.rpc_client()?;
-            let dir =
-                resolve_directory(&rpc, &Pubkey::from_str(PROGRAM_ID)?, PROGRAM_VERSION).await?;
-            let meta = dir
-                .instruments
-                .get(&instr_id)
-                .ok_or_else(|| anyhow::anyhow!("instr {instr_id} not found"))?;
-            let (id, _) = instrument_from_meta(meta, &dir, nautilus_core::UnixNanos::default())
-                .ok_or_else(|| anyhow::anyhow!("instr {instr_id}: a token is not listed"))?;
             // Wire OUR OWN receiver as the NT data-event channel so the REAL
             // DataClient path is exercised end to end.
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
@@ -97,6 +87,9 @@ async fn main() -> anyhow::Result<()> {
             let mut client = DeriverseDataClient::new(ClientId::from("DERIVERSE-SOAK"), cfg)?
                 .with_freshness(freshness.clone());
             client.connect().await?;
+            let id = client
+                .instrument_id(instr_id)
+                .ok_or_else(|| anyhow::anyhow!("instr {instr_id} not found"))?;
             while let Ok(ev) = rx.try_recv() {
                 if let DataEvent::Data(Data::Instrument(inst)) = ev {
                     use nautilus_model::instruments::Instrument as _;

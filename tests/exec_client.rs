@@ -110,7 +110,7 @@ use common::{
     drain, eventually, fixture_logs, instr0_pubkey, instr_snapshot_with_tob, mass_replace_lines,
     order_account_addresses, program_data_lines, script_order_state, script_order_state_row_kept,
     sent_blockhash, sent_instructions, sent_new_spot_order, signing_key, spot_client_infos_bytes,
-    test_client, test_client_hinted, test_client_with, token_state_bytes, trader_id, tx_signature,
+    test_client, test_client_hinted, test_client_with, token_account, trader_id, tx_signature,
     venue_invocations, HintFeed, Method, ScriptedRpc, SendScript, Seq, BLOCKHASH_LVBH,
     BLOCKHASH_SLOT, SLOT_A, TX_SLOT, USDC_TOKEN_ID, WSOL_TOKEN_ID,
 };
@@ -191,7 +191,7 @@ async fn scripted_rpc_resolves_directory_offline() {
         ),
         (WSOL_TOKEN_ID, USDC_TOKEN_ID, 9, 6)
     );
-    assert_eq!(rpc.calls(Method::GetProgramAccounts), 2);
+    assert_eq!(rpc.calls(Method::GetProgramAccounts), 1);
 
     // The 6-dp variant differs from the mainnet instrument in the asset
     // decimals only.
@@ -212,39 +212,70 @@ async fn scripted_rpc_resolves_directory_offline() {
 }
 
 #[tokio::test]
+async fn the_directory_is_one_program_scan_and_one_read_of_its_token_accounts() {
+    let rpc = ScriptedRpc::mainnet();
+    resolve_directory(&rpc, &program_id(), PROGRAM_VERSION)
+        .await
+        .expect("offline directory");
+
+    assert_eq!(rpc.calls(Method::GetProgramAccounts), 1);
+    let mut asked = rpc.multi_calls();
+    assert_eq!(asked.len(), 1);
+    asked[0].sort();
+    let mut want = [WSOL_MINT, USDC_MINT].map(|m| token_account(&Pubkey::from_str(m).unwrap()));
+    want.sort();
+    assert_eq!(asked[0], want);
+}
+
+#[tokio::test]
+async fn an_instrument_over_a_token_with_no_registry_account_is_skipped() {
+    capture_logs();
+    let rpc = ScriptedRpc::mainnet();
+    let instr0 = instr_snapshot_with_tob(1, 2);
+    let mut instr1 = instr0.clone();
+    for (at, value) in [
+        (offset_of!(InstrAccountHeader, instr_id), 1u32),
+        (offset_of!(InstrAccountHeader, asset_token_id), 3),
+    ] {
+        instr1[at..at + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    let at = offset_of!(InstrAccountHeader, asset_mint);
+    instr1[at..at + 32].copy_from_slice(&[42u8; 32]);
+    let instr1_account = Pubkey::new_from_array([41u8; 32]).to_string();
+    rpc.set_program_accounts(
+        DrvAccountType::Instr as u32,
+        vec![(instr0_pubkey(), instr0), (instr1_account, instr1)],
+    );
+
+    let dir = resolve_directory(&rpc, &program_id(), PROGRAM_VERSION)
+        .await
+        .expect("directory");
+
+    assert_eq!(dir.instruments.keys().copied().collect::<Vec<_>>(), [0]);
+    assert!(captured_logs().iter().any(|(level, line)| {
+        *level == log::Level::Warn && line.contains("instrument 1 (tokens 3/1) is over a token")
+    }));
+}
+
+#[tokio::test]
 async fn directory_drops_every_instrument_whose_symbol_another_builds() {
     // Tokens 3 and 4: two uncurated mints alike in their first four base58
-    // characters (they differ in the last byte only), so both tickers are
-    // one `MINT` prefix. Token 5 has its own prefix.
+    // characters, so both tickers are one `MINT` prefix. They differ in byte
+    // 27, the last one a registry account's address takes from its mint.
+    // Token 5 has its own prefix.
     capture_logs();
     let rpc = ScriptedRpc::mainnet();
     let alike_a = Pubkey::new_from_array([42u8; 32]);
     let mut b = [42u8; 32];
-    b[31] = 43;
+    b[27] = 43;
     let alike_b = Pubkey::new_from_array(b);
     let own = Pubkey::new_from_array([7u8; 32]);
     assert_eq!(alike_a.to_string()[..4], alike_b.to_string()[..4]);
     assert_ne!(alike_a.to_string()[..4], own.to_string()[..4]);
-    let tokens = [
-        (USDC_TOKEN_ID, Pubkey::from_str(USDC_MINT).expect("usdc"), 6),
-        (WSOL_TOKEN_ID, Pubkey::from_str(WSOL_MINT).expect("wsol"), 9),
-        (3, alike_a, 9),
-        (4, alike_b, 9),
-        (5, own, 9),
-    ]
-    .into_iter()
-    .map(|(id, mint, decimals)| {
-        let account = Pubkey::new_from_array([100 + id as u8; 32]).to_string();
-        (
-            account,
-            token_state_bytes(id, &mint, &Pubkey::default(), decimals),
-        )
-    })
-    .collect();
-    rpc.set_program_accounts(DrvAccountType::Token as u32, tokens);
     // Instrument i (1..=3) trades token i + 2 against USDC.
     let mut instrs = vec![(instr0_pubkey(), instr_snapshot_with_tob(1, 2))];
-    for instr_id in 1..=3u32 {
+    for (instr_id, mint) in [(1u32, alike_a), (2, alike_b), (3, own)] {
+        rpc.set_token(instr_id + 2, &mint, &Pubkey::default(), 9);
         let mut snap = instr_snapshot_with_tob(1, 2);
         for (at, value) in [
             (offset_of!(InstrAccountHeader, instr_id), instr_id),
@@ -252,6 +283,8 @@ async fn directory_drops_every_instrument_whose_symbol_another_builds() {
         ] {
             snap[at..at + 4].copy_from_slice(&value.to_le_bytes());
         }
+        let at = offset_of!(InstrAccountHeader, asset_mint);
+        snap[at..at + 32].copy_from_slice(mint.as_ref());
         instrs.push((
             Pubkey::new_from_array([40 + instr_id as u8; 32]).to_string(),
             snap,
@@ -748,7 +781,7 @@ async fn connect_resolves_directory_and_emits_account_state() {
     let (mut client, mut rx, _cache) = test_client(rpc.clone());
     client.connect().await.expect("connect");
     assert!(client.is_connected());
-    assert_eq!(rpc.calls(Method::GetProgramAccounts), 2);
+    assert_eq!(rpc.calls(Method::GetProgramAccounts), 1);
     assert_eq!(rpc.account_calls(), [(meta.lut_address.to_string(), None)]);
     // The ClientPrimary account alone, then with the SpotClientInfos
     // account its row names.
@@ -781,8 +814,9 @@ async fn connect_resolves_directory_and_emits_account_state() {
         ),
         (8, 9)
     );
-    // The account-state read's second reply; the order-state read follows.
-    let read_answer = rpc.answer_times(Method::GetMultipleAccounts)[1];
+    // After the directory's token read, the account-state read's second
+    // reply; the order-state read follows.
+    let read_answer = rpc.answer_times(Method::GetMultipleAccounts)[2];
     assert!(s.ts_event.as_u64() >= read_answer);
     assert_eq!(client.last_read_slot(), 200);
     assert_eq!(client.task_count(), IDLE_TASKS, "the two intervals only");
@@ -837,8 +871,9 @@ async fn connect_rpc_failure_is_err() {
         format!("{err:#}").contains("SpotClientInfo of instr 0 belongs to client 66, not 65"),
         "{err:#}"
     );
+    // After the directory's token read.
     assert_eq!(
-        rpc.multi_calls(),
+        rpc.multi_calls()[1..],
         [vec![primary.clone()], vec![primary.clone(), infos]]
     );
     assert!(!client.is_connected());
@@ -1090,8 +1125,9 @@ async fn an_account_state_read_whose_rows_changed_between_rounds_settles_at_the_
     );
     let (mut client, mut rx, _cache) = test_client(rpc.clone());
     client.connect().await.expect("connect");
+    // After the directory's token read.
     assert_eq!(
-        rpc.multi_calls(),
+        rpc.multi_calls()[1..],
         [
             vec![primary.clone()],
             vec![primary.clone(), infos],
@@ -5902,23 +5938,12 @@ async fn an_order_a_mass_cancel_names_ahead_of_its_submit_stays_held_across_a_re
 /// Script a second spot instrument on `rpc`'s venue: instrument 1 trades
 /// token 3 (a mint of its own, `decimals` dp) against USDC. Its NT id.
 async fn second_spot_instrument(rpc: &ScriptedRpc, decimals: u32) -> InstrumentId {
-    let tokens = [
-        (USDC_TOKEN_ID, Pubkey::from_str(USDC_MINT).expect("usdc"), 6),
-        (WSOL_TOKEN_ID, Pubkey::from_str(WSOL_MINT).expect("wsol"), 9),
-        (3, Pubkey::new_from_array([42u8; 32]), decimals),
-    ]
-    .into_iter()
-    .map(|(id, mint, decimals)| {
-        let account = Pubkey::new_from_array([100 + id as u8; 32]).to_string();
-        (
-            account,
-            token_state_bytes(id, &mint, &Pubkey::default(), decimals),
-        )
-    })
-    .collect();
-    rpc.set_program_accounts(DrvAccountType::Token as u32, tokens);
+    let mint = Pubkey::new_from_array([42u8; 32]);
+    rpc.set_token(3, &mint, &Pubkey::default(), decimals);
     let instr0 = instr_snapshot_with_tob(1, 2);
     let mut instr1 = instr0.clone();
+    let at = offset_of!(InstrAccountHeader, asset_mint);
+    instr1[at..at + 32].copy_from_slice(mint.as_ref());
     for (at, value) in [
         (offset_of!(InstrAccountHeader, instr_id), 1u32),
         (offset_of!(InstrAccountHeader, asset_token_id), 3),
@@ -6158,11 +6183,12 @@ async fn a_connect_with_an_empty_table_takes_the_orders_on_chain_as_its_table() 
     cache_open(&cache, &gtc("O-702", spot, OrderSide::Sell), 702);
     client.connect().await.expect("connect");
 
-    // The account-state read's two rounds, then the order-state read.
+    // After the directory's token read, the account-state read's two
+    // rounds, then the order-state read.
     let accounts = order_state_accounts().await;
     let (primary, infos) = (accounts[0].clone(), accounts[2].clone());
     assert_eq!(
-        rpc.multi_calls(),
+        rpc.multi_calls()[1..],
         [vec![primary.clone()], vec![primary, infos], accounts]
     );
     let table = client.table();
@@ -12585,6 +12611,8 @@ async fn only_instrument_1(rpc: &ScriptedRpc) {
     ] {
         instr1[at..at + 4].copy_from_slice(&value.to_le_bytes());
     }
+    let at = offset_of!(InstrAccountHeader, asset_mint);
+    instr1[at..at + 32].copy_from_slice(&[42u8; 32]);
     let instr1_account = Pubkey::new_from_array([41u8; 32]).to_string();
     rpc.set_program_accounts(DrvAccountType::Instr as u32, vec![(instr1_account, instr1)]);
     let dir = resolve_directory(rpc, &program_id(), PROGRAM_VERSION)

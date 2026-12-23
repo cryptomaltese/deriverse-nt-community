@@ -394,18 +394,11 @@ impl ScriptedRpc {
         let rpc = Self::empty();
         let program_id = Pubkey::from_str(PROGRAM_ID).expect("program id");
         let auth = derive_drvs_authority(&program_id);
-        let tokens = [(USDC_TOKEN_ID, USDC_MINT, 6), (WSOL_TOKEN_ID, WSOL_MINT, 9)]
-            .into_iter()
-            .map(|(id, mint, decimals)| {
-                let mint = Pubkey::from_str(mint).expect("mint");
-                let vault = program_token_account(&program_id, PROGRAM_VERSION, &mint, &auth);
-                (
-                    Pubkey::new_from_array([100 + id as u8; 32]).to_string(),
-                    token_state_bytes(id, &mint, &vault, decimals),
-                )
-            })
-            .collect();
-        rpc.set_program_accounts(AccountType::Token as u32, tokens);
+        for (id, mint, decimals) in [(USDC_TOKEN_ID, USDC_MINT, 6), (WSOL_TOKEN_ID, WSOL_MINT, 9)] {
+            let mint = Pubkey::from_str(mint).expect("mint");
+            let vault = program_token_account(&program_id, PROGRAM_VERSION, &mint, &auth);
+            rpc.set_token(id, &mint, &vault, decimals);
+        }
         rpc.set_program_accounts(
             AccountType::Instr as u32,
             vec![(instr0_pubkey(), instr.clone())],
@@ -453,6 +446,15 @@ impl ScriptedRpc {
         self.st()
             .program_accounts
             .insert(discriminator_memcmp_base58(tag, PROGRAM_VERSION), accounts);
+    }
+
+    /// Serve token `id`'s registry account at its address.
+    pub fn set_token(&self, id: u32, mint: &Pubkey, vault: &Pubkey, decimals: u32) {
+        self.set_account(
+            &token_account(mint),
+            &[SLOT_A],
+            token_state_bytes(id, mint, vault, decimals),
+        );
     }
 
     /// `get_latest_blockhash` returns `Err` from now on.
@@ -619,15 +621,17 @@ impl ScriptedRpc {
     }
 
     /// The accounts each `get_multiple_accounts` call of an account-state
-    /// read asked, in order: the calls that asked for no instrument-0
-    /// account.
+    /// read asked, in order: the calls that asked for neither the
+    /// instrument-0 account nor USDC's registry account (the directory's
+    /// read).
     #[must_use]
     pub fn account_state_calls(&self) -> Vec<Vec<String>> {
         let instr = instr0_pubkey();
+        let usdc = token_account(&Pubkey::from_str(USDC_MINT).expect("mint"));
         self.st()
             .multi_calls
             .iter()
-            .filter(|keys| !keys.contains(&instr))
+            .filter(|keys| !keys.contains(&instr) && !keys.contains(&usdc))
             .cloned()
             .collect()
     }
@@ -1065,6 +1069,14 @@ pub fn captured_logs() -> Vec<(log::Level, String)> {
 }
 
 // ── Byte builders ──
+
+/// The address of `mint`'s token-registry account.
+#[must_use]
+pub fn token_account(mint: &Pubkey) -> String {
+    let program_id = Pubkey::from_str(PROGRAM_ID).expect("program id");
+    let auth = derive_drvs_authority(&program_id);
+    program_token_account(&program_id, PROGRAM_VERSION, mint, &auth).to_string()
+}
 
 /// One 88-B `TokenState` (`decode/token.rs`): tag/version, mint@8,
 /// vault@40, id@72, mask@76 with the decimals in its low byte.

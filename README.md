@@ -10,7 +10,9 @@ trade on [Deriverse](https://deriverse.io).
 If you already run a Nautilus trading system and you want it to see Deriverse
 market data, this crate is the piece that connects the two. You add it to your
 node, point it at a Solana RPC endpoint, and your strategies start receiving
-Deriverse quotes like they would from any other venue.
+Deriverse quotes like they would from any other venue. The default endpoint is
+Deriverse's own and needs no key; [a free Carbium key](#running-on-carbium)
+works too.
 
 ## Nautilus
 
@@ -535,15 +537,15 @@ the `0.68.0` crates, which `v0.1.2` and the tags before it build on, the same
 redirect delivered the request and the key.
 
 An endpoint works when it takes no credential in its URL and serves
-`accountSubscribe`, `getProgramAccounts` with `memcmp` and `dataSlice` (the
-directory read at connect), and transaction history: `getTransaction` and
-`getSignatureStatuses` with `searchTransactionHistory` (the confirm and expiry
-reads). A node without history answers both with `TransactionHistoryNotAvailable`
+`accountSubscribe`, `getProgramAccounts` with `memcmp` and `dataSlice` and
+`getMultipleAccounts` (the directory read at connect), and transaction history:
+`getTransaction` and `getSignatureStatuses` with `searchTransactionHistory`
+(the confirm and expiry reads). A node without history answers both with `TransactionHistoryNotAvailable`
 (Agave `rpc/src/rpc.rs`, `check_if_transaction_history_enabled`), so an order
 whose transaction its send does not refuse reaches a terminal event only by
 a log notification that is its outcome (below), and never by expiry. The
 execution client also asks for `logsSubscribe` (the logs that mention the
-venue program), `getMultipleAccounts` and `getSignaturesForAddress`. The
+venue program) and `getSignaturesForAddress`. The
 outcome of the client's own transaction and the fills of its resting orders
 are learnt from the log notifications: the transaction's slot, its error and
 its log lines. `getTransaction` is read for a notification with no slot,
@@ -562,7 +564,7 @@ notification's slot was the same on every subscription, and equal to the
 slot `getTransaction` returned (24 of 24 sampled); its log lines equalled
 `getTransaction`'s (24 of 24); no subscription lost a notification; 0.6% of
 the transactions carried the `Log truncated` marker. The default endpoint is
-Deriverse's own, and it serves the first four. Against it the client has used `logsSubscribe`,
+Deriverse's own, and it serves the first five. Against it the client has used `logsSubscribe`,
 `getMultipleAccounts` and `getSignaturesForAddress` on mainnet (2026-12-09).
 The execution client's
 websocket carries that log subscription
@@ -629,6 +631,69 @@ let data_config = DeriverseDataClientConfig {
     ..Default::default()
 };
 ```
+
+##### Running on Carbium
+
+[Carbium](https://carbium.sh) is a Solana RPC provider that serves Deriverse's
+accounts: the program scan this adapter makes when it connects, and the live
+account stream its quotes come from. A free key runs the data client.
+
+1. **Get a key.** [Sign in](https://carbium.sh/login) with an email address,
+   Google, X or a Solana wallet. The first sign-in makes a key and gives the
+   account 500,000 free credits, once. On the dashboard's KEYS page, press
+   ENDPOINTS, then REVEAL.
+2. **Save it to a file of its own**, outside your repository. In bash, this
+   asks for the key without showing it:
+
+   ```sh
+   (umask 077; read -rsp "Carbium key: " K && printf '%s' "$K" > ~/carbium-key)
+   ```
+3. **Watch the live book for three minutes.** This runs the real data client. It
+   needs no wallet and sends no order:
+
+   ```sh
+   cargo run --bin drv-probe -- soak --minutes 3 \
+     --rpc-url https://services.carbium.sh \
+     --ws-url wss://services.carbium.sh \
+     --api-key-file ~/carbium-key
+   ```
+
+   It lists the markets, prints the best bid and ask about every 30 seconds,
+   and ends with `SOAK PASS`: quotes came, and at least one separate read of
+   the account agreed with the stream. On 2026-12-23 it emitted 291 quotes on a
+   free key, and all six reads agreed.
+
+In your node, the same three settings are:
+
+```rust
+let data_config = DeriverseDataClientConfig {
+    rpc_url: Some("https://services.carbium.sh".into()),
+    ws_url:  Some("wss://services.carbium.sh".into()),
+    api_key_path: Some("/path/to/carbium-key".into()),
+    ..Default::default()
+};
+```
+
+What the free plan covers, by [Carbium's documentation](https://carbium.sh/docs)
+on 2026-12-23:
+
+- **About a month of one market's quotes, around the clock.** The WSOL/USDC
+  stream and the slot stream came to about 9,700 credits a day, worked out from
+  15 minutes of both on 2026-12-23 at 20 credits per MiB; the periodic snapshot
+  reads add to that. A busier market costs more.
+- **Two program scans at once, then one about every four minutes.** Each client
+  makes one when it connects, so a node with a data and an execution client uses
+  both. A start refused with `HTTP 429` and `rate limit exceeded` works again a
+  few minutes later. `v0.4.0` and earlier make two scans per client, and there
+  `drv-probe soak` and a node with both clients are refused on the free plan:
+  use this repository's `main` until the next release.
+- **About four orders a minute**, once a first burst is spent, for orders
+  sent with the preflight. A strategy that quotes needs a paid plan, or another
+  endpoint for its sends (`send_rpc_url`, above).
+
+How soon an update reaches you depends on where your machine is: compare
+endpoints from there. This adapter is not operated, sponsored or endorsed by
+Carbium.
 
 The bundled tools (`drv-probe`, `drv-capture`, `drv-setup`, `drv-spot-order`,
 `drv-exec-live`) take the same three settings as flags: `--rpc-url <url>`,

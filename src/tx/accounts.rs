@@ -8,7 +8,7 @@
 //! kit line cited; the PDA goldens (fixture) pin the seed order, the live
 //! discovery pins the memcmp order.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr;
 
 use solana_pubkey::Pubkey;
@@ -192,10 +192,15 @@ pub struct VenueDirectory {
     pub instruments: BTreeMap<u32, InstrMeta>,
 }
 
-/// Live discovery: token registry (tag 4) + instrument headers (tag 7,
-/// dataSlice = the 2344-byte snapshot region). An instrument over a token
-/// the registry does not list, and every instrument whose symbol another
-/// instrument also builds, are skipped with a warning.
+/// Accounts one `getMultipleAccounts` may ask for (Agave
+/// `MAX_MULTIPLE_ACCOUNTS`).
+const MAX_MULTIPLE_ACCOUNTS: usize = 100;
+
+/// Live discovery: instrument headers (tag 7, dataSlice = the 2344-byte
+/// snapshot region) by one program scan, then the token-registry accounts
+/// (tag 4) of the mints those headers name, read at their addresses. An
+/// instrument over a token with no registry account, and every instrument
+/// whose symbol another instrument also builds, are skipped with a warning.
 pub async fn resolve_directory<R: SolanaRpc + ?Sized>(
     rpc: &R,
     program_id: &Pubkey,
@@ -215,37 +220,8 @@ pub async fn resolve_directory<R: SolanaRpc + ?Sized>(
         &drvs_authority,
     );
 
-    let mut tokens = BTreeMap::new();
-    for (_pubkey, bytes) in rpc
-        .get_program_accounts(
-            &discriminator_memcmp_base58(AccountType::Token as u32, version),
-            None,
-        )
-        .await?
-    {
-        let t = decode_token_state(&bytes, version)?;
-        // Mint + vault are Pubkey fields on the drv-models struct; read them
-        // wire-level (offsets 8 / 40, kit TokenStateModel) for the same
-        // field-visibility robustness as decode/token.rs.
-        let raw = bytemuck::bytes_of(&t);
-        let mint = Pubkey::new_from_array(raw[8..40].try_into()?);
-        let vault = Pubkey::new_from_array(raw[40..72].try_into()?);
-        let id = u32::from_le_bytes(raw[72..76].try_into()?);
-        tokens.insert(
-            id,
-            VenueToken {
-                id,
-                mint,
-                ticker: ticker_for_mint(&mint.to_string()),
-                vault,
-                decimals: token_decimals(&t),
-                token2022: token_is_2022(&t),
-            },
-        );
-    }
-    anyhow::ensure!(!tokens.is_empty(), "venue token registry came back empty");
-
-    let mut instruments = BTreeMap::new();
+    let mut headers = Vec::new();
+    let mut mints = BTreeSet::new();
     for (pubkey, bytes) in rpc
         .get_program_accounts(
             &discriminator_memcmp_base58(AccountType::Instr as u32, version),
@@ -253,8 +229,47 @@ pub async fn resolve_directory<R: SolanaRpc + ?Sized>(
         )
         .await?
     {
-        let snap = decode_instr_account(&bytes, 0, version)?;
-        let h = &snap.header;
+        let header = decode_instr_account(&bytes, 0, version)?.header;
+        mints.insert(header.asset_mint.to_bytes());
+        mints.insert(header.crncy_mint.to_bytes());
+        headers.push((pubkey, header));
+    }
+
+    let registry: Vec<String> = mints
+        .into_iter()
+        .map(|mint| {
+            let mint = Pubkey::new_from_array(mint);
+            program_token_account(program_id, version, &mint, &drvs_authority).to_string()
+        })
+        .collect();
+    let mut tokens = BTreeMap::new();
+    for addresses in registry.chunks(MAX_MULTIPLE_ACCOUNTS) {
+        let (_slot, accounts) = rpc.get_multiple_accounts(addresses).await?;
+        for bytes in accounts.into_iter().flatten() {
+            let t = decode_token_state(&bytes, version)?;
+            // Mint + vault are Pubkey fields on the drv-models struct; read them
+            // wire-level (offsets 8 / 40, kit TokenStateModel) for the same
+            // field-visibility robustness as decode/token.rs.
+            let raw = bytemuck::bytes_of(&t);
+            let mint = Pubkey::new_from_array(raw[8..40].try_into()?);
+            let vault = Pubkey::new_from_array(raw[40..72].try_into()?);
+            let id = u32::from_le_bytes(raw[72..76].try_into()?);
+            tokens.insert(
+                id,
+                VenueToken {
+                    id,
+                    mint,
+                    ticker: ticker_for_mint(&mint.to_string()),
+                    vault,
+                    decimals: token_decimals(&t),
+                    token2022: token_is_2022(&t),
+                },
+            );
+        }
+    }
+
+    let mut instruments = BTreeMap::new();
+    for (pubkey, h) in headers {
         // instr_id / token ids / decs / addresses: named fields on the Pod
         // header (drv-models instrument.rs).
         let instr_id = u32::from_le_bytes(bytemuck::bytes_of(&h.instr_id)[..4].try_into()?);

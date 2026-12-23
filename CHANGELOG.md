@@ -4,6 +4,12 @@
 
 ### Added
 
+- **README: Carbium, an RPC provider whose free key runs the data client**, with the steps to a
+  key, a command to try it, and what the free plan covers.
+
+- **`DeriverseDataClient::instrument_id`**: the `InstrumentId` of a venue instrument number, from
+  the directory the last `connect` read.
+
 - **`examples/quoter`: a ladder mode.** A `[ladder]` table in the config (`[ladder.bid]` and
   `[ladder.ask]`, each `near`, `far`, `tilt`, `count` and `budget`, the bid's in USDC and the ask's
   in SOL; `steer_file`, `steer_poll_ms`) switches `dry-run` and `run` to a ladder of up to 32
@@ -165,6 +171,14 @@
   most 24 333, a replace of two orders).
 
 ### Changed
+
+- **A client's directory read at `connect` is one program scan.** `resolve_directory` scans the
+  instrument accounts, then reads the token-registry accounts of the mints they name by
+  `getMultipleAccounts`, at most 100 a call; it scanned the registry as well. A provider that
+  rations `getProgramAccounts` sees one a client. An instrument over a token whose registry
+  account is absent is skipped with a `warn`, and an empty registry is no longer an error of its
+  own: with every instrument skipped, the directory has none, which is. `drv-probe soak` reads
+  the directory once, where it read it twice.
 
 - **`execution::Role` gains `MassReplace(Vec<(u8, i64)>)` and `execution::Effect` gains
   `Listed { order, key, qty }`**, a mass replace's orders and the placing of one of them. Code

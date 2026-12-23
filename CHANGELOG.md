@@ -58,6 +58,21 @@
   summary's `ladder`. In the API: the module `range`, `pause::Kinds::range`,
   `steer::Published::range`; `steer::parse_steer` returns a `Published`.
 
+- **`examples/quoter`: the steer file takes total amounts**, `"stop_after": {"id": <u64>, "usdc":
+  <USDC>, "sol": <SOL>}`, it and each of its amounts optional: what the bids may spend and the asks
+  may sell in all, net of what the other side's fills brought back, over the fills booked since the
+  first version of that `id`. A side's budget is capped at what is left; a side with less left than
+  one minimum order rests nothing until it has more. A `stop_after` event per change, and `run`
+  keeps the last one in `<steer_file>.spent`, from which the next run goes on; a file there that is
+  no count refuses `dry-run` and `run`. A side that rests more than it has left is redrawn or taken
+  off without waiting a longer `min_action_gap_ms` of the steer file. A lost write of that file stops
+  `run` with the reason `count_unsaved`; ` count=unsaved` on the last line, and exit 1, when it is
+  still behind at the end. In the API: the module `stop_after`, `steer::Published::stop_after`,
+  `ladder_mode::Inputs::left`, `ladder_mode::funds_one`, `quoter::QuoterArgs::count`,
+  `runlog::RunLog::replace` and `replace_lost`, `runlog::Writer::replaced`,
+  `ladder_list::ListState::rests`, `stops::StopReason::CountUnsaved`; `ladder_list::ListState::gap_ns`
+  takes `over`.
+
 - **`examples/quoter`: the config keys `commitment` and `data_commitment`**, each `processed`,
   `confirmed` or `finalized`, `confirmed` when absent; any other word refuses the config, naming
   the key. `commitment` is the execution client's `commitment`, given to the execution client of

@@ -265,22 +265,41 @@ impl ListState {
             && !(refused && self.within_gap(now_ns, gap_ns))
     }
 
+    /// What the resting orders trade when filled whole, `leaves` each one's
+    /// quantity left (nano-SOL): the bids' price · quantity in 10⁻⁶ USDC,
+    /// rounded down, and the asks' quantity in nano-SOL.
+    #[must_use]
+    pub fn rests(&self, leaves: impl Fn(&ClientOrderId) -> i64) -> [i64; 2] {
+        let (mut bids, mut asks) = (0_i128, 0_i128);
+        for (id, (side, price)) in &self.resting {
+            let qty = i128::from(leaves(id));
+            if *side == BID {
+                bids += i128::from(*price) * qty;
+            } else {
+                asks += qty;
+            }
+        }
+        [bids / 1_000_000_000_000, asks].map(|v| i64::try_from(v).unwrap_or(i64::MAX))
+    }
+
     /// The gap [`ListState::act`] takes for the drawing `d` of the numbers'
     /// `version` under the gate's `admit`: `in_force_ns` while a ladder of
-    /// that version and that admission rests and `d` has a quote; else the
-    /// lesser of it and `config_ns`, the config's.
+    /// that version and that admission rests, no side of it more than it may
+    /// (`over`), and `d` has a quote; else the lesser of it and `config_ns`,
+    /// the config's.
     #[must_use]
     pub fn gap_ns(
         &self,
         d: &Drawing,
         version: u64,
         admit: Admit,
+        over: bool,
         config_ns: u64,
         in_force_ns: u64,
     ) -> u64 {
         let rests = self.ladder_of.filter(|_| !self.resting.is_empty());
         let same = rests.is_some_and(|l| l.version == version && l.admit == admit);
-        if same && !d.quotes.is_empty() {
+        if same && !over && !d.quotes.is_empty() {
             in_force_ns
         } else {
             config_ns.min(in_force_ns)
@@ -586,9 +605,11 @@ mod tests {
         let mut s = resting_list_1();
         let full = drawing(S0.centre);
         let gap = |s: &ListState, d: &Drawing, version: u64, admit: Admit| {
-            s.gap_ns(d, version, admit, GAP, 10 * GAP)
+            s.gap_ns(d, version, admit, false, GAP, 10 * GAP)
         };
         assert_eq!(gap(&s, &full, S0.version, BOTH), 10 * GAP);
+        // More rests than may.
+        assert_eq!(s.gap_ns(&full, S0.version, BOTH, true, GAP, 10 * GAP), GAP);
         assert_eq!(gap(&s, &full, S0.version + 1, BOTH), GAP);
         assert_eq!(gap(&s, &Drawing::default(), S0.version, BOTH), GAP);
         let only_ask = Admit {
@@ -598,8 +619,11 @@ mod tests {
         assert_eq!(gap(&s, &full, S0.version, only_ask), GAP);
         // A gap in force under the config's holds every action.
         let short = GAP / 10;
-        assert_eq!(s.gap_ns(&full, S0.version, BOTH, GAP, short), short);
-        assert_eq!(s.gap_ns(&full, S0.version, only_ask, GAP, short), short);
+        assert_eq!(s.gap_ns(&full, S0.version, BOTH, false, GAP, short), short);
+        assert_eq!(
+            s.gap_ns(&full, S0.version, only_ask, false, GAP, short),
+            short
+        );
         assert_eq!(gap(&ListState::default(), &full, S0.version, BOTH), GAP);
         // A mass cancel took the ladder off: nothing rests.
         s.mass_cancel_sent(T0 + 10 * S);
@@ -608,6 +632,45 @@ mod tests {
         }
         assert_eq!(s.resting(), 0);
         assert_eq!(gap(&s, &full, S0.version, BOTH), GAP);
+    }
+
+    #[test]
+    fn what_rests_is_the_bids_usdc_and_the_asks_sol_by_what_each_has_left() {
+        assert_eq!(ListState::default().rests(|_| 1), [0, 0]);
+        let mut s = ListState::default();
+        let quote = |side, price| Quote {
+            side,
+            price,
+            size: 1,
+        };
+        let orders: Vec<(ClientOrderId, Quote)> = [
+            (BID, 76_000_000_000),
+            (BID, 75_999_999_999),
+            (ASK, 77_000_000_000),
+        ]
+        .into_iter()
+        .zip(1..)
+        .map(|((side, price), k)| {
+            (
+                ClientOrderId::from(format!("R-{k}").as_str()),
+                quote(side, price),
+            )
+        })
+        .collect();
+        s.sent(T0, &orders, S0);
+        for (id, _) in &orders {
+            s.accepted(id, None);
+        }
+        // 0.02 SOL left of each order but the second bid, 0.01 of that one.
+        let left = |id: &ClientOrderId| {
+            if *id == orders[1].0 {
+                10_000_000
+            } else {
+                20_000_000
+            }
+        };
+        // 1.52 + 0.75999999999 USDC, rounded down.
+        assert_eq!(s.rests(left), [2_279_999, 20_000_000]);
     }
 
     #[test]

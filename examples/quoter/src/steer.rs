@@ -1,8 +1,8 @@
 //! The steer file: a JSON document of a ladder's numbers, a `seq` and,
-//! optionally, `requote_steps`, `min_action_gap_ms` and a price `range`, read
-//! by a thread of its own every poll. The last valid document is published behind a lock;
-//! the strategy reads it at a decision with no file access. README, "Ladder
-//! mode".
+//! optionally, `requote_steps`, `min_action_gap_ms`, a price `range` and the
+//! total amounts of `stop_after`, read by a thread of its own every poll. The
+//! last valid document is published behind a lock; the strategy reads it at a
+//! decision with no file access. README, "Ladder mode".
 
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
@@ -18,6 +18,7 @@ use crate::config::{self, Config, Numbers, RawSide};
 use crate::ladder::Side;
 use crate::price::from_raw;
 use crate::range::Range;
+use crate::stop_after::StopAfter;
 
 /// The most bytes a steer file holds.
 pub const MAX_STEER_BYTES: u64 = 65_536;
@@ -33,6 +34,7 @@ pub struct Published {
     pub requote_steps: Option<u32>,
     pub min_action_gap_ms: Option<u64>,
     pub range: Range,
+    pub stop_after: Option<StopAfter>,
 }
 
 impl Published {
@@ -65,8 +67,8 @@ pub enum Read {
 }
 
 /// The steer document: `seq`, the two sides as the `[ladder]` table writes
-/// them, two of the config's keys and a price range, the three optional. An
-/// unknown field is refused.
+/// them, two of the config's keys, a price range and the total amounts, the
+/// four optional. An unknown field is refused.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Doc {
@@ -76,6 +78,7 @@ struct Doc {
     requote_steps: Option<u32>,
     min_action_gap_ms: Option<u64>,
     range: Option<RawRange>,
+    stop_after: Option<RawStopAfter>,
 }
 
 /// The document's `range`: two prices in USD, each optional.
@@ -86,11 +89,21 @@ struct RawRange {
     max: Option<f64>,
 }
 
+/// The document's `stop_after`: the count's id, and an amount in USDC and one
+/// in SOL, each optional.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawStopAfter {
+    id: u64,
+    usdc: Option<f64>,
+    sol: Option<f64>,
+}
+
 /// A steer document, version 0: its numbers, `requote_steps` and
 /// `min_action_gap_ms` validated as the config's are (`config::numbers`,
-/// `config::check_requote`), its range by [`Range::new`]. A document that is
-/// no JSON of it is refused by its position and serde's category, never its
-/// text.
+/// `config::check_requote`), its range by [`Range::new`], its amounts by
+/// [`StopAfter::new`]. A document that is no JSON of it is refused by its
+/// position and serde's category, never its text.
 pub fn parse_steer(bytes: &[u8]) -> Result<Published, String> {
     let doc: Doc = serde_json::from_slice(bytes).map_err(|e| {
         format!(
@@ -111,6 +124,10 @@ pub fn parse_steer(bytes: &[u8]) -> Result<Published, String> {
         requote_steps: doc.requote_steps,
         min_action_gap_ms: doc.min_action_gap_ms,
         range: Range::new(min, max)?,
+        stop_after: doc
+            .stop_after
+            .map(|s| StopAfter::new(s.id, s.usdc, s.sol))
+            .transpose()?,
     })
 }
 
@@ -245,7 +262,8 @@ fn lock(shared: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
 
 /// The `steer` event of `p`: its `seq`, its numbers, budgets in display
 /// units (the bid's USDC, the ask's SOL), its [`Published::settings`] over
-/// `cfg`, and its range in USD (null: no limit).
+/// `cfg`, its range in USD (null: no limit), and its total amounts in USDC and
+/// SOL (null: none).
 #[must_use]
 pub fn steer_line(ts: u64, p: &Published, cfg: &Config) -> Value {
     let (requote_steps, min_action_gap_ms) = p.settings(cfg);
@@ -261,6 +279,7 @@ pub fn steer_line(ts: u64, p: &Published, cfg: &Config) -> Value {
         "ask": side(&p.numbers.ask, ASSET_DECS),
         "requote_steps": requote_steps, "min_action_gap_ms": min_action_gap_ms,
         "range": range_usd(&p.range),
+        "stop_after": p.stop_after.map(|s| s.json()),
     })
 }
 
@@ -308,6 +327,7 @@ mod tests {
             requote_steps: None,
             min_action_gap_ms: None,
             range: Range::default(),
+            stop_after: None,
         }
     }
 
@@ -400,6 +420,46 @@ mod tests {
         ] {
             let e = parsed(fields).expect_err(fields);
             assert!(e.starts_with("JSON at line 1, column "), "{e}");
+        }
+    }
+
+    #[test]
+    fn a_steer_document_may_have_total_amounts() {
+        let parsed = |fields: &str| parse_steer(&with(fields)).map(|p| p.stop_after);
+        let amounts = |usdc: Option<i64>, sol: Option<i64>| {
+            Some(StopAfter {
+                id: 3,
+                usdc: usdc.map(|v| v * 1_000_000),
+                sol: sol.map(|v| v * 1_000_000_000),
+            })
+        };
+        for (fields, doc) in [
+            (
+                "\"stop_after\":{\"id\":3,\"usdc\":600.0,\"sol\":null}",
+                amounts(Some(600), None),
+            ),
+            (
+                "\"stop_after\":{\"id\":3,\"sol\":5}",
+                amounts(None, Some(5)),
+            ),
+            ("\"stop_after\":{\"id\":3}", amounts(None, None)),
+            ("\"stop_after\":null", None),
+        ] {
+            assert_eq!(parsed(fields), Ok(doc), "{fields}");
+        }
+        for (fields, starts) in [
+            (
+                "\"stop_after\":{\"id\":3,\"usdc\":-77.5}",
+                "stop_after.usdc ",
+            ),
+            ("\"stop_after\":{\"id\":3,\"sol\":0}", "stop_after.sol "),
+            // No id, no whole number, a field that is none.
+            ("\"stop_after\":{\"usdc\":77.5}", "JSON at line 1"),
+            ("\"stop_after\":{\"id\":-1,\"usdc\":77.5}", "JSON at line 1"),
+            ("\"stop_after\":{\"id\":3,\"usd\":77.5}", "JSON at line 1"),
+        ] {
+            let e = parsed(fields).expect_err(fields);
+            assert!(e.starts_with(starts) && !e.contains("77.5"), "{e}");
         }
     }
 
@@ -653,7 +713,7 @@ mod tests {
                 "bid": {"near": 1, "far": 8, "tilt": 10000, "count": 4, "budget": 2.5},
                 "ask": {"near": 1, "far": 8, "tilt": 10000, "count": 4, "budget": 0.08},
                 "requote_steps": requote_steps, "min_action_gap_ms": min_action_gap_ms,
-                "range": range,
+                "range": range, "stop_after": null,
             })
         };
         let no_limit = || json!({"min": null, "max": null});
@@ -679,6 +739,17 @@ mod tests {
             steer_line(5, &range, &cfg),
             line(2, 2_000, json!({"min": 56.0, "max": null}))
         );
+        let amounts = Published {
+            stop_after: Some(StopAfter {
+                id: 3,
+                usdc: Some(600_000_000),
+                sol: None,
+            }),
+            ..p
+        };
+        let mut with_amounts = line(2, 2_000, no_limit());
+        with_amounts["stop_after"] = json!({"id": 3, "usdc": 600.0, "sol": null});
+        assert_eq!(steer_line(5, &amounts, &cfg), with_amounts);
         assert_eq!(
             refused_line(5, "r"),
             json!({"ts": 5, "kind": "steer_refused", "reason": "r"})

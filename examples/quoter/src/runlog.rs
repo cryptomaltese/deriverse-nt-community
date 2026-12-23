@@ -1,8 +1,9 @@
 //! The run's directory, `runs/<UTC timestamp>/`, and its line files:
-//! `events.jsonl`, `fills.jsonl`, `equity.jsonl`; `summary.json` at exit.
-//! Lines go through a bounded queue to a writer thread, which writes and
-//! flushes each: the strategy's thread never waits on the disk. A full queue
-//! drops the line and counts it, and so does a write that fails.
+//! `events.jsonl`, `fills.jsonl`, `equity.jsonl`; `summary.json` at exit; and
+//! the files of one line a run replaces (`RunLog::replace`). Lines go through
+//! a bounded queue to a writer thread, which writes and flushes each: the
+//! strategy's thread never waits on the disk. A full queue drops the line and
+//! counts it, and so does a write that fails.
 
 use std::fs::File;
 use std::io::{LineWriter, Write};
@@ -46,31 +47,35 @@ pub fn utc_stamp(unix_ns: u64) -> String {
     )
 }
 
-/// The three line files.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Where a line goes: one of the three line files, or a file it becomes the
+/// whole content of.
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Target {
     Events,
     Fills,
     Equity,
+    /// The path, and the line's number.
+    Replace(PathBuf, u64),
 }
 
 const NAMES: [&str; 3] = ["events.jsonl", "fills.jsonl", "equity.jsonl"];
-
-impl Target {
-    fn index(self) -> usize {
-        match self {
-            Self::Events => 0,
-            Self::Fills => 1,
-            Self::Equity => 2,
-        }
-    }
-}
 
 /// The strategy's side: it queues lines.
 pub struct RunLog {
     dir: PathBuf,
     tx: SyncSender<(Target, String)>,
     dropped: Arc<AtomicU64>,
+    replaces: Arc<Replaces>,
+}
+
+/// The lines given to [`RunLog::replace`], numbered from 1: the last one
+/// given, the last one written, the last one lost (its queue full, or its
+/// write failed). Each 0 before a first one.
+#[derive(Debug, Default)]
+struct Replaces {
+    given: AtomicU64,
+    written: AtomicU64,
+    lost: AtomicU64,
 }
 
 /// The process's side: it closes the writer at exit.
@@ -81,6 +86,7 @@ pub struct Writer {
     dropped: Arc<AtomicU64>,
     /// A write or a flush failed.
     failed: Arc<AtomicBool>,
+    replaces: Arc<Replaces>,
 }
 
 impl RunLog {
@@ -118,13 +124,32 @@ impl RunLog {
         self.send(Target::Equity, line);
     }
 
-    /// Queues `line`; never waits. A full queue (or a writer gone) drops
-    /// it, counted.
-    fn send(&self, target: Target, line: &Value) {
+    /// Queues `line` as the whole content of the file at `path`: the writer
+    /// writes `<path>.tmp` and renames it onto `path`, so a reader finds the
+    /// one before or this one, whole.
+    pub fn replace(&mut self, path: &Path, line: &Value) {
+        let n = self.replaces.given.fetch_add(1, Ordering::AcqRel) + 1;
+        if !self.send(Target::Replace(path.to_path_buf(), n), line) {
+            self.replaces.lost.fetch_max(n, Ordering::AcqRel);
+        }
+    }
+
+    /// A line given to [`RunLog::replace`] was lost, and none given after it
+    /// is written yet: the file holds an older one, or none.
+    #[must_use]
+    pub fn replace_lost(&self) -> bool {
+        let r = &self.replaces;
+        r.lost.load(Ordering::Acquire) > r.written.load(Ordering::Acquire)
+    }
+
+    /// Queues `line`; never waits. `false` when a full queue (or a writer
+    /// gone) dropped it, which is counted.
+    fn send(&self, target: Target, line: &Value) -> bool {
         match self.tx.try_send((target, line.to_string())) {
-            Ok(()) => {}
+            Ok(()) => true,
             Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {
                 self.dropped.fetch_add(1, Ordering::Relaxed);
+                false
             }
         }
     }
@@ -136,6 +161,14 @@ impl Writer {
     #[must_use]
     pub fn dropped(&self) -> u64 {
         self.dropped.load(Ordering::Relaxed)
+    }
+
+    /// The last line given to [`RunLog::replace`] is written, or none was
+    /// given.
+    #[must_use]
+    pub fn replaced(&self) -> bool {
+        let r = &self.replaces;
+        r.written.load(Ordering::Acquire) == r.given.load(Ordering::Acquire)
     }
 
     /// Has the writer write and flush what is queued and end, waiting at
@@ -163,9 +196,11 @@ fn start<W: Write + Send + 'static>(
     let closing = Arc::new(AtomicBool::new(false));
     let dropped = Arc::new(AtomicU64::new(0));
     let failed = Arc::new(AtomicBool::new(false));
+    let replaces = Arc::new(Replaces::default());
     let lost = Lost {
         dropped: dropped.clone(),
         failed: failed.clone(),
+        replaces: replaces.clone(),
     };
     let flag = closing.clone();
     let handle = std::thread::Builder::new()
@@ -177,6 +212,7 @@ fn start<W: Write + Send + 'static>(
             dir,
             tx,
             dropped: dropped.clone(),
+            replaces: replaces.clone(),
         },
         Writer {
             closing,
@@ -184,17 +220,19 @@ fn start<W: Write + Send + 'static>(
             handle: Some(handle),
             dropped,
             failed,
+            replaces,
         },
     ))
 }
 
-/// Where the writer counts what it could not write.
+/// Where the writer counts what it could not write, and what it replaced.
 struct Lost {
     dropped: Arc<AtomicU64>,
     failed: Arc<AtomicBool>,
+    replaces: Arc<Replaces>,
 }
 
-/// The writer: each queued line to its file, until closing and the queue
+/// The writer: each queued line to its target, until closing and the queue
 /// empty (or every sender gone); then a flush.
 fn write_loop<W: Write>(
     rx: &Receiver<(Target, String)>,
@@ -206,12 +244,12 @@ fn write_loop<W: Write>(
     loop {
         if closing.load(Ordering::Acquire) {
             while let Ok((target, line)) = rx.try_recv() {
-                write_line(&mut files, target, &line, lost);
+                write_line(&mut files, &target, &line, lost);
             }
             break;
         }
         match rx.recv_timeout(WRITER_POLL) {
-            Ok((target, line)) => write_line(&mut files, target, &line, lost),
+            Ok((target, line)) => write_line(&mut files, &target, &line, lost),
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
         }
@@ -227,13 +265,33 @@ fn write_loop<W: Write>(
 
 /// A failed write is logged and counted as a dropped line, not fatal: the
 /// run keeps its exit path.
-fn write_line<W: Write>(files: &mut [W; 3], target: Target, line: &str, lost: &Lost) {
-    let i = target.index();
-    if let Err(e) = writeln!(files[i], "{line}") {
-        log::error!("cannot write {}: {e}", NAMES[i]);
+fn write_line<W: Write>(files: &mut [W; 3], target: &Target, line: &str, lost: &Lost) {
+    let [events, fills, equity] = files;
+    let written = match target {
+        Target::Events => writeln!(events, "{line}"),
+        Target::Fills => writeln!(fills, "{line}"),
+        Target::Equity => writeln!(equity, "{line}"),
+        Target::Replace(path, _) => write_whole(path, line),
+    };
+    if let Target::Replace(_, n) = target {
+        let r = &lost.replaces;
+        let to = if written.is_ok() { &r.written } else { &r.lost };
+        to.fetch_max(*n, Ordering::AcqRel);
+    }
+    if let Err(e) = written {
+        log::error!("cannot write a line to {target:?}: {e}");
         lost.dropped.fetch_add(1, Ordering::Relaxed);
         lost.failed.store(true, Ordering::Release);
     }
+}
+
+/// `line` as the whole content of the file at `path`, by `<path>.tmp` renamed
+/// onto it.
+fn write_whole(path: &Path, line: &str) -> std::io::Result<()> {
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    std::fs::write(&tmp, format!("{line}\n"))?;
+    std::fs::rename(&tmp, path)
 }
 
 /// Writes `<dir>/summary.json`.
@@ -271,6 +329,7 @@ mod tests {
             dir: PathBuf::new(),
             tx,
             dropped: dropped.clone(),
+            replaces: Arc::default(),
         };
         for i in 0..5 {
             log.event(&json!({ "i": i }));
@@ -282,6 +341,42 @@ mod tests {
         drop(rx);
         log.fill(&json!({}));
         assert_eq!(dropped.load(Ordering::Relaxed), 4);
+        assert!(!log.replace_lost(), "none was given");
+        log.replace(Path::new("one"), &json!({}));
+        assert!(log.replace_lost());
+    }
+
+    #[test]
+    fn a_lost_replacement_is_known_until_a_later_one_is_written() {
+        let dir = std::env::temp_dir().join(format!("drv-quoter-replace-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("the directory");
+        let (path, tmp) = (dir.join("one"), dir.join("one.tmp"));
+        let (mut log, mut writer) =
+            start(PathBuf::new(), [Vec::new(), Vec::new(), Vec::new()]).expect("started");
+        let until = |cond: &dyn Fn() -> bool| {
+            let end = std::time::Instant::now() + Duration::from_secs(30);
+            while !cond() {
+                assert!(std::time::Instant::now() < end, "within 30 s");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        assert!(writer.replaced() && !log.replace_lost(), "none was given");
+        log.replace(&path, &json!({"w": 1}));
+        until(&|| writer.replaced());
+        // A directory where the next one is first written: it cannot be.
+        std::fs::create_dir(&tmp).expect("the directory");
+        log.replace(&path, &json!({"w": 2}));
+        until(&|| log.replace_lost());
+        assert!(!writer.replaced());
+        let held = || std::fs::read_to_string(&path).expect("read");
+        assert_eq!(held(), "{\"w\":1}\n");
+        std::fs::remove_dir(&tmp).expect("removed");
+        log.replace(&path, &json!({"w": 3}));
+        until(&|| writer.replaced());
+        assert!(!log.replace_lost());
+        assert_eq!(held(), "{\"w\":3}\n");
+        assert!(!writer.close(Duration::from_secs(30)), "one write failed");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A file that refuses every write and every flush.
@@ -303,8 +398,9 @@ mod tests {
             start(PathBuf::new(), [Broken, Broken, Broken]).expect("started");
         log.event(&json!({"e": 1}));
         log.fill(&json!({"f": 1}));
+        log.replace(Path::new("/nonexistent/one"), &json!({"w": 1}));
         assert!(!writer.close(Duration::from_secs(30)), "flushed");
-        assert_eq!(writer.dropped(), 2);
+        assert_eq!(writer.dropped(), 3);
     }
 
     #[test]
@@ -322,6 +418,10 @@ mod tests {
         }
         log.fill(&json!({"f": 1}));
         log.equity(&json!({"q": 1}));
+        let one = root.join("one.spent");
+        for i in 0..3 {
+            log.replace(&one, &json!({ "w": i }));
+        }
         assert!(writer.close(Duration::from_secs(30)));
         assert_eq!(writer.dropped(), 0);
         let read = |name: &str| std::fs::read_to_string(log.dir().join(name)).expect("read");
@@ -330,6 +430,8 @@ mod tests {
         assert_eq!(events.lines().last(), Some(r#"{"e":99}"#));
         assert_eq!(read("fills.jsonl"), "{\"f\":1}\n");
         assert_eq!(read("equity.jsonl"), "{\"q\":1}\n");
+        let whole = std::fs::read_to_string(&one).expect("read");
+        assert_eq!(whole, "{\"w\":2}\n");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

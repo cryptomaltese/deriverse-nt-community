@@ -29,6 +29,7 @@ use crate::oneshot::{OneShot, Report, Task};
 use crate::quoter::{Outcome, Quoter, QuoterArgs};
 use crate::reference::{HyperliquidPerp, Reference};
 use crate::runlog;
+use crate::stop_after::{self, Tally};
 use crate::stops::StopReason;
 
 /// Where run directories go, relative to the working directory.
@@ -95,6 +96,16 @@ async fn quote(
             return ExitCode::from(2);
         }
     };
+    let steer_file = cfg.ladder.as_ref().and_then(|l| l.steer_file.as_deref());
+    let count_file = steer_file.map(stop_after::count_file);
+    let count = match count_file.as_deref().map(stop_after::saved) {
+        None => Tally::default(),
+        Some(Ok(count)) => count,
+        Some(Err(e)) => {
+            eprintln!("{e}");
+            return ExitCode::from(2);
+        }
+    };
     let (log, mut writer) = match runlog::RunLog::create(Path::new(RUNS_DIR), now_ns()) {
         Ok(l) => l,
         Err(e) => {
@@ -136,6 +147,7 @@ async fn quote(
                 interrupt: interrupt.clone(),
                 outcome: outcome.clone(),
                 log,
+                count,
             },
         );
         node.add_strategy(strategy)?;
@@ -175,6 +187,14 @@ async fn quote(
         ));
     }
     let log_dropped = writer.dropped();
+    let count_saved = writer.replaced();
+    if let Some(path) = count_file.filter(|_| !count_saved) {
+        say_err(&format!(
+            "the count of the total amounts is not in {}: that file holds an older one, or \
+             none, and the next run goes on from it",
+            path.display()
+        ));
+    }
 
     let out = outcome.borrow();
     let reason = match (&out.reason, &ended) {
@@ -220,12 +240,13 @@ async fn quote(
         out.fills,
         log_dropped,
         summary_written,
+        count_saved,
     ));
     let normal = matches!(
         out.reason,
         Some(StopReason::Duration | StopReason::Interrupted)
     );
-    if clean_end(normal, &open, &ended) && summary_written {
+    if clean_end(normal, &open, &ended) && summary_written && count_saved {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
@@ -298,14 +319,16 @@ async fn oneshot(task: Task, keypair: &Path, endpoint: &EndpointArgs, send: &Sen
 }
 
 /// The last stdout line of `dry-run` and `run`: the reason, pnl and fills,
-/// then ` log_dropped=<n>` when lines were lost and ` summary=unwritten` when
-/// `summary.json` could not be written.
+/// then ` log_dropped=<n>` when lines were lost, ` summary=unwritten` when
+/// `summary.json` could not be written and ` count=unsaved` when the count of
+/// the total amounts is not in its file.
 fn last_line(
     reason: &str,
     pnl_usd: f64,
     fills: u64,
     log_dropped: u64,
     summary_written: bool,
+    count_saved: bool,
 ) -> String {
     let mut line = format!("QUOTER {reason} pnl_usd={pnl_usd:.6} fills={fills}");
     if log_dropped > 0 {
@@ -313,6 +336,9 @@ fn last_line(
     }
     if !summary_written {
         line.push_str(" summary=unwritten");
+    }
+    if !count_saved {
+        line.push_str(" count=unsaved");
     }
     line
 }
@@ -452,16 +478,20 @@ mod tests {
     #[test]
     fn the_last_line_says_a_dropped_line_and_a_summary_not_written() {
         assert_eq!(
-            last_line("duration", -0.25, 7, 0, true),
+            last_line("duration", -0.25, 7, 0, true, true),
             "QUOTER duration pnl_usd=-0.250000 fills=7"
         );
         assert_eq!(
-            last_line("interrupted", 0.0, 0, 3, true),
+            last_line("interrupted", 0.0, 0, 3, true, true),
             "QUOTER interrupted pnl_usd=0.000000 fills=0 log_dropped=3"
         );
         assert_eq!(
-            last_line("duration", 0.0, 0, 3, false),
+            last_line("duration", 0.0, 0, 3, false, true),
             "QUOTER duration pnl_usd=0.000000 fills=0 log_dropped=3 summary=unwritten"
+        );
+        assert_eq!(
+            last_line("count_unsaved", 0.0, 1, 1, true, false),
+            "QUOTER count_unsaved pnl_usd=0.000000 fills=1 log_dropped=1 count=unsaved"
         );
     }
 

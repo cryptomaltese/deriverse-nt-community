@@ -21,6 +21,9 @@ pub enum StopReason {
     NoAnswer,
     /// `duration_s` reached.
     Duration,
+    /// A write of the count of the ladder mode's total amounts was lost: a
+    /// later run would go on from an older count.
+    CountUnsaved,
     /// `run` found open orders on the instrument at start (and no
     /// `--cancel-resting`, or they outlived its mass cancel): nothing quoted.
     OpenOrdersAtStart,
@@ -49,6 +52,7 @@ impl StopReason {
             Self::CancelRefused => "cancel_refused",
             Self::NoAnswer => "no_answer",
             Self::Duration => "duration",
+            Self::CountUnsaved => "count_unsaved",
             Self::OpenOrdersAtStart => "open_orders_at_start",
             Self::NotReady => "not_ready",
             Self::BadReference => "bad_reference",

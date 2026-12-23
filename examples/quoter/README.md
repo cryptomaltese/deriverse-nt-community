@@ -272,12 +272,12 @@ as `ladder::check_numbers` gives them. A count of 0: no quote on that side.
 **Numbers in force.** The steer file's version in force once it has one, else
 the table's (version 0). The steer file (`steer_file`), a JSON document of
 `seq` (u64), `bid` and `ask`, each of the five fields above, and optionally
-`requote_steps` and `min_action_gap_ms` (Interfaces), is read by a thread of
-the quoter at the strategy's start and every `steer_poll_ms`. Per read, in
+`requote_steps`, `min_action_gap_ms` and `range` (Interfaces), is read by a
+thread of the quoter at the strategy's start and every `steer_poll_ms`. Per read, in
 this order: equal to the previous read, or no file → nothing; a read that
 fails, more than the steer file's most bytes (Constants), a document not of
-that shape, numbers refused, or either optional field outside the config's
-bounds for its key → one refusal; the version in force's seq, numbers and
+that shape, numbers refused, `requote_steps` or `min_action_gap_ms` outside
+the config's bounds for its key, or a range refused → one refusal; the version in force's seq, numbers and
 optional fields → nothing; else the next version (1, 2, …) is in force. A
 document that is not JSON of that shape is refused by its position and
 serde's category, never its text; a budget or an optional field refused names
@@ -291,8 +291,20 @@ The `min_action_gap_ms` in force holds only a list that redraws a resting
 ladder of the same version and the same gate answer; every other action of a
 decision takes the lesser of it and the config's.
 
+**Price range.** The version in force's `range`: `min` and `max` in USD, each
+optional (absent: no limit; the table has none), made raw to the nearest unit.
+Refused: a price not finite or ≤ 0, min ≥ max. It moves no quote and takes
+none out: it holds a suspension, `range`. At each decision while trading with F
+defined, c and σ as in A decision, step 1: r = min(c − min, max − c), a limit
+absent left out; near = the least `near` and far = the greatest `far` of the
+sides with a count > 0; resume = far, or near + `requote_steps` when far =
+near. It holds when r < near · σ; when near · σ ≤ r < resume · σ, if it held at
+the last such decision and that one read the same version; else, and with no
+limit or no side with a count > 0, it does not. So a range under 2 · resume · σ
+wide, once it holds, holds until the next version.
+
 **A decision**, while trading with no suspension, its numbers and settings
-those in force, of one version:
+those in force, of one version, which is the one Price range read:
 
 1. Caps. c = F raw, to the nearest unit; σ = step(c); g_far = the grid price
    of the bid level `far` on σ (Ladder). The ask's budget is at most max(0, I
@@ -372,7 +384,8 @@ mass cancel is refused at the first `OrderCancelRejected` or
 ladder it covers, and then covers no order; an `OrderCanceled` of a covered
 order, and a list resolved with an order landed, end the row.
 
-**Suspensions and exit.** A suspension's start sends its one mass cancel
+**Suspensions and exit.** The `range` suspension is one of Suspension starts,
+logged and counted as the others. A suspension's start sends its one mass cancel
 (Suspension starts); while a suspension holds, no list is sent and, once no
 list is in flight, an uncovered order of the resting ladder gets one mass
 cancel: under no gap while no mass cancel is refused in a row, else no
@@ -460,9 +473,12 @@ working directory, holding:
   side at the count drawn (Ladder mode, a decision, step 2) whose grid price
   is the quote's), per change of the ladder's refusal
   (`no_ladder`: `reason`), per steer version (`steer`: `seq`, `bid`, `ask`,
-  each side's five numbers, budgets in USDC and SOL, and the `requote_steps`
-  and `min_action_gap_ms` in force under it) and per steer refusal
-  (`steer_refused`: `reason`);
+  each side's five numbers, budgets in USDC and SOL, the `requote_steps` and
+  `min_action_gap_ms` in force under it, and `range`: `min` and `max` in USD,
+  null for no limit), per steer refusal (`steer_refused`: `reason`), and per
+  start and end of the `range` suspension (`range_pause`, `range_resume`:
+  `centre` in USD, `range`, `pause_steps` = near and `resume_steps` = resume,
+  both null when no side has a count > 0);
 - `fills.jsonl`: one line per fill, written when its last horizon passes or at
   the end: side, price, quantity, F and m_v at the fill, and per horizon the
   markouts or `missing`;
@@ -483,7 +499,7 @@ working directory, holding:
   in `dry-run` the tuning summary, and in Ladder mode `ladder`: `lists` (sent:
   a list whose call failed, or that the node denied whole, is not), `quotes`
   (theirs), `lists_refused` (refused whole), `steer_versions`,
-  `steer_refused`.
+  `steer_refused`, `range_pauses` (the `range` suspension's starts).
 
 **Tuning summary** (`dry-run`): `tuning` in `summary.json`, and
 `TUNING <json>` on stdout before the last line. Percentiles are nearest-rank.
@@ -586,9 +602,11 @@ SOL), every one required, refused as Numbers refuses them. With the table,
 (`<key> is not read in ladder mode`) and `quantity_sol` is not required; every
 other key is read as without it. The steer file is a JSON document of the
 same shape, `{"seq": <u64>, "bid": {near, far, tilt, count, budget}, "ask":
-{…}, "requote_steps": <u32>, "min_action_gap_ms": <u64>}`, the last two
-optional (null is absent) and within the bounds of the config's keys of those
-names, every other field required, an unknown one refused.
+{…}, "requote_steps": <u32>, "min_action_gap_ms": <u64>, "range": {"min":
+<USD>, "max": <USD>}}`, the last three and each price of `range` optional (null
+is absent), the first two of them within the bounds of the config's keys of
+those names, `range` as Price range says, every other field required, an
+unknown one refused.
 
 **Seams** (the library `deriverse_quoter`). A binary calls
 `run_cli(argv, Seams { reference, gate })`; `drv-quoter` passes
@@ -622,15 +640,16 @@ venue's; `DrawError` `TooManyQuotes(sum)`, `Tilt(t)`, `Levels { near, far }`,
 `shares(budget, n, tilt)`, its formulas; `check_numbers(bid, ask)`, its
 refusals that precede the levels.
 
-**Ladder mode** (the library's modules `ladder_mode`, `ladder_list` and
-`steer`; Ladder mode, above): `ladder_mode::draw_ladder(&Inputs) -> Drawing`
+**Ladder mode** (the library's modules `ladder_mode`, `ladder_list`, `range`
+and `steer`; Ladder mode, above): `ladder_mode::draw_ladder(&Inputs) -> Drawing`
 (a decision's steps 1 to 3; `Inputs { centre, venue_bid, venue_ask,
 venue_bid_size, venue_ask_size, own_bid, own_ask, inventory, band, balances,
 numbers }`, `Drawing { centre, step, budgets, counts,
 quotes, dropped, crossing, withheld, error }`), `caps`, `nearest`, `withhold`,
 `level_of`, `grid_index` and `ladder_line` (the `ladder` event);
 `ladder_list::ListState` (List state; `act` gives step 5's `Act`: `None`,
-`MassCancel` or `Send(Trigger)`); `steer::SteerReader` (the steer file's
+`MassCancel` or `Send(Trigger)`); `range::Range`, `range::Lines` (near and
+resume) and `range::RangePause` (`judge`: Price range); `steer::SteerReader` (the steer file's
 thread: `start(path, poll)`, `latest()`, `drain()`), `steer::parse_steer`,
 `steer::read_steer`, `steer::Watch` (one read's rule); `config::Numbers`
 and `config::LadderConfig` (the table, validated).
@@ -675,8 +694,8 @@ With a `[ladder]` table (Ladder mode):
     size · price in USDC, the asks' Σ size in SOL.
 13. The node's thread reads no file for the steer file: its thread alone
     does.
-14. A steer file refused, or removed, changes neither the numbers and
-    settings in force nor what rests.
+14. A steer file refused, or removed, changes neither the numbers, settings
+    and range in force nor what rests.
 15. No quote of a list is at or through the venue's opposite touch as last
     seen but at a side of it that is the strategy's alone: every bid below
     a_v, or at a_v when that side is the strategy's alone; every ask above

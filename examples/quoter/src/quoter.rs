@@ -45,13 +45,14 @@ use crate::ladder_mode::{self, Balances, Drawing, Inputs};
 use crate::ledger::{fill_entry, Entry, Ledger, Side};
 use crate::markout::{FillMark, Markouts, HORIZONS_S};
 use crate::pause::{self, suspension, Edge, Hold, Kinds, Latch, Pause, Suspension};
-use crate::price::{desired_orders, from_raw, to_raw, QuoteInput};
+use crate::price::{desired_orders, from_raw, step_at, to_raw, QuoteInput};
+use crate::range::{Lines, Range, RangePause};
 use crate::reference::{RefQuote, Reference};
 use crate::requote::{plan, Action, Replace};
 use crate::runlog::RunLog;
 use crate::side::{inflight_timed_out, most_refused_in_row, SideState};
 use crate::start::{basis_bps, basis_sane, start_step, Ready, StartStep};
-use crate::steer::{refused_line, steer_line, Note, SteerReader};
+use crate::steer::{range_usd, refused_line, steer_line, Note, SteerReader};
 use crate::stops::{stop_reason, Limits, PnlHistory, State, StopReason};
 use crate::tuning::Tuning;
 
@@ -316,6 +317,9 @@ struct Ladder {
     /// Steer versions taken, steer contents refused.
     steer_versions: u64,
     steer_refused: u64,
+    /// The range's suspension, and its starts.
+    range: RangePause,
+    range_pauses: u64,
     /// Mass cancels refused in a row: a covered order's cancel and a list
     /// resolved with an order landed end the row.
     cancel_refused_in_row: u32,
@@ -336,30 +340,51 @@ impl Ladder {
             refused: 0,
             steer_versions: 0,
             steer_refused: 0,
+            range: RangePause::default(),
+            range_pauses: 0,
             cancel_refused_in_row: 0,
             part_since: None,
         }
     }
 
-    /// The numbers in force, their version (0: the config's), their steer
-    /// `seq` (none: the config's), and the `requote_steps` and
-    /// `min_action_gap_ms` in force: the steer file's last valid document
-    /// once there is one, else `cfg`'s; a lock and no file access.
-    fn in_force(&self, cfg: &Config) -> (Numbers, u64, Option<u64>, u32, u64) {
+    /// What is in force: the steer file's last valid document once there is
+    /// one, else `cfg`'s; a lock and no file access.
+    fn in_force(&self, cfg: &Config) -> InForce {
         match self.steer.as_ref().and_then(SteerReader::latest) {
             Some(p) => {
                 let (requote_steps, gap_ms) = p.settings(cfg);
-                (p.numbers, p.version, Some(p.seq), requote_steps, gap_ms)
+                InForce {
+                    numbers: p.numbers,
+                    version: p.version,
+                    seq: Some(p.seq),
+                    requote_steps,
+                    gap_ms,
+                    range: p.range,
+                }
             }
-            None => (
-                self.cfg.numbers,
-                0,
-                None,
-                cfg.requote_steps,
-                cfg.min_action_gap_ms,
-            ),
+            None => InForce {
+                numbers: self.cfg.numbers,
+                version: 0,
+                seq: None,
+                requote_steps: cfg.requote_steps,
+                gap_ms: cfg.min_action_gap_ms,
+                range: Range::default(),
+            },
         }
     }
+}
+
+/// What one decision of the ladder mode reads, all of one version: the
+/// numbers, their `version` (0: the config's), their steer `seq` (none: the
+/// config's), the `requote_steps` and `min_action_gap_ms`, and the range.
+#[derive(Clone, Copy, Debug)]
+struct InForce {
+    numbers: Numbers,
+    version: u64,
+    seq: Option<u64>,
+    requote_steps: u32,
+    gap_ms: u64,
+    range: Range,
 }
 
 pub struct Quoter {
@@ -1041,17 +1066,23 @@ impl Quoter {
             Edge::Steady => {}
         }
 
+        // Ladder mode: the range, under what this decision reads.
+        let in_force = self.ladder.as_ref().map(|l| l.in_force(&self.cfg));
+        let range_edge = in_force.map_or(Edge::Steady, |i| self.range_edge(now, &i));
+
         // The suspensions that began on this decision: one mass cancel;
         // then nothing until none holds.
         let began = Kinds {
             stale: stale_edge == Edge::Rose,
             pause: pause_began,
             gap: gap_began,
+            range: range_edge == Edge::Rose,
         };
         let holds = Kinds {
             stale: self.stale.is_on(),
             pause: paused_now,
             gap: gap_now,
+            range: self.ladder.as_ref().is_some_and(|l| l.range.is_held()),
         };
         match suspension(began, holds) {
             Suspension::MassCancel(why) => {
@@ -1068,24 +1099,55 @@ impl Quoter {
             }
             Suspension::Hold(why) if self.ladder.is_some() => self.ladder_strays(now, why),
             Suspension::Hold(why) => self.cancel_strays(now, why),
-            Suspension::Quote if self.ladder.is_some() => self.quote_ladder(now),
-            Suspension::Quote => self.quote(now),
+            Suspension::Quote => match in_force {
+                Some(i) => self.quote_ladder(now, &i),
+                None => self.quote(now),
+            },
         }
     }
 
-    /// The ladder mode's decision: the ladder drawn around F, the gate, then
-    /// the list state's action (README, "Ladder mode").
-    fn quote_ladder(&mut self, now: u64) -> anyhow::Result<()> {
+    /// Ladder mode: F against the range in force; its edge, a start counted
+    /// and either logged. `Steady` while no F is defined.
+    fn range_edge(&mut self, now: u64, i: &InForce) -> Edge {
+        let (Some(f), Some(l)) = (self.fair(now), self.ladder.as_mut()) else {
+            return Edge::Steady;
+        };
+        let centre = to_raw(f);
+        let lines = Lines::new(&i.numbers, i.requote_steps);
+        let edge = l
+            .range
+            .judge(centre, step_at(centre), i.range, lines, i.version);
+        let kind = match edge {
+            Edge::Rose => {
+                l.range_pauses += 1;
+                "range_pause"
+            }
+            Edge::Fell => "range_resume",
+            Edge::Steady => return edge,
+        };
+        self.event(json!({
+            "ts": now, "kind": kind, "centre": from_raw(centre), "range": range_usd(&i.range),
+            "pause_steps": lines.map(|l| l.pause), "resume_steps": lines.map(|l| l.resume),
+        }));
+        edge
+    }
+
+    /// The ladder mode's decision under `i`: the ladder drawn around F, the
+    /// gate, then the list state's action (README, "Ladder mode").
+    fn quote_ladder(&mut self, now: u64, i: &InForce) -> anyhow::Result<()> {
         let (Some(venue), Some(r), Some(b)) =
             (self.venue, self.fresh_reference(now), self.basis.value())
         else {
             return Ok(());
         };
-        let Some((numbers, version, seq, requote_steps, gap_ms)) =
-            self.ladder.as_ref().map(|l| l.in_force(&self.cfg))
-        else {
-            return Ok(());
-        };
+        let InForce {
+            numbers,
+            version,
+            seq,
+            requote_steps,
+            gap_ms,
+            ..
+        } = *i;
         let f = r.mid() + b;
         let inventory = self.inventory();
         // In `run` only: dry-run has no account (no balance cap).
@@ -1872,6 +1934,7 @@ impl Quoter {
                 "lists_refused": l.refused,
                 "steer_versions": l.steer_versions,
                 "steer_refused": l.steer_refused,
+                "range_pauses": l.range_pauses,
             });
         }
         summary

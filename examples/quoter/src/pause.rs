@@ -1,6 +1,6 @@
 //! The pause on a fast reference move, the hold of a pause until a
 //! condition stays clear (the fair-value gap), the stale suspension, a
-//! decision's step on the three, and the edge detector of a condition.
+//! decision's step on every suspension, and the edge detector of a condition.
 
 use std::collections::VecDeque;
 
@@ -94,15 +94,19 @@ pub struct Kinds {
     pub pause: bool,
     /// The fair-value gap.
     pub gap: bool,
+    /// Ladder mode: the price range.
+    pub range: bool,
 }
 
 impl Kinds {
-    /// The word of the first flag set, in the order stale, pause, fair gap.
+    /// The word of the first flag set, in the order stale, pause, fair gap,
+    /// range.
     fn first(self) -> Option<&'static str> {
         [
             (self.stale, "stale"),
             (self.pause, "pause"),
             (self.gap, "fair gap"),
+            (self.range, "range"),
         ]
         .into_iter()
         .find(|(on, _)| *on)
@@ -251,7 +255,11 @@ mod tests {
         let stale_and_pause = Kinds {
             stale: true,
             pause: true,
-            gap: false,
+            ..none
+        };
+        let range = Kinds {
+            range: true,
+            ..none
         };
         // An input goes stale on the decision a pause begins: one mass cancel.
         assert_eq!(
@@ -272,6 +280,11 @@ mod tests {
         assert_eq!(suspension(none, stale_and_pause), Suspension::Hold("stale"));
         assert_eq!(suspension(none, pause), Suspension::Hold("pause"));
         assert_eq!(suspension(none, gap), Suspension::Hold("fair gap"));
+        assert_eq!(suspension(none, range), Suspension::Hold("range"));
+        assert_eq!(
+            suspension(range, Kinds { gap: true, ..range }),
+            Suspension::MassCancel("range")
+        );
         assert_eq!(suspension(none, none), Suspension::Quote);
     }
 

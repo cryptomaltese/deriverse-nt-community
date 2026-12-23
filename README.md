@@ -681,12 +681,17 @@ on 2026-12-23:
   stream and the slot stream came to about 9,700 credits a day, worked out from
   15 minutes of both on 2026-12-23 at 20 credits per MiB; the periodic snapshot
   reads add to that. A busier market costs more.
-- **Two program scans at once, then one about every four minutes.** Each client
-  makes one when it connects, so a node with a data and an execution client uses
-  both. A start refused with `HTTP 429` and `rate limit exceeded` works again a
-  few minutes later. `v0.4.0` and earlier make two scans per client, and there
-  `drv-probe soak` and a node with both clients are refused on the free plan:
-  use this repository's `main` until the next release.
+- **A data client, not a trading node.** Each client makes one program scan when
+  it connects. Carbium refuses a second scan of Deriverse's accounts within
+  about two seconds of the first, and its documentation states that limit per
+  key, on no particular plan. A node connects its execution client sooner than
+  that after its data client, so the execution client fails to connect with
+  `HTTP 429`: set another endpoint for it (`rpc_url`).
+- **Two program scans, then one about every four minutes**, the refused ones
+  counted. A data client refused with `rate limit exceeded` connects again a few
+  minutes later. `v0.4.0` and earlier make two scans per client, one right after
+  the other, and do not connect: use this repository's `main` until the next
+  release.
 - **About four orders a minute**, once a first burst is spent, for orders
   sent with the preflight. A strategy that quotes needs a paid plan, or another
   endpoint for its sends (`send_rpc_url`, above).

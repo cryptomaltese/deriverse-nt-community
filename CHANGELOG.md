@@ -5,7 +5,8 @@
 ### Added
 
 - **README: Carbium, an RPC provider whose free key runs the data client**, with the steps to a
-  key, a command to try it, and what the free plan covers.
+  key, a command to try it, what the free plan covers, and why a node with both clients needs
+  another endpoint for the execution client.
 
 - **`DeriverseDataClient::instrument_id`**: the `InstrumentId` of a venue instrument number, from
   the directory the last `connect` read.

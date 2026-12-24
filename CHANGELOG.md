@@ -196,6 +196,10 @@
 
 ### Changed
 
+- **The README is a user's guide**: reading quotes, choosing an endpoint, trading, settings and
+  known limits. What an RPC endpoint can do is in `SECURITY.md`; how each release was tested stays
+  in this file.
+
 - **A client's directory read at `connect` is one program scan.** `resolve_directory` scans the
   instrument accounts, then reads the token-registry accounts of the mints they name by
   `getMultipleAccounts`, at most 100 a call; it scanned the registry as well. A provider that

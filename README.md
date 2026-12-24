@@ -69,7 +69,7 @@ project. There is no hosted API reference. Also worth a look: the
 ### Worth knowing
 
 - **Price band.** Limit orders must be priced within roughly ±9.375% of a
-  mid-anchored reference price. Outside that, the venue rejects with
+  reference price close to the mid. Outside that, the venue rejects with
   `InvalidPrice` (131).
 - **Minimum order.** On WSOL/USDC, 0.05 SOL at a price of 50 USDC or less and
   0.02 SOL above it. A smaller order is rejected with `InvalidQuantity` (130).
@@ -79,9 +79,10 @@ project. There is no hosted API reference. Also worth a look: the
   with `InsufficientFunds` (132). The venue does not reduce the order to fit.
 - **Self-trade prevention.** The venue rejects an order that would match your
   own resting orders. Two strategies on one wallet can reject each other.
-- **The taker fee scales with volatility.** It is `spot_fee_rate` × 0.0005 ×
-  `day_volatility` of the trade's value: 0.66 bps on WSOL/USDC when measured on
-  2026-11-30. Makers receive a rebate.
+- **The taker fee scales with volatility.** On WSOL/USDC it is `spot_fee_rate` ×
+  0.0005 × `day_volatility` of the trade's value: 0.66 bps when measured on
+  2026-11-30. Makers receive a rebate. Other instruments can have a fixed fee or
+  none.
 - **Dust fills.** The last few raw units of an order can fill at a price outside
   its limit. The value involved is negligible, but your strategy will see it.
 - **Anyone can list an instrument.** Check the mint before you trade one. The
@@ -186,7 +187,7 @@ is a complete node with strategies.
 | `http_timeout_secs` | 15 | HTTP request timeout |
 | `reconcile_interval_secs` | 30 | How often the book is re-read to check the stream |
 | `staleness_threshold_slots` | 50 | Slots of silence, at 600 ms each, before the feed is `DEGRADED` |
-| `program_id`, `program_version` | mainnet | Set both to target devnet |
+| `program_id`, `program_version` | mainnet | For devnet, set both, and point the two URLs at devnet |
 
 ## Choosing an RPC endpoint
 
@@ -203,7 +204,7 @@ let data_config = DeriverseDataClientConfig {
 ```
 
 - **It must serve** `getProgramAccounts`, `getMultipleAccounts`,
-  `accountSubscribe` and `slotSubscribe`; to trade, also `logsSubscribe`,
+  `getAccountInfo`, `accountSubscribe` and `slotSubscribe`; to trade, also `logsSubscribe`,
   `getSignaturesForAddress` and transaction history.
 - **The key goes in a file**, on one line. It is sent as an `x-api-key` header,
   and only to the URLs you set. Do not put a key in a URL: it can end up in your
@@ -218,7 +219,7 @@ accounts. A free key runs the data client, on this repository's `main`: `v0.4.0`
 cannot connect with one.
 
 1. [Sign in](https://carbium.sh/login). Your first sign-in creates a key with
-   500,000 free credits. On the KEYS page, press ENDPOINTS, then REVEAL.
+   500,000 free credits, given once. On the KEYS page, press ENDPOINTS, then REVEAL.
 2. Save the key to a file. In bash, this asks for it without showing it:
 
    ```sh
@@ -237,7 +238,7 @@ cannot connect with one.
 In your node, set `rpc_url`, `ws_url` and `api_key_path` to the same three
 values. As of 2026-12-23, the free plan covers:
 
-- **about a month of WSOL/USDC quotes**, around the clock;
+- **about a month of WSOL/USDC quotes** in all, around the clock;
 - **the data client, not the execution client beside it.** Each scans the
   program's accounts when it connects, and Carbium refuses a second scan so soon
   after the first (`HTTP 429`). Give the execution client another endpoint;
@@ -254,6 +255,7 @@ your first deposit. From a clone of this repository:
 
 ```sh
 # Create a hot wallet. Prints the public key only.
+mkdir -p ~/.config/deriverse
 cargo run --bin drv-setup -- keygen --keypair ~/.config/deriverse/hot.json
 
 # Send it USDC and at least 0.02 SOL (account rent and fees), then check it.
@@ -300,8 +302,8 @@ Leave the node's `submission_recovery_policy` at its default,
 | LIMIT, GTC | Fills what it can at once; the rest stays on the book |
 | Anything else | `OrderDenied`, nothing sent |
 
-Cancel with `cancel_order`, `batch_cancel_orders` or `cancel_all_orders`. Events
-that differ from other venues:
+Cancel with `cancel_order`, `cancel_orders` or `cancel_all_orders`. Events that
+differ from other venues:
 
 - **`OrderCanceled` with no venue order id**: an IOC found nothing to match, or
   the transaction never landed. The second takes a few minutes to prove.
@@ -334,10 +336,11 @@ Each order gets an `OrderUpdated` and keeps its client order id.
   order.
 - **A fill that races the replace adds to your order.** The new order has the full
   size you asked for, whatever just filled.
-- **If one order no longer rests, the whole batch fails**, with
+- **If one order no longer rests, the whole batch fails.** That order's reason is
   `DERIVERSE_NOT_RESTING`. Send the others again.
 - **Send one replace per order at a time.** Wait for its answer before you modify
-  or cancel that order. To cancel without waiting, use `cancel_all_orders`.
+  or cancel that order. To cancel without waiting, use `cancel_all_orders` with no
+  side and `strategy_only` false: one transaction that takes off whatever rests.
 - **Do not mix post-only and plain orders** in one call.
 - **`INFLIGHT_TIMEOUT` means "not known yet".** The node gives up after about 25
   seconds, but the replace can still land.
@@ -400,6 +403,10 @@ priority fee.
 - **Orders stuck as `ACCEPTED`.** If a fill's logs are cut while the wallet has
   orders on several instruments, the node may never hear of that fill, and a
   cancel of the order is denied.
+- **A wrong `FILLED`, in a rare case.** When a fill's logs are cut, the client
+  relies on the venue's count of your filled orders. If something else trades on
+  the same wallet, its fill can be taken for one of your orders that left the book
+  at that moment. Give the node a wallet of its own.
 - **Orders that come back as external.** After a replace or a ladder whose logs
   were cut, a new order can reach the node as an external order. Do not set
   `filter_unclaimed_external_orders`, or the node ignores its fills.
@@ -426,7 +433,7 @@ Use an endpoint you would trust with the wallet, over `https` and `wss`.
 [`examples/quoter`](examples/quoter/README.md) is a two-sided post-only market
 maker for `WSOL-USDC.DERIVERSE`. It takes its reference price from Hyperliquid's
 SOL perpetual, keeps its SOL holding inside a band, and stops at the loss limits
-you set. `dry-run` sends nothing; `run --keypair <path>` trades.
+you set. `dry-run` sends nothing; `run`, with `--keypair <path>` as well, trades.
 
 ```sh
 cargo build --release --locked -p deriverse-quoter
@@ -434,8 +441,8 @@ target/release/drv-quoter dry-run --config examples/quoter/config/example.toml
 ```
 
 It is a worked example, not a profitable strategy. In a four-hour mainnet run on
-2026-12-11 it lost 1.79 bps of the volume it traded, and paid 1.83 bps in network
-fees.
+2026-12-11 it lost 1.79 bps of the volume it traded, network fees included; the
+fees alone were 1.83 bps.
 
 ## Operator tools
 

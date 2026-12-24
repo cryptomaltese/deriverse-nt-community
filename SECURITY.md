@@ -49,9 +49,11 @@ No endpoint can:
 - add an instruction to a transaction;
 - make one submit sign twice;
 - receive an API key meant for another origin: a redirect there is refused;
-- write control characters to your logs or terminal. Line separators and
+- put control characters in an order event or a node's log. Line separators and
   bidirectional characters do pass
-  ([#17](https://github.com/cryptomaltese/deriverse-nt-community/issues/17)).
+  ([#17](https://github.com/cryptomaltese/deriverse-nt-community/issues/17)), and
+  so do DEL and the C1 range in the error lines of `drv-setup` and
+  `drv-spot-order`.
 
 Some accounts go into a transaction as the endpoint gave them: an instrument's
 maps account and lookup table, and a deposit's vault and mint. The venue's

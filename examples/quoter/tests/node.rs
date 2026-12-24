@@ -3030,8 +3030,8 @@ async fn ladder_more_refused_mass_cancels_in_a_row_than_the_limit_stop_the_run()
 /// `OrderAccepted` for its three bids, no event for its three asks. The run
 /// stops with `no_answer` once that has held for about a second of real
 /// time, not after `answer_wait_s`, and its exit sends the mass cancel.
-/// That one finds no entry in the client's table (the root README, "A mass
-/// cancel acts on the client's table"); once the order-state read holds A's
+/// That one finds no entry in the client's table (the root README,
+/// "Known limits"); once the order-state read holds A's
 /// six orders, the asks come back as external orders, and the exit's next
 /// mass cancel takes all six.
 #[tokio::test(start_paused = true)]

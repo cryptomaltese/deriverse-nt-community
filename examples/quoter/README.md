@@ -419,7 +419,7 @@ stop, a list in flight that has had an order landed and an order
 unanswered at each decision for the part-landed wait (Constants) or
 longer, counted from the first decision that found it so (a list that
 landed with logs the client could not read whole; the root README,
-"Replacing a ladder"), each detail naming its orders and how many are
+"Known limits"), each detail naming its orders and how many are
 unanswered; `cancel_refused`: c
 is the larger of either side's and the mass cancels refused in a row. A
 mass cancel is refused at the first `OrderCancelRejected` or
@@ -616,8 +616,8 @@ ceiling (Constants). `rebalance` and `cancel-all` send at the adapter's
 defaults. `commitment` and `data_commitment` (`processed`, `confirmed` or
 `finalized`; `confirmed` when absent) are the execution client's
 `commitment`, for `run` (the level of its reads, of its log subscription
-and of its first send's preflight; the root README, "What the adapter
-trusts"), and the data client's `commitment` (its quotes), for `dry-run`
+and of its first send's preflight; the root README, "Execution client
+settings"), and the data client's `commitment` (its quotes), for `dry-run`
 and `run`. The adapter refuses `commitment = "processed"` when `run`
 connects; the quoter adds no check of its own. `rebalance` and
 `cancel-all` take the adapter's defaults for both. Measured on mainnet on
@@ -635,7 +635,7 @@ hint's `getTransaction` reads of a notified transaction whose notification is
 not applied as it is, after their first four, 20 ms apart, and the hand-overs
 of the take-off wait: at most `execution::HINT_ATTEMPTS` − 1 of the first and
 `execution::HINT_ATTEMPTS` of the second (the root
-README, "Other exec-config fields"; the module doc of
+README, "Execution client settings"; the module doc of
 [`src/execution.rs`](../../src/execution.rs), Fill path). A shorter interval lets `run` learn a transaction's outcome sooner
 when no notification brings it; it also gives a fill's own event less time to arrive
 before a cancel or a replace that took the order off with less left than the

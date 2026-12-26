@@ -200,6 +200,14 @@
   known limits. What an RPC endpoint can do is in `SECURITY.md`; how each release was tested stays
   in this file.
 
+- **The clients of a process share their directory read.** A `connect` takes the directory another
+  `connect` read less than 60 s before with the same `rpc_url`, `api_key_path`, `commitment`,
+  `program_id` and `program_version`, and waits for such a read under way; a node with both clients
+  makes one program scan, where it made two within a second of each other. An instrument the venue
+  adds inside those 60 s is seen at the next `connect` after them. Clients whose configs differ in
+  one of the five, and a client given its RPC client (`with_rpc`), each read for themselves, as
+  before. In the API: `Commitment` implements `Hash`.
+
 - **A client's directory read at `connect` is one program scan.** `resolve_directory` scans the
   instrument accounts, then reads the token-registry accounts of the mints they name by
   `getMultipleAccounts`, at most 100 a call; it scanned the registry as well. A provider that

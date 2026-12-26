@@ -1,7 +1,7 @@
 //! Adapter-local enums (spec §2.1).
 
 /// Solana commitment level. Adapter default: `Confirmed`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Commitment {
     Processed,
     #[default]

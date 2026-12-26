@@ -52,7 +52,7 @@ use crate::config::DeriverseDataClientConfig;
 use crate::decode::instr::{decode_instr_account, InstrSnapshot};
 use crate::rpc::ws::{AccountNotification, DeriverseRpcSubscriptionClient};
 use crate::rpc::SolanaRpc;
-use crate::tx::accounts::{resolve_directory, InstrMeta, VenueDirectory};
+use crate::tx::accounts::{resolve_directory, shared_directory, InstrMeta, VenueDirectory};
 
 /// The ceiling of mainnet's mean time per block (spec §4).
 const SLOT_TIME_MAX: Duration = Duration::from_millis(600);
@@ -392,6 +392,8 @@ pub struct DeriverseDataClient {
     client_id: ClientId,
     config: DeriverseDataClientConfig,
     rpc: Arc<dyn SolanaRpc>,
+    /// [`Self::with_rpc`] gave `rpc`: its directory reads are not shared.
+    rpc_given: bool,
     ws: Arc<DeriverseRpcSubscriptionClient>,
     freshness: FeedFreshness,
     directory: Arc<RwLock<Option<VenueDirectory>>>,
@@ -431,6 +433,7 @@ impl DeriverseDataClient {
             client_id,
             config,
             rpc,
+            rpc_given: false,
             ws,
             freshness,
             directory: Arc::new(RwLock::new(None)),
@@ -458,6 +461,7 @@ impl DeriverseDataClient {
     #[must_use]
     pub fn with_rpc(mut self, rpc: Arc<dyn SolanaRpc>) -> Self {
         self.rpc = rpc;
+        self.rpc_given = true;
         self
     }
 
@@ -894,8 +898,12 @@ impl DataClient for DeriverseDataClient {
         // Discovery first: instruments must be in the engine cache before
         // any subscribe.
         let program_id = Pubkey::from_str(&self.config.effective_program_id())?;
-        let dir =
-            resolve_directory(self.rpc.as_ref(), &program_id, self.expected_version()).await?;
+        let read = resolve_directory(self.rpc.as_ref(), &program_id, self.expected_version());
+        let dir = if self.rpc_given {
+            read.await?
+        } else {
+            shared_directory(self.config.directory_source(program_id), read).await?
+        };
         self.bootstrap_instruments(&dir);
         *self.directory.write().expect("directory lock") = Some(dir);
         // One subscription client per session: the one `end_session` stopped

@@ -111,16 +111,12 @@ Because Deriverse has no gateway, this adapter speaks Solana directly:
 | Spot IOC and MARKET orders | Runs on mainnet |
 | Resting post-only orders (GTC), cancel, mass cancel | Runs on mainnet |
 | Moving resting orders (`modify_order`, `modify_orders`) | Runs on mainnet with one or two orders a call; the limit of 12 is untested there |
-| Replacing a whole ladder in one transaction, up to 32 orders † | Run on mainnet |
+| Replacing a whole ladder in one transaction, up to 32 orders | Runs on mainnet |
 | FOK, DAY and GTD orders, reduce-only | Not supported: denied locally, nothing sent |
 | Trade ticks, order book, bars, positions | Not implemented |
 | `unsubscribe_quotes` | Not implemented: a subscription lasts until the client is reset |
 | Perpetual futures | Waiting for the venue to launch them |
 | Python bindings | Not started |
-
-† Newer than the latest release, `v0.4.0`. So are the settings marked † below,
-the quoter's ladder mode, and connecting through a Carbium key. To use them,
-depend on a commit of `main` (`rev = "…"` in place of `tag`).
 
 ## Reading quotes
 
@@ -131,7 +127,7 @@ the same Nautilus crates, `0.69.0`.
 
 ```toml
 [dependencies]
-deriverse-nt = { git = "https://github.com/cryptomaltese/deriverse-nt-community", tag = "v0.4.0" }
+deriverse-nt = { git = "https://github.com/cryptomaltese/deriverse-nt-community", tag = "v0.5.0" }
 ```
 
 **2. Register the data client.**
@@ -215,8 +211,7 @@ let data_config = DeriverseDataClientConfig {
 ### Running on Carbium
 
 [Carbium](https://carbium.sh) is a Solana RPC provider that serves Deriverse's
-accounts. A free key runs a whole node, on this repository's `main`: `v0.4.0`
-cannot connect with one.
+accounts. A free key runs a whole node.
 
 1. [Sign in](https://carbium.sh/login). Your first sign-in creates a key with
    500,000 free credits, given once. On the KEYS page, press ENDPOINTS, then REVEAL.
@@ -353,7 +348,7 @@ Each order gets an `OrderUpdated` and keeps its client order id.
 
 ### Replacing a ladder
 
-† `submit_order_list` with `deriverse_mass_replace` takes off every order the
+`submit_order_list` with `deriverse_mass_replace` takes off every order the
 wallet has on the instrument and places up to 32 new ones, in one transaction:
 
 ```rust
@@ -390,9 +385,9 @@ refuses the list, the new orders get `OrderRejected` and the old ones stay.
 | `compute_unit_limit` | 400,000 | Compute units you pay priority for, used or not |
 | `order_state_interval_secs` | 5 | How often resting orders are re-read from the chain, to catch a fill the stream missed |
 | `signature_poll_interval_ms` | 500 | How often a transaction's status is read while the stream has not answered |
-| `blockhash_refresh_ms` † | 0 | 100 to 2,500 keeps a recent blockhash ready, which saves a round trip per order; 0 reads one for each |
-| `skip_preflight` † | `false` | Skips the simulation before a send. A refused order then lands, fails and pays its fee |
-| `send_rpc_url`, `send_api_key_path` † | none | A separate endpoint for sending transactions, and its key |
+| `blockhash_refresh_ms` | 0 | 100 to 2,500 keeps a recent blockhash ready, which saves a round trip per order; 0 reads one for each |
+| `skip_preflight` | `false` | Skips the simulation before a send. A refused order then lands, fails and pays its fee |
+| `send_rpc_url`, `send_api_key_path` | none | A separate endpoint for sending transactions, and its key |
 | `memo_tag` | `false` | Adds a memo naming this software and its version to each transaction |
 | `leverage` | none | Perpetuals only |
 

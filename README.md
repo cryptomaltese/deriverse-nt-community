@@ -215,7 +215,7 @@ let data_config = DeriverseDataClientConfig {
 ### Running on Carbium
 
 [Carbium](https://carbium.sh) is a Solana RPC provider that serves Deriverse's
-accounts. A free key runs the data client, on this repository's `main`: `v0.4.0`
+accounts. A free key runs a whole node, on this repository's `main`: `v0.4.0`
 cannot connect with one.
 
 1. [Sign in](https://carbium.sh/login). Your first sign-in creates a key with
@@ -236,13 +236,16 @@ cannot connect with one.
    ```
 
 In your node, set `rpc_url`, `ws_url` and `api_key_path` to the same three
-values. As of 2026-12-23, the free plan covers:
+values in both clients, and give both the same `commitment`. They then share one
+scan of the program's accounts; Carbium refuses a second one so soon after the
+first. The free plan is for trying things out. By its limits of 2026-12-26 it
+covers:
 
 - **about a month of WSOL/USDC quotes** in all, around the clock;
-- **the data client, not the execution client beside it.** Each scans the
-  program's accounts when it connects, and Carbium refuses a second scan so soon
-  after the first (`HTTP 429`). Give the execution client another endpoint;
-- **two connections, then one about every four minutes.**
+- **about four transactions a minute**, and few account reads. Set the execution
+  client's `order_state_interval_secs` to 30 or more: at the default of 5, its
+  reads pass the limit within minutes (`HTTP 429`);
+- **two starts, then one about every four minutes.**
 
 Carbium does not operate, sponsor or endorse this adapter.
 

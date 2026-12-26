@@ -4,9 +4,8 @@
 
 ### Added
 
-- **README: Carbium, an RPC provider whose free key runs the data client**, with the steps to a
-  key, a command to try it, what the free plan covers, and why a node with both clients needs
-  another endpoint for the execution client.
+- **README: Carbium, an RPC provider whose free key runs a node**, with the steps to a key, a
+  command to try it, and what the free plan covers.
 
 - **`DeriverseDataClient::instrument_id`**: the `InstrumentId` of a venue instrument number, from
   the directory the last `connect` read.
@@ -211,7 +210,7 @@
 - **A client's directory read at `connect` is one program scan.** `resolve_directory` scans the
   instrument accounts, then reads the token-registry accounts of the mints they name by
   `getMultipleAccounts`, at most 100 a call; it scanned the registry as well. A provider that
-  rations `getProgramAccounts` sees one a client. An instrument over a token whose registry
+  rations `getProgramAccounts` sees one a read. An instrument over a token whose registry
   account is absent is skipped with a `warn`, and an empty registry is no longer an error of its
   own: with every instrument skipped, the directory has none, which is. `drv-probe soak` reads
   the directory once, where it read it twice.

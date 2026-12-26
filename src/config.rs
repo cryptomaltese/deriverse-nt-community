@@ -11,12 +11,15 @@
 
 use std::path::PathBuf;
 
+use solana_pubkey::Pubkey;
+
 use crate::common::consts::{
     DEFAULT_RPC_HTTP_URL, DEFAULT_RPC_WS_URL, PROGRAM_ID, PROGRAM_VERSION,
 };
 use crate::common::enums::Commitment;
 use crate::rpc::ws::DeriverseRpcSubscriptionClient;
 use crate::rpc::{endpoint_host, ApiKey, DeriverseRpcClient, HTTP_SCHEMES, WS_SCHEMES};
+use crate::tx::accounts::DirectorySource;
 
 /// The endpoint flags, taken by every bin: `--rpc-url <url>`, `--ws-url
 /// <url>`, `--api-key-file <path>`. An absent flag leaves the config's value.
@@ -378,6 +381,17 @@ impl DeriverseDataClientConfig {
     pub fn effective_program_version(&self) -> u32 {
         self.program_version.unwrap_or(PROGRAM_VERSION)
     }
+
+    /// Where `connect` reads the venue directory of `program_id` from.
+    pub(crate) fn directory_source(&self, program_id: Pubkey) -> DirectorySource {
+        DirectorySource {
+            rpc_url: self.effective_rpc_url(),
+            api_key_path: self.api_key_path.clone(),
+            commitment: self.commitment,
+            program_id,
+            version: self.effective_program_version(),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -565,6 +579,17 @@ impl DeriverseExecClientConfig {
     #[must_use]
     pub fn effective_program_version(&self) -> u32 {
         self.program_version.unwrap_or(PROGRAM_VERSION)
+    }
+
+    /// Where `connect` reads the venue directory of `program_id` from.
+    pub(crate) fn directory_source(&self, program_id: Pubkey) -> DirectorySource {
+        DirectorySource {
+            rpc_url: self.effective_rpc_url(),
+            api_key_path: self.api_key_path.clone(),
+            commitment: self.commitment,
+            program_id,
+            version: self.effective_program_version(),
+        }
     }
     /// Wire leverage byte: None ⇒ 0 = venue max (spec §1.4).
     #[must_use]

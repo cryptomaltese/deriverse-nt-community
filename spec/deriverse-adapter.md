@@ -457,7 +457,7 @@ The unit of `perp_funding_rate`: Invariant 9; the emitted unit: §6.
   is `connect`'s `Err`: the client is not connected and has started no
   task. Any other read that fails is logged at `error`.
 
-Instrument provider: one `getProgramAccounts` filtered to
+Instrument provider, read by each client's `connect`: one `getProgramAccounts` filtered to
 the `Instr` discriminator (§1.3) → decode headers → one
 `CurrencyPair` per `Instr` account, whatever its `mask`; the token registry (`state/token.rs` / kit
 `TokenStateModel`) resolves `asset_token_id` / `crncy_token_id` to mint +
@@ -477,6 +477,13 @@ warning per drop naming both instruments and their mints; a ticker with an
 NT built-in `Currency` uses it (USDC and USDT), any other registers at
 `min(decimals, 9)` (WSOL: 9, cbBTC: 8); a code registered once keeps that
 precision for every token that resolves to it.
+
+Directory source: a config's `rpc_url`, `api_key_path`, `commitment`, `program_id` and
+`program_version`. A `connect` takes, without a read, the directory of the process's last read
+of an equal source when that read started less than `DIRECTORY_SHARE` before, else reads. A
+`connect` that comes during a read of an equal source waits for its end first. A read that
+fails is its own `connect`'s `Err` and is no last read. A client given its RPC client
+(`with_rpc`) reads at each `connect`, and its reads serve no other.
 
 ### 1.9 Spot order events
 
@@ -1476,6 +1483,7 @@ the adapter authenticates the venue, not the Strategy.
 | `WAKE_REREAD_MS` | 20 ms | pause from a reply of a notified read to its next `getTransaction` (§1.9 Hint) |
 | `WAKE_REREADS` | 3 | `getTransaction` reads of a notified read after its first (§1.9 Hint) |
 | `HINT_KEPT_MAX` | 64 | transactions the hint keeps (§1.9 Hint) |
+| `DIRECTORY_SHARE` | 60 s | how long after its start a directory read serves other `connect`s (§1.8); adapter default |
 | `HISTORY_SCAN_MAX` | 1 000 | entries of one scan: one `getSignaturesForAddress` page (§1.9 Scan) |
 | `FILL_REPORTS_MAX` | 10 000 | `FillReport`s the fill record keeps (§1.9) |
 | `MEMO_PROGRAM_ID` | `MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr` | SPL Memo v2 (§1.6 step 1) |

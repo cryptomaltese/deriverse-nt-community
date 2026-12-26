@@ -371,8 +371,8 @@ use crate::decode::spot::{client_orders, spot_client_info, RestingOrder};
 use crate::rpc::ws::{DeriverseRpcSubscriptionClient, LogsNotification};
 use crate::rpc::{endpoint_text, SolanaRpc, ENDPOINT_TEXT_CHARS};
 use crate::tx::accounts::{
-    resolve_directory, resolve_instrument_lut, spot_client_infos_address, spot_order_accounts,
-    InstrMeta, VenueContext, VenueDirectory,
+    resolve_directory, resolve_instrument_lut, shared_directory, spot_client_infos_address,
+    spot_order_accounts, InstrMeta, VenueContext, VenueDirectory,
 };
 use crate::tx::build::{
     qty_to_raw, quote_ticks, Instruction, NewSpotOrderArgs, PackedQuote, QuoteArgs, ResolvedLut,
@@ -5508,7 +5508,11 @@ impl DeriverseExecutionClient {
         };
         let program_id = Pubkey::from_str(&cfg.effective_program_id())
             .context("program_id is not a base58 pubkey")?;
-        let dir = resolve_directory(&*rpc, &program_id, cfg.effective_program_version()).await?;
+        let read = resolve_directory(&*rpc, &program_id, cfg.effective_program_version());
+        let dir = match &self.seam {
+            Some(_) => read.await?,
+            None => shared_directory(cfg.directory_source(program_id), read).await?,
+        };
         let ctx = Arc::new(VenueContext::new(dir, signer_pubkey(&key)));
         let ts_init = self.clock.get_time_ns();
         let mut instruments = HashMap::new();

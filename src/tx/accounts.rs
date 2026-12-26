@@ -8,14 +8,20 @@
 //! kit line cited; the PDA goldens (fixture) pin the seed order, the live
 //! discovery pins the memcmp order.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::future::Future;
+use std::path::PathBuf;
 use std::str::FromStr;
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::Duration;
 
 use solana_pubkey::Pubkey;
+use tokio::time::Instant;
 
 use crate::common::consts::{
     ADDRESS_LOOKUP_TABLE_PROGRAM, ASSOCIATED_TOKEN_PROGRAM, DRVS_AUTHORITY_SEED, INSTR_SNAPSHOT_LEN,
 };
+use crate::common::enums::Commitment;
 use crate::common::symbol::{spot_symbol, ticker_for_mint};
 use crate::decode::instr::decode_instr_account;
 use crate::decode::token::{decode_token_state, token_decimals, token_is_2022};
@@ -345,6 +351,52 @@ pub async fn resolve_directory<R: SolanaRpc + ?Sized>(
     })
 }
 
+/// How long after its start a directory read serves other connects.
+const DIRECTORY_SHARE: Duration = Duration::from_secs(60);
+
+/// Where a client reads the directory from. Two clients share a read when
+/// theirs are equal. The key file is its path: its content is not read here.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct DirectorySource {
+    pub(crate) rpc_url: String,
+    pub(crate) api_key_path: Option<PathBuf>,
+    pub(crate) commitment: Commitment,
+    pub(crate) program_id: Pubkey,
+    pub(crate) version: u32,
+}
+
+/// One source's last read and when it started. Held locked through a read:
+/// a connect that comes meanwhile waits for it.
+type SharedRead = Arc<tokio::sync::Mutex<Option<(Instant, VenueDirectory)>>>;
+
+/// The directory of `source`: the one a connect of this process read from
+/// it less than [`DIRECTORY_SHARE`] ago, `read` not polled, else `read`'s.
+/// A read that fails is its own connect's `Err` and serves no other.
+pub(crate) async fn shared_directory(
+    source: DirectorySource,
+    read: impl Future<Output = anyhow::Result<VenueDirectory>>,
+) -> anyhow::Result<VenueDirectory> {
+    static READS: LazyLock<Mutex<HashMap<DirectorySource, SharedRead>>> =
+        LazyLock::new(Mutex::default);
+    let shared = Arc::clone(
+        READS
+            .lock()
+            .expect("directory reads lock")
+            .entry(source)
+            .or_default(),
+    );
+    let mut last = shared.lock().await;
+    let now = Instant::now();
+    if let Some((started, dir)) = &*last {
+        if now.duration_since(*started) < DIRECTORY_SHARE {
+            return Ok(dir.clone());
+        }
+    }
+    let dir = read.await?;
+    *last = Some((now, dir.clone()));
+    Ok(dir)
+}
+
 /// Resolve one instrument's address-lookup-table member list live (ALT
 /// layout: addresses start at byte 56, 32 B each). No data at the LUT
 /// address ⇒ an empty member list (uncompressed v0 is still a valid tx).
@@ -482,6 +534,99 @@ mod tests {
         transposed[4..].copy_from_slice(&1u32.to_le_bytes());
         let wrong = Pubkey::find_program_address(&[&transposed, auth.as_ref()], &program_id).0;
         assert_ne!(correct, wrong);
+    }
+
+    fn directory(version: u32) -> VenueDirectory {
+        VenueDirectory {
+            program_id: Pubkey::default(),
+            version,
+            drvs_authority: Pubkey::default(),
+            root_account: Pubkey::default(),
+            community_account: Pubkey::default(),
+            tokens: BTreeMap::new(),
+            instruments: BTreeMap::new(),
+        }
+    }
+
+    /// The reads are one map a process: each test names a source of its own.
+    fn source(test: &str) -> DirectorySource {
+        DirectorySource {
+            rpc_url: format!("https://{test}.example"),
+            api_key_path: None,
+            commitment: Commitment::Confirmed,
+            program_id: Pubkey::default(),
+            version: 1,
+        }
+    }
+
+    /// The version of the directory `shared_directory` gives when its own
+    /// read would take a second and give `mine`.
+    async fn shared(source: &DirectorySource, mine: u32) -> u32 {
+        let read = async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            Ok(directory(mine))
+        };
+        let dir = shared_directory(source.clone(), read).await;
+        dir.expect("directory").version
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_directory_read_serves_the_connects_of_its_source_for_a_minute() {
+        let source = source("minute");
+        assert_eq!(shared(&source, 1).await, 1);
+        tokio::time::advance(DIRECTORY_SHARE - Duration::from_millis(1_001)).await;
+        assert_eq!(shared(&source, 2).await, 1, "59.999 s after its start");
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert_eq!(shared(&source, 3).await, 3, "60 s after its start");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_connect_during_a_read_waits_for_it() {
+        let source = source("during");
+        let started = Instant::now();
+        let both = tokio::join!(shared(&source, 1), shared(&source, 2));
+        assert_eq!(both, (1, 1));
+        assert_eq!(started.elapsed(), Duration::from_secs(1), "one read");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_directory_read_serves_no_other_source() {
+        let first = source("other");
+        assert_eq!(shared(&first, 1).await, 1);
+        let others = [
+            DirectorySource {
+                rpc_url: "https://another.example".to_owned(),
+                ..first.clone()
+            },
+            DirectorySource {
+                api_key_path: Some(PathBuf::from("/key")),
+                ..first.clone()
+            },
+            DirectorySource {
+                commitment: Commitment::Finalized,
+                ..first.clone()
+            },
+            DirectorySource {
+                program_id: Pubkey::new_from_array([1; 32]),
+                ..first.clone()
+            },
+            DirectorySource {
+                version: 2,
+                ..first.clone()
+            },
+        ];
+        for other in others {
+            assert_eq!(shared(&other, 2).await, 2, "{other:?}");
+        }
+        assert_eq!(shared(&first, 3).await, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_directory_read_that_fails_serves_no_one() {
+        let source = source("fails");
+        let failed = shared_directory(source.clone(), async { anyhow::bail!("refused") }).await;
+        assert_eq!(failed.expect_err("its own").to_string(), "refused");
+        assert_eq!(shared(&source, 2).await, 2);
     }
 
     #[test]

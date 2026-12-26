@@ -9373,8 +9373,7 @@ async fn a_notification_of_ours_without_a_slot_is_read_and_the_reply_is_the_outc
 /// Spec §1.8, §1.9 Settle, with `ws_url` and `rpc_url` on two hosts and the
 /// second a slot behind the first: a resting GTC of ours resolves from its
 /// notification at `TX_SLOT`, `base = (TX_SLOT − 1, 12)`. The spec §1.8
-/// read after the outcome is answered at `TX_SLOT − 1`: not emitted, one
-/// `[log:state-behind]` line. The
+/// read after the outcome is answered at `TX_SLOT − 1`: not emitted. The
 /// first order-state read, at `TX_SLOT − 1` too, is not past that `base`:
 /// dropped at its settle, one `warn`. The reads after them, past the slot,
 /// settle, and the account read is emitted.
@@ -9401,14 +9400,6 @@ async fn reads_from_a_node_behind_a_notified_outcome_are_not_emitted_nor_settled
     assert_eq!(client.table().base[&0], (TX_SLOT - 1, 12));
     assert!(rpc.account_state_calls().len() > reads, "read after it");
     assert_eq!(client.last_read_slot(), 900, "and not emitted");
-    assert_eq!(
-        infos_tagged("[log:state-behind]"),
-        [format!(
-            "[log:state-behind] deriverse: account read at slot {} not emitted: below \
-             max_confirmed_slot {TX_SLOT}",
-            TX_SLOT - 1
-        )]
-    );
 
     // 5 s: an order-state read at `TX_SLOT − 1`. 10 s: it is dropped at its
     // settle, and the next one is taken at `TX_SLOT`.

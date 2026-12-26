@@ -3151,8 +3151,7 @@ impl AccountReader {
     /// A spec §1.8 read, emitted (`reported = true`) iff its slot is ≥ the
     /// last emitted read's and ≥ the highest slot noted by
     /// `Runner::note_slot`. Every read that finds the ClientPrimary account
-    /// records its `id` as `c`. A read below the latter is logged at `info`
-    /// (`[log:state-behind]`) with its slot and that one.
+    /// records its `id` as `c`.
     async fn read_and_emit(&self) -> anyhow::Result<()> {
         let t = &self.transport;
         let Some(state) = read_spot_state(&*t.rpc, &t.ctx, self.clock).await? else {
@@ -3169,16 +3168,7 @@ impl AccountReader {
         }
         let balances = spot_balances(&state.records, &state.infos, &t.ctx.dir)?;
         let mut gate = self.gate.lock().expect("emit gate lock");
-        if state.slot < gate.max_confirmed_slot {
-            log::info!(
-                "[log:state-behind] deriverse: account read at slot {} not emitted: below \
-                 max_confirmed_slot {}",
-                state.slot,
-                gate.max_confirmed_slot
-            );
-            return Ok(());
-        }
-        if state.slot < gate.last_read_slot {
+        if state.slot < gate.last_read_slot || state.slot < gate.max_confirmed_slot {
             log::debug!(
                 "deriverse: account read at slot {} not emitted ({gate:?})",
                 state.slot

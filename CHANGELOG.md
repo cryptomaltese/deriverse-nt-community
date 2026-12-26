@@ -246,9 +246,7 @@
   A cancel's, a mass cancel's or a replace's outcome is applied sooner after it lands, so its
   take-off wait (when a fill's own event has not come) starts sooner. `ws_url`'s endpoint is a
   source of order events as `rpc_url`'s is (the README's "What the adapter trusts"); the execution
-  client still refuses `processed`. An account-state read not emitted because its slot is below
-  that of a transaction whose events were emitted is logged at `info` with `[log:state-behind]`,
-  its slot and that slot; the line is temporary. In the API: `TxSender` has a field `wakes`, the
+  client still refuses `processed`. In the API: `TxSender` has a field `wakes`, the
   polls a caller hands log notifications to (`tx::send::Wakes`, `Wakes::wake(&LogsNotification)`;
   `Wakes::default()` for a sender no caller hands any), `tx::send::notified_read`, and
   `tx::send::notified_transaction`, the transaction a notification gives (`None`: it is to be

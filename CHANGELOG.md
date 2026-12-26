@@ -1,6 +1,30 @@
 # Changelog
 
-## Unreleased
+## 0.5.0 (2026-12-27)
+
+A ladder of up to 32 orders replaced in one transaction, order events that come sooner, and a
+start that asks the RPC endpoint for one program scan.
+
+- `submit_order_list` with the parameter `deriverse_mass_replace` takes off every order the wallet
+  has resting on an instrument and places a new list, in one transaction.
+- The outcome of a transaction, and a fill by another trader, come from the transaction's log
+  notification, without the reads that followed it.
+- A node's two clients share one `getProgramAccounts` at `connect`, where 0.4.0 made four: it
+  starts on RPC providers that ration that call, on a free Carbium key for one.
+- A cancel sent as soon as its order is accepted takes the order off, where the endpoint's
+  simulation could refuse it as not resting and leave the order on the book.
+- Transactions can go through an endpoint of their own, skip its simulation, and be signed against
+  a blockhash read ahead (`send_rpc_url`, `skip_preflight`, `blockhash_refresh_ms`; off by
+  default).
+- `examples/quoter` can quote a ladder, whose numbers change while it runs from a file.
+- The README is rewritten as a user's guide.
+
+For a strategy that uses none of the new parameters and settings, what changes is the source of the
+order events and the scan at `connect` (Changed, below), and that a cancel of an order already gone
+can cost its network fee (Fixed, below). Code needs a change when it matches
+`execution::Role` or `execution::Effect` exhaustively, reads `rpc::ws::LogsNotification.slot`, or
+builds a `TxSender` or a `DeriverseExecClientConfig` field by field, and when it uses the example
+quoter's library.
 
 ### Added
 
@@ -269,9 +293,9 @@
   sent again at once without a simulation, and the landed transaction answers. A cancel the venue
   refuses with 175 or 212 because the order is gone therefore costs its network fee, where the
   simulation refused it at none, and its `OrderCancelRejected(DERIVERSE_NOT_RESTING)` comes with
-  the landed transaction. A
-  replace refused so is still `OrderModifyRejected(DERIVERSE_NOT_RESTING)`, nothing sent again. In
-  the API: `TxSender::submit_leaving_to_chain`.
+  the landed transaction. A replace refused so is still
+  `OrderModifyRejected(DERIVERSE_NOT_RESTING)`, nothing sent again. In the API:
+  `TxSender::submit_leaving_to_chain`.
 
 - **`examples/quoter`, ladder mode: a side whose capped budget puts a quote under the venue's
   minimum is drawn at a count the capped budget funds**
@@ -318,6 +342,26 @@
 
 ### Verified
 
+- 1,002 tests (`cargo test --workspace --locked`), after the format check and the lints, on
+  Rust 1.100.0.
+- Read on 2026-12-26 and 27, as CONTRIBUTING asks: no `drv-models` tag is newer than `v0.2.84`,
+  `@deriverse/kit` is at `1.0.78`, and the venue last changed the on-chain program at slot
+  484,280,923 (2026-12-21). The runs of 26 and 27 December below are on that program.
+- **This release's code ran on Solana mainnet on 2026-12-27**, through `drv-exec-live` and
+  `drv-node` at their default configuration, at the venue's minimum size. An IOC order that could
+  not match was cancelled, and an order denied as `UNSUPPORTED_POST_ONLY` sent nothing. A bid 500
+  basis points under the best bid was cancelled on its `OrderAccepted`, once by `cancel_order` and
+  four times by `cancel_all_orders`. The endpoint's simulation refused one of the four with error
+  212; the order was `OrderCanceled` 0.45 s after its acceptance. Nothing filled, nothing rested
+  at the end, and the venue account's balances were unchanged.
+- **The ladder mode of `examples/quoter` ran on mainnet for four hours on 2026-12-26**, through the
+  quoter's library with a reference price of its own, both clients at `finalized`, at commit
+  `10891ae` (before the clients shared a directory read, and before the cancel's fix). 1,451
+  ladders, each one mass replace, placed 13,618 orders; every one was accepted, and no ladder was
+  refused. The 264 fills summed to the change of the venue account's WSOL to the unit. The
+  requote distance, the least time between moves, the price range and the total amounts were each
+  changed from the steer file while it ran. The inventory passed its band twice, by fills of a
+  ladder whose replacement was on its way (issue 108).
 - **The mass replace ran on Solana mainnet on 2026-12-18, through `drv-node rest-ladder` inside
   a node**, with the execution client as it was before a transaction's outcome came from its log
   notification (Changed). A ladder of 16 bids and 16 asks was placed in one transaction, accepted
@@ -326,7 +370,7 @@
   was refused by the endpoint at preflight with error 130 (`custom program error: 0x82`), and the
   resting ladder stayed as it was; one mass cancel removed everything. After each step the
   venue's account held exactly the orders the node reported, order ids included. No order was
-  filled. Not run on mainnet: a fill of a ladder order, a list sent while another is unanswered,
+  filled. Not part of that run: a fill of a ladder order, a list sent while another is unanswered,
   and a refusal after landing.
 
 ## 0.4.0 (2026-12-13)

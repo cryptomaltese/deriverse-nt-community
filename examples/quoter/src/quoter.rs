@@ -95,7 +95,8 @@ enum Phase {
     Clearing {
         deadline_ns: u64,
         covered: HashSet<String>,
-        sent: u32,
+        /// When the last mass cancel went out.
+        sent_ns: u64,
     },
     /// The basis has not yet seen `warmup_s`.
     Warming,
@@ -104,7 +105,8 @@ enum Phase {
     Exiting {
         deadline_ns: u64,
         covered: HashSet<String>,
-        sent: u32,
+        /// When the last mass cancel went out.
+        sent_ns: u64,
     },
     /// A stop whose exit failed (an error or a panic in it): the process
     /// stops the node.
@@ -678,14 +680,14 @@ impl Quoter {
         if let Phase::Exiting {
             deadline_ns,
             covered,
-            sent,
+            sent_ns,
         } = self.phase.clone()
         {
             let f_now = caught(|| self.fair_seen(now)).unwrap_or_else(|panic| {
                 log::error!("drv-quoter: the reference could not be read while exiting: {panic}");
                 None
             });
-            self.exiting(now, deadline_ns, &covered, sent)?;
+            self.exiting(now, deadline_ns, &covered, sent_ns)?;
             if matches!(self.phase, Phase::Exiting { .. }) {
                 self.bookkeeping(now, f_now);
             }
@@ -705,8 +707,8 @@ impl Quoter {
             Phase::Clearing {
                 deadline_ns,
                 covered,
-                sent,
-            } => self.clearing(now, deadline_ns, &covered, sent),
+                sent_ns,
+            } => self.clearing(now, deadline_ns, &covered, sent_ns),
             Phase::Warming | Phase::Trading => self.quoting(now),
         }
     }
@@ -805,7 +807,7 @@ impl Quoter {
         self.phase = Phase::Clearing {
             deadline_ns: now + secs_ns(self.cfg.exit_wait_s),
             covered,
-            sent: 1,
+            sent_ns: now,
         };
         Ok(())
     }
@@ -815,7 +817,7 @@ impl Quoter {
         now: u64,
         deadline_ns: u64,
         covered: &HashSet<String>,
-        sent: u32,
+        sent_ns: u64,
     ) -> anyhow::Result<()> {
         let open: Vec<String> = self
             .open_orders()
@@ -828,7 +830,7 @@ impl Quoter {
             &open,
             self.inflight_count(),
             covered,
-            sent,
+            sent_ns,
         ) {
             ExitStep::Done => {
                 self.event(json!({"ts": now, "kind": "cleared"}));
@@ -837,11 +839,11 @@ impl Quoter {
             }
             ExitStep::Wait => Ok(()),
             ExitStep::Resend => {
-                let covered = self.mass_cancel(now, "cancel-resting: an order rested after")?;
+                let covered = self.mass_cancel(now, "cancel-resting: an order is still open")?;
                 self.phase = Phase::Clearing {
                     deadline_ns,
                     covered,
-                    sent: sent + 1,
+                    sent_ns: now,
                 };
                 Ok(())
             }
@@ -1848,7 +1850,7 @@ impl Quoter {
         self.phase = Phase::Exiting {
             deadline_ns: now + secs_ns(self.cfg.exit_wait_s),
             covered,
-            sent: 1,
+            sent_ns: now,
         };
         Ok(())
     }
@@ -1858,17 +1860,17 @@ impl Quoter {
         now: u64,
         deadline_ns: u64,
         covered: &HashSet<String>,
-        sent: u32,
+        sent_ns: u64,
     ) -> anyhow::Result<()> {
         let (open, pending) = self.exit_orders();
-        match exit_step(now, deadline_ns, &open, pending, covered, sent) {
+        match exit_step(now, deadline_ns, &open, pending, covered, sent_ns) {
             ExitStep::Wait => Ok(()),
             ExitStep::Resend => {
-                let covered = self.mass_cancel(now, "exit: an order rested after the last")?;
+                let covered = self.mass_cancel(now, "exit: an order is still open")?;
                 self.phase = Phase::Exiting {
                     deadline_ns,
                     covered,
-                    sent: sent + 1,
+                    sent_ns: now,
                 };
                 Ok(())
             }
@@ -2651,7 +2653,7 @@ mod tests {
         Phase::Exiting {
             deadline_ns: 1,
             covered: HashSet::new(),
-            sent: 1,
+            sent_ns: 0,
         }
     }
 
@@ -2659,7 +2661,7 @@ mod tests {
         Phase::Clearing {
             deadline_ns: 1,
             covered: HashSet::new(),
-            sent: 1,
+            sent_ns: 0,
         }
     }
 

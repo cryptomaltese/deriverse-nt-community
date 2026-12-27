@@ -16,6 +16,11 @@
   deposit), and a signature status answered without its row that the node does not know the
   transaction. A subscribe reply with neither an id nor an error is logged as a refused
   subscription; it was sent again every 5 s with nothing logged.
+- **`examples/quoter`: an exit sends its mass cancel again.** A mass cancel refused, or lost, at a
+  stop, at the start of `run --cancel-resting` or under `cancel-all` was not sent again: the
+  command waited its time out and ended with the orders on the book. An order still open 5 s after
+  the last mass cancel now gets another, until that time ends. The limit of three mass cancels per
+  exit is gone.
 
 ## 0.5.0 (2026-12-27)
 

@@ -191,11 +191,10 @@ times).
 
 **Exit** (`run`): one `cancel_all_orders` of the instrument with no side (the
 adapter's `SpotMassCancel`), then at each decision, before its markouts and
-equity line: nothing outstanding → end; an order open that no mass cancel
-sent yet covered → another mass cancel (up to the mass cancels per exit,
-Constants); `exit_wait_s` after the
-stop → end. A refused mass cancel is not sent again: its orders stay
-covered, and the exit ends at `exit_wait_s` with them open. Outstanding: every order of the strategy on the instrument that
+equity line: nothing outstanding → end; `exit_wait_s` after the stop → end,
+with what is outstanding left; an order open that the last mass cancel did
+not cover, or any order open the resend wait (Constants) after that mass
+cancel → another mass cancel. Outstanding: every order of the strategy on the instrument that
 the node's cache does not hold as closed (`INITIALIZED` and `SUBMITTED`
 included), and every order open or in flight on the instrument. The node
 then stops. A stop whose exit returns an error or panics → phase
@@ -475,7 +474,7 @@ when `--send-rpc-url` is given.
 | `dry-run` | the Deriverse data client and the reference's clients | the model in full; each decision that prices quotes writes a `quote` line (F, R, B, s, desired prices and sizes, venue touch), in Ladder mode a `ladder` line per list instead; sends nothing; ends with the tuning summary |
 | `run` | the same and the Deriverse execution client | refuses to start (`open_orders_at_start`, nothing sent) when the node's cache holds an open or in-flight order on the instrument; with `--cancel-resting`, mass cancels first, sent as the Exit sends them, and waited for `exit_wait_s` (an order still open then: `open_orders_at_start`) |
 | `rebalance` | the Deriverse data and execution clients | one MARKET IOC order of ⌊\|T − balance\| / inc⌋ · inc toward T (balance = the base currency's total); nothing under the venue minimum order (Constants) at the MARKET order's bound over the node's last quote, computed as the adapter computes it (`execution::market_price_raw`, at the adapter's default `market_slippage_bps`, in the root README); the execution client computes the bound again over a fresh read of the book when it sends, and an order under the minimum at that bound (its bound fell to 50 USDC or less between the two reads) is refused by the venue (error 130), nothing filled; refused above `rebalance_max_sol`, or when the node holds an order on the instrument; prints each fill and the order's end |
-| `cancel-all` | the Deriverse data and execution clients | one mass cancel of the instrument, waited for the `cancel-all` wait (another for an order that rested after it, up to the mass cancels per exit) |
+| `cancel-all` | the Deriverse data and execution clients | one mass cancel of the instrument, waited for the `cancel-all` wait (others as the Exit sends them) |
 | `draw` | none | the Ladder of `--centre` and the two sides, each `<near>,<far>,<tilt>,<budget>,<count>` (four whole numbers and a budget ≥ 0: the bid's in USDC, the ask's in SOL), at WSOL's and USDC's decimals (9, 6), its levels counted on the price step `--price-step` (default step(centre)), with σ = step, m = the venue minimum order at a price (Constants), the minimum size `--min-size` (default 0.02, the venue's least minimum order, Constants) and the size step `--size-step` (default `draw`'s size step, Constants); prints one `bid\|ask <price> <qty>` line per quote, then one `# dropped bid\|ask <price> <qty>` line per dropped quote, then one `# moved bid\|ask <from> -> <to>` line per moved level, at nine decimals, exit 0; a ladder refused: `no ladder: <reason>` on stderr, exit 2, nothing on stdout; a centre ≤ 0 refuses the line; reads and sends nothing |
 
 `run`, `rebalance` and `cancel-all` end by printing each order outstanding on
@@ -742,7 +741,8 @@ With a `[ladder]` table (Ladder mode):
 10. A list holds 1 to 32 quotes; at most one list is in flight; no list is
     sent while a suspension holds, during the exit, or within its gap (A
     decision, step 5) of the last list or mass cancel. No mass cancel waits
-    longer than the config's `min_action_gap_ms`.
+    longer than the config's `min_action_gap_ms`, but the exit's over an
+    order the last one covered.
 11. With no list in flight and no fill booked since the resting ladder's
     list was sent, a side filled whole leaves I inside [T − W, T + W]; a
     fill booked after a list is sent makes the next decision outside the
@@ -777,7 +777,7 @@ With a `[ladder]` table (Ladder mode):
 | priority fee ceiling | 100 000 lamports a transaction |
 | markout horizons | 5, 30, 300 s |
 | equity cadence | 10 s |
-| mass cancels per exit | 3 |
+| an exit's resend wait (`RESEND_AFTER_NS`) | 5 s |
 | run log queue, writer wait at the end | 16 384 lines, 60 s |
 | `rebalance` order wait, `cancel-all` wait, their start wait | 480 s, 120 s, 120 s |
 | ladder: `MAX_QUOTES`, `TILT_FLAT`, `draw`'s size step | 32, 10 000, 0.000001 SOL |

@@ -7,8 +7,9 @@ use nautilus_model::identifiers::ClientOrderId;
 
 use crate::ledger::Side;
 
-/// Mass cancels one exit sends at most.
-pub const MAX_MASS_CANCELS: u32 = 3;
+/// How long after its last mass cancel an exit sends another over an order
+/// still open.
+pub const RESEND_AFTER_NS: u64 = 5_000_000_000;
 
 /// Client order ids as strings, the form `outstanding` takes.
 pub fn ids<'a>(ids: impl IntoIterator<Item = &'a ClientOrderId>) -> HashSet<String> {
@@ -38,8 +39,9 @@ pub fn outstanding(
 pub enum ExitStep {
     /// Nothing the wait is for.
     Done,
-    /// An order is open that no mass cancel sent yet covered (it was in
-    /// flight when the last one went out): send another.
+    /// An order is open that the last mass cancel did not cover (it was in
+    /// flight when that one went out), or any is [`RESEND_AFTER_NS`] after it
+    /// (that one was refused, or lost): send another.
     Resend,
     /// Wait for the answers.
     Wait,
@@ -50,7 +52,7 @@ pub enum ExitStep {
 /// The exit's step at `now_ns`: `open` the client order ids open on the
 /// instrument, `pending` the count of the other orders the wait is for (not
 /// open: initialized, or submitted and not yet answered), `covered` the ids
-/// open when the last mass cancel went out, `sent` the mass cancels sent.
+/// open when the last mass cancel went out, at `sent_ns`.
 #[must_use]
 pub fn exit_step(
     now_ns: u64,
@@ -58,13 +60,15 @@ pub fn exit_step(
     open: &[String],
     pending: usize,
     covered: &HashSet<String>,
-    sent: u32,
+    sent_ns: u64,
 ) -> ExitStep {
     if open.is_empty() && pending == 0 {
         ExitStep::Done
     } else if now_ns >= deadline_ns {
         ExitStep::TimedOut
-    } else if sent < MAX_MASS_CANCELS && open.iter().any(|id| !covered.contains(id)) {
+    } else if open.iter().any(|id| !covered.contains(id))
+        || (!open.is_empty() && now_ns.saturating_sub(sent_ns) >= RESEND_AFTER_NS)
+    {
         ExitStep::Resend
     } else {
         ExitStep::Wait
@@ -111,11 +115,11 @@ mod tests {
     #[test]
     fn an_exit_is_done_when_nothing_is_open_or_in_flight() {
         let none = HashSet::new();
-        assert_eq!(exit_step(10 * S, 60 * S, &[], 0, &none, 1), ExitStep::Done);
+        assert_eq!(exit_step(10 * S, 60 * S, &[], 0, &none, 0), ExitStep::Done);
         // Done wins over a passed deadline.
-        assert_eq!(exit_step(70 * S, 60 * S, &[], 0, &none, 1), ExitStep::Done);
-        // In flight: wait.
-        assert_eq!(exit_step(10 * S, 60 * S, &[], 1, &none, 1), ExitStep::Wait);
+        assert_eq!(exit_step(70 * S, 60 * S, &[], 0, &none, 0), ExitStep::Done);
+        // In flight, nothing open: wait, however long ago the mass cancel.
+        assert_eq!(exit_step(10 * S, 60 * S, &[], 1, &none, 0), ExitStep::Wait);
     }
 
     #[test]
@@ -123,37 +127,40 @@ mod tests {
         let covered: HashSet<String> = ids(&["O-1"]).into_iter().collect();
         // O-1 was covered: wait for its answer.
         assert_eq!(
-            exit_step(10 * S, 60 * S, &ids(&["O-1"]), 0, &covered, 1),
+            exit_step(10 * S + 1, 60 * S, &ids(&["O-1"]), 0, &covered, 10 * S),
             ExitStep::Wait
         );
-        // O-2 rested after the mass cancel went out.
-        assert_eq!(
-            exit_step(10 * S, 60 * S, &ids(&["O-1", "O-2"]), 0, &covered, 1),
-            ExitStep::Resend
-        );
-        // Not past the most mass cancels one exit sends.
+        // O-2 rested after the mass cancel went out: at once.
         assert_eq!(
             exit_step(
-                10 * S,
+                10 * S + 1,
                 60 * S,
-                &ids(&["O-2"]),
+                &ids(&["O-1", "O-2"]),
                 0,
                 &covered,
-                MAX_MASS_CANCELS
+                10 * S
             ),
-            ExitStep::Wait
+            ExitStep::Resend
         );
+    }
+
+    #[test]
+    fn a_covered_order_still_open_after_the_resend_wait_is_sent_another() {
+        let covered: HashSet<String> = ids(&["O-1"]).into_iter().collect();
+        let at = |now| exit_step(now, 60 * S, &ids(&["O-1"]), 0, &covered, 10 * S);
+        assert_eq!(at(10 * S + RESEND_AFTER_NS - 1), ExitStep::Wait);
+        assert_eq!(at(10 * S + RESEND_AFTER_NS), ExitStep::Resend);
     }
 
     #[test]
     fn past_the_deadline_with_something_open_the_wait_ends() {
         let covered: HashSet<String> = ids(&["O-1"]).into_iter().collect();
         assert_eq!(
-            exit_step(60 * S, 60 * S, &ids(&["O-1"]), 0, &covered, 1),
+            exit_step(60 * S, 60 * S, &ids(&["O-1"]), 0, &covered, 0),
             ExitStep::TimedOut
         );
         assert_eq!(
-            exit_step(60 * S, 60 * S, &[], 2, &covered, 1),
+            exit_step(60 * S, 60 * S, &[], 2, &covered, 0),
             ExitStep::TimedOut
         );
     }
@@ -184,7 +191,7 @@ mod tests {
                 &[],
                 only_initialized.len(),
                 &HashSet::new(),
-                1
+                0
             ),
             ExitStep::Wait
         );

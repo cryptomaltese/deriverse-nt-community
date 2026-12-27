@@ -115,6 +115,18 @@ pub fn caps(i: &Inputs, step: i64) -> [i64; 2] {
     [bid_cap.min(bid_left) as i64, ask_cap.min(ask_left) as i64]
 }
 
+/// Whether a side of the ladder that rests, `sizes` (nano-SOL, the bids then
+/// the asks), would take the inventory outside the band when filled whole. A
+/// fill of the ladder at rest moves `inventory` by what it takes off `sizes`,
+/// so it never makes this true; a fill booked while a list drawn before it
+/// was in flight can. A side with nothing resting takes the inventory
+/// nowhere, wherever it is.
+#[must_use]
+pub fn past_band(sizes: [i64; 2], inventory: i64, band: Band) -> bool {
+    let room = [band.upper() - inventory, inventory - band.lower()];
+    (0..2).any(|k| sizes[k] > room[k].max(0))
+}
+
 /// [`ladder::draw`] around `centre` on [`ladder_venue`], with the venue's step
 /// and minimum functions.
 fn draw(centre: i64, [bid, ask]: [Side; 2]) -> Result<Drawn, DrawError> {
@@ -323,6 +335,28 @@ mod tests {
     use super::*;
     use crate::cli::{self, Command};
     use crate::price::to_raw;
+
+    #[test]
+    fn a_side_is_past_the_band_when_filled_whole_it_would_leave_it() {
+        // From 400 to 600; at 550 the bids have 50 of room, the asks 150.
+        let band = Band {
+            target: 500,
+            half_width: 100,
+        };
+        assert!(!past_band([50, 150], 550, band));
+        assert!(past_band([51, 0], 550, band));
+        assert!(past_band([0, 151], 550, band));
+        // Above the band already: a bid is past it, no bid is not.
+        assert!(past_band([1, 0], 650, band));
+        assert!(!past_band([0, 250], 650, band));
+        // A fill of what rests takes from it what it adds to the inventory.
+        for filled in 0..=50 {
+            assert!(!past_band([50 - filled, 150], 550 + filled, band));
+        }
+        for filled in 0..=150 {
+            assert!(!past_band([50, 150 - filled], 550 - filled, band));
+        }
+    }
 
     /// The raw price of `text`.
     fn px(text: &str) -> i64 {

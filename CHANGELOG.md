@@ -24,6 +24,10 @@
 - **`examples/quoter`: a mass cancel identical to one already signed is not counted as refused.**
   Two suspensions that start within one blockhash sign the same mass cancel twice. The client
   sends it once and refuses the second, which counted towards the stop `cancel_refused`.
+- **`examples/quoter`: a ladder that could pass the inventory band is redrawn without waiting the
+  steer file's `min_action_gap_ms`.** A fill booked while a list is in flight leaves that list
+  sized for the inventory before it. It rested until the steer file's gap ended; now the config's
+  gap applies.
 
 ## 0.5.0 (2026-12-27)
 

@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 use nautilus_model::identifiers::ClientOrderId;
 
 use crate::gate::Admit;
-use crate::ladder::{Quote, BID};
+use crate::ladder::{Quote, ASK, BID};
 use crate::ladder_mode::{grid_index, Drawing};
 
 /// What a list was sent from: the centre and its step, the numbers'
@@ -301,6 +301,16 @@ impl ListState {
         [bids / 1_000_000_000_000, asks].map(|v| i64::try_from(v).unwrap_or(i64::MAX))
     }
 
+    /// The quantity that rests on each side, the bids then the asks, `leaves`
+    /// each order's quantity left (nano-SOL).
+    #[must_use]
+    pub fn sizes(&self, leaves: impl Fn(&ClientOrderId) -> i64) -> [i64; 2] {
+        [BID, ASK].map(|k| {
+            let of = self.resting.iter().filter(|(_, (side, _))| *side == k);
+            of.map(|(id, _)| leaves(id)).sum()
+        })
+    }
+
     /// The gap [`ListState::act`] takes for the drawing `d` of the numbers'
     /// `version` under the gate's `admit`: `in_force_ns` while a ladder of
     /// that version and that admission rests, no side of it more than it may
@@ -522,7 +532,6 @@ impl ListState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ladder::ASK;
 
     const STEP: i64 = 5_000_000;
     const T0: u64 = 1_000_000_000_000;
@@ -693,6 +702,14 @@ mod tests {
         };
         // 1.52 + 0.75999999999 USDC, rounded down.
         assert_eq!(s.rests(left), [2_279_999, 20_000_000]);
+    }
+
+    #[test]
+    fn the_sizes_are_what_each_side_has_left() {
+        let s = resting_list_1();
+        assert_eq!(s.sizes(|_| 20_000_000), [60_000_000, 60_000_000]);
+        let bid = ids(1)[0];
+        assert_eq!(s.sizes(|i| if *i == bid { 5 } else { 0 }), [5, 0]);
     }
 
     #[test]

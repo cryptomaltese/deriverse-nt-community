@@ -10,18 +10,30 @@ use nautilus_model::identifiers::ClientOrderId;
 
 use crate::gate::Admit;
 use crate::ladder::{Quote, ASK, BID};
-use crate::ladder_mode::{grid_index, Drawing};
+use crate::ladder_mode::{grid_index, quoted, Drawing};
 
 /// What a list was sent from: the centre and its step, the numbers'
-/// version, the gate's admission, and how many quotes its drawing took out
-/// as crossing the touch.
+/// version, the gate's admission, whether it has a bid and an ask, and how
+/// many quotes its drawing took out as crossing the touch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Sent {
     pub centre: i64,
     pub step: i64,
     pub version: u64,
     pub admit: Admit,
+    pub quoted: [bool; 2],
     pub crossing: usize,
+}
+
+impl Sent {
+    /// The gate's `admit` takes a side out of this list, or lets one back:
+    /// on a side whose answer is not this list's, the drawing `d` it left
+    /// has a quote and this list none, or the reverse.
+    fn gate_moves(&self, d: &Drawing, admit: Admit) -> bool {
+        let [bid, ask] = quoted(d);
+        (admit.bid != self.admit.bid && bid != self.quoted[0])
+            || (admit.ask != self.admit.ask && ask != self.quoted[1])
+    }
 }
 
 /// Why a list is sent.
@@ -154,8 +166,9 @@ impl ListState {
     /// mass cancel when a resting order is uncovered; else a list when
     /// nothing rests, when the centre is `requote_steps` or more grid steps
     /// (at the resting ladder's list's step) from that list's, when the
-    /// version or the admission differs from that list's, when an order of
-    /// the resting ladder closed or a fill was booked since that list was
+    /// version differs from that list's, when the admission takes a side out
+    /// of it or lets one back ([`Sent::gate_moves`]), when an order of the
+    /// resting ladder closed or a fill was booked since that list was
     /// sent, or when the drawing takes out fewer quotes as crossing than
     /// that list's did, in that order.
     #[must_use]
@@ -186,7 +199,7 @@ impl ListState {
             Act::Send(Trigger::Centre)
         } else if version != l.version {
             Act::Send(Trigger::Numbers)
-        } else if admit != l.admit {
+        } else if l.gate_moves(d, admit) {
             Act::Send(Trigger::Gate)
         } else if self.closed_since {
             Act::Send(Trigger::Closed)
@@ -313,9 +326,9 @@ impl ListState {
 
     /// The gap [`ListState::act`] takes for the drawing `d` of the numbers'
     /// `version` under the gate's `admit`: `in_force_ns` while a ladder of
-    /// that version and that admission rests, no side of it more than it may
-    /// (`over`), and `d` has a quote; else the lesser of it and `config_ns`,
-    /// the config's.
+    /// that version rests, the gate moves no side of it
+    /// ([`Sent::gate_moves`]), none rests more than it may (`over`), and `d`
+    /// has a quote; else the lesser of it and `config_ns`, the config's.
     #[must_use]
     pub fn gap_ns(
         &self,
@@ -327,7 +340,7 @@ impl ListState {
         in_force_ns: u64,
     ) -> u64 {
         let rests = self.ladder_of.filter(|_| !self.resting.is_empty());
-        let same = rests.is_some_and(|l| l.version == version && l.admit == admit);
+        let same = rests.is_some_and(|l| l.version == version && !l.gate_moves(d, admit));
         if same && !over && !d.quotes.is_empty() {
             in_force_ns
         } else {
@@ -532,6 +545,7 @@ impl ListState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ladder_mode::withhold;
 
     const STEP: i64 = 5_000_000;
     const T0: u64 = 1_000_000_000_000;
@@ -547,6 +561,7 @@ mod tests {
         step: STEP,
         version: 0,
         admit: BOTH,
+        quoted: [true, true],
         crossing: 0,
     };
 
@@ -595,6 +610,13 @@ mod tests {
         }
     }
 
+    /// What `admit` leaves of `d`.
+    fn left(d: &Drawing, admit: Admit) -> Drawing {
+        let mut d = d.clone();
+        withhold(&mut d, admit);
+        d
+    }
+
     /// Each order of list `n` accepted at its price: the last call's
     /// answer.
     fn land(s: &mut ListState, n: u32) -> Option<Resolved> {
@@ -636,7 +658,7 @@ mod tests {
         let mut s = resting_list_1();
         let full = drawing(S0.centre);
         let gap = |s: &ListState, d: &Drawing, version: u64, admit: Admit| {
-            s.gap_ns(d, version, admit, false, GAP, 10 * GAP)
+            s.gap_ns(&left(d, admit), version, admit, false, GAP, 10 * GAP)
         };
         assert_eq!(gap(&s, &full, S0.version, BOTH), 10 * GAP);
         // More rests than may.
@@ -652,7 +674,14 @@ mod tests {
         let short = GAP / 10;
         assert_eq!(s.gap_ns(&full, S0.version, BOTH, false, GAP, short), short);
         assert_eq!(
-            s.gap_ns(&full, S0.version, only_ask, false, GAP, short),
+            s.gap_ns(
+                &left(&full, only_ask),
+                S0.version,
+                only_ask,
+                false,
+                GAP,
+                short
+            ),
             short
         );
         assert_eq!(gap(&ListState::default(), &full, S0.version, BOTH), GAP);
@@ -747,7 +776,7 @@ mod tests {
         assert_eq!(act_at(&s, now, 59_350_000_000), Act::Send(Trigger::Centre));
         assert_eq!(act_at(&s, now, 59_345_000_000), Act::None);
         let at = |s: &ListState, centre: i64, version: u64, admit: Admit| {
-            s.act(now, &drawing(centre), version, admit, 2, GAP)
+            s.act(now, &left(&drawing(centre), admit), version, admit, 2, GAP)
         };
         let only_ask = Admit {
             bid: false,
@@ -786,6 +815,63 @@ mod tests {
                 "touch"
             ]
         );
+    }
+
+    /// The gate's answer on a side with no quote takes nothing out and lets
+    /// nothing back: no list, and the gap in force. It is not that side's
+    /// answer later: a side that has quotes again shows none of them under
+    /// an answer that withholds it.
+    #[test]
+    fn a_gate_answer_that_leaves_the_quotes_as_they_rest_sends_no_list() {
+        let now = T0 + 10 * S;
+        let no_bids = |centre: i64| Drawing {
+            quotes: quotes().into_iter().filter(|q| q.side == ASK).collect(),
+            ..drawing(centre)
+        };
+        let only_ask = Admit {
+            bid: false,
+            ask: true,
+        };
+        let asks = |n: u32| list(n)[3..].to_vec();
+        let mut s = ListState::default();
+        let from = Sent {
+            quoted: [false, true],
+            ..S0
+        };
+        s.sent(T0, &asks(1), from);
+        for (id, _) in asks(1) {
+            s.accepted(&id, None);
+        }
+        let at = |s: &ListState, d: &Drawing, admit: Admit| {
+            let d = left(d, admit);
+            let gap = s.gap_ns(&d, 0, admit, false, GAP, 5 * GAP);
+            (s.act(now, &d, 0, admit, 2, GAP), gap)
+        };
+        let hold = (Act::None, 5 * GAP);
+        let send = (Act::Send(Trigger::Gate), GAP);
+        assert_eq!(at(&s, &no_bids(S0.centre), only_ask), hold);
+        assert_eq!(at(&s, &no_bids(S0.centre), BOTH), hold);
+        // The bids are back, and withheld: what rests is what is left.
+        assert_eq!(at(&s, &drawing(S0.centre), only_ask), hold);
+
+        // A list sent under the answer that withheld them: the answer that
+        // lets them back sends one, unless there is none.
+        let from = Sent {
+            admit: only_ask,
+            ..from
+        };
+        s.sent(T0, &asks(2), from);
+        for (id, _) in asks(2) {
+            s.accepted(&id, None);
+        }
+        assert_eq!(at(&s, &drawing(S0.centre), only_ask), hold);
+        assert_eq!(at(&s, &drawing(S0.centre), BOTH), send);
+        assert_eq!(at(&s, &no_bids(S0.centre), BOTH), hold);
+
+        // Resting bids are taken off, whether or not the drawing has any.
+        let s = resting_list_1();
+        assert_eq!(at(&s, &drawing(S0.centre), only_ask), send);
+        assert_eq!(at(&s, &no_bids(S0.centre), only_ask), send);
     }
 
     #[test]

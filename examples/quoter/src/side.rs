@@ -193,6 +193,15 @@ impl SideState {
     /// action now, one more refused in a row. Nothing changes in any other
     /// state.
     pub fn modify_refused(&mut self, now_ns: u64, node_price: Option<i64>) {
+        if matches!(self.state, OrderState::Modifying { .. }) {
+            self.modifies_refused += 1;
+        }
+        self.modify_unsent(now_ns, node_price);
+    }
+
+    /// A modify refused because its transaction is identical to one already
+    /// signed: not sent, so not counted; else as [`Self::modify_refused`].
+    pub fn modify_unsent(&mut self, now_ns: u64, node_price: Option<i64>) {
         let OrderState::Modifying { price } = self.state else {
             return;
         };
@@ -200,7 +209,6 @@ impl SideState {
             price: node_price.unwrap_or(price),
         };
         self.last_action_ns = Some(now_ns);
-        self.modifies_refused += 1;
     }
 
     /// A cancel of the resting order goes out at `now_ns`; `false` when
@@ -792,6 +800,27 @@ mod tests {
         let before = s;
         s.modify_refused(T0 + 6_000, None);
         assert_eq!(s, before);
+    }
+
+    #[test]
+    fn a_modify_not_sent_rests_the_side_again_and_is_not_counted() {
+        let gap = 2_000;
+        let mut s = resting();
+        assert!(s.modify_sent(T0 + 2_000));
+        s.modify_unsent(T0 + 2_500, Some(Q));
+        assert_eq!(s.state, OrderState::Resting { price: Q });
+        assert_eq!(s.modifies_refused, 0);
+        // Its next modify waits the gap, from the refusal.
+        let off = Some(Q - 10_000_000);
+        let act = |now| side_action_by(now, s.view(), off, 2, gap, RequoteBy::Replace);
+        assert_eq!(act(T0 + 2_500 + gap - 1), Action::Hold);
+        assert_eq!(act(T0 + 2_500 + gap), Action::Modify);
+        // The refused ones before it stay counted.
+        assert!(s.modify_sent(T0 + 5_000));
+        s.modify_refused(T0 + 5_100, None);
+        assert!(s.modify_sent(T0 + 8_000));
+        s.modify_unsent(T0 + 8_100, None);
+        assert_eq!(s.modifies_refused, 1);
     }
 
     #[test]

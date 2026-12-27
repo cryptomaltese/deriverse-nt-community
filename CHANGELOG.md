@@ -28,6 +28,10 @@
   steer file's `min_action_gap_ms`.** A fill booked while a list is in flight leaves that list
   sized for the inventory before it. It rested until the steer file's gap ended; now the config's
   gap applies.
+- **`examples/quoter`: a gate answer on a side with no quote sends no list.** It sent the quotes
+  that already rested again, for a transaction and their place in the queue.
+- **`examples/quoter`: a modify identical to one already signed is not counted as refused.** The
+  client does not send it, and it counted towards the stop `cancel_refused`.
 - **`request_instruments` with a `start` or an `end` answers with every instrument.** The venue
   keeps no history of its definitions, and the engine trimmed the answer to none unless the
   bounds held the time of the last `connect`. A `warn` says that the bounds have no effect.

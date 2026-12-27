@@ -71,7 +71,8 @@ enum Phase {
     Cancelling {
         deadline_ns: u64,
         covered: HashSet<String>,
-        sent: u32,
+        /// When the last mass cancel went out.
+        sent_ns: u64,
     },
     Done,
 }
@@ -174,10 +175,10 @@ impl OneShot {
             Phase::Cancelling {
                 deadline_ns,
                 covered,
-                sent,
+                sent_ns,
             } => {
                 let open = self.open_ids();
-                match exit_step(now, deadline_ns, &open, self.inflight(), &covered, sent) {
+                match exit_step(now, deadline_ns, &open, self.inflight(), &covered, sent_ns) {
                     ExitStep::Wait => {}
                     ExitStep::Resend => {
                         let covered = open.iter().cloned().collect();
@@ -186,7 +187,7 @@ impl OneShot {
                         self.phase = Phase::Cancelling {
                             deadline_ns,
                             covered,
-                            sent: sent + 1,
+                            sent_ns: now,
                         };
                     }
                     ExitStep::Done => {
@@ -329,7 +330,7 @@ impl OneShot {
         self.phase = Phase::Cancelling {
             deadline_ns: now + CANCEL_WAIT_NS,
             covered: open.iter().cloned().collect(),
-            sent: 1,
+            sent_ns: now,
         };
         self.cancel_all_orders(self.instrument_id, None, None, false, None)?;
         Ok(())

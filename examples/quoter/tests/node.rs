@@ -65,6 +65,7 @@ use deriverse_quoter::harness::INSTRUMENT_ID;
 use deriverse_quoter::inventory::Band;
 use deriverse_quoter::ladder::Quote;
 use deriverse_quoter::ladder_mode::{self, Balances, Inputs};
+use deriverse_quoter::oneshot::{OneShot, Report, Task};
 use deriverse_quoter::price::{desired_orders, to_raw, Desired, QuoteInput};
 use deriverse_quoter::quoter::{Outcome, Quoter, QuoterArgs};
 use deriverse_quoter::reference::{
@@ -416,20 +417,26 @@ async fn stage_ref(
     reference: Box<dyn Reference>,
 ) -> (LiveNode, Run) {
     let risk = LiveRiskEngineConfig::default();
-    stage_full(test, cfg, sends, exec_engine, risk, false, reference).await
+    stage_full(test, cfg, sends, exec_engine, risk, Command::Run, reference).await
 }
 
-/// [`stage_ref`] with the node's risk engine at `risk`, the quoter in
-/// dry-run when `dry_run`.
-async fn stage_full(
-    test: &str,
-    cfg: Config,
+/// The command a test runs the quoter as.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Command {
+    DryRun,
+    Run,
+    /// `run --cancel-resting`.
+    CancelResting,
+}
+
+/// A node with no strategy: around the client over a scripted venue whose
+/// wallet holds 12.34 USDC and `SOL0`, with the two scripted data clients
+/// and the instrument in its cache.
+async fn node_over(
     sends: Vec<SendScript>,
     exec_engine: LiveExecutionEngineConfig,
     risk: LiveRiskEngineConfig,
-    dry_run: bool,
-    reference: Box<dyn Reference>,
-) -> (LiveNode, Run) {
+) -> (LiveNode, Venue, Subscribed) {
     let rpc = Arc::new(ScriptedRpc::mainnet());
     let dir = resolve_directory(
         &ScriptedRpc::mainnet(),
@@ -470,7 +477,7 @@ async fn stage_full(
         rpc,
         feed: venue.feed.clone(),
     };
-    let mut node = LiveNode::builder(trader_id(), Environment::Live)
+    let node = LiveNode::builder(trader_id(), Environment::Live)
         .expect("builder")
         .with_exec_engine_config(exec_engine)
         .with_risk_engine_config(risk)
@@ -499,7 +506,33 @@ async fn stage_full(
         .borrow_mut()
         .add_instrument(instrument)
         .expect("cache instrument");
+    (node, venue, subscribed)
+}
 
+/// Every order event the node publishes from now on.
+fn order_events() -> Seen {
+    let seen = Seen::default();
+    let log = seen.clone();
+    msgbus::subscribe_order_events(
+        "events.order.*".into(),
+        TypedHandler::from(move |e: &OrderEventAny| log.borrow_mut().push(e.clone())),
+        None,
+    );
+    seen
+}
+
+/// [`stage_ref`] with the node's risk engine at `risk`, the quoter run as
+/// `command`.
+async fn stage_full(
+    test: &str,
+    cfg: Config,
+    sends: Vec<SendScript>,
+    exec_engine: LiveExecutionEngineConfig,
+    risk: LiveRiskEngineConfig,
+    command: Command,
+    reference: Box<dyn Reference>,
+) -> (LiveNode, Run) {
+    let (mut node, venue, subscribed) = node_over(sends, exec_engine, risk).await;
     let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
         .join("quoter-node")
         .join(test);
@@ -513,10 +546,10 @@ async fn stage_full(
     node.add_strategy(Quoter::new(
         strategy_core(QUOTER_ID),
         QuoterArgs {
-            dry_run,
-            cancel_resting: false,
+            dry_run: command == Command::DryRun,
+            cancel_resting: command == Command::CancelResting,
             cfg: cfg.clone(),
-            instrument_id,
+            instrument_id: InstrumentId::from(INSTRUMENT_ID),
             account_id: account_id(),
             reference,
             gate: Box::new(AdmitAll),
@@ -528,16 +561,9 @@ async fn stage_full(
     ))
     .expect("strategy");
 
-    let seen = Seen::default();
-    let log = seen.clone();
-    msgbus::subscribe_order_events(
-        "events.order.*".into(),
-        TypedHandler::from(move |e: &OrderEventAny| log.borrow_mut().push(e.clone())),
-        None,
-    );
     let run = Run {
         venue,
-        seen,
+        seen: order_events(),
         outcome,
         interrupt,
         writer,
@@ -1597,7 +1623,7 @@ async fn ladder_two_denied_lists_stop_the_run_with_no_transaction() {
         Vec::new(),
         engine,
         risk,
-        false,
+        Command::Run,
         reference,
     )
     .await;
@@ -1653,7 +1679,7 @@ async fn ladder_a_dry_run_writes_one_ladder_line_per_list_it_would_send() {
         Vec::new(),
         engine,
         risk,
-        true,
+        Command::DryRun,
         reference,
     )
     .await;
@@ -1842,10 +1868,7 @@ async fn ladder_a_stop_with_a_list_in_flight_cancels_the_list_once_it_lands() {
         .iter()
         .map(|m| m["why"].clone())
         .collect();
-    assert_eq!(
-        whys,
-        ["interrupted", "exit: an order rested after the last"]
-    );
+    assert_eq!(whys, ["interrupted", "exit: an order is still open"]);
     assert_eq!(events_of(run_dir, "exit_clear").len(), 1);
     assert_eq!(summary["reason"], "interrupted");
     assert_eq!(summary["mass_cancels"], 2);
@@ -1857,13 +1880,18 @@ async fn ladder_a_stop_with_a_list_in_flight_cancels_the_list_once_it_lands() {
 /// clock and 20 ms of real time, until `cond` holds, 10 s of real time at
 /// most; whether it did. The steer file's reader and the run log's writer
 /// are threads of real time.
-async fn decide_until_real(mut cond: impl FnMut() -> bool) -> bool {
+async fn decide_until_real(cond: impl FnMut() -> bool) -> bool {
+    until_real(venue_quote, cond).await
+}
+
+/// [`decide_until_real`] with `each` in the place of the venue quote.
+async fn until_real(each: impl Fn(), mut cond: impl FnMut() -> bool) -> bool {
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     while !cond() {
         if std::time::Instant::now() >= deadline {
             return false;
         }
-        venue_quote();
+        each();
         tokio::time::sleep(Duration::from_millis(100)).await;
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -2666,8 +2694,16 @@ async fn ladder_a_dry_run_does_not_write_the_count_s_file() {
     let engine = LiveExecutionEngineConfig::default();
     let risk = LiveRiskEngineConfig::default();
     let reference = Box::new(HyperliquidPerp::sol());
-    let (mut node, mut run) =
-        stage_full(test, cfg, Vec::new(), engine, risk, true, reference).await;
+    let (mut node, mut run) = stage_full(
+        test,
+        cfg,
+        Vec::new(),
+        engine,
+        risk,
+        Command::DryRun,
+        reference,
+    )
+    .await;
     let ts0 = realtime_ns();
 
     let ran = play(&mut node, async {
@@ -3026,6 +3062,182 @@ async fn ladder_more_refused_mass_cancels_in_a_row_than_the_limit_stop_the_run()
     assert_eq!(events_of(run_dir, "exit_clear").len(), 1);
 }
 
+/// The stop's mass cancel is refused at its send and list A still rests: the
+/// exit sends another five seconds after it (of real time, the quoter's
+/// clock), whatever `min_action_gap_ms` is (a day here), and that one takes
+/// A.
+#[tokio::test(start_paused = true)]
+async fn ladder_a_mass_cancel_refused_at_the_exit_is_sent_again() {
+    let _one_node = ONE_NODE.lock().await;
+    let mut cfg = ladder_config("");
+    cfg.min_action_gap_ms = 86_400_000;
+    let a = placed(&drawn(&cfg, R0, SOL0, Some(WALLET)), 801);
+    let sends = vec![
+        SendScript::confirmed(905, mass_replace_lines(65, 0, &[], &a, 5_001)),
+        // The stop's mass cancel: refused at its send (`push_send` below).
+        SendScript::default(),
+        SendScript::confirmed(910, ladder_cancel_logs(&a, 5_020)),
+    ];
+    let (mut node, mut run) = stage("ladder-exit-refused", cfg, sends).await;
+    run.venue.rpc.push_send(Ok(()));
+    run.venue.rpc.push_send(mass_cancel_refused());
+    let ts0 = realtime_ns();
+
+    let ran = play(&mut node, async {
+        first_list_rests(&run, ts0, 6).await;
+        rests(&run.venue, 906, 5_014, &a, SOL0);
+        // One decision: the stop, and its mass cancel.
+        run.interrupt.store(true, Relaxed);
+        venue_quote();
+        assert!(
+            until(|| each_had(&run.seen, 0, 6, "CancelRejected")).await,
+            "the mass cancel refused"
+        );
+        assert!(
+            decide_until_real(|| each_had(&run.seen, 0, 6, "Canceled")).await,
+            "the mass cancel sent again"
+        );
+        rests(&run.venue, 911, 5_027, &[], SOL0);
+        assert!(
+            decide_until(|| run.outcome.borrow().done).await,
+            "the exit ended"
+        );
+    })
+    .await;
+    ran.expect("node run");
+    let summary = ended(node, &mut run);
+    let run_dir = &run.run_dir;
+
+    let whys: Vec<Value> = events_of(run_dir, "mass_cancel")
+        .iter()
+        .map(|m| m["why"].clone())
+        .collect();
+    assert_eq!(whys, ["interrupted", "exit: an order is still open"]);
+    assert_eq!(events_of(run_dir, "exit_clear").len(), 1);
+    assert_eq!(summary["reason"], "interrupted");
+    assert_eq!(run.venue.rpc.sent().len(), 3);
+}
+
+/// The bid of a process before this one, on the book when the node starts:
+/// the node holds it as an external order, whose events no strategy hears.
+fn a_bid_of_before(venue: &Venue) {
+    let bid = (700, 0, Q, venue_raw(VENUE_BID));
+    rests(venue, 900, 5_000, &[bid], SOL0);
+}
+
+/// `run --cancel-resting` over a bid of a process before it: the clearing
+/// mass cancel is refused at its send, and another one takes the bid five
+/// seconds after it.
+#[tokio::test(start_paused = true)]
+async fn a_clearing_mass_cancel_refused_at_the_start_is_sent_again() {
+    let _one_node = ONE_NODE.lock().await;
+    let mut cfg = test_config(1000.0);
+    // Cleared, the quoter warms up until the test stops it.
+    cfg.warmup_s = 3600.0;
+    let sends = vec![
+        SendScript::default(),
+        SendScript::confirmed(910, mass_cancel_logs(&[700], 5_010)),
+    ];
+    let engine = LiveExecutionEngineConfig::default();
+    let risk = LiveRiskEngineConfig::default();
+    let reference = Box::new(HyperliquidPerp::sol());
+    let command = Command::CancelResting;
+    let test = "cancel-resting-refused";
+    let (mut node, mut run) = stage_full(test, cfg, sends, engine, risk, command, reference).await;
+    a_bid_of_before(&run.venue);
+    run.venue.rpc.push_send(mass_cancel_refused());
+    let ts0 = realtime_ns();
+
+    let ran = play(&mut node, async {
+        reference_at_r0(&run, ts0).await;
+        let had = |kind| kinds(&run.seen, "0-700").contains(&kind);
+        assert!(
+            decide_until(|| had("CancelRejected")).await,
+            "the mass cancel refused"
+        );
+        assert!(
+            decide_until_real(|| had("Canceled")).await,
+            "the mass cancel sent again"
+        );
+        rests(&run.venue, 911, 5_012, &[], SOL0);
+        for _ in 0..5 {
+            venue_quote();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        interrupt_and_exit(&run).await;
+    })
+    .await;
+    ran.expect("node run");
+    ended(node, &mut run);
+    let run_dir = &run.run_dir;
+
+    let whys: Vec<Value> = events_of(run_dir, "mass_cancel")
+        .iter()
+        .map(|m| m["why"].clone())
+        .collect();
+    assert_eq!(
+        whys,
+        [
+            "cancel-resting at start",
+            "cancel-resting: an order is still open"
+        ]
+    );
+    assert_eq!(events_of(run_dir, "cleared").len(), 1);
+    assert_eq!(run.venue.rpc.sent().len(), 2);
+}
+
+/// `cancel-all` over the same bid: its mass cancel is refused at its send,
+/// and another one takes the bid five seconds after it.
+#[tokio::test(start_paused = true)]
+async fn a_cancel_all_refused_is_sent_again() {
+    let _one_node = ONE_NODE.lock().await;
+    let sends = vec![
+        SendScript::default(),
+        SendScript::confirmed(910, mass_cancel_logs(&[700], 5_010)),
+    ];
+    let engine = LiveExecutionEngineConfig::default();
+    let (mut node, venue, _) = node_over(sends, engine, LiveRiskEngineConfig::default()).await;
+    a_bid_of_before(&venue);
+    venue.rpc.push_send(mass_cancel_refused());
+    let report = Rc::new(RefCell::new(Report::default()));
+    node.add_strategy(OneShot::new(
+        strategy_core("CANCEL-ALL-001"),
+        Task::CancelAll,
+        InstrumentId::from(INSTRUMENT_ID),
+        account_id(),
+        Arc::new(AtomicBool::new(false)),
+        report.clone(),
+    ))
+    .expect("strategy");
+    let seen = order_events();
+
+    let ran = play(&mut node, async {
+        // The command decides on its own timer.
+        let canceled = || kinds(&seen, "0-700").contains(&"Canceled");
+        assert!(
+            until_real(|| (), canceled).await,
+            "the mass cancel sent again"
+        );
+        rests(&venue, 911, 5_012, &[], SOL0);
+        assert!(until_real(|| (), || report.borrow().done).await, "the end");
+    })
+    .await;
+    ran.expect("node run");
+    node.dispose();
+
+    let report = report.borrow();
+    assert_eq!(
+        report.lines,
+        [
+            "open before the mass cancel: [\"0-700\"]",
+            "mass cancel sent again: [\"0-700\"] open",
+            "nothing open after the mass cancel",
+        ]
+    );
+    assert!(report.ok);
+    assert_eq!(venue.rpc.sent().len(), 2);
+}
+
 /// List A lands with logs the runtime cut after its third quote's lines:
 /// `OrderAccepted` for its three bids, no event for its three asks. The run
 /// stops with `no_answer` once that has held for about a second of real
@@ -3091,10 +3303,7 @@ async fn ladder_a_list_landed_in_part_stops_the_run_without_waiting_for_its_answ
         .collect();
     assert_eq!(
         whys[..2],
-        [
-            json!("no_answer"),
-            json!("exit: an order rested after the last")
-        ],
+        [json!("no_answer"), json!("exit: an order is still open")],
         "{whys:?}"
     );
     assert_eq!(run.venue.rpc.sent().len(), 2);

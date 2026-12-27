@@ -393,18 +393,20 @@ fn signature_status_params(signature: &str, search_transaction_history: bool) ->
     json!([[signature], {"searchTransactionHistory": search_transaction_history}])
 }
 
-/// One row of a `getSignatureStatuses` response `value` array.
-fn parse_signature_status(result: &Value) -> Option<SignatureStatus> {
-    match &result["value"][0] {
-        Value::Null => None,
-        s => Some(SignatureStatus {
+/// The one row of a `getSignatureStatuses` response `value` array: `null` is
+/// a signature the node does not know, no row a failed read.
+fn parse_signature_status(result: &Value) -> anyhow::Result<Option<SignatureStatus>> {
+    match result["value"].get(0) {
+        None => anyhow::bail!("getSignatureStatuses: no status row"),
+        Some(Value::Null) => Ok(None),
+        Some(s) => Ok(Some(SignatureStatus {
             slot: s["slot"].as_u64().unwrap_or_default(),
             confirmation_status: s["confirmationStatus"]
                 .as_str()
                 .unwrap_or_default()
                 .to_string(),
             err: (!s["err"].is_null()).then(|| s["err"].clone()),
-        }),
+        })),
     }
 }
 
@@ -421,9 +423,10 @@ impl SolanaRpc for DeriverseRpcClient {
         }
         let result = self.call("getAccountInfo", json!([pubkey, cfg])).await?;
         let slot = result["context"]["slot"].as_u64().unwrap_or_default();
-        match &result["value"] {
-            Value::Null => Ok(None),
-            value => Ok(Some((slot, decode_account_data(&value["data"])?))),
+        match result.get("value") {
+            None => anyhow::bail!("getAccountInfo: no value"),
+            Some(Value::Null) => Ok(None),
+            Some(value) => Ok(Some((slot, decode_account_data(&value["data"])?))),
         }
     }
 
@@ -534,7 +537,7 @@ impl SolanaRpc for DeriverseRpcClient {
                 signature_status_params(signature, false),
             )
             .await?;
-        Ok(parse_signature_status(&result))
+        parse_signature_status(&result)
     }
 
     async fn get_signature_status_searched(
@@ -550,7 +553,7 @@ impl SolanaRpc for DeriverseRpcClient {
         // Answering node's slot at response time; a missing context reads 0,
         // which the expiry gate treats as "node position unknown ⇒ no proof".
         let context_slot = result["context"]["slot"].as_u64().unwrap_or_default();
-        Ok((context_slot, parse_signature_status(&result)))
+        Ok((context_slot, parse_signature_status(&result)?))
     }
 
     async fn send_transaction(&self, tx_base64: &str) -> Result<String, SendError> {
@@ -1569,6 +1572,38 @@ pub(crate) mod tests {
         );
     }
 
+    /// `null` in its place is an absent account or signature; a reply
+    /// without the place says nothing of either.
+    #[tokio::test]
+    async fn a_reply_without_its_value_is_a_failed_read_not_an_absence() {
+        let bare = r#"{"jsonrpc":"2.0","id":1,"error":null,"result":null}"#;
+        let slot_only = r#"{"jsonrpc":"2.0","id":1,"result":{"context":{"slot":361000500}}}"#;
+        let no_row =
+            r#"{"jsonrpc":"2.0","id":1,"result":{"context":{"slot":361000500},"value":[]}}"#;
+        let absent =
+            r#"{"jsonrpc":"2.0","id":1,"result":{"context":{"slot":361000500},"value":null}}"#;
+        let replies = [
+            bare, slot_only, absent, bare, slot_only, no_row, bare, slot_only, no_row,
+        ];
+        let (url, _bodies, _heads) =
+            spawn_capture_server(replies.map(str::to_string).to_vec()).await;
+        let client = plain_client(url);
+        for reply in [bare, slot_only] {
+            let read = client.get_account_info("acc", None).await;
+            assert!(read.is_err(), "account read as absent from {reply}");
+        }
+        let read = client.get_account_info("acc", None).await;
+        assert!(read.expect("read").is_none());
+        for reply in [bare, slot_only, no_row] {
+            let read = client.get_signature_status("sigW").await;
+            assert!(read.is_err(), "signature read as absent from {reply}");
+        }
+        for reply in [bare, slot_only, no_row] {
+            let read = client.get_signature_status_searched("sigW").await;
+            assert!(read.is_err(), "signature searched as absent from {reply}");
+        }
+    }
+
     /// With no signature beside it, a `null` `error` says nothing of the
     /// send: its outcome is unknown, never a reject.
     #[tokio::test]
@@ -1911,11 +1946,13 @@ pub(crate) mod tests {
             "context": {"slot": 361000500},
             "value": [{"slot": 361000123, "confirmationStatus": "confirmed", "err": null}],
         });
-        let s = parse_signature_status(&result).expect("status row");
+        let s = parse_signature_status(&result)
+            .expect("read")
+            .expect("status row");
         assert_eq!(s.slot, 361_000_123);
         assert_eq!(s.confirmation_status, "confirmed");
         assert!(s.err.is_none());
         let none = json!({"context": {"slot": 361000500}, "value": [null]});
-        assert!(parse_signature_status(&none).is_none());
+        assert!(parse_signature_status(&none).expect("read").is_none());
     }
 }

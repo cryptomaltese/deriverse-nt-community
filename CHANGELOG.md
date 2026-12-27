@@ -9,7 +9,13 @@
   `OrderModifyRejected`) although its transaction could land, a read failed, and a subscription
   counted as refused. JSON-RPC 2.0 gives a success no `error` member, and no endpoint the adapter
   has run against sends one; a gateway in front of one can. A send answered with a `null` `error`
-  and no signature is of unknown outcome, and is followed to its end like any other.
+  and no signature is of unknown outcome, and is followed to its end like any other, unless its
+  HTTP status refuses it (401, 403, 429).
+- **A reply without its value is a failed read, not an absence.** An account read answered without
+  a `value` said that the account does not exist (`drv-setup init-deposit` then signed a first
+  deposit), and a signature status answered without its row that the node does not know the
+  transaction. A subscribe reply with neither an id nor an error is logged as a refused
+  subscription; it was sent again every 5 s with nothing logged.
 
 ## 0.5.0 (2026-12-27)
 

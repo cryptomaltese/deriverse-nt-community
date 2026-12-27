@@ -521,6 +521,9 @@ impl DeriverseDataClient {
         let sender = get_data_event_sender();
         let ts_init = self.clock.get_time_ns();
         let mut map = self.instruments.write().expect("instruments lock");
+        // The directory's instruments only: one an earlier `connect` built
+        // and this directory drops is answered no more.
+        map.clear();
         let mut built = 0usize;
         for meta in dir.instruments.values() {
             let Some((id, instrument)) = instrument_from_meta(meta, dir, ts_init) else {
@@ -954,7 +957,16 @@ impl DataClient for DeriverseDataClient {
         execute_instrument_subscriptions(&cmd.instrument_ids, |id| self.subscribe_one(id))
     }
 
+    /// The venue keeps no history of its definitions: the answer is every
+    /// instrument, and carries no bound. The engine would trim it to the
+    /// bounds it carries by `ts_init`, the time of the last `connect`.
     fn request_instruments(&self, request: RequestInstruments) -> anyhow::Result<()> {
+        if request.start.is_some() || request.end.is_some() {
+            log::warn!(
+                "deriverse: request_instruments: `start` and `end` have no effect: the venue \
+                 keeps no history of its instruments; answering with the current ones"
+            );
+        }
         let instruments: Vec<InstrumentAny> = {
             let map = self.instruments.read().expect("instruments lock");
             map.values().cloned().collect()
@@ -964,8 +976,8 @@ impl DataClient for DeriverseDataClient {
             request.client_id.unwrap_or(self.client_id),
             self.venue(),
             instruments,
-            datetime_to_unix_nanos(request.start),
-            datetime_to_unix_nanos(request.end),
+            None,
+            None,
             self.clock.get_time_ns(),
             request.params,
         ));

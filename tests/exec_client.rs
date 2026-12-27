@@ -13399,6 +13399,48 @@ async fn reconnect_warns_of_no_order_pending_a_cancel_of_the_ledger() {
     assert_eq!(warned, 0);
 }
 
+/// The same, the cancel landed: its entry is kept, marked terminal
+/// (Invariant 11), and still names the order: no warning.
+#[tokio::test(start_paused = true)]
+async fn reconnect_warns_of_no_order_a_terminal_cancel_of_the_ledger_names() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let (mut client, mut rx, cache) = with_a_cached_order_on_chain(&rpc).await;
+    rpc.set_send_scripts(vec![cancel_script()]);
+    client
+        .cancel_order(cancel(spot, "O-REST", vid(700)))
+        .unwrap();
+    assert_eq!(
+        shape(&settled(&client, &mut rx).await),
+        [("Canceled", vid(700))]
+    );
+    client.disconnect().await.unwrap();
+    // The node has not applied the `OrderCanceled`.
+    cache
+        .borrow_mut()
+        .update_order(&OrderEventAny::PendingCancel(OrderPendingCancel::new(
+            trader_id(),
+            strategy_id(),
+            spot,
+            ClientOrderId::from("O-REST"),
+            Some(account_id()),
+            UUID4::new(),
+            UnixNanos::default(),
+            UnixNanos::default(),
+            false,
+            vid(700),
+        )))
+        .expect("pending cancel");
+    capture_logs();
+    client.connect().await.expect("reconnect");
+    settled(&client, &mut rx).await;
+    let warned = captured_logs()
+        .into_iter()
+        .filter(|(_, msg)| msg.contains("[log:in-flight-no-ledger-entry]"))
+        .count();
+    assert_eq!(warned, 0);
+}
+
 // ── Client: a replace's reservation of its orders (spec §1.9 Replace) ──
 
 /// Spec §1.9 Replace, the reservation: a command that passes the deny rows

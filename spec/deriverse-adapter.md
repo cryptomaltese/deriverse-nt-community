@@ -670,7 +670,8 @@ risk engine checks the list against the account's free balance (NT
 `risk/src/engine/mod.rs:2779–2900, 3123–3200`), which excludes what the
 entries the list takes off hold.
 
-**Apply.** Every event of a landed transaction comes from applying it: its
+**Apply.** Every event of a transaction landed with `err = null` comes from applying it (one landed
+with an `err` has its outcome row's events): its
 signature, slot, log lines, venue instructions and `err` as its feeder took
 them: from a log notification, its slot, lines and `err`, and no venue
 instructions; from a `getTransaction` reply (§2.1), the reply's, but the
@@ -864,7 +865,7 @@ poll of each ledger entry; the hint; the scan.
     instrument has no open placement (Table): it becomes an entry, `quantity` as
     at `connect` (Read), and one `OrderStatusReport` of it is sent.
 
-Bound: a fill of an entry in a transaction at slot `f` is an `OrderFilled`,
+Bound, within one session (Invariant 17): a fill of an entry in a transaction at slot `f` is an `OrderFilled`,
 the report in its place (Table, Apply), or inside a re-base's report or a
 replace's take-off report (Apply, at `C_i`), by the settling of the first
 read at a slot ≥ `f`, or of the read after it when Settle drops that one:
@@ -1006,7 +1007,8 @@ HTTP 429 waits and is sent again, `RATE_LIMIT_ATTEMPTS` sends in all; the last
 `RETRY_AFTER_DEFAULT` when the header is absent or not a number of seconds.
 
 Endpoint text: text the endpoint sent enters an error, a reject reason, a log
-record or a returned log line with each control character as its escape
+record or a returned log line with each control character, U+2028, U+2029 and each
+bidirectional format character (U+061C, U+200E, U+200F, U+202A to U+202E, U+2066 to U+2069) as its escape
 (`\n`, `\u{1b}`), whole when it is at most `ENDPOINT_TEXT_CHARS` characters,
 else as its first `ENDPOINT_TEXT_CHARS` characters followed by
 `… (<size> bytes)`, the size of the whole. It is: a JSON-RPC error's `message`
@@ -1120,7 +1122,9 @@ the fee payer `ctx.signer`, its signature 64 zero bytes; no key is read.
 (`nautilus_common::clients`, `#[async_trait(?Send)]`): `connect` sends one
 `DataEvent::Data(Data::Instrument)` per directory instrument before any
 subscription, and `request_instrument(s)` answer from that set
-(`request_instrument`: exactly one instrument id, else `Err`); required
+(`request_instrument`: exactly one instrument id, else `Err`;
+`request_instruments`: all of them, `start` and `end` without effect but one
+`warn`, and none in the response); required
 methods + `subscribe_quotes` (per instrument of the command: accountSubscribe
 on the instrument account → `QuoteTick`; an instrument outside the directory
 fails alone, and the `Err` is a `SubscriptionError` listing the instruments
@@ -1437,7 +1441,8 @@ the adapter authenticates the venue, not the Strategy.
     `FeedFreshness` handle.
 19. The client is the one writer of its orders' fills. An `OrderFilled`
     comes from one applied report, once (§1.9 Apply). An `OrderStatusReport`
-    states the table, never the chain ahead of it: the node infers a fill
+    states the table, or a cached order the table does not hold that a line
+    names (§1.9 Apply), never the chain ahead of them: the node infers a fill
     only from a re-base's report, from a report sent in place of a line's
     event (§1.9 Table, Apply), whose `OrderFilled` is never emitted, from a
     replace's take-off report (§1.9 Apply), and from the reports of its
@@ -1473,7 +1478,7 @@ the adapter authenticates the venue, not the Strategy.
 | `blockhash_refresh_ms` default | 0 | adapter default |
 | `BLOCKHASH_REFRESH_MS_MIN` | 100 ms | the least `blockhash_refresh_ms` above 0 (§2.5) |
 | `BLOCKHASH_REUSE_MAX_AGE_MS` | 5 000 ms | the age below which `cached` signs a transaction (§1.6 step 3) |
-| `REBROADCAST_INTERVAL_MS` | 2 000 ms | least wait from a transaction's last send to its resend (§1.6 step 7) |
+| `REBROADCAST_INTERVAL_MS` | 2 000 ms | least wait from a transaction's last send to its resend, but the first resend after a step-6 reply that leaves it `Pending` by `BlockhashNotFound` or `NotResting` (§1.6 step 7) |
 | `ROOTING_MARGIN_SLOTS` | 512 slots | expiry proof slot gate (§1.6 step 7, Invariant 5) |
 | `RECONNECT_DELAY_MIN`, `RECONNECT_DELAY_MAX` | 250 ms, 10 s | websocket reconnect delay (§2.1) |
 | `CONNECT_TIMEOUT` | 10 s | one websocket connect: TCP, TLS and the upgrade (§2.1) |
@@ -1499,7 +1504,7 @@ the adapter authenticates the venue, not the Strategy.
 | `FILL_REPORTS_MAX` | 10 000 | `FillReport`s the fill record keeps (§1.9) |
 | `MEMO_PROGRAM_ID` | `MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr` | SPL Memo v2 (§1.6 step 1) |
 | `MEMO_TEXT` | `drv-nt/<crate version>` | the memo of a transaction built with `memo_tag` (§1.6 step 1); it names the software that built the transaction and nothing else |
-| expiry-proof bound: a blockhash read to its transaction's `Expired` outcome | `(151 + ROOTING_MARGIN_SLOTS)·t_block + 2·signature_poll_interval_ms`, `t_block` ≤ `SLOT_TIME_MAX` (`≤ 398 800 ms` at the default `signature_poll_interval_ms`), plus the step-6 send, bounded by `http_timeout_secs` (§2.5), and the poll's reads, each bounded by §2.1 | 151 = blocks from `getLatestBlockhash` to `blockHeight > last_valid_block_height` (Solana `MAX_PROCESSING_AGE` = 150); one poll interval before the read that records `slot_A`, one before the searched read past the margin |
+| expiry-proof bound, within one session (Invariant 17): a blockhash read to its transaction's `Expired` outcome | `(151 + ROOTING_MARGIN_SLOTS)·t_block + 2·signature_poll_interval_ms`, `t_block` ≤ `SLOT_TIME_MAX` (`≤ 398 800 ms` at the default `signature_poll_interval_ms`), plus the step-6 send, bounded by `http_timeout_secs` (§2.5), and the poll's reads, each bounded by §2.1 | 151 = blocks from `getLatestBlockhash` to `blockHeight > last_valid_block_height` (Solana `MAX_PROCESSING_AGE` = 150); one poll interval before the read that records `slot_A`, one before the searched read past the margin |
 
 ## 5. Acceptance
 
@@ -1556,7 +1561,8 @@ Out:
 - RB-tree book reconstruction; candles; LP/launchpad/swap/Kamino surfaces;
   liquidation (`PerpForcedClose`) as an action; seat resale strategy.
 - In a replace: `old_id = 0`; `bail_on_order_not_found = 0`; the second form
-  (88) without `MassCancel`; a replace not of the ledger. `submit_order_list`
+  (88) without `MassCancel`; an `OrderUpdated` of a replace not of the ledger
+  (`drv-spot-order replace`, §2.6). `submit_order_list`
   as one placement but the mass replace; a mass replace of orders that may
   trade, or admitted while a placement on its instrument is open; a perp
   replace (42).

@@ -5838,13 +5838,13 @@ impl DeriverseExecutionClient {
             self.core
                 .cache()
                 .client_order_ids_inflight(Some(&*DERIVERSE_VENUE), None, None, None);
-        let entries = self.ledger.entries();
+        let entries = self.ledger.records();
         for cid in inflight {
             // A ledger entry for the order: its submit, a cancel it is a
             // target of, a replace it is a member of, or a mass replace it is
             // an order of.
             let named = self.ledger.get(&Operation::Submit(cid)).is_some()
-                || entries.iter().any(|(op, _)| match op {
+                || entries.iter().any(|(op, ..)| match op {
                     Operation::Replace(r) => {
                         r.members.iter().any(|m| m.order.client_order_id == cid)
                     }

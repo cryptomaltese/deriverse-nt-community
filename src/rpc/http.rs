@@ -799,6 +799,19 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_line_separator_or_a_bidirectional_character_in_an_error_message_is_escaped() {
+        let sent =
+            "a\u{2028}b\u{2029}c\u{61c}d\u{200e}e\u{200f}f\u{202a}g\u{202e}h\u{2066}i\u{2069}j";
+        assert_eq!(
+            rpc_error_text(&json!({"code": -32002, "message": sent})),
+            r"a\u{2028}b\u{2029}c\u{61c}d\u{200e}e\u{200f}f\u{202a}g\u{202e}h\u{2066}i\u{2069}j"
+        );
+        // Their neighbours, and text that holds none, are as they were sent.
+        let kept = "\u{2027}\u{202f}\u{2065}\u{206a}\u{200d} é 価格";
+        assert_eq!(rpc_error_text(&json!({"message": kept})), kept);
+    }
+
+    #[test]
     fn an_error_message_past_the_bound_is_cut_and_names_its_size() {
         let text = rpc_error_text(&json!({"message": "x".repeat(1_000_000)}));
         assert!(text.len() < 20_000, "{} bytes of text", text.len());

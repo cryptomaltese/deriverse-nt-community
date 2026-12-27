@@ -71,9 +71,9 @@ pub(crate) const ENDPOINT_TEXT_CHARS: usize = 16_384;
 
 /// The endpoint's text as an error, a reject reason or a log record carries
 /// it (spec §2.1): `pieces`, each after the first on a line of its own, and
-/// every control character of theirs as its escape (`\n`, `\u{1b}`). No
-/// more than their first `max` characters: a cut is followed by
-/// `… (<size> bytes)`, the size of the whole.
+/// every character of theirs that moves or splits a line ([`is_escaped`]) as
+/// its escape (`\n`, `\u{1b}`). No more than their first `max` characters: a
+/// cut is followed by `… (<size> bytes)`, the size of the whole.
 pub(crate) fn endpoint_text<'a>(pieces: impl IntoIterator<Item = &'a str>, max: usize) -> String {
     let (mut out, mut kept, mut size, mut cut) = (String::new(), 0, 0, false);
     for (n, piece) in pieces.into_iter().enumerate() {
@@ -86,7 +86,7 @@ pub(crate) fn endpoint_text<'a>(pieces: impl IntoIterator<Item = &'a str>, max: 
                 break;
             }
             kept += 1;
-            if ours || !c.is_control() {
+            if ours || !is_escaped(c) {
                 out.push(c);
             } else {
                 out.extend(c.escape_default());
@@ -97,6 +97,22 @@ pub(crate) fn endpoint_text<'a>(pieces: impl IntoIterator<Item = &'a str>, max: 
         out.push_str(&format!("… ({size} bytes)"));
     }
     out
+}
+
+/// A control character, a line or paragraph separator, or a bidirectional
+/// format character.
+fn is_escaped(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{2028}'
+                | '\u{2029}'
+                | '\u{61c}'
+                | '\u{200e}'
+                | '\u{200f}'
+                | '\u{202a}'..='\u{202e}'
+                | '\u{2066}'..='\u{2069}'
+        )
 }
 
 /// The `error` member of the JSON-RPC reply `v`. A `null` one is none: a

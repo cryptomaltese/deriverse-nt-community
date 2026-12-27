@@ -23,6 +23,7 @@
 
 mod common;
 
+use std::mem::offset_of;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -31,18 +32,25 @@ use std::time::Duration;
 use base64::Engine as _;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
+use solana_pubkey::Pubkey;
 use tokio::net::TcpListener;
 use tokio::sync::mpsc::{self, UnboundedReceiver};
 use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
 use tokio_tungstenite::tungstenite::Message;
 
+use drv_models::state::instrument::InstrAccountHeader;
+use drv_models::state::types::account_type::AccountType;
+
 use nautilus_common::clients::DataClient;
 use nautilus_common::live::runner::replace_data_event_sender;
-use nautilus_common::messages::data::{SubscribeQuotes, SubscriptionError};
+use nautilus_common::messages::data::{
+    DataResponse, InstrumentsResponse, RequestInstruments, SubscribeQuotes, SubscriptionError,
+};
 use nautilus_common::messages::DataEvent;
 use nautilus_core::{UnixNanos, UUID4};
 use nautilus_model::data::Data;
 use nautilus_model::identifiers::{ClientId, InstrumentId};
+use nautilus_model::instruments::Instrument;
 use nautilus_model::types::Price;
 
 use deriverse_nt::common::consts::{INSTR_HEADER_LEN, PROGRAM_ID, PROGRAM_VERSION};
@@ -718,6 +726,98 @@ async fn a_subscription_is_read_when_it_is_made_after_connect_and_after_reset() 
         (again.bid_price, again.ask_price),
         (first.bid_price, first.ask_price)
     );
+}
+
+/// The client's answer to a `request_instruments` with the bounds `start`
+/// and `end`.
+fn instruments_answer(
+    client: &DeriverseDataClient,
+    rx: &mut UnboundedReceiver<DataEvent>,
+    start: Option<UnixNanos>,
+    end: Option<UnixNanos>,
+) -> InstrumentsResponse {
+    client
+        .request_instruments(RequestInstruments::new(
+            start.map(|t| t.to_datetime_utc()),
+            end.map(|t| t.to_datetime_utc()),
+            Some(ClientId::from("DERIVERSE")),
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+        ))
+        .expect("request_instruments");
+    loop {
+        match rx.try_recv().expect("an instruments response") {
+            DataEvent::Response(DataResponse::Instruments(response)) => return response,
+            _ => continue,
+        }
+    }
+}
+
+/// The venue keeps no history of its definitions. The engine trims a
+/// response to the bounds it carries, by `ts_init`: one that carried the
+/// request's was emptied by a `start` after the `connect` or an `end`
+/// before it.
+#[tokio::test]
+async fn a_bounded_instruments_request_is_answered_with_every_instrument_and_no_bound() {
+    let server = PubsubServer::serving().await;
+    let (client, mut rx) = connected(&server).await;
+    // 1970-01-01 and 2100-01-01: the `connect` is between them.
+    let (past, future) = (
+        UnixNanos::from(1),
+        UnixNanos::from(4_102_444_800_000_000_000),
+    );
+    for (start, end) in [(None, None), (Some(future), None), (None, Some(past))] {
+        let answer = instruments_answer(&client, &mut rx, start, end);
+        let ids: Vec<InstrumentId> = answer.data.iter().map(|i| i.id()).collect();
+        assert_eq!(ids, [spot()], "{start:?} {end:?}");
+        assert_eq!((answer.start, answer.end), (None, None));
+    }
+}
+
+/// The ids an unbounded `request_instruments` is answered with.
+fn listed(
+    client: &DeriverseDataClient,
+    rx: &mut UnboundedReceiver<DataEvent>,
+) -> Vec<InstrumentId> {
+    let answer = instruments_answer(client, rx, None, None);
+    answer.data.iter().map(|i| i.id()).collect()
+}
+
+/// The venue lists instrument 1 alone: instrument 0's account, renumbered
+/// 1, over a third token.
+fn lists_another_instrument_alone(rpc: &ScriptedRpc) {
+    let mint = Pubkey::new_from_array([42; 32]);
+    rpc.set_token(3, &mint, &Pubkey::default(), 9);
+    let mut instr1 = instr_snapshot_with_tob(1, 2);
+    for (at, value) in [
+        (offset_of!(InstrAccountHeader, instr_id), 1u32),
+        (offset_of!(InstrAccountHeader, asset_token_id), 3),
+    ] {
+        instr1[at..at + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    let at = offset_of!(InstrAccountHeader, asset_mint);
+    instr1[at..at + 32].copy_from_slice(mint.as_ref());
+    let account = Pubkey::new_from_array([41; 32]).to_string();
+    rpc.set_program_accounts(AccountType::Instr as u32, vec![(account, instr1)]);
+}
+
+/// An instrument the venue's listing no longer holds at a second `connect`
+/// is answered no more.
+#[tokio::test]
+async fn an_instrument_a_second_connect_does_not_list_is_answered_no_more() {
+    let server = PubsubServer::serving().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let (mut client, mut rx, _freshness) = watching(&server, &rpc, 30).await;
+    assert_eq!(listed(&client, &mut rx), [spot()]);
+
+    client.disconnect().await.expect("disconnect");
+    lists_another_instrument_alone(&rpc);
+    client.connect().await.expect("connect again");
+    let now = listed(&client, &mut rx);
+    assert_eq!(now.len(), 1, "{now:?}");
+    assert_ne!(now, [spot()]);
 }
 
 /// A REST read is a subscription's first or the interval's. `connect`

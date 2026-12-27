@@ -49,10 +49,9 @@ No endpoint can:
 - add an instruction to a transaction;
 - make one submit sign twice;
 - receive an API key meant for another origin: a redirect there is refused;
-- put control characters in an order event or a node's log. Line separators and
-  bidirectional characters do pass
-  ([#17](https://github.com/cryptomaltese/deriverse-nt-community/issues/17)), and
-  so do DEL and the C1 range in the error lines of `drv-setup` and
+- put control characters, line separators or bidirectional format characters in
+  an order event or a node's log. DEL, the C1 range, line separators and
+  bidirectional characters do pass in the error lines of `drv-setup` and
   `drv-spot-order`.
 
 Some accounts go into a transaction as the endpoint gave them: an instrument's

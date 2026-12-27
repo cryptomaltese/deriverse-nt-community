@@ -2913,6 +2913,96 @@ async fn ladder_a_fill_of_the_replaced_ladder_before_the_list_lands_redraws_on_t
     assert_eq!(summary["ladder"]["lists"], 3);
 }
 
+/// The same race under a steer file's `min_action_gap_ms` of a day. List B is
+/// the file's first; it lands after A's nearest ask was filled, and its asks,
+/// filled whole, would take the inventory below the band: list C goes without
+/// waiting the day. C's asks fill the room to the band; a fill of one while C
+/// rests leaves them inside it, and the day holds: no list.
+#[tokio::test(start_paused = true)]
+async fn ladder_a_side_past_the_band_does_not_wait_the_steered_gap() {
+    let _one_node = ONE_NODE.lock().await;
+    let test = "ladder-past-band";
+    let mut cfg = ladder_config("");
+    cfg.band = 90_000_000;
+    if let Some(l) = cfg.ladder.as_mut() {
+        l.numbers.ask.budget = 120_000_000;
+    }
+    let (cfg, steer_file, _) = steered_by(test, cfg);
+    let doc = r#"{"seq": 1, "min_action_gap_ms": 86400000,
+      "bid": {"near": 1, "far": 3, "tilt": 10000, "count": 3, "budget": 4.8},
+      "ask": {"near": 1, "far": 3, "tilt": 10000, "count": 3, "budget": 0.12}}"#;
+    let a = placed(&drawn(&cfg, R0, SOL0, Some(WALLET)), 801);
+    let b = placed(&drawn(&cfg, R0, SOL0, Some(WALLET)), 811);
+    // The nearest ask of a ladder, and the ladder without it.
+    let without = |l: &[Resting]| -> (Resting, Vec<Resting>) {
+        assert_eq!((l[2].1, l[3].1), (0, 1));
+        let left = l.iter().copied().filter(|o| o.0 != l[3].0).collect();
+        (l[3], left)
+    };
+    let (hit_a, a_left) = without(&a);
+    let sol1 = SOL0 - hit_a.2;
+    let c = placed(&drawn(&cfg, R0, sol1, Some(WALLET)), 821);
+    let (hit_c, c_left) = without(&c);
+    let sol2 = sol1 - hit_c.2;
+    let sends = vec![
+        SendScript::confirmed(905, mass_replace_lines(65, 0, &[], &a, 5_001)),
+        held_long(
+            915,
+            mass_replace_lines(65, 0, &taken_off(&a_left), &b, 5_020),
+        ),
+        SendScript::confirmed(925, mass_replace_lines(65, 0, &taken_off(&b), &c, 5_040)),
+        SendScript::confirmed(935, ladder_cancel_logs(&c_left, 5_100)),
+    ];
+    let (mut node, mut run) = stage(test, cfg, sends).await;
+    let ts0 = realtime_ns();
+
+    let ran = play(&mut node, async {
+        first_list_rests(&run, ts0, 6).await;
+        rests(&run.venue, 906, 5_014, &a, SOL0);
+        put(&steer_file, doc.as_bytes());
+        assert!(
+            decide_until_real(|| each_had(&run.seen, 6, 6, "Submitted")).await,
+            "list B is sent"
+        );
+        let filled = |k: usize| kinds(&run.seen, &all_orders(&run.seen)[k]).contains(&"Filled");
+        let swap = swap_logs_on(1, hit_a.0, hit_a.3, hit_a.2, 5_015);
+        run.venue.lands("SWAP-A", 908, &swap);
+        rests(&run.venue, 909, 5_018, &a_left, sol1);
+        run.venue.hints("SWAP-A", 908, &swap);
+        assert!(until(|| filled(3)).await, "A's ask filled");
+        assert!(!each_had(&run.seen, 6, 6, "Accepted"), "B not landed yet");
+        assert!(
+            until(|| each_had(&run.seen, 6, 6, "Accepted")).await,
+            "list B lands"
+        );
+        rests(&run.venue, 916, 5_038, &b, sol1);
+        assert!(
+            decide_until_real(|| each_had(&run.seen, 12, 6, "Accepted")).await,
+            "list C rests"
+        );
+        rests(&run.venue, 926, 5_059, &c, sol1);
+        let swap = swap_logs_on(1, hit_c.0, hit_c.3, hit_c.2, 5_060);
+        run.venue.lands("SWAP-C", 928, &swap);
+        rests(&run.venue, 929, 5_063, &c_left, sol2);
+        run.venue.hints("SWAP-C", 928, &swap);
+        assert!(until(|| filled(15)).await, "C's ask filled");
+        decide_twenty_real().await;
+        interrupt_and_exit(&run).await;
+        rests(&run.venue, 936, 5_107, &[], sol2);
+    })
+    .await;
+    ran.expect("node run");
+    let summary = ended(node, &mut run);
+
+    assert_eq!(
+        triggers(&run.run_dir),
+        ["nothing_rests", "numbers", "closed"]
+    );
+    assert_eq!(summary["reason"], "interrupted");
+    assert_eq!(summary["sell"]["fills"], 2);
+    assert_eq!(run.venue.rpc.sent().len(), 4);
+}
+
 /// The venue's refusal of a mass cancel at its send: one
 /// `OrderCancelRejected` per order it covered.
 fn mass_cancel_refused() -> Result<(), SendError> {

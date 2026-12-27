@@ -1211,6 +1211,10 @@ impl Quoter {
         let left = self
             .on_tally(now, |t| t.judge(counts, funds))
             .unwrap_or_default();
+        let band = Band {
+            target: self.cfg.target,
+            half_width: self.cfg.band,
+        };
         let mut d = ladder_mode::draw_ladder(&Inputs {
             centre,
             venue_bid: venue.bid,
@@ -1220,10 +1224,7 @@ impl Quoter {
             own_bid: self.own_order(BID),
             own_ask: self.own_order(ASK),
             inventory,
-            band: Band {
-                target: self.cfg.target,
-                half_width: self.cfg.band,
-            },
+            band,
             balances,
             left,
             numbers,
@@ -1263,7 +1264,8 @@ impl Quoter {
             let rests = l.list.rests(leaves);
             let over = [BID, ASK]
                 .into_iter()
-                .any(|k| left[k].is_some_and(|may| rests[k] > may));
+                .any(|k| left[k].is_some_and(|may| rests[k] > may))
+                || ladder_mode::past_band(l.list.sizes(leaves), inventory, band);
             let gap_ns = l
                 .list
                 .gap_ns(&d, version, admit, over, config_ns, gap_ms * 1_000_000);

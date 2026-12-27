@@ -196,15 +196,15 @@ adapter's `SpotMassCancel`), then at each decision, before its markouts and
 equity line: nothing outstanding → end; `exit_wait_s` after the stop → end,
 with what is outstanding left; an order open that the last mass cancel did
 not cover, or any order open the resend wait (Constants) after that mass
-cancel → another mass cancel. Outstanding: every order of the strategy on the instrument that
-the node's cache does not hold as closed (`INITIALIZED` and `SUBMITTED`
-included), and every order open or in flight on the instrument. The node
-then stops. A stop whose exit returns an error or panics → phase
+cancel → another mass cancel. Outstanding: every order of the strategy on the
+instrument that the node's cache does not hold as closed (`INITIALIZED` and
+`SUBMITTED` included), and every order open or in flight on the instrument. The
+node then stops. A stop whose exit returns an error or panics → phase
 `exit_failed` (`done` before the start check passes), and the node stops.
-`on_stop`, once the start check has passed and in every phase but `done`,
-sends one mass cancel; the node's post-stop delay (10 s) bounds its answer.
-When that mass cancel cannot be sent (an error or a panic), the stop's detail
-says no mass cancel could be sent and the run ends as any other.
+`on_stop`, once the start check has passed and in every phase but `done`, sends
+one mass cancel; the node's post-stop delay (10 s) bounds its answer. When that
+mass cancel cannot be sent (an error or a panic), the stop's detail says no
+mass cancel could be sent and the run ends as any other.
 
 **End.** The end of a run hands the process its reason, detail, pnl and
 fills, then writes the missing markouts, the equity line and the summary; a
@@ -290,8 +290,9 @@ one are events: `steer` per version, `steer_refused` per refusal.
 are, each, the version in force's when it has the field, else the config's.
 The `min_action_gap_ms` in force holds only a list that redraws a resting
 ladder of the same version and the same gate answer, no side of which rests
-more than it may (Total amounts); every other action of a decision takes the
-lesser of it and the config's.
+more than it may (Total amounts) or, filled whole, would take I outside
+[T − W, T + W]; every other action of a decision takes the lesser of it and
+the config's.
 
 **Price range.** The version in force's `range`: `min` and `max` in USD, each
 optional (absent: no limit; the table has none), made raw to the nearest unit.
@@ -374,8 +375,9 @@ those in force, of one version, which is the one Price range read:
 5. Action. L = the list the resting ladder came from; gap, from the last list
    or mass cancel sent = the `min_action_gap_ms` in force when a quote is
    left, an order of the resting ladder rests, no side rests more than it may
-   (Total amounts), and the version in force and the gate's answer are L's;
-   else the lesser of it and the config's.
+   (Total amounts) or, filled whole, would take I outside [T − W, T + W], and
+   the version in force and the gate's answer are L's; else the lesser of it
+   and the config's.
    - A list in flight, or within the gap: none.
    - No quote left: one mass cancel when an order of the resting ladder is
      uncovered, else none.
@@ -428,18 +430,19 @@ mass cancel is refused at the first `OrderCancelRejected` or
 `OrderCancelDenied` (`INFLIGHT_TIMEOUT` aside) of an order of the resting
 ladder it covers, and then covers no order. One whose reason says that its
 transaction is identical to one already signed was not sent: it is no
-refusal, and its orders stay covered. An `OrderCanceled` of a covered order, and a list resolved with an order landed, end the row.
-`count_unsaved`, read after every other stop: a write of the count's file is
-lost (Total amounts).
+refusal, and its orders stay covered. An `OrderCanceled` of a covered order,
+and a list resolved with an order landed, end the row. `count_unsaved`, read
+after every other stop: a write of the count's file is lost (Total amounts).
 
 **Suspensions and exit.** The `range` suspension is one of Suspension starts,
 logged and counted as the others. A suspension's start sends its one mass cancel
 (Suspension starts); while a suspension holds, no list is sent and, once no
-list is in flight, an uncovered order of the resting ladder gets one mass cancel: under no gap when a list landed since the last one, or when
-that one was sent and none is refused in a row; else no sooner than the config's `min_action_gap_ms` after the last list or mass
-cancel. The exit
-is Exit's: an order of a list that lands after the stop's mass cancel is
-open and uncovered, and the exit sends another.
+list is in flight, an uncovered order of the resting ladder gets one mass
+cancel: under no gap when a list landed since the last one, or when that one
+was sent and none is refused in a row; else no sooner than the config's
+`min_action_gap_ms` after the last list or mass cancel. The exit is Exit's: an
+order of a list that lands after the stop's mass cancel is open and uncovered,
+and the exit sends another.
 
 **Basis observation.** In `run`, the strategy's live order of a side (Basis
 and fair value) is the side's nearest order of the resting ladder.
@@ -749,7 +752,9 @@ With a `[ladder]` table (Ladder mode):
 11. With no list in flight and no fill booked since the resting ladder's
     list was sent, a side filled whole leaves I inside [T − W, T + W]; a
     fill booked after a list is sent makes the next decision outside the
-    action gap send a list drawn on I after the fill.
+    action gap send a list drawn on I after the fill. While a side that
+    rests, filled whole, would take I outside, that gap is at most the
+    config's.
 12. In `run`, at the decision that sends a list, each of its sides is at
     most half of the account's total balance of its currency: the bids' Σ
     size · price in USDC, the asks' Σ size in SOL.

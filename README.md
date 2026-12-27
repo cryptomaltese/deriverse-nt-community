@@ -78,7 +78,8 @@ project. There is no hosted API reference. Also worth a look: the
 - **No size clamping.** Selling more than your available balance is rejected
   with `InsufficientFunds` (132). The venue does not reduce the order to fit.
 - **Self-trade prevention.** The venue rejects an order that would match your
-  own resting orders. Two strategies on one wallet can reject each other.
+  own resting orders with `CrossOrder` (138). Two strategies on one wallet can
+  reject each other.
 - **The taker fee scales with volatility.** On WSOL/USDC it is `spot_fee_rate` ×
   0.0005 × `day_volatility` of the trade's value: 0.66 bps when measured on
   2026-11-30. Makers receive a rebate. Other instruments can have a fixed fee or

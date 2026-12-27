@@ -143,6 +143,7 @@ simulated carried it (a step-6 send with `skip_preflight` true, a resend;
 | limit price quantized to the step (kit `utils.ts:27` `getSpotPriceStep`): bids floor, asks ceil | placed at the quantized price (instr 0: bid 100.123456789 → 100.12, ask 106.9999 → 107.00) |
 | an IOC (`ioc = 1`) matches at least one level | else the instruction fails `NoTradeIOC` (210, drv-errors `errors.rs:377`) |
 | an order with `ioc = 0` | matches in its own transaction like any other, against resting orders and the pool; what is left rests (tag 12, §1.5) |
+| an order whose matching reaches a resting order of the same client | `CrossOrder` (138, `errors.rs:225`); the instruction fails whole, what it matched before included |
 | `order_type = 3` at a price that would trade | not refused: placed whole at another price, the one its tag-10 line carries (the rule that picks it is open: §7) |
 | `SpotOrderCancel` of an order that does not rest on that side | `NodeWasNotFound` (175, `errors.rs:314`) |
 | `SpotOrderCancel` or `SpotMassCancel` by a client with no `SpotOrders` row for the instrument (§1.8) | 212 (`errors.rs:380`) |
@@ -695,7 +696,7 @@ line), `fees` = Σ tag-15 `fees`.
 | any transaction: a tag-11 or tag-14 line with `client_id = c` whose instrument §1.5 does not give, or a tag-11 line naming an entry that the fourth row does not admit | that line yields nothing, one `error`; the other lines are read; the settling read decides |
 
 One line may meet the first row and the fourth (an own order matched
-against an own entry). A transaction's events come in this order: the
+against an own entry, which the program refuses: §1.4). A transaction's events come in this order: the
 submit's `OrderAccepted`; each line's in log order (a replace member's at its
 `C_i`, `P_i`, `F_i` and `N_i`; a mass replace order's at its `P_k`, `F_k` and
 `N_k`, its `OrderUpdated` or `OrderCanceled` after its group's last line), a line's taker
@@ -1544,10 +1545,9 @@ Out:
 - Venue questions carried open: `MakerOnly` via `NewPerpOrder`; the band
   reference (mid vs EMA) and its perp applicability; the price a spot
   `MakerOnly` order is placed at when its own would trade; when the program
-  revokes a resting order (tag 14); whether the program matches an order
-  against a resting order of the same client; the use of `SpotQuotesReplace`'s
-  `bump`; its behaviour with `bail_on_order_not_found = 0`; the order of its
-  place groups beyond two quotes of mixed sides.
+  revokes a resting order (tag 14); the use of `SpotQuotesReplace`'s `bump`;
+  its behaviour with `bail_on_order_not_found = 0`; the order of its place
+  groups beyond two quotes of mixed sides.
 - Adapter questions carried open, each with the node's outcome
   (`tests/node_resting.rs`):
   - what closes the node's order of an entry a re-base removes with no event

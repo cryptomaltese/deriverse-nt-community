@@ -1290,6 +1290,7 @@ impl Quoter {
                     step: d.step,
                     version,
                     admit,
+                    quoted: ladder_mode::quoted(&d),
                     crossing: d.crossing.len(),
                 };
                 self.event(ladder_mode::ladder_line(now, &d, &numbers, trigger, seq));
@@ -2255,9 +2256,11 @@ impl Quoter {
     /// `OrderModifyRejected` (`kind` "modify_rejected") or `OrderModifyDenied`
     /// ("modify_denied"). The node's in-flight time-out answers nothing: the
     /// side stays modifying and the order's modify stays out. Any other: a
-    /// modifying side rests where it rested, its gap running from now; a
-    /// denial sent nothing, so its call's transaction is taken back with the
-    /// denial of the call's last order out.
+    /// modifying side rests where it rested, its gap running from now, one
+    /// more refused in a row unless its transaction is identical to one
+    /// already signed (it was not sent); a denial sent nothing, so its call's
+    /// transaction is taken back with the denial of the call's last order
+    /// out.
     fn on_modify_refused(&mut self, kind: &str, id: &ClientOrderId, reason: &str, ts: UnixNanos) {
         if inflight_timed_out(kind == "modify_rejected", reason) {
             let line = self.order_line(
@@ -2280,7 +2283,12 @@ impl Quoter {
         let now = self.now();
         let price = self.cached_price(id);
         if let Some(side) = self.side_of(id) {
-            self.sides[side].modify_refused(now, price);
+            let side = &mut self.sides[side];
+            if reason.contains(IDENTICAL) {
+                side.modify_unsent(now, price);
+            } else {
+                side.modify_refused(now, price);
+            }
         }
     }
 

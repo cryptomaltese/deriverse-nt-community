@@ -100,7 +100,8 @@ order is open, else none; `OrderCancelRejected` with reason
 `INFLIGHT_TIMEOUT` is no refusal: it leaves the side cancelling, its wait
 counted from the cancel. One whose reason says that its transaction is
 identical to one already signed was not sent: the side rests again, and it
-does not count in c. c = the larger of the side's refused cancels in a
+does not count in c; the same goes for a refused modify, whose gap runs from
+the refusal. c = the larger of the side's refused cancels in a
 row while the node held its order open (a submit and the side's none reset it)
 and its refused modifies in a row (a submit, an `OrderAccepted`, an
 `OrderUpdated` and the side's none reset it).
@@ -289,7 +290,8 @@ one are events: `steer` per version, `steer_refused` per refusal.
 **Settings in force.** In Ladder mode `requote_steps` and `min_action_gap_ms`
 are, each, the version in force's when it has the field, else the config's.
 The `min_action_gap_ms` in force holds only a list that redraws a resting
-ladder of the same version and the same gate answer, no side of which rests
+ladder of the same version, the gate taking no side out of it and letting none
+back (Decision, step 5), no side of which rests
 more than it may (Total amounts) or, filled whole, would take I outside
 [T − W, T + W]; every other action of a decision takes the lesser of it and
 the config's.
@@ -376,7 +378,7 @@ those in force, of one version, which is the one Price range read:
    or mass cancel sent = the `min_action_gap_ms` in force when a quote is
    left, an order of the resting ladder rests, no side rests more than it may
    (Total amounts) or, filled whole, would take I outside [T − W, T + W], and
-   the version in force and the gate's answer are L's; else the lesser of it
+   the version in force is L's and `gate` below does not hold; else the lesser of it
    and the config's.
    - A list in flight, or within the gap: none.
    - No quote left: one mass cancel when an order of the resting ladder is
@@ -384,7 +386,8 @@ those in force, of one version, which is the one Price range read:
    - Else a list, by the first of these triggers that holds, else none:
      nothing rests or there is no L (`nothing_rests`); |⌊c / σ_L⌋ − ⌊c_L /
      σ_L⌋| ≥ `requote_steps`, c_L and σ_L L's centre and step (`centre`); the
-     version in force is not L's (`numbers`); the gate's answer is not L's
+     version in force is not L's (`numbers`); on a side, the gate's answer is
+     not L's, and a quote is left where L had none or none where L had one
      (`gate`); an order of the resting ladder closed, or a fill was booked,
      since L was sent, as List state counts the closes (`closed`); fewer
      quotes taken out as crossing than at L's decision (`touch`).
@@ -546,7 +549,9 @@ working directory, holding:
   and `OrderModifyDenied`, time-outs aside), modify time-outs
   (`OrderModifyRejected` with reason `INFLIGHT_TIMEOUT`), cancels, cancels
   refused (time-outs aside), cancel time-outs (`OrderCancelRejected` with
-  reason `INFLIGHT_TIMEOUT`), mass cancels, pauses, fair-value gap pauses,
+  reason `INFLIGHT_TIMEOUT`), mass cancels (submits, requotes, modifies,
+  cancels and mass cancels count calls, one that failed or was denied
+  included; transactions do not), pauses, fair-value gap pauses,
   stale suspensions,
   rejected, denied, pnl split (total, spread at fill, markout, fees), the
   orders outstanding at the end, the node's end, `log_dropped`, `log_flushed`,

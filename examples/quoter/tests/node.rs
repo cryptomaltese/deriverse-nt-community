@@ -1054,6 +1054,82 @@ async fn a_modify_refused_because_the_order_was_just_filled_leaves_the_order_to_
     assert_eq!(run.venue.rpc.sent().len(), 5);
 }
 
+/// One refused modify in a row is allowed (`max_cancel_refused_in_row` = 1),
+/// and one blockhash. The venue refuses the ask's modify at preflight; the
+/// next ones are the same transaction, which the client does not send. They
+/// are no refusals: the run goes on, and once the endpoint serves another
+/// blockhash the modify moves the ask.
+#[tokio::test(start_paused = true)]
+async fn modifies_identical_to_a_refused_one_are_one_refusal() {
+    let _one_node = ONE_NODE.lock().await;
+    let mut cfg = test_config(1000.0);
+    cfg.max_cancel_refused_in_row = 1;
+    let start = desired(&cfg, R0, SOL0, (None, None));
+    let (bid0, ask0) = (start.bid.expect("bid").0, start.ask.expect("ask").0);
+    let (delta, moved) = one_sided_move(&cfg, SOL0, (Some(bid0), Some(ask0)), OrderSide::Sell);
+    let ask1 = moved.ask.expect("ask").0;
+    let mut sends = first_two(&cfg);
+    // The first modify: refused at its send (`push_send` below).
+    sends.push(SendScript::default());
+    sends.push(SendScript::confirmed(
+        912,
+        replace_lines(&[(701, 1, Q)], &[(801, 1, Q, ask1)], 5_004),
+    ));
+    sends.push(SendScript::confirmed(
+        916,
+        mass_cancel_logs(&[700, 801], 5_020),
+    ));
+    let (mut node, mut run) = stage("identical-modify", cfg, sends).await;
+    one_blockhash(&run.venue, 201);
+    run.venue.rpc.push_send(Ok(()));
+    run.venue.rpc.push_send(Ok(()));
+    run.venue.rpc.push_send(Err(SendError::Definitive {
+        reason: "custom program error: 0xaf".to_owned(),
+        err: Some(serde_json::json!({"InstructionError": [2, {"Custom": 175}]})),
+    }));
+    let ts0 = realtime_ns();
+
+    let ran = play(&mut node, async {
+        both_rest(&run, ts0).await;
+        let ask = orders_on(&run.seen, OrderSide::Sell)[0].clone();
+        let had = |kind: &str| {
+            let all = kinds(&run.seen, &ask);
+            all.iter().filter(|k| **k == kind).count()
+        };
+        reference_tick(R0 + delta, ts0 + 500_000_000);
+        assert!(
+            decide_until(|| had("ModifyRejected") >= 3).await,
+            "the first refused, and two not sent"
+        );
+        one_blockhash(&run.venue, 202);
+        assert!(decide_until(|| had("Updated") == 1).await, "the ask moves");
+        rests(
+            &run.venue,
+            913,
+            5_010,
+            &[(700, 0, Q, bid0), (801, 1, Q, ask1)],
+            SOL0,
+        );
+        interrupt_and_exit(&run).await;
+        rests(&run.venue, 917, 5_023, &[], SOL0);
+    })
+    .await;
+    ran.expect("node run");
+    let summary = ended(node, &mut run);
+
+    let refused = events_of(&run.run_dir, "modify_rejected");
+    assert_eq!(refused[0]["reason"], "DERIVERSE_NOT_RESTING");
+    assert!(
+        refused[1..].iter().all(|r| r["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("identical"))),
+        "{refused:?}"
+    );
+    assert_eq!(summary["reason"], "interrupted");
+    // The two orders, the refused modify, the modify, the mass cancel.
+    assert_eq!(run.venue.rpc.sent().len(), 5);
+}
+
 /// R moves 6 bps within the pause window (5 bps): the decision that sees it
 /// pauses quoting with one mass cancel, which takes both orders; while the
 /// pause holds, decisions send nothing; Ctrl-C ends the run, its mass cancel

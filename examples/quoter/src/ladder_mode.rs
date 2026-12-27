@@ -246,6 +246,12 @@ pub fn nearest(d: &Drawing) -> [Option<Quote>; 2] {
     ]
 }
 
+/// Whether `d` has a bid, and an ask, left to send.
+#[must_use]
+pub fn quoted(d: &Drawing) -> [bool; 2] {
+    [BID, ASK].map(|side| d.quotes.iter().any(|q| q.side == side))
+}
+
 /// Each quote of a side `admit` does not admit moved from `d.quotes` to
 /// `d.withheld`, order kept.
 pub fn withhold(d: &mut Drawing, admit: Admit) {

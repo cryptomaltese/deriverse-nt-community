@@ -63,7 +63,7 @@
 //! | not connected | `OrderCancelDenied(DERIVERSE_SUBMIT_ERROR: not connected)`; nothing sent | none |
 //! | pre-send failure: a blockhash or build error, a signature equal to another entry's or a `last_valid_block_height` below the ledger's block height | `OrderCancelRejected(DERIVERSE_SUBMIT_ERROR: <e>)`; nothing sent | none |
 //! | `Confirmed{err: None}` | after the take-off wait (Fill path): `OrderCanceled` per tag-13 or tag-17 line, or the entry's `CANCELED` report in its place when the line left less than the table held; a target with no such line in a whole transaction, `OrderCancelRejected(DERIVERSE_PROGRAM_ERROR: no cancel report)`, unless a replace of the ledger, open or applied, names it as a member's old order; in one not whole (spec §1.5), or with null logs: nothing, error logged | terminal; retained when not whole or null |
-//! | `Rejected{err}` or `Confirmed{err}`, `err` = one of [`NOT_RESTING_CODES`] at index [`FIRST_VENUE_IX`] | `OrderCancelRejected(DERIVERSE_NOT_RESTING)` | terminal |
+//! | `Confirmed{err}`, `err` = one of [`NOT_RESTING_CODES`] at index [`FIRST_VENUE_IX`]; the same error of the send's simulation decides nothing, and the transaction is sent again at once without one (spec §1.6) | `OrderCancelRejected(DERIVERSE_NOT_RESTING)` | terminal |
 //! | any other `Rejected{reason}` | `OrderCancelRejected(reason)` | terminal |
 //! | any other `Confirmed{err: Some(e)}` | `OrderCancelRejected(DERIVERSE_PROGRAM_ERROR: <e>)` | terminal |
 //! | `Expired` | `OrderCancelRejected(DERIVERSE_EXPIRED)` | pruned |
@@ -2126,8 +2126,9 @@ pub const NO_TRADE_IOC: u32 = 210;
 /// that side; `AssetNotFound` (`code = 212`): the client has no `SpotOrders`
 /// row for the instrument (spec §1.4).
 pub const NOT_RESTING_CODES: [u32; 2] = [175, 212];
-/// A cancel whose venue order id names no resting order, or that the venue
-/// refuses with one of [`NOT_RESTING_CODES`] (spec §1.9 Cancel).
+/// A cancel whose venue order id names no resting order, or whose landed
+/// transaction failed with one of [`NOT_RESTING_CODES`] (spec §1.9 Cancel);
+/// a replace the venue refuses with one of them (spec §1.9 Replace).
 pub const DERIVERSE_NOT_RESTING: &str = "DERIVERSE_NOT_RESTING";
 /// A cancel whose transaction expired (spec §1.9 Cancel).
 pub const DERIVERSE_EXPIRED: &str = "DERIVERSE_EXPIRED";
@@ -2144,6 +2145,11 @@ fn is_venue_error(err: &str, code: u32) -> bool {
     serde_json::from_str::<serde_json::Value>(err).is_ok_and(|v| {
         v == serde_json::json!({"InstructionError": [FIRST_VENUE_IX, {"Custom": code}]})
     })
+}
+
+/// `err` is one of [`NOT_RESTING_CODES`], from the venue instruction.
+fn is_not_resting(err: &str) -> bool {
+    NOT_RESTING_CODES.iter().any(|c| is_venue_error(err, *c))
 }
 
 /// A `Price` in raw `DF` units, by integer arithmetic (spec §1.4). `Err`: a
@@ -3361,7 +3367,7 @@ impl Runner {
         match outcome {
             SubmitOutcome::Rejected { err: Some(e), .. }
             | SubmitOutcome::Confirmed { err: Some(e), .. }
-                if NOT_RESTING_CODES.iter().any(|c| is_venue_error(&e, *c)) =>
+                if is_not_resting(&e) =>
             {
                 self.ledger.mark_terminal(&op);
                 self.reject_replace(replace, DERIVERSE_NOT_RESTING, ts);
@@ -3686,7 +3692,17 @@ impl Runner {
             "deriverse tx: {what} signature={signature} lvbh={lvbh} blockhash={hash} \
              context_slot={hash_slot}"
         );
-        let outcome = t.sender.submit_and_confirm(&tx, lvbh).await;
+        let outcome = match op {
+            // The simulated state can be older than the order (spec §1.6).
+            Operation::Cancel(_) => {
+                t.sender
+                    .submit_leaving_to_chain(&tx, lvbh, is_not_resting)
+                    .await
+            }
+            Operation::Submit(_) | Operation::Replace(_) | Operation::MassReplace(_) => {
+                t.sender.submit_and_confirm(&tx, lvbh).await
+            }
+        };
         Ok((signature, outcome))
     }
 
@@ -3850,10 +3866,7 @@ impl Runner {
         let targets = cancel.targets();
         let confirmed = self.note_confirmed(&outcome);
         match outcome {
-            SubmitOutcome::Rejected { err: Some(e), .. }
-            | SubmitOutcome::Confirmed { err: Some(e), .. }
-                if NOT_RESTING_CODES.iter().any(|c| is_venue_error(&e, *c)) =>
-            {
+            SubmitOutcome::Confirmed { err: Some(e), .. } if is_not_resting(&e) => {
                 self.ledger.mark_terminal(&op);
                 self.reject_cancel(cancel, targets, DERIVERSE_NOT_RESTING, ts);
             }

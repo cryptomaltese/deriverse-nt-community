@@ -6,7 +6,9 @@
 //! from `context.slot ≥ slot_A + ROOTING_MARGIN_SLOTS` with no status).
 //! Expiry is the only cancel-by-timeout the transport offers (Invariant 5).
 //! The poll that follows a send resends the transaction's bytes while it
-//! sees no status, until slot_A is recorded.
+//! sees no status, until slot_A is recorded. A refusal at preflight that the
+//! caller leaves to the chain ([`TxSender::submit_leaving_to_chain`]) is no
+//! outcome: the bytes are sent again at once, skipping preflight.
 //!
 //! The polls of a signature are registered in [`Wakes`] from before its send,
 //! or from their restart at `connect` ([`TxSender::poll_to_outcome`]), until
@@ -538,6 +540,9 @@ struct Sent<'a> {
     first: Instant,
     /// The last send; `None` after a first send that forwarded nothing.
     last: Option<Instant>,
+    /// The first send forwarded nothing and is repeated before the first
+    /// poll.
+    at_once: bool,
     /// Resends so far.
     resends: u32,
 }
@@ -570,6 +575,21 @@ impl<R: SolanaRpc + ?Sized> TxSender<R> {
         tx: &VersionedTransaction,
         last_valid_block_height: u64,
     ) -> SubmitOutcome {
+        self.submit_leaving_to_chain(tx, last_valid_block_height, |_| false)
+            .await
+    }
+
+    /// [`Self::submit_and_confirm`], but a definitive RPC error response
+    /// whose `err`, as compact JSON, `to_chain` picks is no outcome either:
+    /// the simulated state can be older than the one `tx` was made for.
+    /// Nothing was forwarded; the bytes are sent again at once, skipping
+    /// preflight, and the landed transaction or the expiry proof decides.
+    pub async fn submit_leaving_to_chain(
+        &self,
+        tx: &VersionedTransaction,
+        last_valid_block_height: u64,
+        to_chain: impl Fn(&str) -> bool,
+    ) -> SubmitOutcome {
         let signature = tx.signature_base58();
         let bytes = tx.base64();
         // Registered before the send: a notification that comes during it
@@ -577,6 +597,7 @@ impl<R: SolanaRpc + ?Sized> TxSender<R> {
         let registration = self.wakes.register(&signature);
         let first = Instant::now();
         let mut last = Some(first);
+        let mut at_once = false;
         match self.send_rpc.send_transaction(&bytes).await {
             Ok(sig) if sig == signature => {}
             Ok(sig) => log::warn!(
@@ -592,7 +613,15 @@ impl<R: SolanaRpc + ?Sized> TxSender<R> {
             }
             Err(SendError::Definitive { reason, err }) => {
                 let err = err.as_ref().map(ToString::to_string);
-                return SubmitOutcome::Rejected { reason, err };
+                let Some(err) = err.as_deref().filter(|e| to_chain(e)) else {
+                    return SubmitOutcome::Rejected { reason, err };
+                };
+                log::info!(
+                    "deriverse tx: signature={signature} send refused at preflight: {err}; \
+                     left to the chain"
+                );
+                last = None;
+                at_once = true;
             }
             Err(SendError::Transport(e)) => {
                 log::warn!(
@@ -604,6 +633,7 @@ impl<R: SolanaRpc + ?Sized> TxSender<R> {
             bytes: &bytes,
             first,
             last,
+            at_once,
             resends: 0,
         };
         self.poll(registration, last_valid_block_height, Some(sent))
@@ -662,7 +692,8 @@ impl<R: SolanaRpc + ?Sized> TxSender<R> {
     /// 7): after an iteration whose latest answered status read, if any,
     /// returned no status, with slot_A not recorded,
     /// `REBROADCAST_INTERVAL_MS` or more after the last send (at once after
-    /// a send that forwarded nothing), and no resend unanswered. A resend
+    /// a send that forwarded nothing), and no resend unanswered; and before
+    /// the first pause, with `sent.at_once`. A resend
     /// runs beside the poll, which never waits for it; its reply is logged
     /// and read no further. With `sent`, the first iteration follows a
     /// pause. `registration`, of the signature polled, is dropped when this
@@ -679,10 +710,24 @@ impl<R: SolanaRpc + ?Sized> TxSender<R> {
         let resend = Notify::new();
         // 0 is read as 1 (spec §2.5), matching reconcile_interval_secs.
         let period = Duration::from_millis(self.poll_interval_ms.max(1));
+        let send_again = |s: &mut Sent<'_>| {
+            s.resends += 1;
+            s.last = Some(Instant::now());
+            log::info!(
+                "deriverse tx: resend {} of signature={signature}, {} ms after its first send",
+                s.resends,
+                s.first.elapsed().as_millis()
+            );
+            unanswered.store(true, Ordering::SeqCst);
+            resend.notify_one();
+        };
         let polls = async {
             let mut slot_a = None;
             let mut seen = false;
-            if sent.is_some() {
+            if let Some(s) = sent.as_mut() {
+                if s.at_once {
+                    send_again(s);
+                }
                 registration.pause(period).await;
             }
             loop {
@@ -709,16 +754,7 @@ impl<R: SolanaRpc + ?Sized> TxSender<R> {
                         last.elapsed() >= Duration::from_millis(REBROADCAST_INTERVAL_MS)
                     });
                     if due && !seen && slot_a.is_none() && !unanswered.load(Ordering::SeqCst) {
-                        s.resends += 1;
-                        s.last = Some(Instant::now());
-                        log::info!(
-                            "deriverse tx: resend {} of signature={signature}, {} ms after its \
-                             first send",
-                            s.resends,
-                            s.first.elapsed().as_millis()
-                        );
-                        unanswered.store(true, Ordering::SeqCst);
-                        resend.notify_one();
+                        send_again(s);
                     }
                 }
                 registration.pause(period).await;
@@ -1725,6 +1761,81 @@ mod tests {
         assert!(is_confirmed(&outcome), "{outcome:?}");
         assert_eq!(at, 3_000);
         assert_eq!(rpc.resend_ms(), [500, 2_500]);
+    }
+
+    /// `submit_leaving_to_chain` of [`resend_tx`] over `rpc`, its first send
+    /// refused with venue error `code`, 175 left to the chain; polled every
+    /// 500 ms.
+    async fn refused_at_preflight(
+        rpc: ResendRpc,
+        code: u32,
+    ) -> (Arc<ResendRpc>, SubmitOutcome, u128) {
+        let err = |code: u32| serde_json::json!({"InstructionError": [2, {"Custom": code}]});
+        *rpc.send.lock().unwrap() = Some(Err(SendError::Definitive {
+            reason: "simulation failed".to_string(),
+            err: Some(err(code)),
+        }));
+        let rpc = Arc::new(rpc);
+        let sender = TxSender {
+            rpc: Arc::clone(&rpc),
+            send_rpc: Arc::clone(&rpc),
+            poll_interval_ms: 500,
+            wakes: Wakes::default(),
+        };
+        let left = err(175).to_string();
+        let outcome = sender
+            .submit_leaving_to_chain(&resend_tx(), RESEND_LVBH, |e| e == left)
+            .await;
+        let at = rpc.at().as_millis();
+        (rpc, outcome, at)
+    }
+
+    /// A refusal at preflight the caller leaves to the chain is no outcome:
+    /// the bytes are sent again at once, before the first poll, then at the
+    /// interval; the landed transaction is the outcome.
+    #[tokio::test(start_paused = true)]
+    async fn a_refusal_left_to_the_chain_is_sent_again_at_once() {
+        let rpc = ResendRpc::new(vec![(0, None), (4_500, status("confirmed"))]);
+        let (rpc, outcome, at) = refused_at_preflight(rpc, 175).await;
+        assert!(is_confirmed(&outcome), "{outcome:?}");
+        assert_eq!(at, 4_500);
+        assert_eq!(rpc.resend_ms(), [0, 2_000, 4_000]);
+    }
+
+    /// That resend holds back no poll when it is never answered.
+    #[tokio::test(start_paused = true)]
+    async fn a_refusal_left_to_the_chain_is_polled_beside_its_resend() {
+        let mut rpc = ResendRpc::new(vec![(0, None), (1_000, status("confirmed"))]);
+        rpc.resends_held = true;
+        let (rpc, outcome, at) = refused_at_preflight(rpc, 175).await;
+        assert!(is_confirmed(&outcome), "{outcome:?}");
+        assert_eq!(at, 1_000);
+        assert_eq!(rpc.resend_ms(), [0]);
+    }
+
+    /// A refusal left to the chain that never lands is `Expired`, by the
+    /// proof.
+    #[tokio::test(start_paused = true)]
+    async fn a_refusal_left_to_the_chain_that_never_lands_expires() {
+        let mut rpc = ResendRpc::new(vec![(0, None)]);
+        rpc.height_past = Duration::from_secs(3);
+        rpc.proof = Duration::from_secs(5);
+        let (rpc, outcome, at) = refused_at_preflight(rpc, 175).await;
+        assert_eq!((outcome, at), (SubmitOutcome::Expired, 5_000));
+        assert_eq!(rpc.resend_ms(), [0, 2_000]);
+    }
+
+    /// A refusal the caller does not leave to the chain is `Rejected` at the
+    /// send, and nothing is sent again.
+    #[tokio::test(start_paused = true)]
+    async fn a_refusal_not_left_to_the_chain_is_rejected() {
+        let (rpc, outcome, at) = refused_at_preflight(ResendRpc::new(vec![(0, None)]), 132).await;
+        let SubmitOutcome::Rejected { reason, err } = outcome else {
+            panic!("{outcome:?}");
+        };
+        assert_eq!((reason.as_str(), at), ("simulation failed", 0));
+        assert!(err.unwrap().contains("132"));
+        assert_eq!(rpc.resend_ms(), Vec::<u128>::new());
     }
 
     /// A resend's reply enters no outcome. A resend skips preflight, so the

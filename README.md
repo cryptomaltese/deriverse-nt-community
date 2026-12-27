@@ -341,6 +341,9 @@ Each order gets an `OrderUpdated` and keeps its client order id.
   size you asked for, whatever just filled.
 - **If one order no longer rests, the whole batch fails.** That order's reason is
   `DERIVERSE_NOT_RESTING`. Send the others again.
+- **Just after an order is accepted or replaced, a replace of it can be refused
+  `DERIVERSE_NOT_RESTING` although it rests.** The endpoint checked it against a
+  slightly older state. Send it again.
 - **Send one replace per order at a time.** Wait for its answer before you modify
   or cancel that order. To cancel without waiting, use `cancel_all_orders` with no
   side and `strategy_only` false: one transaction that takes off whatever rests.

@@ -117,7 +117,8 @@ A clean soak shows:
   (`reconciliation: true`) is one the client's own event missed;
 - no `rejected` or `denied` but those the run's own refusals explain, and every
   `modify_rejected` explained by its reason (`DERIVERSE_NOT_RESTING`: the order
-  was filled or cancelled first);
+  was filled or cancelled first, or was accepted or replaced so recently that the
+  endpoint checked the modify against an older state);
 - nothing outstanding at the end, and `cancel-all` finding nothing to cancel;
 - the WARN and ERROR lines each explained (a reconnect, a cut log). The
   scripts read both of a step's streams: a NautilusTrader node writes ERROR

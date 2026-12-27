@@ -1,5 +1,6 @@
 # cargo-deny's configuration, read by CI's `advisories` job
-# (`cargo deny check advisories`). A key not set here keeps its default.
+# (`cargo deny check advisories sources`). A key not set here keeps its
+# default.
 
 [advisories]
 ignore = [
@@ -18,3 +19,10 @@ ignore = [
     # it before the quoter adds a Hyperliquid client that holds a key.
     { id = "RUSTSEC-2026-0387", reason = "locked through nautilus-hyperliquid's signing stack; drv-quoter adds its data client alone, without a key" },
 ]
+
+# A dependency comes from crates.io (the default `allow-registry`) or from the
+# one git repository the manifests pin by commit.
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-git = ["https://github.com/deriverse/drv-smart-contract-common"]

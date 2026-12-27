@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **A reply that carries `"error": null` beside its `result` is a success.** It was read as an
+  error: a send so answered was rejected (`OrderRejected`, `OrderCancelRejected` or
+  `OrderModifyRejected`) although its transaction could land, a read failed, and a subscription
+  counted as refused. JSON-RPC 2.0 gives a success no `error` member, and no endpoint the adapter
+  has run against sends one; a gateway in front of one can. A send answered with a `null` `error`
+  and no signature is of unknown outcome, and is followed to its end like any other.
+
 ## 0.5.0 (2026-12-27)
 
 A ladder of up to 32 orders replaced in one transaction, order events that come sooner, and a

@@ -20,8 +20,8 @@ use serde_json::{json, Value};
 
 use crate::common::enums::Commitment;
 use crate::rpc::{
-    endpoint_text, ApiKey, SendError, SignatureEntry, SignatureStatus, SolanaRpc, TransactionRead,
-    API_KEY_HEADER, ENDPOINT_TEXT_CHARS,
+    endpoint_text, reply_error, ApiKey, SendError, SignatureEntry, SignatureStatus, SolanaRpc,
+    TransactionRead, API_KEY_HEADER, ENDPOINT_TEXT_CHARS,
 };
 
 /// The most data a Solana account holds, in bytes:
@@ -270,7 +270,7 @@ impl DeriverseRpcClient {
         );
         let v: Value = serde_json::from_slice(&resp.body)
             .map_err(|e| anyhow::anyhow!("rpc {method} decode: {e}"))?;
-        if let Some(err) = v.get("error") {
+        if let Some(err) = reply_error(&v) {
             anyhow::bail!("{}", rpc_error_text(err));
         }
         v.get("result")
@@ -305,7 +305,7 @@ impl DeriverseRpcClient {
             // pending (spec §1.6).
             let rpc_error = serde_json::from_slice::<Value>(&resp.body)
                 .ok()
-                .and_then(|v| v.get("error").cloned());
+                .and_then(|v| reply_error(&v).cloned());
             return Err(match rpc_error {
                 Some(err) => definitive_reject(&err),
                 None => SendError::Definitive {
@@ -331,7 +331,7 @@ impl DeriverseRpcClient {
                 format!("HTTP {status}: {}", body_excerpt(&resp.body))
             })
         })?;
-        if let Some(err) = v.get("error") {
+        if let Some(err) = reply_error(&v) {
             return Err(definitive_reject(err));
         }
         // The signature, which the sender repeats in an error when it is
@@ -1544,6 +1544,66 @@ pub(crate) mod tests {
             panic!("expected Definitive, got {err}");
         };
         assert_eq!(reason, "one send in flight per key");
+    }
+
+    /// A gateway can put `"error": null` beside the `result` of a success:
+    /// the read has its value, and the send its signature.
+    #[tokio::test]
+    async fn a_null_error_beside_a_result_is_no_error() {
+        let signature = r#"{"jsonrpc":"2.0","id":1,"error":null,"result":"sig111"}"#;
+        let (url, _bodies, _heads) = spawn_reply_server(vec![
+            Reply::ok(r#"{"jsonrpc":"2.0","id":1,"error":null,"result":361000500}"#.to_string()),
+            Reply::ok(signature.to_string()),
+            Reply::ok(signature.to_string()),
+        ])
+        .await;
+        let client = plain_client(url);
+        assert_eq!(client.get_slot().await.expect("read"), 361_000_500);
+        assert_eq!(
+            client.send_transaction("AQID").await.expect("sent"),
+            "sig111"
+        );
+        assert_eq!(
+            client.resend_transaction("AQID").await.expect("sent again"),
+            "sig111"
+        );
+    }
+
+    /// With no signature beside it, a `null` `error` says nothing of the
+    /// send: its outcome is unknown, never a reject.
+    #[tokio::test]
+    async fn a_send_answered_a_null_error_and_no_signature_is_of_unknown_outcome() {
+        let (url, _bodies, _heads) = spawn_reply_server(vec![Reply::ok(
+            r#"{"jsonrpc":"2.0","id":1,"error":null,"result":null}"#.to_string(),
+        )])
+        .await;
+        let err = plain_client(url)
+            .send_transaction("AQID")
+            .await
+            .expect_err("no signature");
+        assert!(matches!(err, SendError::Transport(_)), "{err}");
+    }
+
+    /// A send refused at the door whose body has a `null` `error` names the
+    /// status, as one with no `error` does.
+    #[tokio::test]
+    async fn a_send_answered_429_with_a_null_error_names_the_status() {
+        let body = r#"{"jsonrpc":"2.0","id":1,"error":null}"#;
+        let (url, _bodies, _heads) = spawn_reply_server(vec![Reply {
+            status: "429 Too Many Requests",
+            headers: &[],
+            body: body.to_string(),
+        }])
+        .await;
+        let err = plain_client(url)
+            .send_transaction("AQID")
+            .await
+            .expect_err("refused");
+        let SendError::Definitive { reason, err } = err else {
+            panic!("expected Definitive, got {err}");
+        };
+        assert_eq!(reason, format!("HTTP 429: {body}"));
+        assert_eq!(err, None);
     }
 
     /// Both configs build their client through `rpc_client()`: a config

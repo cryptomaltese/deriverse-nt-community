@@ -62,4 +62,4 @@ jobs:
         with:
           rust-version: ${{ steps.rust.outputs.version }}
           arguments: --all-features --locked --workspace
-          command: check advisories
+          command: check advisories sources

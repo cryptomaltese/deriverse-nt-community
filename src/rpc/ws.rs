@@ -24,7 +24,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::common::enums::Commitment;
 use crate::rpc::http::decode_account_data;
-use crate::rpc::{endpoint_text, ApiKey, API_KEY_HEADER, ENDPOINT_TEXT_CHARS};
+use crate::rpc::{endpoint_text, reply_error, ApiKey, API_KEY_HEADER, ENDPOINT_TEXT_CHARS};
 
 /// One `accountNotification` (full current-state snapshot — no delta
 /// variant exists on this API).
@@ -433,7 +433,7 @@ fn handle_text(text: &str, registry: &Arc<Mutex<Registry>>) {
         let Some(idx) = reg.pending.remove(&id) else {
             return;
         };
-        if let Some(err) = v.get("error") {
+        if let Some(err) = reply_error(&v) {
             // Owned frame class: subscription bounce ⇒ loud error; the spec
             // survives in the registry (neither live nor pending), so the
             // actor's periodic retry tick — or the next reconnect — resends
@@ -555,6 +555,21 @@ mod tests {
         assert!(reg.live.is_empty());
         drop(reg);
         assert!(rx.try_recv().is_err(), "no notification fabricated");
+    }
+
+    /// A gateway can put `"error": null` beside the `result` of a success:
+    /// the subscription is confirmed.
+    #[test]
+    fn a_null_error_beside_a_subscription_id_confirms_it() {
+        let (client, _rx) = client_with_account_sub();
+        client.registry.lock().unwrap().pending.insert(1, 0);
+        handle_text(
+            r#"{"jsonrpc":"2.0","id":1,"error":null,"result":5551}"#,
+            &client.registry,
+        );
+        let reg = client.registry.lock().unwrap();
+        assert_eq!(reg.live.get(&5551), Some(&0));
+        assert!(reg.unsubscribed().is_empty());
     }
 
     /// A bounced subscription must be picked up by the

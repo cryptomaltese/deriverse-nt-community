@@ -992,6 +992,9 @@ Account data (`decode_account_data`): `["<b64>", "base64"]` or
 `ACCOUNT_DATA_MAX` is `Err` in both; decompression stops at
 `ACCOUNT_DATA_MAX + 1` bytes of output.
 
+A JSON-RPC `error` member that is `null` is none, in a reply of either
+transport.
+
 Rate limit: a read (every `SolanaRpc` method but `send_transaction` and
 `resend_transaction`) answered
 HTTP 429 waits and is sent again, `RATE_LIMIT_ATTEMPTS` sends in all; the last

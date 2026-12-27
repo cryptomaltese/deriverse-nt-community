@@ -99,6 +99,12 @@ pub(crate) fn endpoint_text<'a>(pieces: impl IntoIterator<Item = &'a str>, max: 
     out
 }
 
+/// The `error` member of the JSON-RPC reply `v`. A `null` one is none: a
+/// gateway can put it beside the `result` of a success.
+pub(crate) fn reply_error(v: &serde_json::Value) -> Option<&serde_json::Value> {
+    v.get("error").filter(|e| !e.is_null())
+}
+
 /// One entry of `getSignatureStatuses`.
 #[derive(Clone, Debug)]
 pub struct SignatureStatus {

@@ -5019,12 +5019,13 @@ async fn a_cancel_that_confirms_cancels_the_order_and_its_entry_goes() {
 }
 
 /// Spec §1.9 Cancel: venue errors 175 (the order does not rest on that side)
-/// and 212 (the client has no orders row for the instrument), raised by the
-/// venue instruction at preflight or on chain, are
-/// `OrderCancelRejected(DERIVERSE_NOT_RESTING)` under the command's id. The
-/// table moves only by an applied report (Invariant 20).
-#[tokio::test]
-async fn venue_errors_175_and_212_reject_a_cancel_as_not_resting() {
+/// and 212 (the client has no orders row for the instrument) of the landed
+/// transaction are `OrderCancelRejected(DERIVERSE_NOT_RESTING)` under the
+/// command's id. The same error of the send's simulation decides nothing
+/// (spec §1.6): the bytes are sent once more, and the landed transaction
+/// answers. The table moves only by an applied report (Invariant 20).
+#[tokio::test(start_paused = true)]
+async fn venue_errors_175_and_212_on_chain_reject_a_cancel_as_not_resting() {
     let spot = spot_id().await;
     for (code, preflight) in [(175, true), (212, true), (175, false), (212, false)] {
         let rpc = Arc::new(ScriptedRpc::mainnet());
@@ -5032,10 +5033,7 @@ async fn venue_errors_175_and_212_reject_a_cancel_as_not_resting() {
         let landed = SendScript::confirmed_err(TX_SLOT + 1, vec![], Some(err.clone()));
         let (client, mut rx, _cache) = with_resting_order(&rpc, vec![landed]).await;
         if preflight {
-            rpc.push_send(Err(SendError::Definitive {
-                reason: format!("custom program error: {code:#x}"),
-                err: Some(err),
-            }));
+            rpc.push_send(Err(simulated(code)));
         }
         let command = cancel(spot, "O-REST", vid(VID));
         let command_id = command.command_id;
@@ -5048,8 +5046,46 @@ async fn venue_errors_175_and_212_reject_a_cancel_as_not_resting() {
             "{code} preflight {preflight}"
         );
         assert_eq!(rpc.calls(Method::SendTransaction), 2);
+        assert_eq!(
+            rpc.calls(Method::ResendTransaction),
+            u64::from(preflight),
+            "{code} preflight {preflight}"
+        );
         assert_eq!(client.table().entries, the_resting_entry());
         assert_eq!(client.in_flight(), 0, "terminal");
+    }
+}
+
+/// The refusal of a send whose simulation ended in venue error `code`.
+fn simulated(code: u32) -> SendError {
+    SendError::Definitive {
+        reason: format!("custom program error: {code:#x}"),
+        err: Some(instruction_error(2, code)),
+    }
+}
+
+/// Spec §1.6: a cancel sent on its order's acceptance, simulated on a state
+/// older than the order (175, or 212 when it is the client's first there),
+/// is not refused: sent again at once, the same bytes, it lands and cancels
+/// the order. No event says the order does not rest.
+#[tokio::test(start_paused = true)]
+async fn a_cancel_simulated_on_a_state_older_than_its_order_cancels_it() {
+    let spot = spot_id().await;
+    for code in [175, 212] {
+        let rpc = Arc::new(ScriptedRpc::mainnet());
+        let report = program_data_lines(&[bytemuck::bytes_of(&cancel_report(VID, QTY_RAW))]);
+        let landed = SendScript::confirmed(TX_SLOT + 1, report);
+        let (client, mut rx, _cache) = with_resting_order(&rpc, vec![landed]).await;
+        rpc.push_send(Err(simulated(code)));
+        client
+            .cancel_order(cancel(spot, "O-REST", vid(VID)))
+            .unwrap();
+
+        let events = settled(&client, &mut rx).await;
+        assert_eq!(shape(&events), [("Canceled", vid(VID))], "{code}");
+        assert_eq!(rpc.resent(), [rpc.sent()[1].clone()], "{code}: once");
+        assert!(client.table().entries.is_empty(), "{code}");
+        assert_eq!(client.in_flight(), 0, "{code}: terminal");
     }
 }
 
@@ -5320,30 +5356,57 @@ async fn a_mass_cancel_cancels_each_entry_of_the_instrument() {
 }
 
 /// A mass cancel's rows are the cancel's with every targeted entry in the
-/// order's place: rejected, each entry gets the `OrderCancelRejected`, under
-/// the command's id.
-#[tokio::test]
+/// order's place: refused on chain, each entry gets the
+/// `OrderCancelRejected`, under the command's id; the same error of its
+/// send's simulation decides nothing (spec §1.6).
+#[tokio::test(start_paused = true)]
 async fn a_rejected_mass_cancel_rejects_the_cancel_of_each_entry() {
     let spot = spot_id().await;
+    for preflight in [false, true] {
+        let rpc = Arc::new(ScriptedRpc::mainnet());
+        let err = Some(instruction_error(2, 212));
+        let landed = SendScript::confirmed_err(TX_SLOT + 1, vec![], err);
+        let (client, mut rx, _cache) = with_two_resting_orders(&rpc, vec![landed]).await;
+        if preflight {
+            rpc.push_send(Err(simulated(212)));
+        }
+        let command = cancel_all(spot, None);
+        let command_id = command.command_id;
+        client.cancel_all_orders(command).unwrap();
+
+        let events = settled(&client, &mut rx).await;
+        assert_eq!(events.len(), 2, "{events:?}");
+        for (event, (cid, order_id)) in events.chunks(1).zip([("O-BUY", 700), ("O-SELL", 701)]) {
+            assert_eq!(
+                cancel_rejected(event, cid, order_id),
+                (DERIVERSE_NOT_RESTING.to_string(), Some(command_id))
+            );
+        }
+        assert_eq!(rpc.calls(Method::ResendTransaction), u64::from(preflight));
+        assert_eq!(client.table().entries.len(), 2);
+        assert_eq!(client.in_flight(), 0, "terminal");
+    }
+}
+
+/// [`a_cancel_simulated_on_a_state_older_than_its_order_cancels_it`], of a
+/// mass cancel.
+#[tokio::test(start_paused = true)]
+async fn a_mass_cancel_simulated_on_a_state_older_than_its_orders_cancels_them() {
+    let spot = spot_id().await;
     let rpc = Arc::new(ScriptedRpc::mainnet());
-    let (client, mut rx, _cache) = with_two_resting_orders(&rpc, vec![]).await;
-    rpc.push_send(Err(SendError::Definitive {
-        reason: "custom program error: 0xd4".to_string(),
-        err: Some(instruction_error(2, 212)),
-    }));
-    let command = cancel_all(spot, None);
-    let command_id = command.command_id;
-    client.cancel_all_orders(command).unwrap();
+    let logs = mass_cancel_logs(&[(700, QTY_RAW), (701, QTY_RAW)]);
+    let landed = SendScript::confirmed(TX_SLOT + 1, logs);
+    let (client, mut rx, _cache) = with_two_resting_orders(&rpc, vec![landed]).await;
+    rpc.push_send(Err(simulated(212)));
+    client.cancel_all_orders(cancel_all(spot, None)).unwrap();
 
     let events = settled(&client, &mut rx).await;
-    assert_eq!(events.len(), 2, "{events:?}");
-    for (event, (cid, order_id)) in events.chunks(1).zip([("O-BUY", 700), ("O-SELL", 701)]) {
-        assert_eq!(
-            cancel_rejected(event, cid, order_id),
-            (DERIVERSE_NOT_RESTING.to_string(), Some(command_id))
-        );
-    }
-    assert_eq!(client.table().entries.len(), 2);
+    assert_eq!(
+        shape(&events),
+        [("Canceled", vid(700)), ("Canceled", vid(701))]
+    );
+    assert_eq!(rpc.resent(), [rpc.sent()[2].clone()], "once");
+    assert!(client.table().entries.is_empty());
     assert_eq!(client.in_flight(), 0, "terminal");
 }
 
@@ -12882,6 +12945,7 @@ async fn a_failed_replace_rejects_every_member_under_its_command_and_moves_nothi
             ],
             "{reason}"
         );
+        assert_eq!(rpc.calls(Method::ResendTransaction), 0, "{reason}");
         let keys: Vec<i64> = client.table().entries.keys().map(|k| k.1).collect();
         assert_eq!(keys, [700, 701], "{reason}");
         assert_eq!(client.in_flight(), 0, "{reason}");
@@ -13588,7 +13652,7 @@ async fn a_cancel_sent_while_a_replace_is_open_is_refused_and_the_next_one_cance
     })]);
     let scripts = vec![
         replace,
-        SendScript::default(),
+        SendScript::confirmed_err(TX_SLOT + 2, vec![], Some(instruction_error(2, 175))),
         SendScript::confirmed(TX_SLOT + 3, cancel_800),
     ];
     let (client, mut rx, _cache) = with_resting_order(&rpc, scripts).await;
@@ -13596,10 +13660,7 @@ async fn a_cancel_sent_while_a_replace_is_open_is_refused_and_the_next_one_cance
         .modify_order(modify(spot, "O-REST", None, None, Some("76.500000000")))
         .unwrap();
     eventually(|| rpc.sent().len() == 2).await;
-    rpc.push_send(Err(SendError::Definitive {
-        reason: "custom program error: 0xaf".to_string(),
-        err: Some(instruction_error(2, 175)),
-    }));
+    rpc.push_send(Err(simulated(175)));
     let command = cancel(spot, "O-REST", vid(VID));
     let command_id = command.command_id;
     client.cancel_order(command).unwrap();

@@ -260,6 +260,19 @@
 
 ### Fixed
 
+- **A cancel sent right after its order's acceptance is no longer refused as not resting while the
+  order rests.** The endpoint simulates a send on a state that can be older than the one an
+  `OrderAccepted` came from. A `cancel_order`, or a mass cancel, simulated there failed with venue
+  error 175 or 212, was reported `OrderCancelRejected(DERIVERSE_NOT_RESTING)`, and the order stayed
+  on the book (seen on mainnet on 2026-12-26, a mass cancel sent on the `OrderAccepted`). To the
+  execution client's cancels such a refusal decides nothing now: the same signed transaction is
+  sent again at once without a simulation, and the landed transaction answers. A cancel the venue
+  refuses with 175 or 212 because the order is gone therefore costs its network fee, where the
+  simulation refused it at none, and its `OrderCancelRejected(DERIVERSE_NOT_RESTING)` comes with
+  the landed transaction. A
+  replace refused so is still `OrderModifyRejected(DERIVERSE_NOT_RESTING)`, nothing sent again. In
+  the API: `TxSender::submit_leaving_to_chain`.
+
 - **`examples/quoter`, ladder mode: a side whose capped budget puts a quote under the venue's
   minimum is drawn at a count the capped budget funds**
   ([#98](https://github.com/cryptomaltese/deriverse-nt-community/issues/98)), where its quotes

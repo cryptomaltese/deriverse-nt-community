@@ -301,8 +301,8 @@ impl DeriverseRpcClient {
         if matches!(status, 401 | 403 | 429) {
             // Refused at the door (credential, rate limit): no node saw the
             // transaction. Definitive, never retried here; the sender reads
-            // it as a reject unless its `data.err` is `BlockhashNotFound`
-            // (spec §1.6).
+            // it as a reject unless its `data.err` leaves the transaction
+            // pending (spec §1.6).
             let rpc_error = serde_json::from_slice::<Value>(&resp.body)
                 .ok()
                 .and_then(|v| v.get("error").cloned());

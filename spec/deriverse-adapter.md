@@ -346,7 +346,9 @@ A transaction goes through, in order (reference:
    maxRetries = 0), when
    `REBROADCAST_INTERVAL_MS` or more have passed since its last send (step
    6's or the latest resend's); after a step-6 reply that leaves it
-   `Pending` by `BlockhashNotFound`, the first such poll resends. One resend
+   `Pending` by `BlockhashNotFound`, the first such poll resends; after one
+   that leaves it `Pending` by `NotResting`, a resend follows the reply at
+   once, before the first pause. One resend
    of a transaction is unanswered at most; a poll waits for none, and no
    resend's reply enters an outcome. The poll restarted at `connect`
    (Invariant 17) holds no bytes and sends nothing.
@@ -364,7 +366,10 @@ reason = the error as endpoint text (§2.1); an undecodable body, one with
 neither an `error` nor a signature, and one whose signature is not the
 transaction's, leave the transaction `Pending`, as no reply does. A
 `Rejected` carries `err` beside its reason: the reply's
-`error.data.err` as compact JSON, when the body holds one. NT events: §1.9.
+`error.data.err` as compact JSON, when the body holds one. A reply to the
+execution client's cancel or mass cancel (§1.9) that would be a `Rejected`
+whose `err` equals `{"InstructionError":[2,{"Custom":175}]}` or the same with
+212 leaves the transaction `Pending` by `NotResting` instead. NT events: §1.9.
 
 Each `TxRecord` pins the `last_valid_block_height` its transaction was signed
 against (Invariant 11).
@@ -571,7 +576,7 @@ order_id }` and goes through §1.6; every `OrderCancelRejected` and
 | client not connected | `OrderCancelDenied(DERIVERSE_SUBMIT_ERROR: not connected)` (Invariant 6); nothing built or sent | none |
 | pre-send failure: a blockhash or build error, a signature equal to another entry's or a `last_valid_block_height` below the ledger's block height (Inv 11) | `OrderCancelRejected(DERIVERSE_SUBMIT_ERROR: <e>)`; nothing sent | none |
 | `Confirmed{err: None}` | the transaction is applied (below), after its take-off wait: a tag-13 line that names the order is its cancel (Apply, the fifth row and the exception); with no such line in a whole transaction, `OrderCancelRejected(DERIVERSE_PROGRAM_ERROR: no cancel report)`, but for a target that a replace of the ledger names as a member's old order while that replace is not terminal or its transaction is applied; in one not whole, or with null logs: nothing, error logged | terminal; retained when not whole or null |
-| `Rejected` or `Confirmed` whose `err` equals `{"InstructionError":[2,{"Custom":175}]}` or the same with 212 (§1.4) | `OrderCancelRejected(DERIVERSE_NOT_RESTING)`; the entry stays (Invariant 20): the settling read decides (below) | terminal |
+| `Confirmed` whose `err` equals `{"InstructionError":[2,{"Custom":175}]}` or the same with 212 (§1.4) | `OrderCancelRejected(DERIVERSE_NOT_RESTING)`; the entry stays (Invariant 20): the settling read decides (below) | terminal |
 | any other `Rejected{reason}` | `OrderCancelRejected(reason)` | terminal |
 | any other `Confirmed{err: Some(e)}` | `OrderCancelRejected(DERIVERSE_PROGRAM_ERROR: <e>)` | terminal |
 | `Expired` | `OrderCancelRejected(DERIVERSE_EXPIRED)` | pruned |

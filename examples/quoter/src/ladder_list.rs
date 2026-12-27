@@ -142,6 +142,9 @@ pub struct ListState {
     closed_since: bool,
     /// The last list or mass cancel sent.
     last_action_ns: Option<u64>,
+    /// The last mass cancel was not sent (its transaction was identical to
+    /// one already signed), and no list landed since.
+    mass_cancel_unsent: bool,
 }
 
 impl ListState {
@@ -235,6 +238,22 @@ impl ListState {
     pub fn mass_cancel_sent(&mut self, now_ns: u64) {
         self.covered.extend(self.resting.keys().copied());
         self.last_action_ns = Some(now_ns);
+        self.mass_cancel_unsent = false;
+    }
+
+    /// A cancel of `id` refused because its transaction is identical to one
+    /// already signed. When a mass cancel covers `id`, the last one was not
+    /// sent: its orders stay covered, by the one already signed, and another
+    /// is due, since that one may have been refused, or have landed before
+    /// these orders did.
+    pub fn cancel_unsent(&mut self, id: &ClientOrderId) {
+        self.mass_cancel_unsent |= self.is_covered(id);
+    }
+
+    /// The last mass cancel was not sent, and no list landed since.
+    #[must_use]
+    pub fn mass_cancel_unsent(&self) -> bool {
+        self.mass_cancel_unsent
     }
 
     /// A refused cancel of `id`. When `id` rests and a mass cancel covers
@@ -255,9 +274,9 @@ impl ListState {
     }
 
     /// While a suspension holds: a mass cancel is due at `now_ns` when no
-    /// list is in flight and a resting order is uncovered, and, after a
-    /// refused mass cancel (`refused`), `gap_ns` has passed since the last
-    /// list or mass cancel.
+    /// list is in flight and a resting order is uncovered, and, after a mass
+    /// cancel refused or not sent (`refused`), `gap_ns` has passed since the
+    /// last list or mass cancel.
     #[must_use]
     pub fn stray_mass_cancel_due(&self, now_ns: u64, gap_ns: u64, refused: bool) -> bool {
         self.in_flight.is_none()
@@ -410,10 +429,12 @@ impl ListState {
         nearest.map(|(id, (_, p))| (*id, *p))
     }
 
-    /// A resting order that no mass cancel sent since its acceptance covers.
+    /// A resting order that no mass cancel since its acceptance covers, or
+    /// any when the last mass cancel was not sent.
     #[must_use]
     pub fn uncovered(&self) -> bool {
-        self.resting.keys().any(|id| !self.covered.contains(id))
+        let open = |id| self.mass_cancel_unsent || !self.covered.contains(id);
+        self.resting.keys().any(open)
     }
 
     /// How many orders rest.
@@ -457,6 +478,7 @@ impl ListState {
     /// The list in flight landed: the ladder it replaces leaves the resting
     /// ladder (the venue took it off), once.
     fn landed(&mut self) {
+        self.mass_cancel_unsent = false;
         if let Some(f) = self.in_flight.as_mut() {
             for id in f.replaced.drain() {
                 self.resting.remove(&id);
@@ -1092,6 +1114,49 @@ mod tests {
         s.updated(&all[3], 59_360_000_000);
         assert_eq!(s.nearest(BID), Some((all[2], 59_336_000_000)));
         assert_eq!(s.nearest(ASK), Some((all[4], 59_350_000_000)));
+    }
+
+    #[test]
+    fn a_mass_cancel_not_sent_is_due_again_after_the_gap() {
+        let mut s = resting_list_1();
+        let at = T0 + 10 * S;
+        s.mass_cancel_sent(at);
+        // An order the mass cancel does not cover says nothing of it.
+        s.cancel_unsent(&id("X-1"));
+        assert!(!s.mass_cancel_unsent());
+        s.cancel_unsent(&ids(1)[0]);
+        assert!(s.mass_cancel_unsent());
+        assert!(s.is_covered(&ids(1)[0]));
+        assert!(!s.stray_mass_cancel_due(at + GAP - 1, GAP, s.mass_cancel_unsent()));
+        assert!(s.stray_mass_cancel_due(at + GAP, GAP, s.mass_cancel_unsent()));
+        // Sent: nothing more is due.
+        s.mass_cancel_sent(at + GAP);
+        assert!(!s.stray_mass_cancel_due(at + 10 * GAP, GAP, s.mass_cancel_unsent()));
+    }
+
+    #[test]
+    fn a_list_that_lands_after_a_mass_cancel_not_sent_is_due_one_at_once() {
+        let mut s = resting_list_1();
+        let at = T0 + 10 * S;
+        s.sent(at, &list(2), S0);
+        s.mass_cancel_sent(at + 1);
+        s.cancel_unsent(&ids(1)[0]);
+        assert!(land(&mut s, 2).is_some_and(|r| r.landed_any()));
+        assert!(s.stray_mass_cancel_due(at + 2, GAP, s.mass_cancel_unsent()));
+    }
+
+    #[test]
+    fn a_refusal_after_a_mass_cancel_not_sent_counts_once() {
+        let mut s = resting_list_1();
+        s.mass_cancel_sent(T0 + 10 * S);
+        s.mass_cancel_sent(T0 + 11 * S);
+        for i in &ids(1) {
+            s.cancel_unsent(i);
+        }
+        // The first one's own refusal, after the second was not sent.
+        let counted = ids(1).iter().filter(|i| s.cancel_refused(i)).count();
+        assert_eq!(counted, 1);
+        assert!(s.uncovered());
     }
 
     #[test]

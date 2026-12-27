@@ -98,7 +98,9 @@ modifying too; a fill that does not close it leaves the state). A refused
 cancel (`OrderCancelRejected`, `OrderCancelDenied`) → resting when the node's
 order is open, else none; `OrderCancelRejected` with reason
 `INFLIGHT_TIMEOUT` is no refusal: it leaves the side cancelling, its wait
-counted from the cancel. c = the larger of the side's refused cancels in a
+counted from the cancel. One whose reason says that its transaction is
+identical to one already signed was not sent: the side rests again, and it
+does not count in c. c = the larger of the side's refused cancels in a
 row while the node held its order open (a submit and the side's none reset it)
 and its refused modifies in a row (a submit, an `OrderAccepted`, an
 `OrderUpdated` and the side's none reset it).
@@ -403,7 +405,8 @@ resolved with an order landed is the one the resting ladder comes from, and
 the closes counted are its own orders' and the fills booked since its send;
 a list resolved with none leaves the resting ladder and L as they were and
 adds the fills booked since its send to the closes counted. An order is
-uncovered when no mass cancel sent since its acceptance covers it; a mass
+uncovered when no mass cancel since its acceptance covers it, or when the
+last mass cancel was not sent (Stops); a mass
 cancel covers every order resting when it is sent, until it is refused
 (Stops). A partial fill closes no order.
 
@@ -423,17 +426,17 @@ unanswered; `cancel_refused`: c
 is the larger of either side's and the mass cancels refused in a row. A
 mass cancel is refused at the first `OrderCancelRejected` or
 `OrderCancelDenied` (`INFLIGHT_TIMEOUT` aside) of an order of the resting
-ladder it covers, and then covers no order; an `OrderCanceled` of a covered
-order, and a list resolved with an order landed, end the row.
+ladder it covers, and then covers no order. One whose reason says that its
+transaction is identical to one already signed was not sent: it is no
+refusal, and its orders stay covered. An `OrderCanceled` of a covered order, and a list resolved with an order landed, end the row.
 `count_unsaved`, read after every other stop: a write of the count's file is
 lost (Total amounts).
 
 **Suspensions and exit.** The `range` suspension is one of Suspension starts,
 logged and counted as the others. A suspension's start sends its one mass cancel
 (Suspension starts); while a suspension holds, no list is sent and, once no
-list is in flight, an uncovered order of the resting ladder gets one mass
-cancel: under no gap while no mass cancel is refused in a row, else no
-sooner than the config's `min_action_gap_ms` after the last list or mass
+list is in flight, an uncovered order of the resting ladder gets one mass cancel: under no gap when a list landed since the last one, or when
+that one was sent and none is refused in a row; else no sooner than the config's `min_action_gap_ms` after the last list or mass
 cancel. The exit
 is Exit's: an order of a list that lands after the stop's mass cancel is
 open and uncovered, and the exit sends another.

@@ -186,6 +186,10 @@ impl<K: Eq + Clone> Records<K> {
     }
 }
 
+/// What the text of [`Refusal::Identical`] starts with. The reason of an
+/// order event that holds it says that the transaction was not sent.
+pub const IDENTICAL: &str = "transaction identical to ";
+
 /// Why [`TxLedger::insert_before_send`] refused a record; nothing was
 /// inserted.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -205,7 +209,7 @@ pub enum Refusal<K> {
 impl<K: std::fmt::Display> std::fmt::Display for Refusal<K> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Identical(holder) => write!(f, "transaction identical to {holder}'s"),
+            Self::Identical(holder) => write!(f, "{IDENTICAL}{holder}'s"),
             Self::Expired {
                 last_valid_block_height,
                 block_height,

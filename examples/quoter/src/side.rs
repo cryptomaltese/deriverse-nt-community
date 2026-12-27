@@ -252,11 +252,17 @@ impl SideState {
     /// (at its price when it has one), one more refused in a row; none when
     /// it is closed.
     pub fn cancel_refused(&mut self, open: bool, node_price: Option<i64>) {
+        self.cancels_refused += 1;
+        self.cancel_unsent(open, node_price);
+    }
+
+    /// A cancel refused because its transaction is identical to one already
+    /// signed: not sent, so not counted; else as [`Self::cancel_refused`].
+    pub fn cancel_unsent(&mut self, open: bool, node_price: Option<i64>) {
         if !open {
             self.clear(false);
             return;
         }
-        self.cancels_refused += 1;
         if let OrderState::Cancelling { price, .. } = self.state {
             self.state = OrderState::Resting {
                 price: node_price.unwrap_or(price),
@@ -315,6 +321,22 @@ mod tests {
         );
         // Without one, the price sent.
         assert_eq!(resting().state, OrderState::Resting { price: P });
+    }
+
+    #[test]
+    fn a_cancel_not_sent_rests_the_side_again_and_is_not_counted() {
+        let mut s = resting();
+        assert!(s.cancel_sent(T0 + 5, false));
+        s.cancel_unsent(true, Some(Q));
+        assert_eq!(s.state, OrderState::Resting { price: Q });
+        assert_eq!(s.cancels_refused, 0);
+        // Its next cancel waits the gap.
+        assert!(!s.stray_cancel_due(T0 + 5 + 99, 100));
+        assert!(s.stray_cancel_due(T0 + 5 + 100, 100));
+        // The node's order is closed: none.
+        assert!(s.cancel_sent(T0 + 200, false));
+        s.cancel_unsent(false, None);
+        assert_eq!(s.state, OrderState::None);
     }
 
     #[test]

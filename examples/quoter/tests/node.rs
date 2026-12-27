@@ -3238,6 +3238,307 @@ async fn a_cancel_all_refused_is_sent_again() {
     assert_eq!(venue.rpc.sent().len(), 2);
 }
 
+/// The endpoint's blockhash is the `k`th from now on: two mass cancels signed
+/// under it are one transaction.
+fn one_blockhash(venue: &Venue, k: u8) {
+    let hash = bs58::encode([k; 32]).into_string();
+    venue.rpc.set_blockhashes(Seq::of([(hash, BLOCKHASH_LVBH)]));
+}
+
+/// Sent, and never seen again: its blockhash does not expire either.
+fn lost() -> SendScript {
+    SendScript {
+        status: Seq::of([None]),
+        ..SendScript::default()
+    }
+}
+
+/// Whether the orders `from..from + 6` each had `n` `CancelRejected` or more.
+fn refused_times(seen: &Seen, from: usize, n: usize) -> bool {
+    let refused = |id: &String| {
+        let all = kinds(seen, id);
+        all.iter().filter(|k| **k == "CancelRejected").count()
+    };
+    list_of(seen, from, 6).is_some_and(|ids| ids.iter().all(|id| refused(id) >= n))
+}
+
+/// The run's mass cancels: when, and why.
+fn mass_cancels_of(run_dir: &Path) -> Vec<(u64, String)> {
+    let of = |m: &Value| {
+        let why = m["why"].as_str().expect("a why").to_owned();
+        (m["ts"].as_u64().expect("a time"), why)
+    };
+    events_of(run_dir, "mass_cancel").iter().map(of).collect()
+}
+
+/// Two bounds a move of R crosses one after the other: a pause at 5 bps, a
+/// fair-value gap at 20.
+fn two_bounds(cfg: &mut Config) {
+    cfg.pause_move_bps = 5.0;
+    cfg.max_fair_gap_bps = 20.0;
+}
+
+/// Under [`two_bounds`], with `sent` transactions out: R moves 13 bps, one
+/// decision, and the pause's mass cancel goes out.
+async fn a_pause_starts(run: &Run, ts0: u64, sent: usize) {
+    reference_tick(R0 + 0.1, ts0 + 500_000_000);
+    venue_quote();
+    assert!(
+        until(|| run.venue.rpc.sent().len() == sent + 1).await,
+        "the pause's mass cancel"
+    );
+}
+
+/// Then R moves to 26 bps from the venue's mid, one decision: a second
+/// suspension, and its mass cancel.
+fn a_gap_starts(ts0: u64) {
+    reference_tick(R0 + 0.2, ts0 + 600_000_000);
+    venue_quote();
+}
+
+/// No refused mass cancel is allowed (`max_cancel_refused_in_row` = 0), and
+/// one blockhash. A fair-value gap starts while the pause's mass cancel is
+/// in flight: its own is the same transaction, which the client does not
+/// send. That is no refusal: the run goes on, and the first one takes A.
+#[tokio::test(start_paused = true)]
+async fn ladder_a_mass_cancel_identical_to_the_one_in_flight_is_no_refusal() {
+    let _one_node = ONE_NODE.lock().await;
+    let mut cfg = ladder_config("");
+    two_bounds(&mut cfg);
+    cfg.max_cancel_refused_in_row = 0;
+    cfg.min_action_gap_ms = 86_400_000;
+    let a = placed(&drawn(&cfg, R0, SOL0, Some(WALLET)), 801);
+    let sends = vec![
+        SendScript::confirmed(905, mass_replace_lines(65, 0, &[], &a, 5_001)),
+        held(910, ladder_cancel_logs(&a, 5_020)),
+    ];
+    let (mut node, mut run) = stage("ladder-identical", cfg, sends).await;
+    one_blockhash(&run.venue, 201);
+    let ts0 = realtime_ns();
+
+    let ran = play(&mut node, async {
+        first_list_rests(&run, ts0, 6).await;
+        rests(&run.venue, 906, 5_014, &a, SOL0);
+        a_pause_starts(&run, ts0, 1).await;
+        a_gap_starts(ts0);
+        assert!(
+            decide_until(|| each_had(&run.seen, 0, 6, "Canceled")).await,
+            "the first mass cancel takes A"
+        );
+        rests(&run.venue, 911, 5_027, &[], SOL0);
+        interrupt_and_exit(&run).await;
+    })
+    .await;
+    ran.expect("node run");
+    let summary = ended(node, &mut run);
+
+    assert!(refused_times(&run.seen, 0, 1), "the second was not sent");
+    assert_eq!(summary["reason"], "interrupted");
+    // The pause's, the gap's, the stop's.
+    assert_eq!(mass_cancels_of(&run.run_dir).len(), 3);
+    assert_eq!(run.venue.rpc.sent().len(), 2);
+}
+
+/// The same two suspensions, and the first mass cancel is lost: once the
+/// endpoint serves another blockhash, a third one takes A.
+#[tokio::test(start_paused = true)]
+async fn ladder_a_third_mass_cancel_goes_when_the_one_in_flight_is_lost() {
+    let _one_node = ONE_NODE.lock().await;
+    let mut cfg = ladder_config("");
+    two_bounds(&mut cfg);
+    let a = placed(&drawn(&cfg, R0, SOL0, Some(WALLET)), 801);
+    let sends = vec![
+        SendScript::confirmed(905, mass_replace_lines(65, 0, &[], &a, 5_001)),
+        lost(),
+        SendScript::confirmed(910, ladder_cancel_logs(&a, 5_020)),
+    ];
+    let (mut node, mut run) = stage("ladder-identical-lost", cfg, sends).await;
+    one_blockhash(&run.venue, 201);
+    let ts0 = realtime_ns();
+
+    let ran = play(&mut node, async {
+        first_list_rests(&run, ts0, 6).await;
+        rests(&run.venue, 906, 5_014, &a, SOL0);
+        a_pause_starts(&run, ts0, 1).await;
+        a_gap_starts(ts0);
+        assert!(
+            until(|| refused_times(&run.seen, 0, 1)).await,
+            "the second is not sent"
+        );
+        one_blockhash(&run.venue, 202);
+        assert!(
+            decide_until(|| each_had(&run.seen, 0, 6, "Canceled")).await,
+            "the third takes A"
+        );
+        rests(&run.venue, 911, 5_027, &[], SOL0);
+        interrupt_and_exit(&run).await;
+    })
+    .await;
+    ran.expect("node run");
+    let summary = ended(node, &mut run);
+
+    assert_eq!(summary["reason"], "interrupted");
+    assert_eq!(run.venue.rpc.sent().len(), 3);
+}
+
+/// One refused mass cancel is allowed. The endpoint refuses the pause's; the
+/// ones after it under the same blockhash are the same transaction, not
+/// sent, and do not make a second refusal in a row. Under another blockhash
+/// the next one takes A.
+#[tokio::test(start_paused = true)]
+async fn ladder_mass_cancels_identical_to_a_refused_one_are_one_refusal() {
+    let _one_node = ONE_NODE.lock().await;
+    let mut cfg = ladder_config("");
+    two_bounds(&mut cfg);
+    cfg.max_cancel_refused_in_row = 1;
+    let a = placed(&drawn(&cfg, R0, SOL0, Some(WALLET)), 801);
+    let sends = vec![
+        SendScript::confirmed(905, mass_replace_lines(65, 0, &[], &a, 5_001)),
+        // The pause's mass cancel: refused at its send (`push_send` below).
+        SendScript::default(),
+        SendScript::confirmed(910, ladder_cancel_logs(&a, 5_020)),
+    ];
+    let (mut node, mut run) = stage("ladder-identical-refused", cfg, sends).await;
+    one_blockhash(&run.venue, 201);
+    run.venue.rpc.push_send(Ok(()));
+    run.venue.rpc.push_send(mass_cancel_refused());
+    let ts0 = realtime_ns();
+
+    let ran = play(&mut node, async {
+        first_list_rests(&run, ts0, 6).await;
+        rests(&run.venue, 906, 5_014, &a, SOL0);
+        a_pause_starts(&run, ts0, 1).await;
+        assert!(until(|| refused_times(&run.seen, 0, 1)).await, "refused");
+        a_gap_starts(ts0);
+        assert!(
+            decide_until(|| refused_times(&run.seen, 0, 4)).await,
+            "three more, not sent"
+        );
+        one_blockhash(&run.venue, 202);
+        assert!(
+            decide_until(|| each_had(&run.seen, 0, 6, "Canceled")).await,
+            "the next takes A"
+        );
+        rests(&run.venue, 911, 5_027, &[], SOL0);
+        interrupt_and_exit(&run).await;
+    })
+    .await;
+    ran.expect("node run");
+    let summary = ended(node, &mut run);
+
+    assert_eq!(summary["reason"], "interrupted");
+    assert_eq!(run.venue.rpc.sent().len(), 3);
+}
+
+/// An action gap of 300 ms. List B is in flight when the pause's mass cancel
+/// goes out over A, and is lost. B lands: its mass cancel goes at once, the
+/// same transaction as the first, not sent; another goes no sooner than the
+/// gap after it, and takes B.
+#[tokio::test(start_paused = true)]
+async fn ladder_a_landed_list_s_mass_cancel_not_sent_goes_again_after_the_gap() {
+    const GAP_NS: u64 = 300_000_000;
+    let _one_node = ONE_NODE.lock().await;
+    let mut cfg = ladder_config("");
+    two_bounds(&mut cfg);
+    cfg.min_action_gap_ms = GAP_NS / 1_000_000;
+    let a = placed(&drawn(&cfg, R0, SOL0, Some(WALLET)), 801);
+    let b = placed(&drawn(&cfg, R0 + 0.01, SOL0, Some(WALLET)), 811);
+    let sends = vec![
+        SendScript::confirmed(905, mass_replace_lines(65, 0, &[], &a, 5_001)),
+        held_long(915, mass_replace_lines(65, 0, &taken_off(&a), &b, 5_020)),
+        lost(),
+        SendScript::confirmed(920, ladder_cancel_logs(&b, 5_060)),
+    ];
+    let (mut node, mut run) = stage("ladder-identical-landed", cfg, sends).await;
+    one_blockhash(&run.venue, 201);
+    let ts0 = realtime_ns();
+
+    let ran = play(&mut node, async {
+        first_list_rests(&run, ts0, 6).await;
+        rests(&run.venue, 906, 5_014, &a, SOL0);
+        reference_tick(R0 + 0.01, ts0 + 400_000_000);
+        assert!(
+            decide_until_real(|| each_had(&run.seen, 6, 6, "Submitted")).await,
+            "list B is sent"
+        );
+        a_pause_starts(&run, ts0, 2).await;
+        assert!(
+            until(|| each_had(&run.seen, 6, 6, "Accepted")).await,
+            "list B lands"
+        );
+        rests(&run.venue, 916, 5_038, &b, SOL0);
+        venue_quote();
+        assert!(
+            until(|| refused_times(&run.seen, 6, 1)).await,
+            "its mass cancel is not sent"
+        );
+        one_blockhash(&run.venue, 202);
+        assert!(
+            decide_until_real(|| each_had(&run.seen, 6, 6, "Canceled")).await,
+            "another takes B"
+        );
+        rests(&run.venue, 921, 5_067, &[], SOL0);
+        interrupt_and_exit(&run).await;
+    })
+    .await;
+    ran.expect("node run");
+    let summary = ended(node, &mut run);
+
+    let sent = mass_cancels_of(&run.run_dir);
+    let whys: Vec<&str> = sent.iter().map(|(_, why)| why.as_str()).collect();
+    assert_eq!(
+        whys,
+        [
+            "pause",
+            "pause: a list landed after the mass cancel",
+            "pause: a mass cancel was refused",
+            "interrupted"
+        ]
+    );
+    assert!(sent[2].0 - sent[1].0 >= GAP_NS, "{sent:?}");
+    assert_eq!(summary["reason"], "interrupted");
+    assert_eq!(run.venue.rpc.sent().len(), 4);
+}
+
+/// The one-order mode, no refused cancel allowed, one blockhash: the second
+/// suspension's mass cancel is not sent, the run goes on, and the first one
+/// takes both orders.
+#[tokio::test(start_paused = true)]
+async fn a_mass_cancel_identical_to_the_one_in_flight_is_no_refusal() {
+    let _one_node = ONE_NODE.lock().await;
+    let mut cfg = test_config(5.0);
+    two_bounds(&mut cfg);
+    cfg.max_cancel_refused_in_row = 0;
+    cfg.min_action_gap_ms = 86_400_000;
+    let mut sends = first_two(&cfg);
+    sends.push(held(910, mass_cancel_logs(&[700, 701], 5_020)));
+    let (mut node, mut run) = stage("identical", cfg, sends).await;
+    one_blockhash(&run.venue, 201);
+    let ts0 = realtime_ns();
+
+    let ran = play(&mut node, async {
+        both_rest(&run, ts0).await;
+        a_pause_starts(&run, ts0, 2).await;
+        a_gap_starts(ts0);
+        assert!(
+            decide_until(|| each_had(&run.seen, 0, 2, "Canceled")).await,
+            "the first mass cancel takes both"
+        );
+        rests(&run.venue, 911, 5_023, &[], SOL0);
+        interrupt_and_exit(&run).await;
+    })
+    .await;
+    ran.expect("node run");
+    let summary = ended(node, &mut run);
+
+    assert!(
+        each_had(&run.seen, 0, 2, "CancelRejected"),
+        "the second was not sent"
+    );
+    assert_eq!(summary["reason"], "interrupted");
+    assert_eq!(run.venue.rpc.sent().len(), 3);
+}
+
 /// List A lands with logs the runtime cut after its third quote's lines:
 /// `OrderAccepted` for its three bids, no event for its three asks. The run
 /// stops with `no_answer` once that has held for about a second of real

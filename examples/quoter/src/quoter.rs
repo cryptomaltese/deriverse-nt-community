@@ -15,6 +15,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use deriverse_nt::tx::build::qty_to_raw;
+use deriverse_nt::tx::send::IDENTICAL;
 use nautilus_common::actor::DataActor;
 use nautilus_common::timer::TimeEvent;
 use nautilus_core::{Params, UnixNanos};
@@ -1761,13 +1762,13 @@ impl Quoter {
     /// While a suspension holds in ladder mode (`run`): one mass cancel when
     /// no list is in flight and an order of the resting ladder is uncovered
     /// (its list landed after the suspension's mass cancel, or that mass
-    /// cancel was refused): under no gap while no mass cancel is refused in
-    /// a row, else no sooner than the config's `min_action_gap_ms` after the
+    /// cancel was refused or not sent): under no gap when a list landed
+    /// since, else no sooner than the config's `min_action_gap_ms` after the
     /// last list or mass cancel.
     fn ladder_strays(&mut self, now: u64, why: &str) -> anyhow::Result<()> {
         let gap_ns = self.cfg.min_action_gap_ms * 1_000_000;
         let Some((due, refused)) = self.ladder.as_ref().map(|l| {
-            let refused = l.cancel_refused_in_row > 0;
+            let refused = l.cancel_refused_in_row > 0 || l.list.mass_cancel_unsent();
             (l.list.stray_mass_cancel_due(now, gap_ns, refused), refused)
         }) else {
             return Ok(());
@@ -2204,9 +2205,11 @@ impl Quoter {
     /// `OrderCancelRejected` (`kind` "cancel_rejected") or
     /// `OrderCancelDenied` ("cancel_denied"). The node's in-flight time-out
     /// answers nothing: the side stays cancelling, its wait counted from the
-    /// cancel. Any other: a refusal (`SideState::cancel_refused`); in ladder
-    /// mode, the first refusal of an order a mass cancel covers is that mass
-    /// cancel's (`ListState::cancel_refused`), one more in a row.
+    /// cancel. A cancel whose transaction is identical to one already signed
+    /// was not sent, and is not counted as refused in a row. Any other: a
+    /// refusal (`SideState::cancel_refused`); in ladder mode, the first
+    /// refusal of an order a mass cancel covers is that mass cancel's
+    /// (`ListState::cancel_refused`), one more in a row.
     fn on_cancel_refused(&mut self, kind: &str, id: &ClientOrderId, reason: &str, ts: UnixNanos) {
         if inflight_timed_out(kind == "cancel_rejected", reason) {
             let line = self.order_line(
@@ -2227,15 +2230,23 @@ impl Quoter {
                 l.untx();
             }
         }
+        let unsent = reason.contains(IDENTICAL);
         if let Some(l) = self.ladder.as_mut() {
-            if l.list.cancel_refused(id) {
+            if unsent {
+                l.list.cancel_unsent(id);
+            } else if l.list.cancel_refused(id) {
                 l.cancel_refused_in_row += 1;
             }
         }
         let closed = self.is_closed(id);
         let price = self.cached_price(id);
         if let Some(side) = self.side_of(id) {
-            self.sides[side].cancel_refused(!closed, price);
+            let side = &mut self.sides[side];
+            if unsent {
+                side.cancel_unsent(!closed, price);
+            } else {
+                side.cancel_refused(!closed, price);
+            }
         }
     }
 

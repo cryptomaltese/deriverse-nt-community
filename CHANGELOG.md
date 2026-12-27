@@ -21,6 +21,9 @@
   command waited its time out and ended with the orders on the book. An order still open 5 s after
   the last mass cancel now gets another, until that time ends. The limit of three mass cancels per
   exit is gone.
+- **`examples/quoter`: a mass cancel identical to one already signed is not counted as refused.**
+  Two suspensions that start within one blockhash sign the same mass cancel twice. The client
+  sends it once and refuses the second, which counted towards the stop `cancel_refused`.
 
 ## 0.5.0 (2026-12-27)
 

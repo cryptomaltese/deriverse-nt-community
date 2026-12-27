@@ -420,6 +420,17 @@ async fn resend_unsubscribed(
     Ok(())
 }
 
+/// The subscription id a subscribe reply holds, else why it holds none.
+fn subscription_id(reply: &Value) -> Result<u64, String> {
+    if let Some(err) = reply_error(reply) {
+        return Err(endpoint_text([&*err.to_string()], ENDPOINT_TEXT_CHARS));
+    }
+    reply
+        .get("result")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| "no subscription id".to_string())
+}
+
 /// Pure frame router (unit-tested): subscribe confirmations, in-band error
 /// replies (LOUD + rearm), and the three notification kinds.
 fn handle_text(text: &str, registry: &Arc<Mutex<Registry>>) {
@@ -433,20 +444,18 @@ fn handle_text(text: &str, registry: &Arc<Mutex<Registry>>) {
         let Some(idx) = reg.pending.remove(&id) else {
             return;
         };
-        if let Some(err) = reply_error(&v) {
+        match subscription_id(&v) {
+            Ok(sub_id) => {
+                reg.live.insert(sub_id, idx);
+            }
             // Owned frame class: subscription bounce ⇒ loud error; the spec
             // survives in the registry (neither live nor pending), so the
             // actor's periodic retry tick — or the next reconnect — resends
             // it (Registry::unsubscribed selects it).
-            log::error!(
-                "deriverse ws subscription bounced (spec {:?}): {}",
-                reg.specs[idx].kind,
-                endpoint_text([&*err.to_string()], ENDPOINT_TEXT_CHARS)
-            );
-            return;
-        }
-        if let Some(sub_id) = v.get("result").and_then(Value::as_u64) {
-            reg.live.insert(sub_id, idx);
+            Err(bounce) => log::error!(
+                "deriverse ws subscription bounced (spec {:?}): {bounce}",
+                reg.specs[idx].kind
+            ),
         }
         return;
     }
@@ -570,6 +579,25 @@ mod tests {
         let reg = client.registry.lock().unwrap();
         assert_eq!(reg.live.get(&5551), Some(&0));
         assert!(reg.unsubscribed().is_empty());
+    }
+
+    /// A reply with neither an id nor an error is a bounce too: it was
+    /// resent every 5 s with nothing logged.
+    #[test]
+    fn a_subscribe_reply_holds_an_id_or_says_why_not() {
+        let read = |reply: &str| subscription_id(&serde_json::from_str(reply).unwrap());
+        assert_eq!(read(r#"{"id":1,"error":null,"result":5551}"#), Ok(5551));
+        assert_eq!(
+            read(r#"{"id":1,"error":{"code":-32602}}"#),
+            Err(r#"{"code":-32602}"#.to_string())
+        );
+        for reply in [r#"{"id":1,"error":null,"result":null}"#, r#"{"id":1}"#] {
+            assert_eq!(
+                read(reply),
+                Err("no subscription id".to_string()),
+                "{reply}"
+            );
+        }
     }
 
     /// A bounced subscription must be picked up by the

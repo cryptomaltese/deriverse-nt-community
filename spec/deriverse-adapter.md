@@ -986,6 +986,9 @@ in `accountKeys` followed by `meta.loadedAddresses` `writable` then
 those keys. `getSignaturesForAddress`
 yields one page of `(signature, slot, err)` entries, newest first.
 `getMultipleAccounts` yields its accounts at one `context.slot`.
+A `getAccountInfo` reply whose `value` is `null` is an absent account, and a
+`getSignatureStatuses` row that is `null` an unknown signature; a reply without
+the `value` or the row is `Err`.
 
 Account data (`decode_account_data`): `["<b64>", "base64"]` or
 `["<b64>", "base64+zstd"]`, the encoding read from the reply. Data longer than
@@ -1025,9 +1028,9 @@ carries a subscription, checked at the retry tick) the next connect waits
 `RECONNECT_DELAY_MAX` or more after its connect began. A subscription client
 runs one loop; `disconnect` ends it at its next wait, a connect or a send in
 progress included, and the socket is dropped, after a close frame only when
-the socket takes one at once. An
-error reply to a pending subscribe request (a
-subscription bounce) is logged at `error` and the subscription is resent by
+the socket takes one at once. A
+reply to a pending subscribe request that is an error or holds no subscription
+id (a subscription bounce) is logged at `error` and the subscription is resent by
 the retry tick, every 5 s, or the next reconnect; an error reply with no pending id is
 dropped.
 

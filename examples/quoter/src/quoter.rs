@@ -366,6 +366,7 @@ impl Ladder {
                     seq: Some(p.seq),
                     requote_steps,
                     gap_ms,
+                    requote_taken: p.requote_taken,
                     range: p.range,
                     stop_after: p.stop_after,
                 }
@@ -376,6 +377,7 @@ impl Ladder {
                 seq: None,
                 requote_steps: cfg.requote_steps,
                 gap_ms: cfg.min_action_gap_ms,
+                requote_taken: None,
                 range: Range::default(),
                 stop_after: None,
             },
@@ -385,8 +387,8 @@ impl Ladder {
 
 /// What one decision of the ladder mode reads, all of one version: the
 /// numbers, their `version` (0: the config's), their steer `seq` (none: the
-/// config's), the `requote_steps` and `min_action_gap_ms`, the range, and the
-/// total amounts.
+/// config's), the `requote_steps` and `min_action_gap_ms`, the `requote_taken`
+/// (1/`WHOLE_ORDER` of an order), the range, and the total amounts.
 #[derive(Clone, Copy, Debug)]
 struct InForce {
     numbers: Numbers,
@@ -394,6 +396,7 @@ struct InForce {
     seq: Option<u64>,
     requote_steps: u32,
     gap_ms: u64,
+    requote_taken: Option<u32>,
     range: Range,
     stop_after: Option<StopAfter>,
 }
@@ -1196,6 +1199,7 @@ impl Quoter {
             seq,
             requote_steps,
             gap_ms,
+            requote_taken,
             ..
         } = *i;
         let f = r.mid() + b;
@@ -1266,10 +1270,10 @@ impl Quoter {
                 .into_iter()
                 .any(|k| left[k].is_some_and(|may| rests[k] > may))
                 || ladder_mode::past_band(l.list.sizes(leaves), inventory, band);
-            let gap_ns = l
+            let hold = l
                 .list
-                .gap_ns(&d, version, admit, over, config_ns, gap_ms * 1_000_000);
-            l.list.act(now, &d, version, admit, requote_steps, gap_ns)
+                .hold(&d, version, admit, over, config_ns, gap_ms * 1_000_000);
+            l.list.act(now, &d, version, admit, requote_steps, hold)
         }) else {
             return Ok(());
         };
@@ -1292,8 +1296,15 @@ impl Quoter {
                     admit,
                     quoted: ladder_mode::quoted(&d),
                     crossing: d.crossing.len(),
+                    mark: requote_taken.map(|t| ladder_mode::marks(&d, t)),
                 };
-                self.event(ladder_mode::ladder_line(now, &d, &numbers, trigger, seq));
+                let since = self
+                    .ladder
+                    .as_ref()
+                    .and_then(|l| l.list.since_last(d.centre));
+                self.event(ladder_mode::ladder_line(
+                    now, &d, &numbers, trigger, seq, since, sent.mark,
+                ));
                 if live {
                     return self.send_list(now, &d, sent);
                 }
@@ -2321,9 +2332,16 @@ impl Quoter {
         let f_fill = self.fair(now).or(self.last_f);
         if let Some(l) = self.ledger.as_mut() {
             l.fill(side, qty, px, commission_usd, f_fill.unwrap_or(px));
-            // Ladder mode: every fill booked, of any order, redraws.
-            if let Some(ladder) = self.ladder.as_mut() {
-                ladder.list.fill_booked();
+            // Ladder mode: every fill booked, of any order, redraws, but under
+            // a mark, which counts what is taken.
+            let ladder = self.ladder.as_mut();
+            let counted = ladder.and_then(|l| l.list.fill_booked(&e.client_order_id, qty));
+            if let Some((side, taken, mark)) = counted {
+                self.event(json!({
+                    "ts": now, "kind": "taken",
+                    "side": if usize::from(side) == BID { "bid" } else { "ask" },
+                    "taken": sol(taken), "mark": sol(mark),
+                }));
             }
             self.on_tally(now, |t| t.fill(side, qty, px));
         }

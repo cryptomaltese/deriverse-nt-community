@@ -2246,6 +2246,113 @@ async fn ladder_a_steered_min_action_gap_ms_holds_a_redraw_until_a_document_with
     assert_eq!(summary["ladder"]["lists"], 3);
 }
 
+/// The config's `min_action_gap_ms` is 0. List A rests; a steer document with
+/// `requote_taken` 1 and a gap of a day: list B, of its numbers, at once. R
+/// moves two steps: no list, within the day. Another trader's swap takes half
+/// of B's nearest ask: no list. A second one takes the other half: list C
+/// (`taken`), within the day, at R and the inventory after both.
+#[tokio::test(start_paused = true)]
+async fn ladder_under_requote_taken_a_fill_redraws_at_the_mark_and_the_gap_holds_the_price_alone() {
+    let _one_node = ONE_NODE.lock().await;
+    let test = "ladder-steer-taken";
+    let (cfg, steer_file, steered) = steered_by(test, ladder_config(""));
+    let a = placed(&drawn(&cfg, R0, SOL0, Some(WALLET)), 801);
+    let b = placed(&drawn(&steered, R0, SOL0, Some(WALLET)), 811);
+    // B's nearest ask, the first after its three bids.
+    let hit = b[3];
+    assert_eq!((b.len(), b[2].1, hit.1, hit.2 % 2), (5, 0, 1, 0));
+    let half = hit.2 / 2;
+    let mut b_part = b.clone();
+    b_part[3].2 = half;
+    let b_left: Vec<Resting> = b.iter().copied().filter(|o| o.0 != hit.0).collect();
+    let (sol1, sol2) = (SOL0 - half, SOL0 - hit.2);
+    let c = placed(&drawn(&steered, R0 + 0.01, sol2, Some(WALLET)), 821);
+    assert_eq!(c.len(), 5);
+    let sends = vec![
+        SendScript::confirmed(905, mass_replace_lines(65, 0, &[], &a, 5_001)),
+        SendScript::confirmed(915, mass_replace_lines(65, 0, &taken_off(&a), &b, 5_020)),
+        SendScript::confirmed(
+            925,
+            mass_replace_lines(65, 0, &taken_off(&b_left), &c, 5_050),
+        ),
+        SendScript::confirmed(935, ladder_cancel_logs(&c, 5_070)),
+    ];
+    let (mut node, mut run) = stage(test, cfg, sends).await;
+    let ts0 = realtime_ns();
+
+    let ran = play(&mut node, async {
+        first_list_rests(&run, ts0, 6).await;
+        rests(&run.venue, 906, 5_014, &a, SOL0);
+        put(
+            &steer_file,
+            &steer_7_with("\"requote_taken\": 1, \"min_action_gap_ms\": 86400000"),
+        );
+        assert!(
+            decide_until_real(|| each_had(&run.seen, 6, 5, "Accepted")).await,
+            "list B rests"
+        );
+        rests(&run.venue, 916, 5_037, &b, SOL0);
+        reference_tick(R0 + 0.01, ts0 + 500_000_000);
+        decide_twenty_real().await;
+        assert_eq!(all_orders(&run.seen).len(), 11, "the price waits the gap");
+
+        let ask = all_orders(&run.seen)[9].clone();
+        let fills = |n: usize| {
+            let all = kinds(&run.seen, &ask);
+            all.iter().filter(|k| **k == "Filled").count() == n
+        };
+        let swap = swap_logs_on(1, hit.0, hit.3, half, 5_040);
+        run.venue.lands("SWAP-1", 918, &swap);
+        rests(&run.venue, 919, 5_043, &b_part, sol1);
+        run.venue.hints("SWAP-1", 918, &swap);
+        assert!(until(|| fills(1)).await, "half of the ask filled");
+        decide_twenty_real().await;
+        assert_eq!(all_orders(&run.seen).len(), 11, "no redraw under the mark");
+
+        let swap = swap_logs_on(1, hit.0, hit.3, half, 5_044);
+        run.venue.lands("SWAP-2", 921, &swap);
+        rests(&run.venue, 922, 5_047, &b_left, sol2);
+        run.venue.hints("SWAP-2", 921, &swap);
+        assert!(until(|| fills(2)).await, "the ask filled");
+        assert!(
+            decide_until_real(|| each_had(&run.seen, 11, 5, "Accepted")).await,
+            "list C rests"
+        );
+        rests(&run.venue, 926, 5_065, &c, sol2);
+        interrupt_and_exit(&run).await;
+        rests(&run.venue, 936, 5_076, &[], sol2);
+    })
+    .await;
+    ran.expect("node run");
+    let summary = ended(node, &mut run);
+    let run_dir = &run.run_dir;
+
+    assert_eq!(triggers(run_dir), ["nothing_rests", "numbers", "taken"]);
+    let display = |raw: i64| raw as f64 / 1e9;
+    let steer = &events_of(run_dir, "steer")[0];
+    assert_eq!(steer["requote_taken"], 1.0);
+    let taken: Vec<(Value, Value, Value)> = events_of(run_dir, "taken")
+        .iter()
+        .map(|t| (t["side"].clone(), t["taken"].clone(), t["mark"].clone()))
+        .collect();
+    let of = |raw: i64| (json!("ask"), json!(display(raw)), json!(display(hit.2)));
+    assert_eq!(taken, [of(half), of(hit.2)]);
+    let ladders = events_of(run_dir, "ladder");
+    let nearest = |l: &[Resting]| json!({"bid": display(l[0].2), "ask": display(l[3].2)});
+    assert_eq!(ladders[0]["mark"], Value::Null);
+    assert_eq!(ladders[1]["mark"], nearest(&b));
+    assert_eq!(ladders[2]["mark"], nearest(&c));
+    assert_eq!(ladders[2]["moved"], 2);
+    assert_eq!(
+        ladders[2]["taken"],
+        json!({"bid": 0.0, "ask": display(hit.2)})
+    );
+    assert_eq!(line_quotes(&ladders[2]), quotes_of(&c));
+    assert_eq!(summary["reason"], "interrupted");
+    assert_eq!(summary["sell"]["fills"], 2);
+    assert_eq!(summary["ladder"]["lists"], 3);
+}
+
 /// The config's `min_action_gap_ms` is 0. List A rests; a steer document of
 /// both counts 0 and a gap of a day: one mass cancel, at once.
 #[tokio::test(start_paused = true)]

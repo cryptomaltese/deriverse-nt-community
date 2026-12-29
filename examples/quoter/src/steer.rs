@@ -1,6 +1,7 @@
 //! The steer file: a JSON document of a ladder's numbers, a `seq` and,
-//! optionally, `requote_steps`, `min_action_gap_ms`, a price `range` and the
-//! total amounts of `stop_after`, read by a thread of its own every poll. The
+//! optionally, `requote_steps`, `min_action_gap_ms`, `requote_taken`, a price
+//! `range` and the total amounts of `stop_after`, read by a thread of its own
+//! every poll. The
 //! last valid document is published behind a lock; the strategy reads it at a
 //! decision with no file access. README, "Ladder mode".
 
@@ -15,7 +16,8 @@ use serde_json::{json, Value};
 
 use crate::cli::{ASSET_DECS, CRNCY_DECS};
 use crate::config::{self, Config, Numbers, RawSide};
-use crate::ladder::Side;
+use crate::ladder::{Side, MAX_QUOTES};
+use crate::ladder_mode::WHOLE_ORDER;
 use crate::price::from_raw;
 use crate::range::Range;
 use crate::stop_after::StopAfter;
@@ -25,7 +27,8 @@ pub const MAX_STEER_BYTES: u64 = 65_536;
 
 /// A steer document: `version` counts the published ones from 1 (0: not
 /// published), the rest is the document's (`None`: a field it does not have;
-/// a `range` it does not have is one of no limit).
+/// a `range` it does not have is one of no limit). `requote_taken` is in
+/// 1/[`WHOLE_ORDER`] of an order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Published {
     pub version: u64,
@@ -33,6 +36,7 @@ pub struct Published {
     pub numbers: Numbers,
     pub requote_steps: Option<u32>,
     pub min_action_gap_ms: Option<u64>,
+    pub requote_taken: Option<u32>,
     pub range: Range,
     pub stop_after: Option<StopAfter>,
 }
@@ -67,8 +71,9 @@ pub enum Read {
 }
 
 /// The steer document: `seq`, the two sides as the `[ladder]` table writes
-/// them, two of the config's keys, a price range and the total amounts, the
-/// four optional. An unknown field is refused.
+/// them, two of the config's keys, the orders taken that place a ladder again,
+/// a price range and the total amounts, the five optional. An unknown field is
+/// refused.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Doc {
@@ -77,6 +82,7 @@ struct Doc {
     ask: RawSide,
     requote_steps: Option<u32>,
     min_action_gap_ms: Option<u64>,
+    requote_taken: Option<f64>,
     range: Option<RawRange>,
     stop_after: Option<RawStopAfter>,
 }
@@ -101,8 +107,8 @@ struct RawStopAfter {
 
 /// A steer document, version 0: its numbers, `requote_steps` and
 /// `min_action_gap_ms` validated as the config's are (`config::numbers`,
-/// `config::check_requote`), its range by [`Range::new`], its amounts by
-/// [`StopAfter::new`]. A document that is no JSON of it is refused by its
+/// `config::check_requote`), its `requote_taken` by [`orders_taken`], its range
+/// by [`Range::new`], its amounts by [`StopAfter::new`]. A document that is no JSON of it is refused by its
 /// position and serde's category, never its text.
 pub fn parse_steer(bytes: &[u8]) -> Result<Published, String> {
     let doc: Doc = serde_json::from_slice(bytes).map_err(|e| {
@@ -123,12 +129,24 @@ pub fn parse_steer(bytes: &[u8]) -> Result<Published, String> {
         numbers,
         requote_steps: doc.requote_steps,
         min_action_gap_ms: doc.min_action_gap_ms,
+        requote_taken: doc.requote_taken.map(orders_taken).transpose()?,
         range: Range::new(min, max)?,
         stop_after: doc
             .stop_after
             .map(|s| StopAfter::new(s.id, s.usdc, s.sol))
             .transpose()?,
     })
+}
+
+/// `orders`, a number of orders, in 1/[`WHOLE_ORDER`] to the nearest, at most
+/// [`MAX_QUOTES`] orders (a ladder has no more: all of them). Refused, its value
+/// not quoted: not finite, or < 0.
+fn orders_taken(orders: f64) -> Result<u32, String> {
+    if !orders.is_finite() || orders < 0.0 {
+        return Err("requote_taken must be a finite number of at least 0".to_owned());
+    }
+    // Within `u32` once held to the most.
+    Ok((orders.min(MAX_QUOTES as f64) * f64::from(WHOLE_ORDER)).round() as u32)
 }
 
 /// The steer file at `path`: `Missing` when there is none, `Failed` with
@@ -262,8 +280,8 @@ fn lock(shared: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
 
 /// The `steer` event of `p`: its `seq`, its numbers, budgets in display
 /// units (the bid's USDC, the ask's SOL), its [`Published::settings`] over
-/// `cfg`, its range in USD (null: no limit), and its total amounts in USDC and
-/// SOL (null: none).
+/// `cfg`, its `requote_taken` in orders (null: none), its range in USD (null:
+/// no limit), and its total amounts in USDC and SOL (null: none).
 #[must_use]
 pub fn steer_line(ts: u64, p: &Published, cfg: &Config) -> Value {
     let (requote_steps, min_action_gap_ms) = p.settings(cfg);
@@ -278,6 +296,7 @@ pub fn steer_line(ts: u64, p: &Published, cfg: &Config) -> Value {
         "bid": side(&p.numbers.bid, CRNCY_DECS),
         "ask": side(&p.numbers.ask, ASSET_DECS),
         "requote_steps": requote_steps, "min_action_gap_ms": min_action_gap_ms,
+        "requote_taken": p.requote_taken.map(|t| f64::from(t) / f64::from(WHOLE_ORDER)),
         "range": range_usd(&p.range),
         "stop_after": p.stop_after.map(|s| s.json()),
     })
@@ -326,6 +345,7 @@ mod tests {
             numbers: doc_numbers(),
             requote_steps: None,
             min_action_gap_ms: None,
+            requote_taken: None,
             range: Range::default(),
             stop_after: None,
         }
@@ -421,6 +441,42 @@ mod tests {
             let e = parsed(fields).expect_err(fields);
             assert!(e.starts_with("JSON at line 1, column "), "{e}");
         }
+    }
+
+    #[test]
+    fn a_steer_document_may_have_requote_taken() {
+        let parsed = |fields: &str| parse_steer(&with(fields)).map(|p| p.requote_taken);
+        for (fields, taken) in [
+            ("\"requote_taken\":1", Some(10_000)),
+            ("\"requote_taken\":0", Some(0)),
+            ("\"requote_taken\":0.5", Some(5_000)),
+            ("\"requote_taken\":2.0", Some(20_000)),
+            // As many as a ladder has at most.
+            ("\"requote_taken\":32", Some(320_000)),
+            ("\"requote_taken\":1e300", Some(320_000)),
+            ("\"requote_taken\":null", None),
+            ("\"requote_steps\":3", None),
+        ] {
+            assert_eq!(parsed(fields), Ok(taken), "{fields}");
+        }
+        let e = parsed("\"requote_taken\":-77.5").expect_err("negative");
+        assert!(
+            e.starts_with("requote_taken ") && !e.contains("77.5"),
+            "{e}"
+        );
+        assert!(orders_taken(f64::NAN).is_err() && orders_taken(f64::INFINITY).is_err());
+        let e = parsed("\"requote_taken\":\"1\"").expect_err("no number");
+        assert!(e.starts_with("JSON at line 1, column "), "{e}");
+        // A changed one is the next version.
+        let mut w = watching_doc();
+        let mut step = |fields: &str| match w.step(Read::Bytes(with(fields))) {
+            Some(Note::Accepted(p)) => Some((p.version, p.requote_taken)),
+            None => None,
+            refused => panic!("{refused:?}"),
+        };
+        assert_eq!(step("\"requote_taken\":1"), Some((2, Some(10_000))));
+        assert_eq!(step("\"requote_taken\":1.0"), None);
+        assert_eq!(step("\"requote_taken\":null"), Some((3, None)));
     }
 
     #[test]
@@ -713,7 +769,7 @@ mod tests {
                 "bid": {"near": 1, "far": 8, "tilt": 10000, "count": 4, "budget": 2.5},
                 "ask": {"near": 1, "far": 8, "tilt": 10000, "count": 4, "budget": 0.08},
                 "requote_steps": requote_steps, "min_action_gap_ms": min_action_gap_ms,
-                "range": range, "stop_after": null,
+                "requote_taken": null, "range": range, "stop_after": null,
             })
         };
         let no_limit = || json!({"min": null, "max": null});
@@ -747,6 +803,13 @@ mod tests {
             }),
             ..p
         };
+        let taken = Published {
+            requote_taken: Some(5_000),
+            ..p
+        };
+        let mut with_taken = line(2, 2_000, no_limit());
+        with_taken["requote_taken"] = json!(0.5);
+        assert_eq!(steer_line(5, &taken, &cfg), with_taken);
         let mut with_amounts = line(2, 2_000, no_limit());
         with_amounts["stop_after"] = json!({"id": 3, "usdc": 600.0, "sol": null});
         assert_eq!(steer_line(5, &amounts, &cfg), with_amounts);

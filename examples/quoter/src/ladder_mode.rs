@@ -252,6 +252,26 @@ pub fn quoted(d: &Drawing) -> [bool; 2] {
     [BID, ASK].map(|side| d.quotes.iter().any(|q| q.side == side))
 }
 
+/// [`marks`]'s unit: one whole order.
+pub const WHOLE_ORDER: u32 = 10_000;
+
+/// Each side's mark (nano-SOL, the bids' then the asks') for `taken`, a number
+/// of orders in 1/[`WHOLE_ORDER`]: the sizes of that many of the side's quotes
+/// in `d`, nearest first, the last one in part (rounded down); all of them when
+/// it has no more. 0 for `taken` = 0.
+#[must_use]
+pub fn marks(d: &Drawing, taken: u32) -> [i64; 2] {
+    [BID, ASK].map(|side| {
+        let (mut left, mut mark) = (taken, 0_i128);
+        for q in d.quotes.iter().filter(|q| q.side == side) {
+            let part = left.min(WHOLE_ORDER);
+            mark += i128::from(q.size) * i128::from(part) / i128::from(WHOLE_ORDER);
+            left -= part;
+        }
+        i64::try_from(mark).unwrap_or(i64::MAX)
+    })
+}
+
 /// Each quote of a side `admit` does not admit moved from `d.quotes` to
 /// `d.withheld`, order kept.
 pub fn withhold(d: &mut Drawing, admit: Admit) {
@@ -297,7 +317,13 @@ pub fn ladder_line(
     numbers: &Numbers,
     trigger: Trigger,
     seq: Option<u64>,
+    since: Option<(i64, [i64; 2])>,
+    mark: Option<[i64; 2]>,
 ) -> Value {
+    let sides = |[bid, ask]: [i64; 2]| {
+        let sol = |raw: i64| raw as f64 / 10_f64.powi(ASSET_DECS as i32);
+        json!({"bid": sol(bid), "ask": sol(ask)})
+    };
     let display = |raw: i64, decs: u32| raw as f64 / 10_f64.powi(decs as i32);
     let quotes = |qs: &[Quote]| -> Vec<Value> {
         qs.iter()
@@ -323,6 +349,9 @@ pub fn ladder_line(
     json!({
         "ts": ts, "kind": "ladder", "trigger": trigger.as_str(), "seq": seq,
         "centre": from_raw(d.centre), "step": from_raw(d.step),
+        "moved": since.map(|(steps, _)| steps),
+        "taken": since.map(|(_, taken)| sides(taken)),
+        "mark": mark.map(sides),
         "budget": {
             "bid": display(d.budgets[0], CRNCY_DECS),
             "ask": display(d.budgets[1], ASSET_DECS),
@@ -607,7 +636,7 @@ mod tests {
 
     /// The levels the `ladder` event of `d` names for its quotes.
     fn line_levels(d: &Drawing, numbers: &Numbers) -> Value {
-        let line = ladder_line(0, d, numbers, Trigger::NothingRests, None);
+        let line = ladder_line(0, d, numbers, Trigger::NothingRests, None, None, None);
         let quotes = line["quotes"].as_array().expect("quotes");
         Value::Array(quotes.iter().map(|q| q["level"].clone()).collect())
     }
@@ -741,7 +770,7 @@ mod tests {
             assert_eq!(d.budgets[1], ask.budget);
             assert!(d.quotes.is_empty(), "{d:?}");
             assert_eq!(d.dropped, drawn.dropped);
-            let line = ladder_line(0, &d, &i.numbers, Trigger::NothingRests, None);
+            let line = ladder_line(0, &d, &i.numbers, Trigger::NothingRests, None, None, None);
             let levels: Vec<Value> = line["dropped"]
                 .as_array()
                 .expect("dropped")
@@ -1020,6 +1049,37 @@ mod tests {
     }
 
     #[test]
+    fn a_mark_is_the_sizes_of_the_nearest_orders_the_last_in_part() {
+        let quote = |side, size| Quote {
+            side,
+            price: px("59.34"),
+            size,
+        };
+        let d = Drawing {
+            quotes: vec![
+                quote(BID, 5),
+                quote(ASK, 20_000_001),
+                quote(ASK, 30_000_000),
+                quote(ASK, 40_000_000),
+            ],
+            ..Drawing::default()
+        };
+        for (taken, bid, ask) in [
+            (0, 0, 0),
+            // Half of 5 and of 20 000 001, rounded down.
+            (5_000, 2, 10_000_000),
+            (10_000, 5, 20_000_001),
+            (15_000, 5, 35_000_001),
+            (30_000, 5, 90_000_001),
+            // More orders than there are: all of them.
+            (320_000, 5, 90_000_001),
+        ] {
+            assert_eq!(marks(&d, taken), [bid, ask], "{taken}");
+        }
+        assert_eq!(marks(&Drawing::default(), 10_000), [0, 0]);
+    }
+
+    #[test]
     fn a_refused_draw_is_a_drawing_with_no_quote() {
         let d = draw_ladder(&inputs(
             "59.34",
@@ -1048,7 +1108,10 @@ mod tests {
             numbers,
             ..inputs("55.002", bid, ask)
         });
-        let line = ladder_line(5, &d, &numbers, Trigger::Centre, None);
+        let line = ladder_line(5, &d, &numbers, Trigger::Centre, None, None, None);
+        for key in ["moved", "taken", "mark"] {
+            assert_eq!(line.get(key), Some(&Value::Null), "{key}");
+        }
         assert_eq!(
             line["quotes"],
             json!([
@@ -1070,7 +1133,12 @@ mod tests {
             (&json!(5), &json!("ladder"), &json!(55.002), &json!(0.005))
         );
         assert_eq!(line["budget"], json!({"bid": 1.1, "ask": 0.06}));
-        let line = ladder_line(5, &d, &numbers, Trigger::Numbers, Some(7));
+        let since = Some((-2, [0, sol("0.015")]));
+        let mark = Some([sol("0.020001"), sol("0.03")]);
+        let line = ladder_line(5, &d, &numbers, Trigger::Numbers, Some(7), since, mark);
+        assert_eq!(line["moved"], -2);
+        assert_eq!(line["taken"], json!({"bid": 0.0, "ask": 0.015}));
+        assert_eq!(line["mark"], json!({"bid": 0.020001, "ask": 0.03}));
         assert_eq!(
             (&line["trigger"], &line["seq"]),
             (&json!("numbers"), &json!(7))

@@ -274,13 +274,13 @@ as `ladder::check_numbers` gives them. A count of 0: no quote on that side.
 **Numbers in force.** The steer file's version in force once it has one, else
 the table's (version 0). The steer file (`steer_file`), a JSON document of
 `seq` (u64), `bid` and `ask`, each of the five fields above, and optionally
-`requote_steps`, `min_action_gap_ms`, `range` and `stop_after` (Interfaces), is
-read by a thread of the quoter at the strategy's start and every
+`requote_steps`, `min_action_gap_ms`, `requote_taken`, `range` and `stop_after`
+(Interfaces), is read by a thread of the quoter at the strategy's start and every
 `steer_poll_ms`. Per read, in this order: equal to the previous read, or no file → nothing; a read that
 fails, more than the steer file's most bytes (Constants), a document not of
 that shape, numbers refused, `requote_steps` or `min_action_gap_ms` outside
-the config's bounds for its key, or a range or an amount refused → one
-refusal; the version in force's seq, numbers and optional fields → nothing; else the next version (1, 2, …) is in force. A
+the config's bounds for its key, or a `requote_taken`, a range or an amount
+refused → one refusal; the version in force's seq, numbers and optional fields → nothing; else the next version (1, 2, …) is in force. A
 document that is not JSON of that shape is refused by its position and
 serde's category, never its text; a budget or an optional field refused names
 its key, never its value. The strategy reads the version in force under a
@@ -293,8 +293,18 @@ The `min_action_gap_ms` in force holds only a list that redraws a resting
 ladder of the same version, the gate taking no side out of it and letting none
 back (Decision, step 5), no side of which rests
 more than it may (Total amounts) or, filled whole, would take I outside
-[T − W, T + W]; every other action of a decision takes the lesser of it and
-the config's.
+[T − W, T + W], and, when that ladder's list has a mark, only by `centre` or
+`touch`; every other action of a decision takes the lesser of it and the
+config's.
+
+**Mark.** The version in force's `requote_taken`, a number of orders
+(absent: none; the table has none), taken to the nearest 1/10 000 and at most
+32. Refused: not finite, < 0. A list decided under one has a mark per side:
+the sizes of that many of the side's quotes, nearest first, the last one in
+part, rounded down to the nano-SOL; all of them when it has no more. What is
+taken from a side of a list: the quantity of the fills booked of its orders,
+partial or whole. The side has reached its mark when something was taken from
+it, and that is the mark or more or none of its orders rests.
 
 **Price range.** The version in force's `range`: `min` and `max` in USD, each
 optional (absent: no limit; the table has none), made raw to the nearest unit.
@@ -379,7 +389,8 @@ those in force, of one version, which is the one Price range read:
    left, an order of the resting ladder rests, no side rests more than it may
    (Total amounts) or, filled whole, would take I outside [T − W, T + W], and
    the version in force is L's and `gate` below does not hold; else the lesser of it
-   and the config's.
+   and the config's. When L has a mark, that gap holds `centre` and `touch`
+   alone, and the lesser of it and the config's every other action.
    - A list in flight, or within the gap: none.
    - No quote left: one mass cancel when an order of the resting ladder is
      uncovered, else none.
@@ -390,7 +401,11 @@ those in force, of one version, which is the one Price range read:
      not L's, and a quote is left where L had none or none where L had one
      (`gate`); an order of the resting ladder closed, or a fill was booked,
      since L was sent, as List state counts the closes (`closed`); fewer
-     quotes taken out as crossing than at L's decision (`touch`).
+     quotes taken out as crossing than at L's decision (`touch`). When L has a
+     mark, three stand in the place of `closed`: a side rests more than it may
+     or, filled whole, would take I outside [T − W, T + W] (`over`); an order
+     of the resting ladder closed by no fill since L was sent (`closed`); a
+     side of L has reached its mark (`taken`).
 
 **A list**: its quotes, bids then asks, nearest first, each a LIMIT GTC
 post-only order of its size at its price, in one `submit_order_list` with
@@ -409,7 +424,9 @@ close: toward the list in flight when there is one, else at once. A list
 resolved with an order landed is the one the resting ladder comes from, and
 the closes counted are its own orders' and the fills booked since its send;
 a list resolved with none leaves the resting ladder and L as they were and
-adds the fills booked since its send to the closes counted. An order is
+adds the fills booked since its send to the closes counted. A fill of an order
+that is neither the list in flight's nor the resting ladder's is taken from no
+list (Mark). An order is
 uncovered when no mass cancel since its acceptance covers it, or when the
 last mass cancel was not sent (Stops); a mass
 cancel covers every order resting when it is sent, until it is refused
@@ -520,14 +537,18 @@ working directory, holding:
   `requote_by`; in Ladder mode `requote_by` null and `ladder` true), trading,
   pause, resume, fair-value gap pause and resume, stale, fresh, stop and exit;
   in Ladder mode also per list decided (`ladder`: `trigger`, `seq` (null for the
-  table's numbers), `centre` and `step` (USD), `budget` (`bid` in USDC and
+  table's numbers), `centre` and `step` (USD), `moved` (the grid steps from L's
+  centre to it, at L's step) and `taken` (from each side of L, `bid` and `ask`,
+  SOL), both null without an L, `mark` (this list's, `bid` and `ask`, SOL, null
+  for none), `budget` (`bid` in USDC and
   `ask` in SOL, capped), and `quotes`, `dropped`, `crossing` and `withheld`,
   each a list of `{side, level, price, size}`, `level` the first level of its
   side at the count drawn (Ladder mode, a decision, step 2) whose grid price
-  is the quote's), per change of the ladder's refusal
+  is the quote's), per fill booked of an order of a list with a mark (`taken`:
+  `side`, `taken` from it so far and its `mark`, SOL), per change of the ladder's refusal
   (`no_ladder`: `reason`), per steer version (`steer`: `seq`, `bid`, `ask`,
   each side's five numbers, budgets in USDC and SOL, the `requote_steps` and
-  `min_action_gap_ms` in force under it, `range`: `min` and `max` in USD, null
+  `min_action_gap_ms` in force under it, `requote_taken` (null for none), `range`: `min` and `max` in USD, null
   for no limit, and `stop_after`: `id`, `usdc` and `sol`, null for none), per
   steer refusal (`steer_refused`: `reason`), per change of the count
   (`stop_after`: `id`, the amounts in force `usdc` and `sol` (null for no
@@ -666,12 +687,13 @@ SOL), every one required, refused as Numbers refuses them. With the table,
 (`<key> is not read in ladder mode`) and `quantity_sol` is not required; every
 other key is read as without it. The steer file is a JSON document of the
 same shape, `{"seq": <u64>, "bid": {near, far, tilt, count, budget}, "ask":
-{…}, "requote_steps": <u32>, "min_action_gap_ms": <u64>, "range": {"min":
-<USD>, "max": <USD>}, "stop_after": {"id": <u64>, "usdc": <USDC>, "sol":
-<SOL>}}`, the last four, each price of `range` and each amount of `stop_after`
-optional (null is absent), the first two of them within the bounds of the
-config's keys of those names, `range` as Price range says and `stop_after` as
-Total amounts says, every other field required, an unknown one refused.
+{…}, "requote_steps": <u32>, "min_action_gap_ms": <u64>, "requote_taken":
+<orders>, "range": {"min": <USD>, "max": <USD>}, "stop_after": {"id": <u64>,
+"usdc": <USDC>, "sol": <SOL>}}`, the last five, each price of `range` and each
+amount of `stop_after` optional (null is absent), the first two of them within
+the bounds of the config's keys of those names, `requote_taken` as Mark says,
+`range` as Price range says and `stop_after` as Total amounts says, every other
+field required, an unknown one refused.
 
 **Seams** (the library `deriverse_quoter`). A binary calls
 `run_cli(argv, Seams { reference, gate })`; `drv-quoter` passes
@@ -757,9 +779,11 @@ With a `[ladder]` table (Ladder mode):
 11. With no list in flight and no fill booked since the resting ladder's
     list was sent, a side filled whole leaves I inside [T − W, T + W]; a
     fill booked after a list is sent makes the next decision outside the
-    action gap send a list drawn on I after the fill. While a side that
-    rests, filled whole, would take I outside, that gap is at most the
-    config's.
+    action gap send a list drawn on I after the fill; when the resting
+    ladder's list has a mark, only a fill that brings a side to its mark, or
+    leaves one resting more than it may or able to take I outside, does.
+    While a side that rests, filled whole, would take I outside, that gap is
+    at most the config's.
 12. In `run`, at the decision that sends a list, each of its sides is at
     most half of the account's total balance of its currency: the bids' Σ
     size · price in USDC, the asks' Σ size in SOL.

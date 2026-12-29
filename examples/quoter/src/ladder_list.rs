@@ -13,8 +13,9 @@ use crate::ladder::{Quote, ASK, BID};
 use crate::ladder_mode::{grid_index, quoted, Drawing};
 
 /// What a list was sent from: the centre and its step, the numbers'
-/// version, the gate's admission, whether it has a bid and an ask, and how
-/// many quotes its drawing took out as crossing the touch.
+/// version, the gate's admission, whether it has a bid and an ask, how many
+/// quotes its drawing took out as crossing the touch, and, under a
+/// `requote_taken`, each side's mark (nano-SOL, the bids' then the asks').
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Sent {
     pub centre: i64,
@@ -23,9 +24,15 @@ pub struct Sent {
     pub admit: Admit,
     pub quoted: [bool; 2],
     pub crossing: usize,
+    pub mark: Option<[i64; 2]>,
 }
 
 impl Sent {
+    /// The grid steps, at this list's step, from its centre to `centre`.
+    fn moved(&self, centre: i64) -> i64 {
+        grid_index(centre, self.step) - grid_index(self.centre, self.step)
+    }
+
     /// The gate's `admit` takes a side out of this list, or lets one back:
     /// on a side whose answer is not this list's, the drawing `d` it left
     /// has a quote and this list none, or the reverse.
@@ -43,7 +50,9 @@ pub enum Trigger {
     Centre,
     Numbers,
     Gate,
+    Over,
     Closed,
+    Taken,
     Touch,
 }
 
@@ -55,10 +64,22 @@ impl Trigger {
             Self::Centre => "centre",
             Self::Numbers => "numbers",
             Self::Gate => "gate",
+            Self::Over => "over",
             Self::Closed => "closed",
+            Self::Taken => "taken",
             Self::Touch => "touch",
         }
     }
+}
+
+/// How long after the last list or mass cancel a decision acts: `price_ns` for
+/// a list by `centre` or `touch`, `other_ns`, never more, for any other action;
+/// and whether a side rests more than it may (`over`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Hold {
+    pub over: bool,
+    pub price_ns: u64,
+    pub other_ns: u64,
 }
 
 /// A decision's action.
@@ -126,16 +147,27 @@ struct Member {
     got: Option<Got>,
 }
 
+/// What happened to a ladder since its list was sent: an order of it closed or
+/// a fill was booked, of any order (`closed`); an order of it closed by no fill
+/// (`canceled`); and the quantity taken from its own orders, the bids' then the
+/// asks' (nano-SOL).
+#[derive(Clone, Copy, Debug, Default)]
+struct Since {
+    closed: bool,
+    canceled: bool,
+    taken: [i64; 2],
+}
+
 /// The list in flight: when it was sent and from what, its orders, the
-/// resting orders it replaces (until it lands), and whether a fill was
-/// booked, or an order of this list closed, since it was sent.
+/// resting orders it replaces (until it lands), and what happened since it was
+/// sent.
 #[derive(Debug)]
 struct InFlight {
     sent_ns: u64,
     sent: Sent,
     orders: HashMap<ClientOrderId, Member>,
     replaced: HashSet<ClientOrderId>,
-    since_sent: bool,
+    since: Since,
 }
 
 /// The lists of the ladder mode.
@@ -149,9 +181,8 @@ pub struct ListState {
     covered: HashSet<ClientOrderId>,
     /// The list the resting ladder came from.
     ladder_of: Option<Sent>,
-    /// An order of the resting ladder closed, or a fill was booked, since
-    /// the resting ladder's list was sent.
-    closed_since: bool,
+    /// What happened since the resting ladder's list was sent.
+    since: Since,
     /// The last list or mass cancel sent.
     last_action_ns: Option<u64>,
     /// The last mass cancel was not sent (its transaction was identical to
@@ -162,7 +193,7 @@ pub struct ListState {
 impl ListState {
     /// The action at `now_ns` for the drawing `d` of the numbers' `version`
     /// and the gate's `admit`: none while a list is in flight or within
-    /// `gap_ns` of the last list or mass cancel; for an empty drawing, one
+    /// `hold` of the last list or mass cancel; for an empty drawing, one
     /// mass cancel when a resting order is uncovered; else a list when
     /// nothing rests, when the centre is `requote_steps` or more grid steps
     /// (at the resting ladder's list's step) from that list's, when the
@@ -170,7 +201,10 @@ impl ListState {
     /// of it or lets one back ([`Sent::gate_moves`]), when an order of the
     /// resting ladder closed or a fill was booked since that list was
     /// sent, or when the drawing takes out fewer quotes as crossing than
-    /// that list's did, in that order.
+    /// that list's did, in that order. When that list has a mark, the closes
+    /// and fills are read otherwise: a list when a side rests more than it may,
+    /// when an order closed by no fill, or when a side's mark is reached
+    /// ([`ListState::mark_reached`]).
     #[must_use]
     pub fn act(
         &self,
@@ -179,9 +213,9 @@ impl ListState {
         version: u64,
         admit: Admit,
         requote_steps: u32,
-        gap_ns: u64,
+        hold: Hold,
     ) -> Act {
-        if self.in_flight.is_some() || self.within_gap(now_ns, gap_ns) {
+        if self.in_flight.is_some() || self.within_gap(now_ns, hold.other_ns) {
             return Act::None;
         }
         if d.quotes.is_empty() {
@@ -194,20 +228,46 @@ impl ListState {
         let Some(l) = self.ladder_of.filter(|_| !self.resting.is_empty()) else {
             return Act::Send(Trigger::NothingRests);
         };
-        let steps = (grid_index(d.centre, l.step) - grid_index(l.centre, l.step)).unsigned_abs();
-        if steps >= u64::from(requote_steps) {
+        let price = !self.within_gap(now_ns, hold.price_ns);
+        let closed = match l.mark {
+            Some(_) => self.since.canceled,
+            None => self.since.closed,
+        };
+        if price && l.moved(d.centre).unsigned_abs() >= u64::from(requote_steps) {
             Act::Send(Trigger::Centre)
         } else if version != l.version {
             Act::Send(Trigger::Numbers)
         } else if l.gate_moves(d, admit) {
             Act::Send(Trigger::Gate)
-        } else if self.closed_since {
+        } else if l.mark.is_some() && hold.over {
+            Act::Send(Trigger::Over)
+        } else if closed {
             Act::Send(Trigger::Closed)
-        } else if d.crossing.len() < l.crossing {
+        } else if l.mark.is_some_and(|mark| self.mark_reached(mark)) {
+            Act::Send(Trigger::Taken)
+        } else if price && d.crossing.len() < l.crossing {
             Act::Send(Trigger::Touch)
         } else {
             Act::None
         }
+    }
+
+    /// A side of the resting ladder something was taken from has given its
+    /// `mark` or more, or has no order left.
+    fn mark_reached(&self, mark: [i64; 2]) -> bool {
+        [BID, ASK].into_iter().any(|side| {
+            let k = usize::from(side);
+            let taken = self.since.taken[k];
+            taken > 0 && (taken >= mark[k] || !self.resting.values().any(|(s, _)| *s == side))
+        })
+    }
+
+    /// Since the last list that landed (none: no list did): the grid steps the
+    /// centre moved to `centre`, up > 0, and the quantity taken from that
+    /// list's orders, the bids' then the asks' (nano-SOL).
+    #[must_use]
+    pub fn since_last(&self, centre: i64) -> Option<(i64, [i64; 2])> {
+        self.ladder_of.map(|l| (l.moved(centre), self.since.taken))
     }
 
     /// The list of `orders` sent at `now_ns` from `sent`: in flight, each
@@ -228,18 +288,36 @@ impl ListState {
                 })
                 .collect(),
             replaced: self.resting.keys().copied().collect(),
-            since_sent: false,
+            since: Since::default(),
         });
         self.last_action_ns = Some(now_ns);
     }
 
-    /// A fill was booked, of any order, partial or whole: it counts as a
-    /// close, for the list in flight when there is one.
-    pub fn fill_booked(&mut self) {
+    /// A fill of `qty` (nano-SOL) was booked, of the order `id`, partial or
+    /// whole. It counts as a close, for the list in flight when there is one,
+    /// whoever owns `id`; and as taken from the list `id` is an order of, the
+    /// one in flight or the resting ladder's, from none when it is of neither.
+    /// `Some` when that list has a mark: the side, what is taken from it so
+    /// far, its mark.
+    pub fn fill_booked(&mut self, id: &ClientOrderId, qty: i64) -> Option<(u8, i64, i64)> {
         match self.in_flight.as_mut() {
-            Some(f) => f.since_sent = true,
-            None => self.closed_since = true,
+            Some(f) => f.since.closed = true,
+            None => self.since.closed = true,
         }
+        let new = self.in_flight.as_mut().and_then(|f| {
+            let side = f.orders.get(id)?.side;
+            Some((side, f.sent.mark, &mut f.since))
+        });
+        let (side, mark, since) = match new {
+            Some(new) => new,
+            None => {
+                let (side, _) = *self.resting.get(id)?;
+                (side, self.ladder_of?.mark, &mut self.since)
+            }
+        };
+        let k = usize::from(side);
+        since.taken[k] = since.taken[k].saturating_add(qty);
+        mark.map(|m| (side, since.taken[k], m[k]))
     }
 
     /// The list's call failed: no list in flight.
@@ -324,13 +402,15 @@ impl ListState {
         })
     }
 
-    /// The gap [`ListState::act`] takes for the drawing `d` of the numbers'
+    /// The hold [`ListState::act`] takes for the drawing `d` of the numbers'
     /// `version` under the gate's `admit`: `in_force_ns` while a ladder of
     /// that version rests, the gate moves no side of it
     /// ([`Sent::gate_moves`]), none rests more than it may (`over`), and `d`
-    /// has a quote; else the lesser of it and `config_ns`, the config's.
+    /// has a quote; else the lesser of it and `config_ns`, the config's. When
+    /// that ladder's list has a mark, only `price_ns` is ever more than that
+    /// lesser one.
     #[must_use]
-    pub fn gap_ns(
+    pub fn hold(
         &self,
         d: &Drawing,
         version: u64,
@@ -338,13 +418,20 @@ impl ListState {
         over: bool,
         config_ns: u64,
         in_force_ns: u64,
-    ) -> u64 {
+    ) -> Hold {
         let rests = self.ladder_of.filter(|_| !self.resting.is_empty());
         let same = rests.is_some_and(|l| l.version == version && !l.gate_moves(d, admit));
-        if same && !over && !d.quotes.is_empty() {
+        let least = config_ns.min(in_force_ns);
+        let price_ns = if same && !over && !d.quotes.is_empty() {
             in_force_ns
         } else {
-            config_ns.min(in_force_ns)
+            least
+        };
+        let marked = rests.is_some_and(|l| l.mark.is_some());
+        Hold {
+            over,
+            price_ns,
+            other_ns: if marked { least } else { price_ns },
         }
     }
 
@@ -394,16 +481,21 @@ impl ListState {
             if how == Answer::Filled {
                 self.landed();
                 if let Some(f) = self.in_flight.as_mut() {
-                    f.since_sent = true;
+                    f.since.closed = true;
                 }
             }
             return self.resolve();
         }
         if self.resting.remove(id).is_some() {
             self.covered.remove(id);
-            self.closed_since = true;
+            let canceled = how != Answer::Filled;
+            self.since.closed = true;
+            self.since.canceled |= canceled;
             if let Some(f) = self.in_flight.as_mut() {
-                f.since_sent |= f.orders.contains_key(id);
+                if f.orders.contains_key(id) {
+                    f.since.closed = true;
+                    f.since.canceled |= canceled;
+                }
             }
         }
         None
@@ -479,7 +571,7 @@ impl ListState {
             .collect();
         self.covered.clear();
         self.ladder_of = Some(sent);
-        self.closed_since = false;
+        self.since = Since::default();
         self.last_action_ns = Some(now_ns);
     }
 
@@ -512,8 +604,8 @@ impl ListState {
 
     /// The list in flight once each of its orders has an answer: no longer
     /// in flight; when an order landed, the resting ladder is the list's and
-    /// the closes counted are those since its send; else those since its
-    /// send are added to the closes counted.
+    /// what is counted is what happened since its send; else the closes since
+    /// its send are added to those counted.
     fn resolve(&mut self) -> Option<Resolved> {
         if !self
             .in_flight
@@ -534,9 +626,9 @@ impl ListState {
         };
         if r.landed_any() {
             self.ladder_of = Some(f.sent);
-            self.closed_since = f.since_sent;
+            self.since = f.since;
         } else {
-            self.closed_since |= f.since_sent;
+            self.since.closed |= f.since.closed;
         }
         Some(r)
     }
@@ -552,6 +644,12 @@ mod tests {
     const S: u64 = 1_000_000_000;
     /// The action gap of the tests: 2 s.
     const GAP: u64 = 2 * S;
+    /// [`GAP`] for every action, no side over.
+    const HOLD: Hold = Hold {
+        over: false,
+        price_ns: GAP,
+        other_ns: GAP,
+    };
     const BOTH: Admit = Admit {
         bid: true,
         ask: true,
@@ -563,6 +661,7 @@ mod tests {
         admit: BOTH,
         quoted: [true, true],
         crossing: 0,
+        mark: None,
     };
 
     fn id(text: &str) -> ClientOrderId {
@@ -634,7 +733,7 @@ mod tests {
     /// `s.act` at `now` on a drawing around `centre`, version 0, both sides
     /// admitted, 2 steps, the gap.
     fn act_at(s: &ListState, now: u64, centre: i64) -> Act {
-        s.act(now, &drawing(centre), 0, BOTH, 2, GAP)
+        s.act(now, &drawing(centre), 0, BOTH, 2, HOLD)
     }
 
     #[test]
@@ -644,7 +743,7 @@ mod tests {
         let far = S0.centre + 3 * STEP;
         assert_eq!(act_at(&s, T0 + 10 * S, far), Act::None);
         assert_eq!(
-            s.act(T0 + 10 * S, &drawing(far), 1, BOTH, 2, GAP),
+            s.act(T0 + 10 * S, &drawing(far), 1, BOTH, 2, HOLD),
             Act::None
         );
         assert!(land(&mut s, 1).is_some_and(|r| r.landed_any()));
@@ -657,12 +756,18 @@ mod tests {
     {
         let mut s = resting_list_1();
         let full = drawing(S0.centre);
+        // Without a mark the gap is the same for every action.
+        let held = |h: Hold| {
+            assert_eq!(h.price_ns, h.other_ns);
+            h.price_ns
+        };
         let gap = |s: &ListState, d: &Drawing, version: u64, admit: Admit| {
-            s.gap_ns(&left(d, admit), version, admit, false, GAP, 10 * GAP)
+            held(s.hold(&left(d, admit), version, admit, false, GAP, 10 * GAP))
         };
         assert_eq!(gap(&s, &full, S0.version, BOTH), 10 * GAP);
         // More rests than may.
-        assert_eq!(s.gap_ns(&full, S0.version, BOTH, true, GAP, 10 * GAP), GAP);
+        let over = s.hold(&full, S0.version, BOTH, true, GAP, 10 * GAP);
+        assert_eq!((over.over, held(over)), (true, GAP));
         assert_eq!(gap(&s, &full, S0.version + 1, BOTH), GAP);
         assert_eq!(gap(&s, &Drawing::default(), S0.version, BOTH), GAP);
         let only_ask = Admit {
@@ -672,18 +777,10 @@ mod tests {
         assert_eq!(gap(&s, &full, S0.version, only_ask), GAP);
         // A gap in force under the config's holds every action.
         let short = GAP / 10;
-        assert_eq!(s.gap_ns(&full, S0.version, BOTH, false, GAP, short), short);
-        assert_eq!(
-            s.gap_ns(
-                &left(&full, only_ask),
-                S0.version,
-                only_ask,
-                false,
-                GAP,
-                short
-            ),
-            short
-        );
+        for admit in [BOTH, only_ask] {
+            let h = s.hold(&left(&full, admit), S0.version, admit, false, GAP, short);
+            assert_eq!(held(h), short);
+        }
         assert_eq!(gap(&ListState::default(), &full, S0.version, BOTH), GAP);
         // A mass cancel took the ladder off: nothing rests.
         s.mass_cancel_sent(T0 + 10 * S);
@@ -749,7 +846,7 @@ mod tests {
             step: STEP,
             ..Drawing::default()
         };
-        let at = |s: &ListState, now: u64| s.act(now, &empty, 0, BOTH, 2, GAP);
+        let at = |s: &ListState, now: u64| s.act(now, &empty, 0, BOTH, 2, HOLD);
         assert_eq!(at(&s, T0 + 10 * S), Act::MassCancel);
         s.mass_cancel_sent(T0 + 10 * S);
         assert_eq!(at(&s, T0 + 20 * S), Act::None);
@@ -776,7 +873,7 @@ mod tests {
         assert_eq!(act_at(&s, now, 59_350_000_000), Act::Send(Trigger::Centre));
         assert_eq!(act_at(&s, now, 59_345_000_000), Act::None);
         let at = |s: &ListState, centre: i64, version: u64, admit: Admit| {
-            s.act(now, &left(&drawing(centre), admit), version, admit, 2, GAP)
+            s.act(now, &left(&drawing(centre), admit), version, admit, 2, HOLD)
         };
         let only_ask = Admit {
             bid: false,
@@ -800,7 +897,9 @@ mod tests {
             Trigger::Centre,
             Trigger::Numbers,
             Trigger::Gate,
+            Trigger::Over,
             Trigger::Closed,
+            Trigger::Taken,
             Trigger::Touch,
         ]
         .map(Trigger::as_str);
@@ -811,7 +910,9 @@ mod tests {
                 "centre",
                 "numbers",
                 "gate",
+                "over",
                 "closed",
+                "taken",
                 "touch"
             ]
         );
@@ -844,8 +945,8 @@ mod tests {
         }
         let at = |s: &ListState, d: &Drawing, admit: Admit| {
             let d = left(d, admit);
-            let gap = s.gap_ns(&d, 0, admit, false, GAP, 5 * GAP);
-            (s.act(now, &d, 0, admit, 2, GAP), gap)
+            let gap = s.hold(&d, 0, admit, false, GAP, 5 * GAP).price_ns;
+            (s.act(now, &d, 0, admit, 2, HOLD), gap)
         };
         let hold = (Act::None, 5 * GAP);
         let send = (Act::Send(Trigger::Gate), GAP);
@@ -881,7 +982,7 @@ mod tests {
             crossing: quotes()[..n].to_vec(),
             ..drawing(S0.centre)
         };
-        let at = |s: &ListState, n: usize| s.act(now, &crossing(n), 0, BOTH, 2, GAP);
+        let at = |s: &ListState, n: usize| s.act(now, &crossing(n), 0, BOTH, 2, HOLD);
         let mut s = ListState::default();
         s.sent(T0, &list(1), Sent { crossing: 2, ..S0 });
         assert!(land(&mut s, 1).is_some_and(|r| r.landed_any()));
@@ -1042,7 +1143,7 @@ mod tests {
         let s = list_2_lands_after(|s| {
             // The quoter books the fill, then the order closes; the venue
             // takes the others off.
-            s.fill_booked();
+            assert_eq!(s.fill_booked(&id("L1-1"), 20_000_000), None);
             assert_eq!(s.closed(&id("L1-1"), Answer::Filled), None);
             for i in &ids(1)[1..] {
                 assert_eq!(s.closed(i, Answer::Canceled), None);
@@ -1057,7 +1158,9 @@ mod tests {
 
     #[test]
     fn a_partial_fill_of_the_replaced_ladder_before_the_list_lands_redraws() {
-        let s = list_2_lands_after(|s| s.fill_booked());
+        let s = list_2_lands_after(|s| {
+            assert_eq!(s.fill_booked(&id("L1-1"), 5_000_000), None);
+        });
         assert_eq!(
             act_at(&s, T0 + 10 * S + GAP, S0.centre),
             Act::Send(Trigger::Closed)
@@ -1071,9 +1174,189 @@ mod tests {
         assert_eq!(act_at(&s, now, S0.centre), Act::None);
         // A late fill of an order of list 1, which no longer rests.
         assert!(!s.owns(&id("L1-1")));
-        s.fill_booked();
+        assert_eq!(s.fill_booked(&id("L1-1"), 20_000_000), None);
         assert_eq!(s.closed(&id("L1-1"), Answer::Filled), None);
         assert_eq!(act_at(&s, now, S0.centre), Act::Send(Trigger::Closed));
+    }
+
+    /// One order, 0.02 SOL, and a half: the mark of each side.
+    const MARK: [i64; 2] = [30_000_000, 30_000_000];
+
+    /// A state resting list 1, sent at `T0` from `S0` with `mark`.
+    fn marked_list_1(mark: [i64; 2]) -> ListState {
+        let from = Sent {
+            mark: Some(mark),
+            ..S0
+        };
+        let mut s = ListState::default();
+        s.sent(T0, &list(1), from);
+        assert!(land(&mut s, 1).is_some_and(|r| r.landed_any()));
+        s
+    }
+
+    /// `qty` taken from `i`, the last of it when `whole`.
+    fn take(s: &mut ListState, i: &str, qty: i64, whole: bool) -> Option<(u8, i64, i64)> {
+        let counted = s.fill_booked(&id(i), qty);
+        if whole {
+            assert_eq!(s.closed(&id(i), Answer::Filled), None);
+        }
+        counted
+    }
+
+    #[test]
+    fn under_a_mark_fills_place_nothing_until_a_side_s_own_add_up_to_it() {
+        let now = T0 + 10 * S;
+        let mut s = marked_list_1(MARK);
+        assert_eq!(act_at(&s, now, S0.centre), Act::None);
+        // An ask filled whole, another in part, one unit short of the mark.
+        let one = take(&mut s, "L1-4", 20_000_000, true);
+        assert_eq!(one, Some((ASK, 20_000_000, 30_000_000)));
+        assert_eq!(act_at(&s, now, S0.centre), Act::None);
+        take(&mut s, "L1-6", 9_999_999, false);
+        // What the bids give is the bids'.
+        let bid = take(&mut s, "L1-1", 20_000_000, true);
+        assert_eq!(bid, Some((BID, 20_000_000, 30_000_000)));
+        assert_eq!(act_at(&s, now, S0.centre), Act::None);
+        take(&mut s, "L1-6", 1, false);
+        assert_eq!(act_at(&s, now, S0.centre), Act::Send(Trigger::Taken));
+        assert_eq!(
+            s.since_last(S0.centre - 3 * STEP),
+            Some((-3, [20_000_000, 30_000_000]))
+        );
+        assert_eq!(ListState::default().since_last(S0.centre), None);
+    }
+
+    #[test]
+    fn a_mark_of_0_is_any_fill_and_a_side_with_no_order_left_has_reached_its_mark() {
+        let now = T0 + 10 * S;
+        let mut s = marked_list_1([0, 0]);
+        assert_eq!(act_at(&s, now, S0.centre), Act::None);
+        take(&mut s, "L1-4", 1, false);
+        assert_eq!(act_at(&s, now, S0.centre), Act::Send(Trigger::Taken));
+
+        // The three asks gone, under a mark of more than they were.
+        let mut s = marked_list_1([80_000_000; 2]);
+        take(&mut s, "L1-4", 20_000_000, true);
+        take(&mut s, "L1-5", 20_000_000, true);
+        assert_eq!(act_at(&s, now, S0.centre), Act::None);
+        take(&mut s, "L1-6", 20_000_000, true);
+        assert_eq!(act_at(&s, now, S0.centre), Act::Send(Trigger::Taken));
+
+        // A side that had no order has nothing taken from it.
+        let mut s = ListState::default();
+        let from = Sent {
+            quoted: [false, true],
+            mark: Some([0, 30_000_000]),
+            ..S0
+        };
+        let asks = list(1)[3..].to_vec();
+        s.sent(T0, &asks, from);
+        for (i, _) in &asks {
+            s.accepted(i, None);
+        }
+        assert_eq!(act_at(&s, now, S0.centre), Act::None);
+    }
+
+    #[test]
+    fn under_a_mark_an_order_closed_by_no_fill_sends_a_list() {
+        let mut s = marked_list_1(MARK);
+        assert_eq!(s.closed(&id("L1-5"), Answer::Canceled), None);
+        let now = T0 + 10 * S;
+        assert_eq!(act_at(&s, now, S0.centre), Act::Send(Trigger::Closed));
+    }
+
+    #[test]
+    fn a_fill_counts_for_the_list_its_order_is_of() {
+        let marked = Sent {
+            mark: Some(MARK),
+            ..S0
+        };
+        let now = T0 + 30 * S;
+        let taken = |s: &ListState| s.since_last(S0.centre).map(|(_, taken)| taken);
+        // List 2 in flight: a fill of list 1's order, then one of its own,
+        // booked before its order is accepted.
+        let mut s = marked_list_1(MARK);
+        s.sent(T0 + 10 * S, &list(2), marked);
+        assert_eq!(
+            take(&mut s, "L1-4", 20_000_000, true),
+            Some((ASK, 20_000_000, 30_000_000))
+        );
+        assert_eq!(
+            take(&mut s, "L2-4", 5_000_000, false),
+            Some((ASK, 5_000_000, 30_000_000))
+        );
+        assert_eq!(taken(&s), Some([0, 20_000_000]));
+        for i in &ids(1)[..3] {
+            assert_eq!(s.closed(i, Answer::Canceled), None);
+        }
+        assert!(land(&mut s, 2).is_some_and(|r| r.landed_any()));
+        assert_eq!(taken(&s), Some([0, 5_000_000]));
+        // The cancels of the ladder it replaced send nothing.
+        assert_eq!(act_at(&s, now, S0.centre), Act::None);
+        // A late fill of list 1 counts for none.
+        assert_eq!(take(&mut s, "L1-5", 20_000_000, false), None);
+        assert_eq!(taken(&s), Some([0, 5_000_000]));
+        assert_eq!(act_at(&s, now, S0.centre), Act::None);
+
+        // List 2 refused whole: what was taken from list 1 stays counted.
+        let mut s = marked_list_1(MARK);
+        take(&mut s, "L1-4", 15_000_000, false);
+        s.sent(T0 + 10 * S, &list(2), marked);
+        take(&mut s, "L1-4", 5_000_000, true);
+        for i in &ids(2) {
+            s.closed(i, Answer::Rejected);
+        }
+        assert_eq!(taken(&s), Some([0, 20_000_000]));
+        assert_eq!(act_at(&s, now, S0.centre), Act::None);
+        take(&mut s, "L1-5", 10_000_000, false);
+        assert_eq!(act_at(&s, now, S0.centre), Act::Send(Trigger::Taken));
+    }
+
+    #[test]
+    fn under_a_mark_the_gap_in_force_holds_the_price_s_triggers_alone() {
+        let far = S0.centre + 3 * STEP;
+        let day = 86_400 * S;
+        let full = drawing(S0.centre);
+        let hold = |s: &ListState, over: bool| s.hold(&full, 0, BOTH, over, GAP, day);
+        let act = |s: &ListState, at: u64, d: &Drawing, version: u64, over: bool| {
+            s.act(at, d, version, BOTH, 2, hold(s, over))
+        };
+        let mut s = marked_list_1(MARK);
+        let (soon, late) = (T0 + GAP, T0 + day);
+        assert_eq!(
+            hold(&s, false),
+            Hold {
+                over: false,
+                price_ns: day,
+                other_ns: GAP
+            }
+        );
+        // The price moved, or the touch gave quotes back: after the day.
+        let mut crossed = marked_list_1(MARK);
+        crossed.ladder_of = crossed.ladder_of.map(|l| Sent { crossing: 1, ..l });
+        assert_eq!(act(&s, late - 1, &drawing(far), 0, false), Act::None);
+        assert_eq!(act(&crossed, late - 1, &full, 0, false), Act::None);
+        assert_eq!(
+            act(&s, late, &drawing(far), 0, false),
+            Act::Send(Trigger::Centre)
+        );
+        assert_eq!(
+            act(&crossed, late, &full, 0, false),
+            Act::Send(Trigger::Touch)
+        );
+        // The others after the config's gap: a side that rests more than it
+        // may, new numbers, the mark.
+        assert_eq!(act(&s, soon - 1, &full, 0, true), Act::None);
+        assert_eq!(act(&s, soon, &full, 0, true), Act::Send(Trigger::Over));
+        assert_eq!(act(&s, soon, &full, 1, false), Act::Send(Trigger::Numbers));
+        take(&mut s, "L1-4", 20_000_000, true);
+        assert_eq!(act(&s, soon, &drawing(far), 0, false), Act::None);
+        take(&mut s, "L1-5", 10_000_000, false);
+        assert_eq!(act(&s, soon - 1, &full, 0, false), Act::None);
+        assert_eq!(act(&s, soon, &full, 0, false), Act::Send(Trigger::Taken));
+        // Without a mark, a side over is no trigger of its own.
+        let s = resting_list_1();
+        assert_eq!(act(&s, soon, &full, 0, true), Act::None);
     }
 
     #[test]
@@ -1117,7 +1400,7 @@ mod tests {
             step: STEP,
             ..Drawing::default()
         };
-        let at = |s: &ListState, now: u64| s.act(now, &empty, 0, BOTH, 2, GAP);
+        let at = |s: &ListState, now: u64| s.act(now, &empty, 0, BOTH, 2, HOLD);
         assert_eq!(at(&s, T0 + 10 * S + GAP - 1), Act::None);
         assert_eq!(at(&s, T0 + 10 * S + GAP), Act::MassCancel);
         // Sent again and refused again: one more.

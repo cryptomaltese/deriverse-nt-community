@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+### Added
+
+- **`examples/quoter`: the steer file takes `requote_taken`**, how much of a side must be taken
+  before the ladder is placed again, counted in orders from the nearest: 0 is any fill, 0.5 half
+  of the nearest order, 2 the two nearest. Partial fills add up. Under it the steer file's
+  `min_action_gap_ms` holds only the redraws that follow the price; the one after a fill waits
+  the config's, or the steer file's when that is shorter. Without it, any fill places the ladder
+  again after `min_action_gap_ms`, as before.
+- **`examples/quoter`: a `ladder` line in `events.jsonl` has `moved`, `taken` and `mark`**, and a
+  fill under `requote_taken` writes a `taken` line.
+
 ### Fixed
 
 - **A reply that carries `"error": null` beside its `result` is a success.** It was read as an

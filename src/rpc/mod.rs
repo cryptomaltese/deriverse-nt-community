@@ -133,9 +133,9 @@ pub struct SignatureStatus {
 /// or program error; skip_preflight = false) is terminal — reason the node's
 /// text ([`endpoint_text`]), `err` the simulation's transaction error (`error.data.err`, as
 /// `SignatureStatus.err`) when the node returns one — but one whose `err` is
-/// `"BlockhashNotFound"`, or that a cancel leaves to the chain
-/// (`TxSender::submit_leaving_to_chain`), which forwarded nothing and stays
-/// Pending; a
+/// `"BlockhashNotFound"`, or that a cancel leaves to the chain or takes to
+/// its other endpoint (`TxSender::submit_leaving_to_chain`), which forwarded
+/// nothing and stays Pending; a
 /// transport-level failure is UNKNOWN (the tx may have reached the leader)
 /// and resolves only via the Pending/expiry path (Invariant 5).
 #[derive(Debug)]

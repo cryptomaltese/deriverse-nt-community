@@ -95,6 +95,8 @@ async fn main() -> anyhow::Result<()> {
     let keypair_path = cli.required("--keypair")?;
     let cfg = DeriverseExecClientConfig {
         keypair_path: Some(keypair_path.into()),
+        // This tool asks `--rpc-url` alone.
+        fallback_rpc_url: None,
         ..Default::default()
     }
     .with_endpoint(&cli.endpoint());
@@ -207,6 +209,7 @@ async fn main() -> anyhow::Result<()> {
             let sender = TxSender {
                 rpc: Arc::clone(&rpc),
                 send_rpc: Arc::clone(&rpc),
+                fallback: None,
                 poll_interval_ms: cfg.signature_poll_interval_ms,
                 wakes: Wakes::default(),
             };

@@ -3,7 +3,8 @@
 # value and sends it as one mass replace list. quantity_sol, half_spread_bps, skew_bps and requote_by
 # are not read in this mode, and a config with the table refuses them. The keys under "Required"
 # bound money and have no default. Endpoints are command-line flags (--rpc-url, --ws-url,
-# --api-key-file, --send-rpc-url, --send-api-key-file), not keys here.
+# --api-key-file, --send-rpc-url, --send-api-key-file, --fallback-rpc-url, --fallback-api-key-file,
+# --fallback-after-ms), not keys here.
 #
 # These values are a dust ladder: two quotes a side, 2.5 USDC of bids and 0.05 SOL of asks (each quote
 # at least the venue's minimum of 0.02 SOL above 50 USDC), about 0.1 SOL and a few USDC on the venue

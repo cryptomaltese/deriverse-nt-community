@@ -388,6 +388,9 @@ refuses the list, the new orders get `OrderRejected` and the old ones stay.
 | `blockhash_refresh_ms` | 0 | 100 to 2,500 keeps a recent blockhash ready, which saves a round trip per order; 0 reads one for each |
 | `skip_preflight` | `false` | Skips the simulation before a send. A refused order then lands, fails and pays its fee |
 | `send_rpc_url`, `send_api_key_path` | none | A separate endpoint for sending transactions, and its key |
+| `fallback_rpc_url` | `https://api.mainnet-beta.solana.com` | Where a cancel goes when `rpc_url` or `send_rpc_url` fails; name one that is not your `send_rpc_url`. `None` turns it off; set that when `rpc_url` is a local fork of mainnet |
+| `fallback_api_key_path` | none | The key of a fallback endpoint you name |
+| `fallback_after_ms` | 2,000 | How long a cancel, or a check of a transaction's status, waits on a silent endpoint before the other one is asked; at least 100. After an error the other is asked at once, or 2 s later by a cancel that is being sent again; a read answered with HTTP 429 is first tried again, within that wait |
 | `memo_tag` | `false` | Adds a memo naming this software and its version to each transaction |
 | `leverage` | none | Perpetuals only |
 
@@ -396,6 +399,11 @@ priority fee.
 
 ### Known limits
 
+- **An outage of `rpc_url`.** New orders and replacements are refused until it
+  answers. With `blockhash_refresh_ms` set, one sent in the first five seconds
+  stays pending instead and can still land. Cancels go through
+  `fallback_rpc_url`. With that set to `None`, resting orders stay on the book and
+  can fill; cancel them with `drv-spot-order cancel --rpc-url <another endpoint>`.
 - **A crash with an order in flight.** The next start does not follow it up. Check
   the wallet's orders on the venue.
 - **Late fills.** When the stream misses a fill, or Solana cuts a long
@@ -421,8 +429,10 @@ The rest are in the [issues](https://github.com/cryptomaltese/deriverse-nt-commu
 
 ## What the adapter trusts
 
-Everything the adapter knows comes from the RPC endpoint you configure, and
-nothing is checked against a second source. A bad endpoint can misstate prices,
+Everything the adapter knows comes from the RPC endpoint you configure and, for a
+cancel or a transaction's outcome after that one failed, from `fallback_rpc_url`:
+Solana's public endpoint, unless you name another or turn it off. Nothing is
+checked against a second source. A bad endpoint can misstate prices,
 token decimals, fills and balances, and so change what your orders do. It cannot
 sign for you, alter a signed transaction or send your orders to another program.
 

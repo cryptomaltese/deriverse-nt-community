@@ -235,7 +235,12 @@ async fn run(cli: &CliArgs, wallet: Pubkey) -> anyhow::Result<()> {
     let instr_id = INSTR_ID;
     // The execution client's config: its endpoint and its compute budget. No
     // keypair is configured, and none is read.
-    let cfg = DeriverseExecClientConfig::default().with_endpoint(&cli.endpoint());
+    let cfg = DeriverseExecClientConfig {
+        // This tool asks `--rpc-url` alone.
+        fallback_rpc_url: None,
+        ..Default::default()
+    }
+    .with_endpoint(&cli.endpoint());
     eprintln!("endpoints: {}", cfg.endpoints()?);
     let rpc = cfg.rpc_client()?;
     let program_id = Pubkey::from_str(&cfg.effective_program_id())?;

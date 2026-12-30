@@ -21,7 +21,7 @@ use nautilus_model::orders::{Order, OrderAny};
 use serde_json::{json, Value};
 use tokio::signal::unix::{signal, SignalKind};
 
-use crate::cli::SendArgs;
+use crate::cli::{SendArgs, NO_FALLBACK};
 use crate::config::Config;
 use crate::exit::{ids, outstanding, removal_command};
 use crate::ledger::Side;
@@ -32,7 +32,7 @@ pub const ACCOUNT_ID: &str = "DERIVERSE-001";
 const TRADER_ID: &str = "DRV-QUOTER-001";
 
 /// The execution client's config for `keypair`: the adapter's defaults,
-/// the send endpoint of `send`, and with `cfg` (a `run`) its compute-unit
+/// the send and fallback endpoints of `send`, and with `cfg` (a `run`) its compute-unit
 /// limit and price, its blockhash refresh, its signature poll interval, its
 /// `skip_preflight` and its `commitment`.
 #[must_use]
@@ -45,8 +45,15 @@ pub fn exec_config(
         keypair_path: Some(keypair.to_path_buf()),
         send_rpc_url: send.rpc_url.clone(),
         send_api_key_path: send.api_key_path.clone(),
+        fallback_api_key_path: send.fallback_api_key_path.clone(),
         ..Default::default()
     };
+    if let Some(url) = &send.fallback_rpc_url {
+        exec.fallback_rpc_url = (url != NO_FALLBACK).then(|| url.clone());
+    }
+    if let Some(ms) = send.fallback_after_ms {
+        exec.fallback_after_ms = ms;
+    }
     if let Some(cfg) = cfg {
         exec.compute_unit_limit = cfg.compute_unit_limit;
         exec.priority_fee_microlamports = cfg.priority_fee_microlamports;
@@ -508,6 +515,7 @@ mod tests {
         let send = SendArgs {
             rpc_url: Some("https://send.example:8443/v1".to_owned()),
             api_key_path: Some(send_key.clone()),
+            ..Default::default()
         };
         let example = include_str!("../config/example.toml");
         let text = example.replace("skip_preflight = false ", "skip_preflight = true ");
@@ -539,14 +547,56 @@ mod tests {
         assert_eq!(
             line,
             "rpc rpc-mainnet.deriverse.io (no api key), ws rpc-mainnet.deriverse.io (no api \
-             key), send send.example:8443 (api key)"
+             key), send send.example:8443 (api key), fallback api.mainnet-beta.solana.com (no \
+             api key)"
         );
         assert!(!line.contains("4c7e"), "{line}");
         let unsent = exec_config(key, Some(&cfg), &SendArgs::default());
         assert_eq!(
             unsent.endpoints().expect("endpoints"),
-            "rpc rpc-mainnet.deriverse.io (no api key), ws rpc-mainnet.deriverse.io (no api key)"
+            "rpc rpc-mainnet.deriverse.io (no api key), ws rpc-mainnet.deriverse.io (no api \
+             key), fallback api.mainnet-beta.solana.com (no api key)"
         );
+    }
+
+    /// The fallback endpoint's flags reach the execution client of every
+    /// command that sends; without them it has the adapter's default, and
+    /// `--fallback-rpc-url none` leaves it without one.
+    #[test]
+    fn the_fallback_endpoint_is_the_adapter_s_a_named_one_or_none() {
+        let key = Path::new("/w/key.json");
+        let cfg = crate::config::parse(include_str!("../config/example.toml")).expect("config");
+        for cfg in [None, Some(&cfg)] {
+            let adapter = DeriverseExecClientConfig::default();
+            let unset = exec_config(key, cfg, &SendArgs::default());
+            assert!(unset.fallback_rpc_url.is_some());
+            assert_eq!(unset.fallback_rpc_url, adapter.fallback_rpc_url);
+            assert_eq!(unset.fallback_after_ms, adapter.fallback_after_ms);
+            let named = SendArgs {
+                fallback_rpc_url: Some("https://spare.example".to_owned()),
+                fallback_api_key_path: Some("/k/spare-key".into()),
+                fallback_after_ms: Some(750),
+                ..Default::default()
+            };
+            let named = exec_config(key, cfg, &named);
+            assert_eq!(
+                (
+                    named.fallback_rpc_url.as_deref(),
+                    named.fallback_api_key_path.as_deref(),
+                    named.fallback_after_ms
+                ),
+                (
+                    Some("https://spare.example"),
+                    Some(Path::new("/k/spare-key")),
+                    750
+                )
+            );
+            let none = SendArgs {
+                fallback_rpc_url: Some(NO_FALLBACK.to_owned()),
+                ..Default::default()
+            };
+            assert_eq!(exec_config(key, cfg, &none).fallback_rpc_url, None);
+        }
     }
 
     /// A writer that notes, at each write, whether the interrupt was set,

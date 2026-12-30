@@ -490,10 +490,14 @@ README, "Operator tools"); a line it refuses exits 2. `run`, `rebalance` and
 `cancel-all` also take `--send-rpc-url <url>` and `--send-api-key-file
 <path>`: the execution client's `send_rpc_url` and `send_api_key_path` (the
 root README owns what they do), its sends' endpoint and that endpoint's key
-file; `dry-run` refuses them. The node's start-up lines name each endpoint's
-host and whether a key goes to it, never the key: `data rpc …, ws …` and
-`exec rpc …, ws …`, followed by `, send <host> (api key)` or `(no api key)`
-when `--send-rpc-url` is given.
+file; and `--fallback-rpc-url <url>|none`, `--fallback-api-key-file <path>` and
+`--fallback-after-ms <ms>`: its `fallback_rpc_url` (`none`: no fallback
+endpoint), `fallback_api_key_path` and `fallback_after_ms`. A flag not given
+leaves the adapter's default; `dry-run` refuses all five. The node's start-up
+lines name each endpoint's host and whether a key goes to it, never the key:
+`data rpc …, ws …` and `exec rpc …, ws …`, followed by `, send <host> (api key)`
+or `(no api key)` when `--send-rpc-url` is given, and by `, fallback <host> …`
+in the same form with a fallback endpoint in force.
 
 | Command | Node | Does |
 |---|---|---|

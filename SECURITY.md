@@ -21,8 +21,9 @@ way for an endpoint, or for anyone else, to do more than it says is in scope.
 
 ## What an RPC endpoint can do
 
-The adapter reads everything from the endpoint you configure and checks nothing
-against a second source. On `http` or `ws`, anyone on the network path can do
+The adapter reads everything from the endpoint you configure, but for what the
+fallback endpoint below gives after that one failed, and checks nothing against
+a second source. On `http` or `ws`, anyone on the network path can do
 the same. A hostile or faulty endpoint can:
 
 - misstate token decimals, which scales the quantity of an order or a deposit;
@@ -42,6 +43,12 @@ the same. A hostile or faulty endpoint can:
 A separate send endpoint (`send_rpc_url`) can only delay or drop a transaction,
 or report as refused one that it forwarded and that can still land.
 
+The fallback endpoint (`fallback_rpc_url`, Solana's public one unless you name
+another) is asked only after another endpoint failed or stayed silent. It can
+then drop a cancel, misstate a transaction's outcome, its fills included, or stop
+the execution client's sends with a block height far in the future. `None` turns
+it off.
+
 No endpoint can:
 
 - add or change a signer, or alter a signed transaction;
@@ -50,8 +57,7 @@ No endpoint can:
 - make one submit sign twice;
 - receive an API key meant for another origin: a redirect there is refused;
 - put control characters, line separators or bidirectional format characters in
-  an order event or a node's log. DEL, the C1 range, line separators and
-  bidirectional characters do pass in the error lines of `drv-setup` and
+  an order event, a node's log, or the error lines of `drv-setup` and
   `drv-spot-order`.
 
 Some accounts go into a transaction as the endpoint gave them: an instrument's

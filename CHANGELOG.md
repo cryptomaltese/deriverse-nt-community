@@ -4,6 +4,12 @@
 
 ### Added
 
+- **A cancel gets through when the RPC endpoint is down.** When `rpc_url` or `send_rpc_url` answers a
+  cancel with an error, or not at all for `fallback_after_ms` (default 2,000), the cancel goes through
+  `fallback_rpc_url`. It was refused, and the order stayed on the book. The default is Solana's
+  public mainnet endpoint; `None` turns it off, and `fallback_api_key_path` names the key of one of
+  your own. New orders and replacements never go there. Once a read of `rpc_url` failed or stayed
+  silent as long, the status of any transaction is read at both.
 - **`examples/quoter`: the steer file takes `requote_taken`**, how much of a side must be taken
   before the ladder is placed again, counted in orders from the nearest: 0 is any fill, 0.5 half
   of the nearest order, 2 the two nearest. Partial fills add up. Under it the steer file's
@@ -51,6 +57,8 @@
 - **An order whose cancel or replace this process saw refused is not warned of at `connect`** as in
   flight with no ledger entry.
 - **`drv-setup keygen` creates the key file's folder** when it does not exist.
+- **`drv-setup` and `drv-spot-order` escape the endpoint's text in a transaction error**, as the
+  execution client's events do.
 - **Line separators and bidirectional format characters in the endpoint's text are escaped**, as
   control characters are, in errors, reject reasons and log lines.
 

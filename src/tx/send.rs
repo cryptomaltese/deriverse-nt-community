@@ -23,13 +23,14 @@
 //! or full lines) is the outcome, `Confirmed` with its slot, lines and `err`
 //! (spec §1.9 Apply, Invariant 4); any other starts a [`notified_read`] of
 //! the signature, whose reply is the outcome. With neither, the poll goes on
-//! to its status read.
+//! to its status read. With a [`Fallback`], its endpoint is polled beside the
+//! first one once that one failed (spec §1.6 Fallback).
 
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::hash::Hash;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use futures_util::FutureExt;
@@ -38,7 +39,7 @@ use tokio::time::Instant;
 
 use crate::decode::logs::logs_truncated;
 use crate::rpc::ws::LogsNotification;
-use crate::rpc::{SendError, SolanaRpc, TransactionRead};
+use crate::rpc::{endpoint_text, SendError, SolanaRpc, TransactionRead, ENDPOINT_TEXT_CHARS};
 use crate::tx::build::VersionedTransaction;
 
 /// Terminal transport outcome for a sent transaction.
@@ -46,10 +47,10 @@ use crate::tx::build::VersionedTransaction;
 /// `Confirmed` means LANDED on-chain, not success: `err` carries the
 /// on-chain transaction error (`getSignatureStatuses` `err`, the `err` of
 /// the log notification that is the outcome, or that of the
-/// `getTransaction` reply that is a notified read's outcome, verbatim
-/// compact JSON) when the program failed. A failed transaction changes no
-/// program state (Solana txs are atomic); callers MUST branch on `err`
-/// before treating a confirmation as success.
+/// `getTransaction` reply that is a notified read's outcome, compact JSON
+/// as endpoint text, spec §2.1) when the program failed. A failed
+/// transaction changes no program state (Solana txs are atomic); callers
+/// MUST branch on `err` before treating a confirmation as success.
 #[derive(Clone, Debug, PartialEq)]
 pub enum TxOutcome {
     Confirmed {
@@ -425,6 +426,12 @@ pub async fn notified_read<R: SolanaRpc + ?Sized>(
     None
 }
 
+/// A transaction error as an outcome carries it: compact JSON, as endpoint
+/// text (spec §2.1).
+fn error_text(err: &serde_json::Value) -> String {
+    endpoint_text([&*err.to_string()], ENDPOINT_TEXT_CHARS)
+}
+
 /// The transaction a log notification gives (spec §1.6 step 7, §1.9 Apply,
 /// Hint): its slot, `err` and lines, and no venue instructions, when it has
 /// a slot and either an `err` that is not null or is full: it has lines, and
@@ -513,6 +520,17 @@ impl Registration<'_> {
         self.wake.latest.lock().expect("wake lock").take()
     }
 
+    /// Ends when there is a notification that no take took.
+    async fn untaken(&self) {
+        loop {
+            self.wake.permit.notified().await;
+            // A permit whose notification the last take already had is spent.
+            if self.wake.latest.lock().expect("wake lock").is_some() {
+                return;
+            }
+        }
+    }
+
     /// A pause of `period`, ended at once by a notification.
     async fn pause(&self, period: Duration) {
         tokio::select! {
@@ -536,27 +554,104 @@ impl Drop for Registration<'_> {
     }
 }
 
+/// The endpoint a [`TxSender`] asks when another fails (spec §1.6
+/// Fallback).
+pub struct Fallback<R: SolanaRpc + ?Sized> {
+    pub rpc: Arc<R>,
+    /// How long an endpoint is waited for before the other is asked.
+    pub after: Duration,
+}
+
+/// The endpoint the next send goes to, and the one that takes its place when
+/// it fails.
+type Route<'a, R> = (&'a R, Option<&'a R>);
+
+/// The other endpoint of `route` in place of the next one; no change without
+/// one.
+fn turn<R: ?Sized>(route: &mut Route<'_, R>) {
+    if let (asked, Some(other)) = route {
+        std::mem::swap(asked, other);
+    }
+}
+
 /// A sent transaction's signed bytes and its sends, which the poll that
 /// follows its send resends from.
-struct Sent<'a> {
+struct Sent<'a, R: SolanaRpc + ?Sized> {
     bytes: &'a str,
+    /// Where the next resend goes.
+    route: Route<'a, R>,
     /// The first send.
     first: Instant,
     /// The last send; `None` after a first send that forwarded nothing.
     last: Option<Instant>,
-    /// The first send forwarded nothing and is repeated before the first
-    /// poll.
+    /// The first send forwarded nothing, or failed and has another endpoint
+    /// to go to: it is repeated before the first poll.
     at_once: bool,
     /// Resends so far.
     resends: u32,
 }
 
+/// Whether a send of `signature` so answered failed at its endpoint: no
+/// answer, another transaction's signature, or a refusal that names no error
+/// of the transaction (a rate limit, a refused key, a node behind). Another
+/// endpoint can still take the transaction.
+fn endpoint_failed(reply: &Result<String, SendError>, signature: &str) -> bool {
+    match reply {
+        Ok(echoed) => echoed != signature,
+        Err(SendError::Transport(_)) => true,
+        Err(SendError::Definitive { err, .. }) => err.is_none(),
+    }
+}
+
+/// `request`, dropped after `after` when it is set. `Err`: it had not ended
+/// by then, in words.
+async fn within<T>(
+    after: Option<Duration>,
+    request: impl std::future::Future<Output = T>,
+) -> Result<T, String> {
+    match after {
+        None => Ok(request.await),
+        Some(after) => tokio::time::timeout(after, request)
+            .await
+            .map_err(|_| format!("no answer in {} ms", after.as_millis())),
+    }
+}
+
+/// Send `bytes` again through `route`, skipping preflight, at each
+/// notification of `resend`, then clear `unanswered`; each waits `after` for
+/// its answer when that is set. A reply decides nothing but where the next
+/// goes: to the other endpoint after one that failed ([`endpoint_failed`]).
+async fn resends<R: SolanaRpc + ?Sized>(
+    signature: &str,
+    bytes: &str,
+    mut route: Route<'_, R>,
+    after: Option<Duration>,
+    unanswered: &AtomicBool,
+    resend: &Notify,
+) -> Infallible {
+    loop {
+        resend.notified().await;
+        let reply = within(after, route.0.resend_transaction(bytes))
+            .await
+            .unwrap_or_else(|silence| Err(SendError::Transport(silence)));
+        log::debug!("deriverse tx: resend of signature={signature} answered: {reply:?}");
+        if endpoint_failed(&reply, signature) {
+            turn(&mut route);
+        }
+        unanswered.store(false, Ordering::SeqCst);
+    }
+}
+
 /// `send_rpc` takes the first send and every resend (spec §1.6 steps 6 and
-/// 7); `rpc` every read. A signature's polls are registered in `wakes`
+/// 7); `rpc` every read. With `fallback`, its endpoint is polled too once a
+/// poll of `rpc` failed, and a send of [`Self::submit_leaving_to_chain`] that
+/// fails is followed by one through the other (spec §1.6 Fallback). A signature's
+/// polls are registered in `wakes`
 /// (`Wakes::default()`: a registry no caller hands a notification).
 pub struct TxSender<R: SolanaRpc + ?Sized> {
     pub rpc: Arc<R>,
     pub send_rpc: Arc<R>,
+    pub fallback: Option<Fallback<R>>,
     pub poll_interval_ms: u64,
     pub wakes: Wakes,
 }
@@ -579,8 +674,15 @@ impl<R: SolanaRpc + ?Sized> TxSender<R> {
         tx: &VersionedTransaction,
         last_valid_block_height: u64,
     ) -> SubmitOutcome {
-        self.submit_leaving_to_chain(tx, last_valid_block_height, |_| false)
+        let sends = (&*self.send_rpc, None);
+        self.submit(tx, last_valid_block_height, sends, false, |_| false)
             .await
+    }
+
+    /// How long a send through `route` is waited for: `Fallback::after` with
+    /// another endpoint to take its place, else as long as it takes.
+    fn patience(&self, route: &Route<'_, R>) -> Option<Duration> {
+        route.1.and(self.fallback.as_ref()).map(|f| f.after)
     }
 
     /// [`Self::submit_and_confirm`], but a definitive RPC error response
@@ -588,10 +690,37 @@ impl<R: SolanaRpc + ?Sized> TxSender<R> {
     /// the simulated state can be older than the one `tx` was made for.
     /// Nothing was forwarded; the bytes are sent again at once, skipping
     /// preflight, and the landed transaction or the expiry proof decides.
+    ///
+    /// With `fallback`, a first send that fails at its endpoint
+    /// ([`endpoint_failed`]; no answer after `Fallback::after` is one) is
+    /// repeated at once through the other endpoint, and a resend that fails
+    /// is followed by one through the other. `by_fallback`: the endpoint of
+    /// `rpc` failed for this transaction already: `fallback`'s takes its
+    /// first send, and both are polled from the first poll.
     pub async fn submit_leaving_to_chain(
         &self,
         tx: &VersionedTransaction,
         last_valid_block_height: u64,
+        by_fallback: bool,
+        to_chain: impl Fn(&str) -> bool,
+    ) -> SubmitOutcome {
+        let mut sends: Route<'_, R> = (
+            &*self.send_rpc,
+            self.fallback.as_ref().map(|fallback| &*fallback.rpc),
+        );
+        if by_fallback {
+            turn(&mut sends);
+        }
+        self.submit(tx, last_valid_block_height, sends, by_fallback, to_chain)
+            .await
+    }
+
+    async fn submit(
+        &self,
+        tx: &VersionedTransaction,
+        last_valid_block_height: u64,
+        mut sends: Route<'_, R>,
+        by_fallback: bool,
         to_chain: impl Fn(&str) -> bool,
     ) -> SubmitOutcome {
         let signature = tx.signature_base58();
@@ -601,13 +730,24 @@ impl<R: SolanaRpc + ?Sized> TxSender<R> {
         let registration = self.wakes.register(&signature);
         let first = Instant::now();
         let mut last = Some(first);
-        let mut at_once = false;
-        match self.send_rpc.send_transaction(&bytes).await {
+        let reply = within(self.patience(&sends), sends.0.send_transaction(&bytes))
+            .await
+            .unwrap_or_else(|silence| Err(SendError::Transport(silence)));
+        let mut at_once = sends.1.is_some() && endpoint_failed(&reply, &signature);
+        if at_once {
+            log::warn!(
+                "deriverse send of {signature}: failed at its endpoint; sending it again through \
+                 the other"
+            );
+            turn(&mut sends);
+        }
+        match reply {
             Ok(sig) if sig == signature => {}
             Ok(sig) => log::warn!(
                 "deriverse send of {signature}: the node echoed a foreign signature ({sig}); \
                  outcome unknown — polling to expiry"
             ),
+            Err(e) if at_once => log::warn!("deriverse send of {signature}: {e}"),
             Err(SendError::Definitive { err: Some(err), .. }) if err == BLOCKHASH_NOT_FOUND => {
                 log::info!(
                     "deriverse tx: signature={signature} send refused at preflight: \
@@ -616,7 +756,7 @@ impl<R: SolanaRpc + ?Sized> TxSender<R> {
                 last = None;
             }
             Err(SendError::Definitive { reason, err }) => {
-                let err = err.as_ref().map(ToString::to_string);
+                let err = err.as_ref().map(error_text);
                 let Some(err) = err.as_deref().filter(|e| to_chain(e)) else {
                     return SubmitOutcome::Rejected { reason, err };
                 };
@@ -635,14 +775,20 @@ impl<R: SolanaRpc + ?Sized> TxSender<R> {
         }
         let sent = Sent {
             bytes: &bytes,
+            route: sends,
             first,
             last,
             at_once,
             resends: 0,
         };
-        self.poll(registration, last_valid_block_height, Some(sent))
-            .await
-            .into()
+        self.poll(
+            registration,
+            last_valid_block_height,
+            by_fallback,
+            Some(sent),
+        )
+        .await
+        .into()
     }
 
     /// Poll `getSignatureStatuses` until `confirmed`/`finalized` (then fetch
@@ -678,7 +824,10 @@ impl<R: SolanaRpc + ?Sized> TxSender<R> {
     /// at once; each next one follows a pause of `poll_interval_ms`, which a
     /// notification of `signature` ends at once, and a poll begins by taking
     /// the latest notification no poll took: the transaction it gives is the
-    /// outcome, any other starts a notified read (module doc).
+    /// outcome, any other starts a notified read (module doc). With
+    /// `fallback`, its endpoint is polled too, every `poll_interval_ms`, once
+    /// a poll failed or had no answer for `Fallback::after`, and a
+    /// notification ends the poll of `rpc` it comes in.
     pub async fn poll_to_outcome(
         &self,
         signature: &str,
@@ -687,6 +836,7 @@ impl<R: SolanaRpc + ?Sized> TxSender<R> {
         self.poll(
             self.wakes.register(signature),
             last_valid_block_height,
+            false,
             None,
         )
         .await
@@ -699,22 +849,44 @@ impl<R: SolanaRpc + ?Sized> TxSender<R> {
     /// a send that forwarded nothing), and no resend unanswered; and before
     /// the first pause, with `sent.at_once`. A resend
     /// runs beside the poll, which never waits for it; its reply is logged
-    /// and read no further. With `sent`, the first iteration follows a
-    /// pause. `registration`, of the signature polled, is dropped when this
-    /// returns or is dropped.
+    /// and decides only where the next one goes. With `sent`, the first
+    /// iteration follows a pause.
+    ///
+    /// `rpc` is polled until the outcome. `fallback`'s endpoint is polled
+    /// beside it from the first iteration on with `by_fallback`, else once an
+    /// iteration failed, or one, or several in a row that a notification
+    /// each dropped, had no answer for `Fallback::after`. The first outcome
+    /// of the two is the outcome; the two share slot_A and the latest
+    /// answered status read. `registration`, of the signature polled, is
+    /// dropped when this returns or is dropped.
     async fn poll(
         &self,
         registration: Registration<'_>,
         last_valid_block_height: u64,
-        mut sent: Option<Sent<'_>>,
+        by_fallback: bool,
+        sent: Option<Sent<'_, R>>,
     ) -> TxOutcome {
         let signature = registration.signature.as_str();
-        let bytes = sent.as_ref().map(|s| s.bytes);
+        let again = sent.as_ref().map(|s| (s.bytes, s.route));
+        let at_once = sent.as_ref().map(|s| s.at_once);
+        let sent = Mutex::new(sent);
         let unanswered = AtomicBool::new(false);
         let resend = Notify::new();
         // 0 is read as 1 (spec §2.5), matching reconcile_interval_secs.
         let period = Duration::from_millis(self.poll_interval_ms.max(1));
-        let send_again = |s: &mut Sent<'_>| {
+        let slot_a = OnceLock::new();
+        let seen = AtomicBool::new(false);
+        // Resends when one is due, at once with `now`.
+        let send_again = |now: bool| {
+            let mut sent = sent.lock().expect("sent lock");
+            let Some(s) = sent.as_mut() else { return };
+            let due = s.last.is_none_or(|last| {
+                last.elapsed() >= Duration::from_millis(REBROADCAST_INTERVAL_MS)
+            });
+            let unseen = !seen.load(Ordering::SeqCst) && slot_a.get().is_none();
+            if !(now || due && unseen && !unanswered.load(Ordering::SeqCst)) {
+                return;
+            }
             s.resends += 1;
             s.last = Some(Instant::now());
             log::info!(
@@ -725,124 +897,170 @@ impl<R: SolanaRpc + ?Sized> TxSender<R> {
             unanswered.store(true, Ordering::SeqCst);
             resend.notify_one();
         };
+        // `fallback`'s polls start at its permit.
+        let beside = Notify::new();
+        let after = self.fallback.as_ref().map(|fallback| fallback.after);
         let polls = async {
-            let mut slot_a = None;
-            let mut seen = false;
-            if let Some(s) = sent.as_mut() {
-                if s.at_once {
-                    send_again(s);
+            if let Some(at_once) = at_once {
+                if at_once {
+                    send_again(true);
                 }
                 registration.pause(period).await;
             }
+            // Whether `fallback`'s endpoint is still to be asked.
+            let mut alone = after.is_some();
+            let mut ask_beside = |why: &str| {
+                if std::mem::take(&mut alone) {
+                    log::info!(
+                        "deriverse tx: signature={signature} is polled at the fallback endpoint \
+                         too: {why}"
+                    );
+                    beside.notify_one();
+                }
+            };
+            if by_fallback {
+                ask_beside("its blockhash is that endpoint's");
+            }
+            // Since when an iteration waits, those a notification dropped
+            // included.
+            let mut asked = None;
             loop {
                 let notified = registration.take();
-                match self
-                    .poll_once(
-                        signature,
-                        last_valid_block_height,
-                        &mut slot_a,
-                        &mut seen,
-                        notified,
-                    )
-                    .await
-                {
+                let poll = self.poll_once(
+                    &self.rpc,
+                    signature,
+                    last_valid_block_height,
+                    &slot_a,
+                    &seen,
+                    notified,
+                );
+                let mut poll = std::pin::pin!(poll);
+                let since = *asked.get_or_insert_with(Instant::now);
+                let mut waited = false;
+                let polled = loop {
+                    tokio::select! {
+                        biased;
+                        polled = &mut poll => break Some(polled),
+                        () = registration.untaken(), if after.is_some() => break None,
+                        () = tokio::time::sleep_until(since + after.unwrap_or_default()),
+                            if after.is_some() && !waited =>
+                        {
+                            waited = true;
+                            ask_beside("the first one is silent");
+                        }
+                    }
+                };
+                let Some(polled) = polled else { continue };
+                asked = None;
+                match polled {
                     Ok(Some(outcome)) => return outcome,
                     Ok(None) => {}
-                    Err(e) => log::warn!(
-                        "deriverse confirm poll transient failure for {signature} ({e}); \
-                         tx still in flight — retrying"
-                    ),
-                }
-                if let Some(s) = sent.as_mut() {
-                    let due = s.last.is_none_or(|last| {
-                        last.elapsed() >= Duration::from_millis(REBROADCAST_INTERVAL_MS)
-                    });
-                    if due && !seen && slot_a.is_none() && !unanswered.load(Ordering::SeqCst) {
-                        send_again(s);
+                    Err(e) => {
+                        log::warn!(
+                            "deriverse confirm poll transient failure for {signature} ({e}); \
+                             tx still in flight — retrying"
+                        );
+                        ask_beside("a poll of the first one failed");
                     }
                 }
+                send_again(false);
                 registration.pause(period).await;
             }
         };
+        let polls_beside = async {
+            let Some(fallback) = &self.fallback else {
+                return std::future::pending().await;
+            };
+            beside.notified().await;
+            loop {
+                let polled = self.poll_once(
+                    &fallback.rpc,
+                    signature,
+                    last_valid_block_height,
+                    &slot_a,
+                    &seen,
+                    None,
+                );
+                match polled.await {
+                    Ok(Some(outcome)) => return outcome,
+                    Ok(None) => {}
+                    Err(e) => log::warn!(
+                        "deriverse confirm poll of the fallback endpoint failed for {signature} \
+                         ({e}); tx still in flight — retrying"
+                    ),
+                }
+                send_again(false);
+                tokio::time::sleep(period).await;
+            }
+        };
         let resends = async {
-            match bytes {
-                Some(bytes) => self.resends(signature, bytes, &unanswered, &resend).await,
+            match again {
+                Some((bytes, route)) => {
+                    let after = self.patience(&route);
+                    resends(signature, bytes, route, after, &unanswered, &resend).await
+                }
                 None => std::future::pending().await,
             }
         };
         tokio::select! {
             biased;
             outcome = polls => outcome,
+            outcome = polls_beside => outcome,
             never = resends => match never {},
-        }
-    }
-
-    /// Send `bytes` again through `send_rpc`, skipping preflight, at each
-    /// notification of `resend`, then clear `unanswered`. Its reply decides
-    /// nothing.
-    async fn resends(
-        &self,
-        signature: &str,
-        bytes: &str,
-        unanswered: &AtomicBool,
-        resend: &Notify,
-    ) -> Infallible {
-        loop {
-            resend.notified().await;
-            let reply = self.send_rpc.resend_transaction(bytes).await;
-            log::debug!("deriverse tx: resend of signature={signature} answered: {reply:?}");
-            unanswered.store(false, Ordering::SeqCst);
         }
     }
 
     /// One poll iteration: `Ok(Some(_))` = proven outcome, `Ok(None)` = still
     /// in flight, `Err` = transient RPC failure (the outer loop retries).
-    /// `slot_a` is `None` until the height proof; the iteration that makes
+    /// `slot_a` is empty until the height proof; the iteration that makes
     /// it records slot_A there, and every later iteration reads it. `seen`
     /// is whether the latest answered status read returned a status.
     /// `notified`: the latest notification of `signature` that no earlier
     /// iteration took. The transaction it gives ([`notified_transaction`])
     /// is the outcome; one that gives none starts the iteration with a
-    /// [`notified_read`].
+    /// [`notified_read`]. Every read is `rpc`'s.
     async fn poll_once(
         &self,
+        rpc: &R,
         signature: &str,
         last_valid_block_height: u64,
-        slot_a: &mut Option<u64>,
-        seen: &mut bool,
+        slot_a: &OnceLock<u64>,
+        seen: &AtomicBool,
         notified: Option<LogsNotification>,
     ) -> anyhow::Result<Option<TxOutcome>> {
         if let Some(notification) = notified {
             let read = match notified_transaction(&notification) {
                 Some(transaction) => Some(transaction),
-                None => notified_read(&*self.rpc, signature).await,
+                None => notified_read(rpc, signature).await,
             };
             if let Some((slot, err, logs, venue_instructions)) = read {
                 return Ok(Some(TxOutcome::Confirmed {
                     slot,
                     logs,
-                    err: err.as_ref().map(ToString::to_string),
+                    err: err.as_ref().map(error_text),
                     venue_instructions,
                 }));
             }
         }
-        let mut status = self.rpc.get_signature_status(signature).await?;
-        *seen = status.is_some();
+        let mut status = rpc.get_signature_status(signature).await?;
+        seen.store(status.is_some(), Ordering::SeqCst);
         if status.is_none() {
-            if slot_a.is_none() {
+            if slot_a.get().is_none() {
                 // One atomic response: height (vs lvbh, like units) and the
                 // same node's bank slot (slot_A, anchoring the slot-to-slot
                 // acceptance gate below).
-                let (absolute_slot, block_height) = self.rpc.get_epoch_info().await?;
+                let (absolute_slot, block_height) = rpc.get_epoch_info().await?;
                 if block_height > last_valid_block_height {
                     log::info!(
                         "deriverse tx: signature={signature} block height {block_height} > \
                          lvbh={last_valid_block_height}: slot_A={absolute_slot}"
                     );
-                    *slot_a = Some(absolute_slot);
+                    // The other endpoint's iteration can have recorded one
+                    // meanwhile: that one stays.
+                    let _ = slot_a.set(absolute_slot);
                 }
             }
-            if let Some(slot_a) = *slot_a {
+            if let Some(&slot_a) = slot_a.get() {
                 // Re-check AFTER the height proof (see doc comment), and the
                 // proof of absence must be LEDGER-backed: the recent-status
                 // cache evicts ~150 blocks past lvbh and this loop
@@ -850,8 +1068,7 @@ impl<R: SolanaRpc + ?Sized> TxSender<R> {
                 // here could false-Expire a landed (possibly FILLED)
                 // transaction. Present = it landed in the gap — fall through
                 // and handle the status.
-                let (node_slot, searched) =
-                    self.rpc.get_signature_status_searched(signature).await?;
+                let (node_slot, searched) = rpc.get_signature_status_searched(signature).await?;
                 match searched {
                     // Height and status are separate POSTs through a pooled
                     // client — behind a load balancer they can answer from
@@ -881,9 +1098,9 @@ impl<R: SolanaRpc + ?Sized> TxSender<R> {
             ) {
                 // On-chain error travels WITH the confirmation: a landed-
                 // but-failed transaction must never read as success.
-                let err = status.err.as_ref().map(ToString::to_string);
+                let err = status.err.as_ref().map(error_text);
                 if let Some((slot, _, logs, venue_instructions)) =
-                    self.rpc.get_transaction(signature).await?
+                    rpc.get_transaction(signature).await?
                 {
                     return Ok(Some(TxOutcome::Confirmed {
                         slot,
@@ -1055,6 +1272,7 @@ mod tests {
         let sender = TxSender {
             rpc: Arc::clone(&rpc),
             send_rpc: Arc::clone(&rpc),
+            fallback: None,
             poll_interval_ms: 1,
             wakes: Wakes::default(),
         };
@@ -1072,6 +1290,7 @@ mod tests {
         let sender = TxSender {
             rpc: Arc::clone(&rpc),
             send_rpc: Arc::clone(&rpc),
+            fallback: None,
             poll_interval_ms: 1,
             wakes: Wakes::default(),
         };
@@ -1092,6 +1311,7 @@ mod tests {
         let sender = TxSender {
             rpc: Arc::clone(&rpc),
             send_rpc: Arc::clone(&rpc),
+            fallback: None,
             poll_interval_ms: 0,
             wakes: Wakes::default(),
         };
@@ -1116,6 +1336,7 @@ mod tests {
         let sender = TxSender {
             rpc: Arc::clone(&rpc),
             send_rpc: rpc,
+            fallback: None,
             poll_interval_ms: 1,
             wakes: Wakes::default(),
         };
@@ -1138,6 +1359,7 @@ mod tests {
         let sender = TxSender {
             rpc: Arc::clone(rpc),
             send_rpc: Arc::clone(rpc),
+            fallback: None,
             poll_interval_ms: 1,
             wakes: Wakes::default(),
         };
@@ -1316,6 +1538,7 @@ mod tests {
         let sender = TxSender {
             rpc: Arc::clone(&rpc),
             send_rpc: rpc,
+            fallback: None,
             poll_interval_ms: 1,
             wakes: Wakes::default(),
         };
@@ -1339,6 +1562,7 @@ mod tests {
         let sender = TxSender {
             rpc: Arc::clone(&rpc),
             send_rpc: Arc::clone(&rpc),
+            fallback: None,
             poll_interval_ms: 1,
             wakes: Wakes::default(),
         };
@@ -1453,6 +1677,7 @@ mod tests {
         let sender = TxSender {
             rpc: Arc::clone(&rpc),
             send_rpc: Arc::clone(&rpc),
+            fallback: None,
             poll_interval_ms: 1,
             wakes: Wakes::default(),
         };
@@ -1697,6 +1922,7 @@ mod tests {
         let sender = TxSender {
             rpc: Arc::clone(&rpc),
             send_rpc: Arc::clone(&rpc),
+            fallback: None,
             poll_interval_ms: 500,
             wakes: Wakes::default(),
         };
@@ -1783,12 +2009,13 @@ mod tests {
         let sender = TxSender {
             rpc: Arc::clone(&rpc),
             send_rpc: Arc::clone(&rpc),
+            fallback: None,
             poll_interval_ms: 500,
             wakes: Wakes::default(),
         };
         let left = err(175).to_string();
         let outcome = sender
-            .submit_leaving_to_chain(&resend_tx(), RESEND_LVBH, |e| e == left)
+            .submit_leaving_to_chain(&resend_tx(), RESEND_LVBH, false, |e| e == left)
             .await;
         let at = rpc.at().as_millis();
         (rpc, outcome, at)
@@ -1815,6 +2042,324 @@ mod tests {
         assert!(is_confirmed(&outcome), "{outcome:?}");
         assert_eq!(at, 1_000);
         assert_eq!(rpc.resend_ms(), [0]);
+    }
+
+    /// A sender through `main`, with `spare` its fallback after 2 s, that
+    /// polls every 500 ms.
+    fn with_fallback(main: &Arc<ResendRpc>, spare: &Arc<ResendRpc>) -> TxSender<ResendRpc> {
+        TxSender {
+            rpc: Arc::clone(main),
+            send_rpc: Arc::clone(main),
+            fallback: Some(Fallback {
+                rpc: Arc::clone(spare),
+                after: Duration::from_secs(2),
+            }),
+            poll_interval_ms: 500,
+            wakes: Wakes::default(),
+        }
+    }
+
+    /// `submit_leaving_to_chain` of [`resend_tx`], nothing left to the chain,
+    /// by the sender of [`with_fallback`].
+    async fn submit_with_fallback(
+        main: ResendRpc,
+        spare: ResendRpc,
+        by_fallback: bool,
+    ) -> (Arc<ResendRpc>, Arc<ResendRpc>, SubmitOutcome, u128) {
+        let (main, spare) = (Arc::new(main), Arc::new(spare));
+        let outcome = with_fallback(&main, &spare)
+            .submit_leaving_to_chain(&resend_tx(), RESEND_LVBH, by_fallback, |_| false)
+            .await;
+        let at = main.at().as_millis();
+        (main, spare, outcome, at)
+    }
+
+    /// The ms of each of `sends`.
+    fn ms(sends: &Mutex<Vec<(Duration, String)>>) -> Vec<u128> {
+        let sends = sends.lock().unwrap();
+        sends.iter().map(|(at, _)| at.as_millis()).collect()
+    }
+
+    /// Spec §1.6 Fallback: a first send that fails at its endpoint, by a
+    /// transport failure, a refusal that names no error of the transaction
+    /// or another transaction's signature, goes again at once through the
+    /// fallback endpoint, the same bytes, and so do the resends after it.
+    #[tokio::test(start_paused = true)]
+    async fn a_first_send_that_fails_goes_at_once_through_the_fallback() {
+        for reply in [
+            Err(SendError::Transport("HTTP 522".to_string())),
+            Err(SendError::Definitive {
+                reason: "HTTP 429: slow down".to_string(),
+                err: None,
+            }),
+            Ok("5foreignSignature".to_string()),
+        ] {
+            let case = format!("{reply:?}");
+            let main = ResendRpc::new(vec![(0, None), (3_000, status("confirmed"))]);
+            *main.send.lock().unwrap() = Some(reply);
+            let spare = ResendRpc::new(vec![(0, None)]);
+            let (main, spare, outcome, at) = submit_with_fallback(main, spare, false).await;
+            assert!(is_confirmed(&outcome), "{case}: {outcome:?}");
+            assert_eq!(at, 3_000, "{case}");
+            assert_eq!(main.resend_ms(), [0_u128; 0], "{case}");
+            assert_eq!(ms(&spare.sends), [0_u128; 0], "{case}");
+            assert_eq!(ms(&spare.resends), [0, 2_000], "{case}");
+            assert_eq!(
+                spare.resends.lock().unwrap()[0].1,
+                main.sends.lock().unwrap()[0].1,
+                "{case}: the same bytes"
+            );
+        }
+    }
+
+    /// A refusal that names an error of the transaction is the chain's
+    /// answer, not a failure of the endpoint: it rejects, and the fallback
+    /// endpoint is not asked.
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_transaction_does_not_go_through_the_fallback() {
+        let main = ResendRpc::new(vec![(0, None)]);
+        *main.send.lock().unwrap() = Some(Err(SendError::Definitive {
+            reason: "simulation failed".to_string(),
+            err: Some(serde_json::json!({"InstructionError": [2, {"Custom": 100}]})),
+        }));
+        let spare = ResendRpc::new(vec![(0, None)]);
+        let (_, spare, outcome, _) = submit_with_fallback(main, spare, false).await;
+        assert!(
+            matches!(outcome, SubmitOutcome::Rejected { .. }),
+            "{outcome:?}"
+        );
+        assert!(ms(&spare.resends).is_empty() && spare.reads_ms().is_empty());
+    }
+
+    /// A first send with no answer goes again through the fallback endpoint
+    /// after `Fallback::after`.
+    #[tokio::test(start_paused = true)]
+    async fn a_first_send_without_an_answer_goes_through_the_fallback_after_its_wait() {
+        let mut main = ResendRpc::new(vec![(0, None), (3_000, status("confirmed"))]);
+        main.send_delay = Duration::from_secs(15);
+        let spare = ResendRpc::new(vec![(0, None)]);
+        let (main, spare, outcome, at) = submit_with_fallback(main, spare, false).await;
+        assert!(is_confirmed(&outcome), "{outcome:?}");
+        assert_eq!(at, 3_000);
+        assert_eq!(main.resend_ms(), [0_u128; 0]);
+        assert_eq!(ms(&spare.resends), [2_000]);
+    }
+
+    /// A resend that fails at its endpoint is followed by one through the
+    /// other.
+    #[tokio::test(start_paused = true)]
+    async fn a_resend_that_fails_is_followed_by_one_through_the_fallback() {
+        for reply in [
+            Err(SendError::Transport("connection refused".to_string())),
+            Ok("5foreignSignature".to_string()),
+        ] {
+            let case = format!("{reply:?}");
+            let main = ResendRpc::new(vec![(0, None), (5_000, status("confirmed"))]);
+            main.resend_replies.lock().unwrap().push_back(reply);
+            let spare = ResendRpc::new(vec![(0, None)]);
+            let (main, spare, outcome, _) = submit_with_fallback(main, spare, false).await;
+            assert!(is_confirmed(&outcome), "{case}: {outcome:?}");
+            assert_eq!(main.resend_ms(), [2_000], "{case}");
+            assert_eq!(ms(&spare.resends), [4_000], "{case}");
+        }
+    }
+
+    /// Spec §1.6 Fallback: an endpoint that goes silent after it took the
+    /// first send holds back neither the polls nor the resends: the fallback
+    /// is polled after `Fallback::after`, every `poll_interval_ms`, and the
+    /// resend the silent one does not answer is followed by one through the
+    /// fallback.
+    #[tokio::test(start_paused = true)]
+    async fn an_endpoint_silent_after_the_send_holds_nothing_back() {
+        let mut main = ResendRpc::new(vec![(0, None)]);
+        main.status_delay = Duration::from_secs(15);
+        main.resends_held = true;
+        let spare = ResendRpc::new(vec![(0, None), (6_000, status("confirmed"))]);
+        let (main, spare, outcome, at) = submit_with_fallback(main, spare, false).await;
+        assert!(is_confirmed(&outcome), "{outcome:?}");
+        assert_eq!(at, 6_000);
+        assert_eq!(main.reads_ms(), [(500, S)]);
+        assert_eq!(main.resend_ms(), [2_500]);
+        assert_eq!(spare.reads_ms()[..2], [(2_500, S), (3_000, S)]);
+        assert_eq!(ms(&spare.resends), [5_000]);
+    }
+
+    /// Spec §1.6 Fallback: a main endpoint slower than `Fallback::after` is
+    /// heard as soon as it answers, whether the fallback is as slow or
+    /// answers and never shows the transaction.
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_main_endpoint_is_heard_when_it_answers() {
+        for spare_delay in [Duration::ZERO, Duration::from_secs(3)] {
+            let mut main = ResendRpc::new(vec![(0, status("confirmed"))]);
+            main.status_delay = Duration::from_secs(3);
+            let mut spare = ResendRpc::new(vec![(0, None)]);
+            spare.status_delay = spare_delay;
+            let submitted = submit_with_fallback(main, spare, false);
+            let (main, spare, outcome, at) =
+                tokio::time::timeout(Duration::from_secs(60), submitted)
+                    .await
+                    .expect("an outcome");
+            assert!(is_confirmed(&outcome), "{outcome:?}");
+            assert_eq!(at, 3_500);
+            assert_eq!(main.reads_ms(), [(500, S), (3_500, T)]);
+            assert_eq!(spare.reads_ms()[0], (2_500, S));
+        }
+    }
+
+    /// Spec §1.6 Fallback: a main endpoint that failed once and answers
+    /// again from an old state does not hide the outcome the fallback has.
+    #[tokio::test(start_paused = true)]
+    async fn a_main_endpoint_that_is_behind_does_not_hide_the_outcome() {
+        let mut main = ResendRpc::new(vec![(0, status("confirmed")), (600, None)]);
+        main.transaction_failures = 1;
+        let spare = ResendRpc::new(vec![(0, None), (5_000, status("confirmed"))]);
+        let submitted = submit_with_fallback(main, spare, false);
+        let (main, spare, outcome, at) = tokio::time::timeout(Duration::from_secs(60), submitted)
+            .await
+            .expect("an outcome");
+        assert!(is_confirmed(&outcome), "{outcome:?}");
+        assert_eq!(at, 5_000);
+        assert_eq!(main.reads_ms()[..3], [(500, S), (500, T), (1_000, S)]);
+        assert_eq!(spare.reads_ms()[0], (500, S));
+    }
+
+    /// A first send through the fallback endpoint that fails there goes
+    /// again at once to the send endpoint.
+    #[tokio::test(start_paused = true)]
+    async fn a_first_send_the_fallback_refuses_goes_at_once_to_the_send_endpoint() {
+        let main = ResendRpc::new(vec![(0, None)]);
+        let spare = ResendRpc::new(vec![(0, None), (1_000, status("confirmed"))]);
+        *spare.send.lock().unwrap() = Some(Err(SendError::Definitive {
+            reason: "HTTP 429: slow down".to_string(),
+            err: None,
+        }));
+        let (main, spare, outcome, at) = submit_with_fallback(main, spare, true).await;
+        assert!(is_confirmed(&outcome), "{outcome:?}");
+        assert_eq!(at, 1_000);
+        assert_eq!(ms(&spare.sends), [0]);
+        assert_eq!(ms(&main.resends), [0]);
+        assert!(ms(&main.sends).is_empty() && ms(&spare.resends).is_empty());
+    }
+
+    /// A transaction whose blockhash the fallback endpoint gave is sent
+    /// there and polled at both from its first poll, and its resends keep
+    /// their interval, whether the main endpoint is silent or answers and
+    /// does not see it.
+    #[tokio::test(start_paused = true)]
+    async fn by_the_fallback_the_sends_are_its_and_both_are_polled() {
+        for main_silent in [true, false] {
+            let mut main = ResendRpc::new(vec![(0, None)]);
+            if main_silent {
+                main.status_delay = Duration::from_secs(15);
+            }
+            let spare = ResendRpc::new(vec![(0, None), (7_000, status("confirmed"))]);
+            let (main, spare, outcome, at) = submit_with_fallback(main, spare, true).await;
+            assert!(is_confirmed(&outcome), "{outcome:?}");
+            assert_eq!(at, 7_000);
+            assert_eq!(ms(&spare.sends), [0]);
+            assert_eq!(ms(&spare.resends), [2_000, 4_000, 6_000]);
+            assert!(ms(&main.sends).is_empty() && ms(&main.resends).is_empty());
+            assert_eq!(main.reads_ms()[0], (500, S));
+            assert_eq!(spare.reads_ms()[0], (500, S));
+        }
+    }
+
+    /// `submit_and_confirm` sends nothing through the fallback endpoint,
+    /// whatever its own answers.
+    #[tokio::test(start_paused = true)]
+    async fn an_order_is_never_sent_through_the_fallback() {
+        let main = ResendRpc::new(vec![(0, None), (3_000, status("confirmed"))]);
+        *main.send.lock().unwrap() = Some(Err(SendError::Transport("HTTP 522".to_string())));
+        main.resend_replies
+            .lock()
+            .unwrap()
+            .push_back(Err(SendError::Transport("HTTP 522".to_string())));
+        let (main, spare) = (Arc::new(main), Arc::new(ResendRpc::new(vec![(0, None)])));
+        let sender = with_fallback(&main, &spare);
+        let outcome = sender.submit_and_confirm(&resend_tx(), RESEND_LVBH).await;
+        assert!(is_confirmed(&outcome), "{outcome:?}");
+        assert_eq!(main.resend_ms(), [2_000]);
+        assert!(ms(&spare.sends).is_empty() && ms(&spare.resends).is_empty());
+    }
+
+    /// Spec §1.6 Fallback: a notification that comes while an endpoint is
+    /// silent, the main one or the fallback, is the outcome at once.
+    #[tokio::test(start_paused = true)]
+    async fn a_notification_does_not_wait_for_a_silent_endpoint() {
+        for (main_silent, at_ms) in [(true, 700), (false, 1_200)] {
+            let mut main = ResendRpc::new(vec![(0, status("confirmed"))]);
+            let mut spare = ResendRpc::new(vec![(0, None)]);
+            if main_silent {
+                main.status_delay = Duration::from_secs(15);
+            } else {
+                // Every poll of it fails; the fallback is polled from 500 ms.
+                main.transaction_failures = usize::MAX;
+                spare.status_delay = Duration::from_secs(15);
+            }
+            let (main, spare) = (Arc::new(main), Arc::new(spare));
+            let sender = with_fallback(&main, &spare);
+            let landed = notification(&["Program log: landed"], None);
+            let tx = resend_tx();
+            let outcome = tokio::select! {
+                outcome = sender.submit_and_confirm(&tx, RESEND_LVBH) => outcome,
+                () = async {
+                    tokio::time::sleep(Duration::from_millis(at_ms)).await;
+                    sender.wakes.wake(&landed);
+                    std::future::pending().await
+                } => unreachable!("the wake never ends"),
+            };
+            let of_notification = matches!(outcome, SubmitOutcome::Confirmed { slot: 905, .. });
+            assert!(of_notification, "{at_ms}: {outcome:?}");
+            assert_eq!(main.at().as_millis(), u128::from(at_ms));
+            let asked = spare.reads_ms().len();
+            assert_eq!(asked, usize::from(!main_silent), "{at_ms}: no other poll");
+        }
+    }
+
+    /// Spec §1.6 Fallback: a main endpoint that failed one poll is asked
+    /// again at the next, beside a fallback that shows nothing.
+    #[tokio::test(start_paused = true)]
+    async fn a_main_endpoint_that_failed_a_poll_is_asked_again_at_the_next() {
+        let mut main = ResendRpc::new(vec![(0, status("confirmed"))]);
+        main.transaction_failures = 1;
+        let spare = ResendRpc::new(vec![(0, None)]);
+        let (main, spare, outcome, at) = submit_with_fallback(main, spare, false).await;
+        assert!(is_confirmed(&outcome), "{outcome:?}");
+        assert_eq!(at, 1_000);
+        assert_eq!(
+            main.reads_ms(),
+            [(500, S), (500, T), (1_000, S), (1_000, T)]
+        );
+        assert_eq!(spare.reads_ms(), [(500, S)]);
+    }
+
+    /// Spec §1.6 Fallback: a notification whose lines are cut, that comes
+    /// during a poll of a silent main endpoint, does not start the wait for
+    /// the fallback again: the outcome is read there when it ends.
+    #[tokio::test(start_paused = true)]
+    async fn a_cut_notification_does_not_put_off_the_fallback() {
+        let mut main = ResendRpc::new(vec![(0, None)]);
+        main.status_delay = Duration::from_secs(15);
+        main.transaction_delay = Duration::from_secs(15);
+        // The notified read of the main endpoint hangs too.
+        main.statuses = vec![(0, status("confirmed"))];
+        let spare = ResendRpc::new(vec![(0, status("confirmed"))]);
+        let (main, spare) = (Arc::new(main), Arc::new(spare));
+        let sender = with_fallback(&main, &spare);
+        let cut = notification(&["Program log: landed", "Log truncated"], None);
+        let tx = resend_tx();
+        let outcome = tokio::select! {
+            outcome = sender.submit_and_confirm(&tx, RESEND_LVBH) => outcome,
+            () = async {
+                tokio::time::sleep(Duration::from_millis(1_900)).await;
+                sender.wakes.wake(&cut);
+                std::future::pending().await
+            } => unreachable!("the wake never ends"),
+        };
+        assert!(is_confirmed(&outcome), "{outcome:?}");
+        assert_eq!(main.at().as_millis(), 2_500);
+        assert_eq!(main.reads_ms(), [(500, S), (1_900, T)]);
+        assert_eq!(spare.reads_ms(), [(2_500, S), (2_500, T)]);
     }
 
     /// A refusal left to the chain that never lands is `Expired`, by the
@@ -1917,6 +2462,7 @@ mod tests {
         let sender = TxSender {
             rpc: Arc::clone(&rpc),
             send_rpc: Arc::clone(&rpc),
+            fallback: None,
             poll_interval_ms: 500,
             wakes: Wakes::default(),
         };
@@ -1940,6 +2486,7 @@ mod tests {
         let sender = TxSender {
             rpc: Arc::clone(&rpc),
             send_rpc: Arc::clone(&rpc),
+            fallback: None,
             poll_interval_ms: 500,
             wakes: Wakes::default(),
         };
@@ -1964,6 +2511,7 @@ mod tests {
         let sender = TxSender {
             rpc: Arc::clone(&rpc),
             send_rpc: Arc::clone(&rpc),
+            fallback: None,
             poll_interval_ms: 500,
             wakes: Wakes::default(),
         };
@@ -2069,6 +2617,7 @@ mod tests {
         let sender = TxSender {
             rpc: Arc::clone(&rpc),
             send_rpc: Arc::clone(&rpc),
+            fallback: None,
             poll_interval_ms: 500,
             wakes: Wakes::default(),
         };
@@ -2128,6 +2677,7 @@ mod tests {
         let sender = TxSender {
             rpc: Arc::clone(&rpc),
             send_rpc: Arc::clone(&rpc),
+            fallback: None,
             poll_interval_ms: 500,
             wakes: Wakes::default(),
         };
@@ -2410,6 +2960,7 @@ mod tests {
         let sender = TxSender {
             rpc: Arc::clone(&rpc),
             send_rpc: Arc::clone(&rpc),
+            fallback: None,
             poll_interval_ms: 0,
             wakes: Wakes::default(),
         };
@@ -2581,6 +3132,7 @@ mod tests {
         let sender = TxSender {
             rpc: Arc::clone(&rpc),
             send_rpc: rpc,
+            fallback: None,
             poll_interval_ms: 1,
             wakes: Wakes::default(),
         };
@@ -2605,6 +3157,7 @@ mod tests {
         let sender = TxSender {
             rpc: Arc::clone(&rpc),
             send_rpc: Arc::clone(&rpc),
+            fallback: None,
             poll_interval_ms: 1,
             wakes: Wakes::default(),
         };
@@ -2706,6 +3259,7 @@ mod tests {
         let sender = TxSender {
             rpc: Arc::clone(&rpc),
             send_rpc: rpc,
+            fallback: None,
             poll_interval_ms: 1,
             wakes: Wakes::default(),
         };
@@ -2723,12 +3277,36 @@ mod tests {
         }
     }
 
+    /// Spec §2.1: a character of the error that moves or splits a line is
+    /// carried as its escape. JSON escapes the C0 range itself.
+    #[tokio::test]
+    async fn an_error_is_carried_as_endpoint_text() {
+        let on_chain_err = serde_json::json!({"Other": "a\u{7f}b\u{85}c\u{2028}d\u{202e}e"});
+        let rpc = Arc::new(LandsRpc {
+            err: Some(on_chain_err),
+        });
+        let sender = TxSender {
+            rpc: Arc::clone(&rpc),
+            send_rpc: rpc,
+            fallback: None,
+            poll_interval_ms: 1,
+            wakes: Wakes::default(),
+        };
+        let TxOutcome::Confirmed { err: Some(err), .. } =
+            sender.poll_to_outcome("sig111", 105).await
+        else {
+            panic!("a landed transaction with an error");
+        };
+        assert_eq!(err, r#"{"Other":"a\u{7f}b\u{85}c\u{2028}d\u{202e}e"}"#);
+    }
+
     #[tokio::test]
     async fn confirmed_without_error_has_err_none() {
         let rpc = Arc::new(LandsRpc { err: None });
         let sender = TxSender {
             rpc: Arc::clone(&rpc),
             send_rpc: rpc,
+            fallback: None,
             poll_interval_ms: 1,
             wakes: Wakes::default(),
         };

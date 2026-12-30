@@ -369,7 +369,7 @@ use crate::decode::instr::decode_instr_account;
 use crate::decode::logs::{decode_reports, invocations_closed, DeriverseLogEvent, LOG_TRUNCATED};
 use crate::decode::spot::{client_orders, spot_client_info, RestingOrder};
 use crate::rpc::ws::{DeriverseRpcSubscriptionClient, LogsNotification};
-use crate::rpc::{endpoint_text, SolanaRpc, ENDPOINT_TEXT_CHARS};
+use crate::rpc::SolanaRpc;
 use crate::tx::accounts::{
     resolve_directory, resolve_instrument_lut, shared_directory, spot_client_infos_address,
     spot_order_accounts, InstrMeta, VenueContext, VenueDirectory,
@@ -380,8 +380,8 @@ use crate::tx::build::{
 };
 use crate::tx::keys::{load_signing_key, signer_pubkey};
 use crate::tx::send::{
-    check_blockhash_read, notified_read, notified_transaction, SubmitOutcome, TxLedger, TxRecord,
-    TxSender, Wakes, WAKE_REREADS,
+    check_blockhash_read, notified_read, notified_transaction, Fallback, SubmitOutcome, TxLedger,
+    TxRecord, TxSender, Wakes, WAKE_REREADS,
 };
 
 /// `mantissa · 10^-decs` in `currency`, checked: the composition NT's
@@ -2426,6 +2426,8 @@ struct BlockhashRead {
     slot: u64,
     asked: tokio::time::Instant,
     asked_wall: SystemTime,
+    /// The fallback endpoint's reply (spec §1.6 Fallback).
+    by_fallback: bool,
 }
 
 impl BlockhashRead {
@@ -2442,6 +2444,7 @@ impl BlockhashRead {
             slot,
             asked,
             asked_wall,
+            by_fallback: false,
         })
     }
 
@@ -3221,10 +3224,7 @@ fn submit_error(e: &anyhow::Error) -> String {
 
 /// The spec §1.9 reason of a transaction that landed with error `e`.
 fn program_error(e: &str) -> String {
-    format!(
-        "{DERIVERSE_PROGRAM_ERROR}: {}",
-        endpoint_text([e], ENDPOINT_TEXT_CHARS)
-    )
+    format!("{DERIVERSE_PROGRAM_ERROR}: {e}")
 }
 
 /// What hands a transaction to Apply (spec §1.9 Fill path).
@@ -3646,7 +3646,7 @@ impl Runner {
             let lut = std::slice::from_ref(lut);
             match &t.blockhash {
                 None => {
-                    let read = BlockhashRead::of(&*t.rpc).await?;
+                    let read = self.blockhash_for(op).await?;
                     let tx = self
                         .builder()
                         .build_signed_tx(&[ix], &t.key, &read.hash, lut)?;
@@ -3696,7 +3696,7 @@ impl Runner {
             // The simulated state can be older than the order (spec §1.6).
             Operation::Cancel(_) => {
                 t.sender
-                    .submit_leaving_to_chain(&tx, lvbh, is_not_resting)
+                    .submit_leaving_to_chain(&tx, lvbh, read.by_fallback, is_not_resting)
                     .await
             }
             Operation::Submit(_) | Operation::Replace(_) | Operation::MassReplace(_) => {
@@ -3742,12 +3742,62 @@ impl Runner {
                 return Ok((tx, read));
             }
         }
-        let read = BlockhashRead::of(&*t.rpc).await?;
-        cache
-            .lock()
-            .expect("blockhash cache lock")
-            .offer(read.clone());
+        let read = self.blockhash_for(op).await?;
+        if !read.by_fallback {
+            cache
+                .lock()
+                .expect("blockhash cache lock")
+                .offer(read.clone());
+        }
         Ok((build(&read)?, read))
+    }
+
+    /// A blockhash read made for `op`: `rpc_url`'s. For a cancel or a mass
+    /// cancel with a fallback endpoint (spec §1.6 Fallback), that one is
+    /// asked too, at once when the first read fails and after
+    /// `Fallback::after` when it is silent, and the first good answer is
+    /// taken. `Err`: no endpoint asked gave one.
+    async fn blockhash_for(&self, op: &Operation) -> anyhow::Result<BlockhashRead> {
+        let t = &self.transport;
+        let main = BlockhashRead::of(&*t.rpc);
+        let fallback = match (&t.sender.fallback, op) {
+            (Some(fallback), Operation::Cancel(_)) => fallback,
+            _ => return main.await,
+        };
+        let spare = async {
+            let mut read = BlockhashRead::of(&*fallback.rpc)
+                .await
+                .context("fallback_rpc_url")?;
+            read.by_fallback = true;
+            anyhow::Ok(read)
+        };
+        tokio::pin!(main);
+        match tokio::time::timeout(fallback.after, &mut main).await {
+            Ok(Ok(read)) => Ok(read),
+            Ok(Err(e)) => {
+                log::warn!(
+                    "deriverse {op}: blockhash read failed ({e:#}): asking fallback_rpc_url"
+                );
+                spare.await.with_context(|| format!("rpc_url: {e:#}"))
+            }
+            Err(_) => {
+                log::warn!(
+                    "deriverse {op}: no blockhash in {} ms: asking fallback_rpc_url too",
+                    fallback.after.as_millis()
+                );
+                tokio::pin!(spare);
+                tokio::select! {
+                    read = &mut main => match read {
+                        Ok(read) => Ok(read),
+                        Err(e) => spare.await.with_context(|| format!("rpc_url: {e:#}")),
+                    },
+                    read = &mut spare => match read {
+                        Ok(read) => Ok(read),
+                        Err(e) => main.await.with_context(|| format!("{e:#}; rpc_url")),
+                    },
+                }
+            }
+        }
     }
 
     /// `true` for a `Confirmed` outcome, whose slot raises
@@ -5288,19 +5338,31 @@ enum Repoll {
 /// A source of log notifications: one receiver per `connect`.
 type HintSource = Box<dyn Fn() -> UnboundedReceiver<LogsNotification>>;
 
+/// The clients of [`config_clients`].
+struct Clients {
+    rpc: Arc<dyn SolanaRpc>,
+    send: Arc<dyn SolanaRpc>,
+    fallback: Option<Arc<dyn SolanaRpc>>,
+}
+
 /// The clients `cfg` reads and sends through (spec §1.6 steps 6 and 7): the
-/// read client, and the send endpoint's client when `send_rpc_url` is set,
-/// else the read client again. What `open_transport` calls when no seam is
-/// set.
-fn config_clients(
-    cfg: &DeriverseExecClientConfig,
-) -> anyhow::Result<(Arc<dyn SolanaRpc>, Arc<dyn SolanaRpc>)> {
+/// read client, the send endpoint's client when `send_rpc_url` is set, else
+/// the read client again, and the fallback endpoint's when one is in force.
+/// What `open_transport` calls when no seam is set.
+fn config_clients(cfg: &DeriverseExecClientConfig) -> anyhow::Result<Clients> {
     let rpc: Arc<dyn SolanaRpc> = Arc::new(cfg.rpc_client()?);
     let send: Arc<dyn SolanaRpc> = match cfg.send_rpc_client()? {
         Some(send) => Arc::new(send),
         None => Arc::clone(&rpc),
     };
-    Ok((rpc, send))
+    let fallback = cfg
+        .fallback_rpc_client()?
+        .map(|client| Arc::new(client) as Arc<dyn SolanaRpc>);
+    Ok(Clients {
+        rpc,
+        send,
+        fallback,
+    })
 }
 
 /// The Deriverse spot execution client (spec §2.4).
@@ -5317,6 +5379,9 @@ pub struct DeriverseExecutionClient {
     /// [`Self::with_send_rpc`]: the RPC client that sends on the seam's
     /// path, instead of the seam's.
     send_seam: Option<Arc<dyn SolanaRpc>>,
+    /// [`Self::with_fallback_rpc`]: the fallback endpoint's client on the
+    /// seam's path.
+    fallback_seam: Option<Arc<dyn SolanaRpc>>,
     /// [`Self::with_hints`]: what each `connect` takes its log
     /// notifications from, instead of a websocket.
     hint_seam: Option<HintSource>,
@@ -5406,6 +5471,7 @@ impl DeriverseExecutionClient {
             transport: None,
             seam: None,
             send_seam: None,
+            fallback_seam: None,
             hint_seam: None,
             ws: None,
             ledger: Arc::new(TxLedger::new()),
@@ -5433,6 +5499,16 @@ impl DeriverseExecutionClient {
     #[must_use]
     pub fn with_send_rpc(mut self, send: Arc<dyn SolanaRpc>) -> Self {
         self.send_seam = Some(send);
+        self
+    }
+
+    /// With [`Self::with_rpc`], `fallback` is the client of the fallback
+    /// endpoint (spec §1.6 Fallback), at the config's `fallback_after_ms`.
+    /// Without this, a client `with_rpc` made has none, whatever the config
+    /// names; without `with_rpc` it is not read.
+    #[must_use]
+    pub fn with_fallback_rpc(mut self, fallback: Arc<dyn SolanaRpc>) -> Self {
+        self.fallback_seam = Some(fallback);
         self
     }
 
@@ -5492,23 +5568,33 @@ impl DeriverseExecutionClient {
     }
 
     /// The RPC client, the one that sends (spec §1.6 steps 6 and 7), the
-    /// signer, the venue directory, the spot instruments and their LUTs.
+    /// fallback endpoint's, the signer, the venue directory, the spot
+    /// instruments and their LUTs.
     async fn open_transport(&self) -> anyhow::Result<Transport> {
         let cfg = &self.config;
-        let (rpc, send, key) = match &self.seam {
+        let (clients, key) = match &self.seam {
             Some((rpc, key)) => {
-                let send = self.send_seam.as_ref().unwrap_or(rpc);
-                (Arc::clone(rpc), Arc::clone(send), Arc::clone(key))
+                let clients = Clients {
+                    rpc: Arc::clone(rpc),
+                    send: Arc::clone(self.send_seam.as_ref().unwrap_or(rpc)),
+                    fallback: self.fallback_seam.clone(),
+                };
+                (clients, Arc::clone(key))
             }
             None => {
-                let (rpc, send) = config_clients(cfg)?;
+                let clients = config_clients(cfg)?;
                 let path = cfg
                     .keypair_path
                     .as_deref()
                     .context("DeriverseExecClientConfig.keypair_path is not set")?;
-                (rpc, send, Arc::new(load_signing_key(path)?))
+                (clients, Arc::new(load_signing_key(path)?))
             }
         };
+        let Clients {
+            rpc,
+            send,
+            fallback,
+        } = clients;
         let program_id = Pubkey::from_str(&cfg.effective_program_id())
             .context("program_id is not a base58 pubkey")?;
         let read = resolve_directory(&*rpc, &program_id, cfg.effective_program_version());
@@ -5541,6 +5627,10 @@ impl DeriverseExecutionClient {
             sender: TxSender {
                 rpc: Arc::clone(&rpc),
                 send_rpc: send,
+                fallback: fallback.map(|rpc| Fallback {
+                    rpc,
+                    after: Duration::from_millis(cfg.fallback_after_ms),
+                }),
                 poll_interval_ms: cfg.signature_poll_interval_ms,
                 // The session's: its polls register there, its hint loop
                 // hands them their notifications.
@@ -6876,12 +6966,21 @@ mod tests {
 
         let (read_url, read_bodies, _) = spawn_capture_server(vec![SLOT.to_string()]).await;
         let (send_url, send_bodies, _) = spawn_capture_server(vec![SIGNATURE.to_string()]).await;
-        let both = DeriverseExecClientConfig {
+        let (spare_url, spare_bodies, _) = spawn_capture_server(vec![SLOT.to_string()]).await;
+        let all = DeriverseExecClientConfig {
             rpc_url: Some(read_url),
             send_rpc_url: Some(send_url),
+            fallback_rpc_url: Some(spare_url),
             ..Default::default()
         };
-        let (rpc, send) = config_clients(&both).expect("clients");
+        let Clients {
+            rpc,
+            send,
+            fallback,
+        } = config_clients(&all).expect("clients");
+        let fallback = fallback.expect("a fallback endpoint in force");
+        assert_eq!(fallback.get_slot().await.expect("read"), 7);
+        assert_eq!(methods(&spare_bodies), ["getSlot"]);
         assert_eq!(send.send_transaction("AQID").await.expect("sent"), "sig111");
         assert_eq!(rpc.get_slot().await.expect("read"), 7);
         assert_eq!(methods(&read_bodies), ["getSlot"]);
@@ -6890,9 +6989,11 @@ mod tests {
         let (one_url, one_bodies, _) = spawn_capture_server(vec![SIGNATURE.to_string()]).await;
         let one = DeriverseExecClientConfig {
             rpc_url: Some(one_url),
+            fallback_rpc_url: None,
             ..Default::default()
         };
-        let (_, send) = config_clients(&one).expect("clients");
+        let Clients { send, fallback, .. } = config_clients(&one).expect("clients");
+        assert!(fallback.is_none(), "turned off");
         assert_eq!(send.send_transaction("AQID").await.expect("sent"), "sig111");
         assert_eq!(methods(&one_bodies), ["sendTransaction"]);
 
@@ -7226,6 +7327,7 @@ mod tests {
             slot: 0,
             asked: tokio::time::Instant::now(),
             asked_wall,
+            by_fallback: false,
         };
         let now = SystemTime::now();
         let max = Duration::from_millis(BLOCKHASH_REUSE_MAX_AGE_MS);

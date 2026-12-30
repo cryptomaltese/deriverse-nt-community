@@ -8,8 +8,9 @@
 //! may appear. Outside the crate: at `trace`,
 //! `tungstenite::handshake::client` logs the handshake request with its
 //! headers. An HTTP client sends the header to the origin of the URL it was
-//! built with only (`rpc_url`'s, or `send_rpc_url`'s with that endpoint's
-//! own key): a redirect to another origin ends the request.
+//! built with only (`rpc_url`'s, or `send_rpc_url`'s or `fallback_rpc_url`'s
+//! with that endpoint's own key): a redirect to another origin ends the
+//! request.
 
 use std::fmt;
 use std::path::Path;

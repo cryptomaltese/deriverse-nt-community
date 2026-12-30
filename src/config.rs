@@ -1,20 +1,22 @@
 //! Client configs (spec §2.5 — field names/types verbatim).
 //! `program_id`/`program_version` default to the mainnet constants;
-//! overriding BOTH selects devnet. `keypair_path`, `api_key_path` and
-//! `send_api_key_path` are PATHS (the values never appear in this crate's
-//! logs, Debug or errors — Invariant 10, with its two limits outside the
-//! crate; the paths themselves are not secret and may be shown). `rpc_url`,
-//! `ws_url` and `send_rpc_url` carry no credential: a keyed provider is
-//! authenticated by `api_key_path`, a keyed send endpoint by
-//! `send_api_key_path` (spec §2.6), and each key goes to the endpoints the
-//! config names for it, never to a default one.
+//! overriding BOTH selects devnet. `keypair_path`, `api_key_path`,
+//! `send_api_key_path` and `fallback_api_key_path` are PATHS (the values
+//! never appear in this crate's logs, Debug or errors — Invariant 10, with
+//! its two limits outside the crate; the paths themselves are not secret and
+//! may be shown). `rpc_url`, `ws_url`, `send_rpc_url` and `fallback_rpc_url`
+//! carry no credential: a keyed provider is authenticated by `api_key_path`,
+//! a keyed send endpoint by `send_api_key_path`, a keyed fallback endpoint by
+//! `fallback_api_key_path` (spec §2.6), and each key goes to the endpoints
+//! the config names for it, never to a default one.
 
 use std::path::PathBuf;
 
 use solana_pubkey::Pubkey;
 
 use crate::common::consts::{
-    DEFAULT_RPC_HTTP_URL, DEFAULT_RPC_WS_URL, PROGRAM_ID, PROGRAM_VERSION,
+    DEFAULT_RPC_HTTP_URL, DEFAULT_RPC_WS_URL, FALLBACK_AFTER_MS_MIN, FALLBACK_RPC_HTTP_URL,
+    PROGRAM_ID, PROGRAM_VERSION,
 };
 use crate::common::enums::Commitment;
 use crate::rpc::ws::DeriverseRpcSubscriptionClient;
@@ -402,6 +404,9 @@ pub struct DeriverseExecClientConfig {
     pub api_key_path: Option<PathBuf>, // RPC provider key file; None = keyless
     pub send_rpc_url: Option<String>,  // §1.6 steps 6–7; None = sends go to rpc_url
     pub send_api_key_path: Option<PathBuf>, // send endpoint's key file; None = keyless
+    pub fallback_rpc_url: Option<String>, // §1.6 Fallback; None = no fallback endpoint
+    pub fallback_api_key_path: Option<PathBuf>, // fallback endpoint's key file; None = keyless
+    pub fallback_after_ms: u64,        // §1.6 Fallback; below 100 is Err (§2.5)
     pub skip_preflight: bool,          // §1.6 step 6; default false
     pub program_id: Option<String>,    // default PROGRAM_ID (mainnet)
     pub program_version: Option<u32>,  // default PROGRAM_VERSION (mainnet)
@@ -426,6 +431,9 @@ impl Default for DeriverseExecClientConfig {
             api_key_path: None,
             send_rpc_url: None,
             send_api_key_path: None,
+            fallback_rpc_url: Some(FALLBACK_RPC_HTTP_URL.to_string()),
+            fallback_api_key_path: None,
+            fallback_after_ms: 2_000,
             skip_preflight: false,
             program_id: None,
             program_version: None,
@@ -480,9 +488,37 @@ impl DeriverseExecClientConfig {
         Ok(self.send_api_key_path.as_ref())
     }
 
+    /// The fallback endpoint's URL in force (spec §2.5): `fallback_rpc_url`,
+    /// but `None` when it is the read endpoint's own and sends go there too,
+    /// and when it is [`FALLBACK_RPC_HTTP_URL`], a mainnet endpoint, and
+    /// `program_id` is not mainnet's.
+    fn effective_fallback_rpc_url(&self) -> Option<&str> {
+        let url = self.fallback_rpc_url.as_deref()?;
+        let elsewhere = url == FALLBACK_RPC_HTTP_URL && self.effective_program_id() != PROGRAM_ID;
+        let sends = self.send_rpc_url.as_deref();
+        let only = url == self.effective_rpc_url() && sends.is_none_or(|sends| sends == url);
+        (!only && !elsewhere).then_some(url)
+    }
+
+    /// The key file of the fallback endpoint: `fallback_api_key_path`. `Err`
+    /// when it is set and `fallback_rpc_url` is `None` or the default.
+    fn fallback_key_path(&self) -> anyhow::Result<Option<&PathBuf>> {
+        let named = self
+            .fallback_rpc_url
+            .as_deref()
+            .is_some_and(|url| url != FALLBACK_RPC_HTTP_URL);
+        anyhow::ensure!(
+            self.fallback_api_key_path.is_none() || named,
+            "fallback_api_key_path is set and fallback_rpc_url is not: a fallback key is sent \
+             only to the fallback endpoint the config names"
+        );
+        Ok(self.fallback_api_key_path.as_ref())
+    }
+
     /// Where this config points, for an operator to read: `rpc <host> (api
     /// key), ws <host> (no api key)`, then `, send <host> (api key)` when
-    /// `send_rpc_url` is set. `Err` as the client builders are.
+    /// `send_rpc_url` is set, then `, fallback <host> (no api key)` with a
+    /// fallback endpoint in force. `Err` as the client builders are.
     pub fn endpoints(&self) -> anyhow::Result<String> {
         let rpc = endpoint_host("rpc_url", &self.effective_rpc_url(), HTTP_SCHEMES)?;
         let ws = endpoint_host("ws_url", &self.effective_ws_url(), WS_SCHEMES)?;
@@ -495,6 +531,14 @@ impl DeriverseExecClientConfig {
         if let Some(url) = &self.send_rpc_url {
             let send = endpoint_host("send_rpc_url", url, HTTP_SCHEMES)?;
             line.push_str(&format!(", send {}", describe_endpoint(&send, send_keyed)));
+        }
+        let fallback_keyed = self.fallback_key_path()?.is_some();
+        if let Some(url) = self.effective_fallback_rpc_url() {
+            let fallback = endpoint_host("fallback_rpc_url", url, HTTP_SCHEMES)?;
+            line.push_str(&format!(
+                ", fallback {}",
+                describe_endpoint(&fallback, fallback_keyed)
+            ));
         }
         Ok(line)
     }
@@ -538,6 +582,34 @@ impl DeriverseExecClientConfig {
         let client = DeriverseRpcClient::of_field(
             "send_rpc_url",
             url.clone(),
+            self.effective_program_id(),
+            self.commitment,
+            self.http_timeout_secs,
+            load_api_key(key_path)?,
+        )?;
+        Ok(Some(client.with_skip_preflight(self.skip_preflight)))
+    }
+
+    /// The HTTP client of the fallback endpoint in force (spec §1.6
+    /// Fallback), authenticated by the key of `fallback_api_key_path`; its
+    /// first send skips preflight with `skip_preflight`.
+    /// `None` without one. `Err` when `fallback_api_key_path` is set and
+    /// `fallback_rpc_url` is `None` or the default, when `fallback_rpc_url`
+    /// is not an absolute `http` or `https` URL, at a `fallback_after_ms`
+    /// below [`FALLBACK_AFTER_MS_MIN`], and at an `http_timeout_secs` of 0.
+    pub fn fallback_rpc_client(&self) -> anyhow::Result<Option<DeriverseRpcClient>> {
+        let key_path = self.fallback_key_path()?;
+        let Some(url) = self.effective_fallback_rpc_url() else {
+            return Ok(None);
+        };
+        anyhow::ensure!(
+            self.fallback_after_ms >= FALLBACK_AFTER_MS_MIN,
+            "fallback_after_ms is {}: at least {FALLBACK_AFTER_MS_MIN} ms",
+            self.fallback_after_ms
+        );
+        let client = DeriverseRpcClient::of_field(
+            "fallback_rpc_url",
+            url.to_string(),
             self.effective_program_id(),
             self.commitment,
             self.http_timeout_secs,
@@ -1043,17 +1115,19 @@ mod tests {
         };
         // The execution client subscribes to the program's logs (spec §1.9
         // Hint): its config names the websocket as the data config does.
+        let fallback = ", fallback api.mainnet-beta.solana.com (no api key)";
         assert_eq!(
             DeriverseExecClientConfig::default()
                 .endpoints()
                 .expect("exec default"),
-            default.endpoints().expect("default")
+            default.endpoints().expect("default") + fallback
         );
         assert_eq!(
             exec.endpoints().expect("exec"),
-            "rpc rpc.example:8899 (api key), ws rpc-mainnet.deriverse.io (no api key)"
+            data.endpoints().expect("data") + fallback
         );
         let feed_only = DeriverseExecClientConfig {
+            fallback_rpc_url: None,
             ws_url: Some("wss://rpc.example".to_string()),
             api_key_path: unreadable_key(),
             ..Default::default()
@@ -1123,6 +1197,7 @@ mod tests {
             send_rpc_url: Some(
                 "https://u:pw-SECRET@send.example:8443/v1-SECRET?t=q-SECRET".to_string(),
             ),
+            fallback_rpc_url: None,
             ..Default::default()
         };
         assert_eq!(
@@ -1314,7 +1389,136 @@ mod tests {
         assert_eq!(e.order_state_interval_secs, 5);
         assert!(!e.memo_tag);
         assert_eq!((e.send_rpc_url, e.send_api_key_path), (None, None));
+        assert_eq!(e.fallback_rpc_url.as_deref(), Some(FALLBACK_RPC_HTTP_URL));
+        assert_eq!(
+            (e.fallback_api_key_path, e.fallback_after_ms),
+            (None, 2_000)
+        );
         assert!(!e.skip_preflight);
+    }
+
+    /// Spec §2.5: the fallback endpoint is Solana's public one unless the
+    /// config names another or none; it is none when it is the read
+    /// endpoint itself, and the default, a mainnet endpoint, is none for
+    /// another program.
+    #[test]
+    fn the_fallback_endpoint_is_the_default_a_named_one_or_none() {
+        use crate::common::consts::DEVNET_PROGRAM_ID;
+        let named = "https://spare.example/v1?t=q-SECRET";
+        let devnet = Some(DEVNET_PROGRAM_ID.to_string());
+        for (url, rpc_url, program_id, host) in [
+            (
+                Some(FALLBACK_RPC_HTTP_URL),
+                None,
+                None,
+                Some("api.mainnet-beta.solana.com"),
+            ),
+            (Some(named), None, None, Some("spare.example")),
+            (None, None, None, None),
+            (
+                Some(FALLBACK_RPC_HTTP_URL),
+                Some(FALLBACK_RPC_HTTP_URL),
+                None,
+                None,
+            ),
+            (Some(DEFAULT_RPC_HTTP_URL), None, None, None),
+            (Some(FALLBACK_RPC_HTTP_URL), None, devnet.clone(), None),
+            (Some(named), None, devnet, Some("spare.example")),
+        ] {
+            let case = format!("{url:?} beside {rpc_url:?}, {program_id:?}");
+            let config = DeriverseExecClientConfig {
+                fallback_rpc_url: url.map(str::to_string),
+                rpc_url: rpc_url.map(str::to_string),
+                program_id,
+                ..Default::default()
+            };
+            let client = config.fallback_rpc_client().expect("client");
+            assert_eq!(client.is_some(), host.is_some(), "{case}");
+            let line = config.endpoints().expect("endpoints");
+            let shown = line.split_once(", fallback ").map(|(_, shown)| shown);
+            let wanted = host.map(|host| format!("{host} (no api key)"));
+            assert_eq!(shown, wanted.as_deref(), "{case}");
+        }
+    }
+
+    /// Spec §2.5: the read endpoint is the fallback one of a send endpoint
+    /// that is another.
+    #[test]
+    fn the_read_endpoint_is_the_fallback_of_another_send_endpoint() {
+        let read = "https://read.example";
+        for (send, in_force) in [
+            (None, false),
+            (Some(read), false),
+            (Some("https://send.example"), true),
+        ] {
+            let config = DeriverseExecClientConfig {
+                rpc_url: Some(read.to_string()),
+                send_rpc_url: send.map(str::to_string),
+                fallback_rpc_url: Some(read.to_string()),
+                ..Default::default()
+            };
+            let client = config.fallback_rpc_client().expect("client");
+            assert_eq!(client.is_some(), in_force, "{send:?}");
+            let line = config.endpoints().expect("endpoints");
+            let shown = line.ends_with(", fallback read.example (no api key)");
+            assert_eq!(shown, in_force, "{send:?}: {line}");
+        }
+    }
+
+    /// Spec §2.5: a fallback key without a named endpoint of its own, a
+    /// wait below the least, and a URL that is not one are errors that
+    /// name the field and echo no value.
+    #[test]
+    fn a_fallback_endpoint_that_cannot_be_one_is_refused() {
+        let named = || Some("https://spare.example".to_string());
+        for url in [None, Some(FALLBACK_RPC_HTTP_URL.to_string())] {
+            let config = DeriverseExecClientConfig {
+                fallback_rpc_url: url,
+                fallback_api_key_path: unreadable_key(),
+                ..Default::default()
+            };
+            for e in [
+                config
+                    .fallback_rpc_client()
+                    .map(|_| ())
+                    .expect_err("client"),
+                config.endpoints().map(|_| ()).expect_err("endpoints"),
+            ] {
+                assert!(e.to_string().starts_with("fallback_api_key_path"), "{e}");
+            }
+        }
+        let keyed = DeriverseExecClientConfig {
+            fallback_rpc_url: named(),
+            fallback_api_key_path: unreadable_key(),
+            ..Default::default()
+        };
+        assert!(
+            keyed.fallback_rpc_client().is_err(),
+            "its key file is read, and cannot be"
+        );
+        assert!(keyed.endpoints().expect("endpoints").ends_with("(api key)"));
+        for (after_ms, taken) in [(0, false), (99, false), (100, true)] {
+            let config = DeriverseExecClientConfig {
+                fallback_rpc_url: named(),
+                fallback_after_ms: after_ms,
+                ..Default::default()
+            };
+            assert_eq!(config.fallback_rpc_client().is_ok(), taken, "{after_ms} ms");
+        }
+        for url in ["spare.example", "wss://spare.example", "https://u:pw@"] {
+            let config = DeriverseExecClientConfig {
+                fallback_rpc_url: Some(url.to_string()),
+                ..Default::default()
+            };
+            for e in [
+                config.fallback_rpc_client().map(|_| ()).expect_err(url),
+                config.endpoints().map(|_| ()).expect_err(url),
+            ] {
+                let e = e.to_string();
+                assert!(e.starts_with("fallback_rpc_url"), "{e}");
+                assert!(!e.contains("pw"), "{e}");
+            }
+        }
     }
 
     #[test]

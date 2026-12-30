@@ -18,9 +18,13 @@ pub const DEVNET_PROGRAM_ID: &str = "CDESjex4EDBKLwx9ZPzVbjiHEHatasb5fhSJZMzNfvw
 pub const DEVNET_PROGRAM_VERSION: u32 = 7;
 
 /// Venue-hosted keyless RPC (undocumented but live-probed;
-/// serves their browser UI). Fallback = the public Solana endpoint.
+/// serves their browser UI).
 pub const DEFAULT_RPC_HTTP_URL: &str = "https://rpc-mainnet.deriverse.io";
 pub const DEFAULT_RPC_WS_URL: &str = "wss://rpc-mainnet.deriverse.io";
+/// The least `fallback_after_ms` (spec §2.5).
+pub const FALLBACK_AFTER_MS_MIN: u64 = 100;
+/// Solana's public mainnet endpoint: the default `fallback_rpc_url` (spec
+/// §2.5).
 pub const FALLBACK_RPC_HTTP_URL: &str = "https://api.mainnet-beta.solana.com";
 
 /// Ladder depth per side (kit `constants.ts::MARKET_DEPTH` / drv-models

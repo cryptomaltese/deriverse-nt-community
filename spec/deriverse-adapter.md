@@ -301,7 +301,8 @@ A transaction goes through, in order (reference:
    `compute_unit_price` (priority fee) from config.
 5. ed25519-sign with the hot-wallet keypair.
 6. `sendTransaction` to the send endpoint: `send_rpc_url`'s (§2.5) when it
-   is set, else `rpc_url`'s; every other HTTP call goes to `rpc_url`'s. With
+   is set, else `rpc_url`'s; every other HTTP call goes to `rpc_url`'s, but
+   those of Fallback below. With
    `skip_preflight` false: `{encoding: base64, skipPreflight: false,
    preflightCommitment: commitment}`; with it true: `{encoding: base64,
    skipPreflight: true}`.
@@ -354,6 +355,34 @@ A transaction goes through, in order (reference:
    resend's reply enters an outcome. The poll restarted at `connect`
    (Invariant 17) holds no bytes and sends nothing.
 
+Fallback. With a fallback endpoint in force (§2.5), a cancel or a mass cancel
+(§1.9) and the polls of every transaction can go to it:
+
+- Step 3's read made for a cancel: when `rpc_url`'s fails, the fallback
+  endpoint's is made at once; when `rpc_url`'s has not ended after
+  `fallback_after_ms`, the fallback endpoint's is made beside it, and the
+  first of the two to succeed is the transaction's. A read of the fallback
+  endpoint never becomes `cached`.
+- Step 6 of a cancel goes to the send endpoint, or to the fallback endpoint
+  when the transaction's blockhash read is that one's. The send fails at its
+  endpoint when it has no reply after `fallback_after_ms`, when its reply
+  leaves the transaction `Pending` as no reply does, and when its reply is a
+  `Rejected` without `err`. A send so failed leaves the transaction `Pending`,
+  and a resend through the other endpoint follows it at once. A resend that
+  fails at its endpoint leaves the next one to the other.
+- `rpc_url`'s is polled until the outcome. The fallback endpoint is polled
+  beside it, at the same pause, from the first poll when the transaction's
+  blockhash read is that one's, else once a poll of `rpc_url`'s failed or has
+  had no answer for `fallback_after_ms`. The first outcome of the two is the
+  transaction's. The two share `slot_A`, and step 7's latest answered status
+  read is the latest of either. A notification of the signature drops the poll
+  of `rpc_url`'s it comes in, which has not failed, and the next begins at
+  once; the wait for the fallback endpoint runs on. The fallback endpoint's
+  polls take no notification.
+
+Every other call, the step-3 read and the sends of every other transaction
+included, never goes to the fallback endpoint.
+
 Send errors (`SubmitOutcome`), read from the send endpoint's reply to the
 step-6 send. A reply of status below 500 whose JSON-RPC
 `error` has `data.err` `"BlockhashNotFound"` leaves the transaction
@@ -367,7 +396,7 @@ reason = the error as endpoint text (§2.1); an undecodable body, one with
 neither an `error` nor a signature, and one whose signature is not the
 transaction's, leave the transaction `Pending`, as no reply does. A
 `Rejected` carries `err` beside its reason: the reply's
-`error.data.err` as compact JSON, when the body holds one. A reply to the
+`error.data.err` as compact JSON, endpoint text (§2.1), when the body holds one. A reply to the
 execution client's cancel or mass cancel (§1.9) that would be a `Rejected`
 whose `err` equals `{"InstructionError":[2,{"Custom":175}]}` or the same with
 212 leaves the transaction `Pending` by `NotResting` instead. NT events: §1.9.
@@ -376,8 +405,8 @@ Each `TxRecord` pins the `last_valid_block_height` its transaction was signed
 against (Invariant 11).
 In-flight states:
 `Pending` (Invariant 5), `Confirmed(slot, logs,
-err, venue_instructions)` (landed; `err` = the on-chain transaction error, verbatim, when the
-program failed), `Expired` (Invariant 5).
+err, venue_instructions)` (landed; `err` = the on-chain transaction error as
+compact JSON, endpoint text (§2.1), when the program failed), `Expired` (Invariant 5).
 
 ### 1.7 Funding
 
@@ -1017,7 +1046,7 @@ else as its first `ENDPOINT_TEXT_CHARS` characters followed by
 `data.logs` line on a line of its own, the whole cut as one text; a send's
 `result`; each `logMessages` line of `getTransaction`; a `logsNotification`'s
 signature and each of its lines; the error of a subscription bounce; a
-transaction error in a reject reason (§1.9); the name of an account data
+transaction error (§1.6); the name of an account data
 encoding that `decode_account_data` does not read. Body excerpt: the body of an HTTP
 reply with an error status is endpoint text cut at `BODY_EXCERPT_CHARS`.
 
@@ -1208,6 +1237,9 @@ pub struct DeriverseExecClientConfig {
     pub api_key_path: Option<PathBuf>,  // §2.6; None = keyless endpoint
     pub send_rpc_url: Option<String>,   // §1.6 step 6
     pub send_api_key_path: Option<PathBuf>, // §2.6; None = keyless send endpoint
+    pub fallback_rpc_url: Option<String>, // §1.6 Fallback; default FALLBACK_RPC_HTTP_URL
+    pub fallback_api_key_path: Option<PathBuf>, // §2.6; None = keyless fallback endpoint
+    pub fallback_after_ms: u64,         // §1.6 Fallback; below FALLBACK_AFTER_MS_MIN is Err at connect
     pub skip_preflight: bool,           // §1.6 step 6; default false
     pub program_id: Option<String>,     // default PROGRAM_ID (mainnet)
     pub program_version: Option<u32>,   // default PROGRAM_VERSION (mainnet)
@@ -1226,19 +1258,25 @@ pub struct DeriverseExecClientConfig {
 
 Overriding `program_id` and `program_version` together selects devnet.
 
+The fallback endpoint in force is `fallback_rpc_url`'s. There is none when
+`fallback_rpc_url` is `None`, when it equals both the `rpc_url` in force and the
+send endpoint's URL, and when it is `FALLBACK_RPC_HTTP_URL` and `program_id` is not
+`PROGRAM_ID`; `fallback_after_ms` is then not read.
+
 ### 2.6 Credential model
 
-RPC endpoint: `rpc_url`, `ws_url` and `send_rpc_url` carry no credential.
-`rpc_url` and `send_rpc_url` are absolute `http` or `https` URLs and `ws_url`
+RPC endpoint: `rpc_url`, `ws_url`, `send_rpc_url` and `fallback_rpc_url` carry no
+credential. `rpc_url`, `send_rpc_url` and `fallback_rpc_url` are absolute `http` or `https` URLs and `ws_url`
 an absolute `ws` or `wss` URL (those two in lower case), each with a host
 that is not empty and no port or a `u16` port;
 for any other value `endpoints()`, the config's builder of that transport
-(`send_rpc_client()` for `send_rpc_url`) and the transport's constructor
+(`send_rpc_client()` for `send_rpc_url`, `fallback_rpc_client()` for
+`fallback_rpc_url`) and the transport's constructor
 (`DeriverseRpcClient::new`, `DeriverseRpcSubscriptionClient::new`) are
 `Err`, and the error names the field and no part of the value. A transport's
 constructor given an `http` or a `ws` URL logs one `warn` record naming the
 field and `<host>[:<port>]`.
-`api_key_path` and `send_api_key_path` each name
+`api_key_path`, `send_api_key_path` and `fallback_api_key_path` each name
 a file holding one API key: visible ASCII, surrounding whitespace ignored, and
 not a JSON byte array (the keypair file's format); `ApiKey::load` reads it. A
 config builds a transport with the key of `api_key_path` iff it sets that
@@ -1249,9 +1287,15 @@ transport's URL: `rpc_client()` iff `rpc_url`, `subscription_client()` iff
 is set, with the key of
 `send_api_key_path` iff it is set, and never with `api_key_path`'s;
 `send_api_key_path` with `send_rpc_url` unset is `Err` from
-`send_rpc_client()` and `endpoints()`. The execution client's `connect`
+`send_rpc_client()` and `endpoints()`.
+`fallback_rpc_client()` builds the fallback endpoint's transport iff one is in
+force (§2.5), with the key of `fallback_api_key_path` iff it is set, and with no
+other; `fallback_api_key_path` with `fallback_rpc_url` `None` or
+`FALLBACK_RPC_HTTP_URL` is `Err` from `fallback_rpc_client()` and
+`endpoints()`. The execution client's `connect`
 calls `subscription_client()`, then `rpc_client()`, then
-`send_rpc_client()`; an `Err` of any of them is `connect`'s. A key is
+`send_rpc_client()`, then `fallback_rpc_client()`; an `Err` of any of them is
+`connect`'s. A key is
 sent as the `x-api-key` header of every HTTP request and every websocket
 handshake of a transport built with it, and held nowhere but the `ApiKey`
 (Invariant 10).
@@ -1259,7 +1303,9 @@ handshake of a transport built with it, and held nowhere but the `ApiKey`
 `endpoints()` of a config is `rpc <host>[:<port>] (api key)` or
 `(no api key)`, followed by `, ws …` in the same form, and in an exec config
 with `send_rpc_url` set by `, send …` in the same form, `(api key)` iff
-`send_api_key_path` is set: no other part of a URL. A bin's command line is
+`send_api_key_path` is set, then with a fallback endpoint in force by
+`, fallback …`, `(api key)` iff `fallback_api_key_path` is set: no other part of
+a URL. A bin's command line is
 `[<subcommand>] [--flag <value>]… [--switch]…`, read whole by
 `CliArgs::parse` before any request or file write. Every bin
 takes `--rpc-url <url>`, `--ws-url <url>` and `--api-key-file <path>`, and
@@ -1388,7 +1434,7 @@ the adapter authenticates the venue, not the Strategy.
     the websocket library logs the handshake request, the key header
     included, at `trace` (`drv-probe` caps the handshake's log at `debug`).
     An HTTP client sends its key's header to its own URL's origin only
-    (`rpc_url`'s, `send_rpc_url`'s): a redirect to another origin ends the
+    (`rpc_url`'s, `send_rpc_url`'s, `fallback_rpc_url`'s): a redirect to another origin ends the
     request.
 11. A client-local ledger entry, the `TxRecord` of one submit, one cancel,
     one mass cancel, one replace or one mass replace, is inserted before send (`drv-spot-order
@@ -1468,7 +1514,9 @@ the adapter authenticates the venue, not the Strategy.
 | `DEVNET_PROGRAM_VERSION` | 7 | |
 | `DEFAULT_RPC_HTTP_URL` | `https://rpc-mainnet.deriverse.io` | venue-hosted, keyless |
 | `DEFAULT_RPC_WS_URL` | `wss://rpc-mainnet.deriverse.io` | |
-| `FALLBACK_RPC_HTTP_URL` | `https://api.mainnet-beta.solana.com` | an `rpc_url` value, never switched to by a client |
+| `FALLBACK_RPC_HTTP_URL` | `https://api.mainnet-beta.solana.com` | `fallback_rpc_url` default (§2.5) |
+| `fallback_after_ms` default | 2 000 ms | adapter default (§1.6 Fallback) |
+| `FALLBACK_AFTER_MS_MIN` | 100 ms | least `fallback_after_ms` |
 | `MARKET_DEPTH` | 20 | kit `constants.ts` / `constants.rs` |
 | `MASS_REPLACE_MAX` | 32 | drv-models `quote_status_v2::MAX_QUOTE_ORDERS`: the orders of one mass replace, and the entries on its instrument, at the most (§1.9) |
 | `DF` (price decimal factor) | 1_000_000_000 | kit `constants.ts` |
@@ -1479,7 +1527,7 @@ the adapter authenticates the venue, not the Strategy.
 | `blockhash_refresh_ms` default | 0 | adapter default |
 | `BLOCKHASH_REFRESH_MS_MIN` | 100 ms | the least `blockhash_refresh_ms` above 0 (§2.5) |
 | `BLOCKHASH_REUSE_MAX_AGE_MS` | 5 000 ms | the age below which `cached` signs a transaction (§1.6 step 3) |
-| `REBROADCAST_INTERVAL_MS` | 2 000 ms | least wait from a transaction's last send to its resend, but the first resend after a step-6 reply that leaves it `Pending` by `BlockhashNotFound` or `NotResting` (§1.6 step 7) |
+| `REBROADCAST_INTERVAL_MS` | 2 000 ms | least wait from a transaction's last send to its resend, but the first resend after a step-6 reply that leaves it `Pending` by `BlockhashNotFound` or `NotResting` (§1.6 step 7), or after a cancel's step-6 send that failed at its endpoint (§1.6 Fallback) |
 | `ROOTING_MARGIN_SLOTS` | 512 slots | expiry proof slot gate (§1.6 step 7, Invariant 5) |
 | `RECONNECT_DELAY_MIN`, `RECONNECT_DELAY_MAX` | 250 ms, 10 s | websocket reconnect delay (§2.1) |
 | `CONNECT_TIMEOUT` | 10 s | one websocket connect: TCP, TLS and the upgrade (§2.1) |

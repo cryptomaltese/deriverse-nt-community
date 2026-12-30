@@ -2,7 +2,9 @@
 //! parsed by the adapter's `CliArgs` (every flag written with a space before
 //! its value; the endpoint flags `--rpc-url`, `--ws-url`, `--api-key-file` on
 //! every command but `draw`; the send endpoint's flags `--send-rpc-url`,
-//! `--send-api-key-file` on the commands that send).
+//! `--send-api-key-file` and the fallback endpoint's `--fallback-rpc-url`,
+//! `--fallback-api-key-file`, `--fallback-after-ms` on the commands that
+//! send).
 
 use std::path::PathBuf;
 
@@ -21,7 +23,8 @@ pub const USAGE: &str = "drv-quoter dry-run --config <toml>\n\
      --ask <near>,<far>,<tilt>,<budget>,<count> \
      [--price-step <price>] [--min-size <qty>] [--size-step <qty>]\n\
      (each but draw also takes --rpc-url <url> --ws-url <url> --api-key-file <path>;\n\
-     run, rebalance and cancel-all also --send-rpc-url <url> --send-api-key-file <path>)";
+     run, rebalance and cancel-all also --send-rpc-url <url> --send-api-key-file <path>\n\
+     --fallback-rpc-url <url>|none --fallback-api-key-file <path> --fallback-after-ms <ms>)";
 
 const SUBCOMMANDS: &[&str] = &["dry-run", "run", "rebalance", "cancel-all", "draw"];
 const VALUE_FLAGS: &[(&str, Takes)] = &[
@@ -29,6 +32,9 @@ const VALUE_FLAGS: &[(&str, Takes)] = &[
     ("--keypair", Takes::Text),
     ("--send-rpc-url", Takes::Text),
     ("--send-api-key-file", Takes::Text),
+    ("--fallback-rpc-url", Takes::Text),
+    ("--fallback-api-key-file", Takes::Text),
+    ("--fallback-after-ms", Takes::Number),
     ("--centre", Takes::Number),
     ("--bid", Takes::Text),
     ("--ask", Takes::Text),
@@ -44,13 +50,22 @@ pub const CRNCY_DECS: u32 = 6;
 /// `draw`'s size step when `--size-step` is not given, SOL.
 pub const DRAW_SIZE_STEP_SOL: f64 = 0.000_001;
 
-/// The send endpoint's flags: the execution client's `send_rpc_url`
-/// (`--send-rpc-url <url>`) and `send_api_key_path` (`--send-api-key-file
-/// <path>`). An absent flag leaves the adapter's default.
+/// The `--fallback-rpc-url` that means no fallback endpoint.
+pub const NO_FALLBACK: &str = "none";
+
+/// The send and fallback endpoints' flags: the execution client's
+/// `send_rpc_url` (`--send-rpc-url <url>`), `send_api_key_path`
+/// (`--send-api-key-file <path>`), `fallback_rpc_url` (`--fallback-rpc-url
+/// <url>`, [`NO_FALLBACK`] for none), `fallback_api_key_path`
+/// (`--fallback-api-key-file <path>`) and `fallback_after_ms`
+/// (`--fallback-after-ms <ms>`). An absent flag leaves the adapter's default.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SendArgs {
     pub rpc_url: Option<String>,
     pub api_key_path: Option<PathBuf>,
+    pub fallback_rpc_url: Option<String>,
+    pub fallback_api_key_path: Option<PathBuf>,
+    pub fallback_after_ms: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -100,17 +115,26 @@ pub fn parse(argv: &[String]) -> anyhow::Result<Parsed> {
             ("--cancel-resting", false),
             ("--send-rpc-url", false),
             ("--send-api-key-file", false),
+            ("--fallback-rpc-url", false),
+            ("--fallback-api-key-file", false),
+            ("--fallback-after-ms", false),
         ],
         "rebalance" => &[
             ("--config", true),
             ("--keypair", true),
             ("--send-rpc-url", false),
             ("--send-api-key-file", false),
+            ("--fallback-rpc-url", false),
+            ("--fallback-api-key-file", false),
+            ("--fallback-after-ms", false),
         ],
         "cancel-all" => &[
             ("--keypair", true),
             ("--send-rpc-url", false),
             ("--send-api-key-file", false),
+            ("--fallback-rpc-url", false),
+            ("--fallback-api-key-file", false),
+            ("--fallback-after-ms", false),
         ],
         "draw" => &[
             ("--centre", true),
@@ -144,6 +168,11 @@ pub fn parse(argv: &[String]) -> anyhow::Result<Parsed> {
             Some((_, false)) => {}
         }
     }
+    let fallback_after_ms = cli
+        .value("--fallback-after-ms")
+        .map(|ms| ms.parse::<u64>())
+        .transpose()
+        .map_err(|_| anyhow::anyhow!("--fallback-after-ms needs a whole number of ms"))?;
     let path = |flag: &str| PathBuf::from(cli.value(flag).unwrap_or_default());
     let command = match name {
         "dry-run" => Command::DryRun {
@@ -188,6 +217,9 @@ pub fn parse(argv: &[String]) -> anyhow::Result<Parsed> {
         send: SendArgs {
             rpc_url: cli.value("--send-rpc-url").map(str::to_string),
             api_key_path: cli.value("--send-api-key-file").map(PathBuf::from),
+            fallback_rpc_url: cli.value("--fallback-rpc-url").map(str::to_string),
+            fallback_api_key_path: cli.value("--fallback-api-key-file").map(PathBuf::from),
+            fallback_after_ms,
         },
     })
 }
@@ -294,8 +326,8 @@ mod tests {
         assert_eq!(p.endpoint.rpc_url.as_deref(), Some("https://rpc.example"));
     }
 
-    /// The send endpoint's flags reach each command that sends; `dry-run`
-    /// sends nothing and refuses them.
+    /// The send and fallback endpoints' flags reach each command that
+    /// sends; `dry-run` sends nothing and refuses them.
     #[test]
     fn the_send_endpoint_flags_reach_every_command_that_sends() {
         let send = [
@@ -303,6 +335,12 @@ mod tests {
             "https://send.example",
             "--send-api-key-file",
             "/k/send-key",
+            "--fallback-rpc-url",
+            "https://spare.example",
+            "--fallback-api-key-file",
+            "/k/spare-key",
+            "--fallback-after-ms",
+            "750",
         ];
         for command in [
             &["run", "--config", "c.toml", "--keypair", "/k.json"][..],
@@ -321,6 +359,9 @@ mod tests {
                 SendArgs {
                     rpc_url: Some("https://send.example".to_owned()),
                     api_key_path: Some("/k/send-key".into()),
+                    fallback_rpc_url: Some("https://spare.example".to_owned()),
+                    fallback_api_key_path: Some("/k/spare-key".into()),
+                    fallback_after_ms: Some(750),
                 },
                 "{command:?}"
             );
@@ -331,10 +372,24 @@ mod tests {
             .map(|s| (*s).to_owned())
             .collect();
         assert_eq!(parse(&argv).expect("parses").send, SendArgs::default());
-        for flag in ["--send-rpc-url", "--send-api-key-file"] {
-            let e = line(&["dry-run", "--config", "c.toml", flag, "x"]).expect_err("refused");
+        for flag in [
+            "--send-rpc-url",
+            "--send-api-key-file",
+            "--fallback-rpc-url",
+            "--fallback-api-key-file",
+            "--fallback-after-ms",
+        ] {
+            let e = line(&["dry-run", "--config", "c.toml", flag, "1"]).expect_err("refused");
             assert_eq!(e.to_string(), format!("dry-run does not take {flag}"));
         }
+        let half = [
+            "cancel-all",
+            "--keypair",
+            "/k.json",
+            "--fallback-after-ms",
+            "1.5",
+        ];
+        assert!(line(&half).is_err(), "a part of a millisecond");
     }
 
     #[test]

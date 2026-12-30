@@ -341,6 +341,7 @@ async fn scripted_rpc_drives_tx_sender_to_confirmed_and_expired() {
     let sender = TxSender {
         rpc: Arc::clone(&dyn_rpc),
         send_rpc: dyn_rpc,
+        fallback: None,
         poll_interval_ms: 1,
         wakes: Wakes::default(),
     };
@@ -2963,7 +2964,27 @@ struct Endpoint {
     chain: Arc<ScriptedRpc>,
     calls: std::sync::Mutex<Vec<Method>>,
     replies: std::sync::Mutex<std::collections::VecDeque<SendError>>,
+    fault: std::sync::Mutex<Option<Fault>>,
 }
+
+/// What an [`Endpoint`] does with each call: it waits `after`, then fails
+/// with `fails`, else goes on to the chain.
+#[derive(Clone, Copy, Debug)]
+struct Fault {
+    after: Duration,
+    fails: bool,
+}
+
+/// Every call fails at once, as behind a gateway whose origin is down.
+const ERRORS: Fault = Fault {
+    after: Duration::ZERO,
+    fails: true,
+};
+/// No call is answered: each fails at the client's HTTP timeout.
+const SILENT: Fault = Fault {
+    after: Duration::from_secs(15),
+    fails: true,
+};
 
 impl Endpoint {
     fn of(chain: &Arc<ScriptedRpc>) -> Arc<Self> {
@@ -2971,11 +2992,51 @@ impl Endpoint {
             chain: Arc::clone(chain),
             calls: std::sync::Mutex::default(),
             replies: std::sync::Mutex::default(),
+            fault: std::sync::Mutex::default(),
         })
     }
 
-    fn call(&self, method: Method) {
+    fn set_fault(&self, fault: Option<Fault>) {
+        *self.fault.lock().expect("fault") = fault;
+    }
+
+    /// Records the call, then does what the fault says.
+    async fn call(&self, method: Method) -> anyhow::Result<()> {
         self.calls.lock().expect("calls").push(method);
+        let fault = *self.fault.lock().expect("fault");
+        if let Some(Fault { after, fails }) = fault {
+            tokio::time::sleep(after).await;
+            anyhow::ensure!(!fails, "endpoint down ({method:?})");
+        }
+        Ok(())
+    }
+
+    /// [`Self::call`] of a send, and how long its answer takes: a slow
+    /// endpoint has the bytes at once, and only its answer is late.
+    async fn send_call(&self, method: Method) -> Result<Duration, SendError> {
+        let fault = *self.fault.lock().expect("fault");
+        if let Some(Fault {
+            after,
+            fails: false,
+        }) = fault
+        {
+            self.calls.lock().expect("calls").push(method);
+            return Ok(after);
+        }
+        self.call(method)
+            .await
+            .map(|()| Duration::ZERO)
+            .map_err(|e| SendError::Transport(e.to_string()))
+    }
+
+    /// The calls of `methods` since call `from`.
+    fn calls_of(&self, from: usize, methods: &[Method]) -> Vec<Method> {
+        let calls = self.calls();
+        calls[from..]
+            .iter()
+            .filter(|m| methods.contains(m))
+            .copied()
+            .collect()
     }
 
     fn calls(&self) -> Vec<Method> {
@@ -2998,7 +3059,7 @@ impl SolanaRpc for Endpoint {
         pubkey: &str,
         data_slice: Option<(u64, u64)>,
     ) -> anyhow::Result<Option<(u64, Vec<u8>)>> {
-        self.call(Method::GetAccountInfo);
+        self.call(Method::GetAccountInfo).await?;
         self.chain.get_account_info(pubkey, data_slice).await
     }
     async fn get_program_accounts(
@@ -3006,64 +3067,70 @@ impl SolanaRpc for Endpoint {
         memcmp_offset0_base58: &str,
         data_slice: Option<(u64, u64)>,
     ) -> anyhow::Result<Vec<(String, Vec<u8>)>> {
-        self.call(Method::GetProgramAccounts);
+        self.call(Method::GetProgramAccounts).await?;
         self.chain
             .get_program_accounts(memcmp_offset0_base58, data_slice)
             .await
     }
     async fn get_latest_blockhash(&self) -> anyhow::Result<(String, u64, u64)> {
-        self.call(Method::GetLatestBlockhash);
+        self.call(Method::GetLatestBlockhash).await?;
         self.chain.get_latest_blockhash().await
     }
     async fn get_block_height(&self) -> anyhow::Result<u64> {
-        self.call(Method::GetBlockHeight);
+        self.call(Method::GetBlockHeight).await?;
         self.chain.get_block_height().await
     }
     async fn get_epoch_info(&self) -> anyhow::Result<(u64, u64)> {
-        self.call(Method::GetEpochInfo);
+        self.call(Method::GetEpochInfo).await?;
         self.chain.get_epoch_info().await
     }
     async fn get_slot(&self) -> anyhow::Result<u64> {
-        self.call(Method::GetSlot);
+        self.call(Method::GetSlot).await?;
         self.chain.get_slot().await
     }
     async fn get_balance(&self, pubkey: &str) -> anyhow::Result<u64> {
-        self.call(Method::GetBalance);
+        self.call(Method::GetBalance).await?;
         self.chain.get_balance(pubkey).await
     }
     async fn get_signature_status(
         &self,
         signature: &str,
     ) -> anyhow::Result<Option<SignatureStatus>> {
-        self.call(Method::GetSignatureStatus);
+        self.call(Method::GetSignatureStatus).await?;
         self.chain.get_signature_status(signature).await
     }
     async fn get_signature_status_searched(
         &self,
         signature: &str,
     ) -> anyhow::Result<(u64, Option<SignatureStatus>)> {
-        self.call(Method::GetSignatureStatusSearched);
+        self.call(Method::GetSignatureStatusSearched).await?;
         self.chain.get_signature_status_searched(signature).await
     }
     async fn send_transaction(&self, tx_base64: &str) -> Result<String, SendError> {
-        self.call(Method::SendTransaction);
+        let late = self.send_call(Method::SendTransaction).await?;
         let answer = self.chain.send_transaction(tx_base64).await;
+        if !late.is_zero() {
+            tokio::time::sleep(late).await;
+        }
         self.reply(answer)
     }
     async fn resend_transaction(&self, tx_base64: &str) -> Result<String, SendError> {
-        self.call(Method::ResendTransaction);
+        let late = self.send_call(Method::ResendTransaction).await?;
         let answer = self.chain.resend_transaction(tx_base64).await;
+        if !late.is_zero() {
+            tokio::time::sleep(late).await;
+        }
         self.reply(answer)
     }
     async fn get_transaction(&self, signature: &str) -> anyhow::Result<Option<TransactionRead>> {
-        self.call(Method::GetTransaction);
+        self.call(Method::GetTransaction).await?;
         self.chain.get_transaction(signature).await
     }
     async fn get_multiple_accounts(
         &self,
         pubkeys: &[String],
     ) -> anyhow::Result<(u64, Vec<Option<Vec<u8>>>)> {
-        self.call(Method::GetMultipleAccounts);
+        self.call(Method::GetMultipleAccounts).await?;
         self.chain.get_multiple_accounts(pubkeys).await
     }
     async fn get_signatures_for_address(
@@ -3071,7 +3138,7 @@ impl SolanaRpc for Endpoint {
         address: &str,
         limit: usize,
     ) -> anyhow::Result<Vec<SignatureEntry>> {
-        self.call(Method::GetSignaturesForAddress);
+        self.call(Method::GetSignaturesForAddress).await?;
         self.chain.get_signatures_for_address(address, limit).await
     }
 }
@@ -3086,6 +3153,21 @@ async fn connected_through(
     UnboundedReceiver<ExecutionEvent>,
     Rc<RefCell<Cache>>,
 ) {
+    connected_by(DeriverseExecClientConfig::default(), |client| {
+        client.with_rpc(reads, signing_key()).with_send_rpc(sends)
+    })
+    .await
+}
+
+/// A connected client at `config`, over the endpoints `with` gives it.
+async fn connected_by(
+    config: DeriverseExecClientConfig,
+    with: impl FnOnce(DeriverseExecutionClient) -> DeriverseExecutionClient,
+) -> (
+    DeriverseExecutionClient,
+    UnboundedReceiver<ExecutionEvent>,
+    Rc<RefCell<Cache>>,
+) {
     let (sender, mut rx) = tokio::sync::mpsc::unbounded_channel();
     replace_exec_event_sender(sender);
     let cache = Rc::new(RefCell::new(Cache::default()));
@@ -3094,10 +3176,7 @@ async fn connected_through(
         "DERIVERSE",
         CacheView::new(cache.clone()),
     );
-    let mut client = DeriverseExecutionClient::new(core, DeriverseExecClientConfig::default())
-        .expect("client")
-        .with_rpc(reads, signing_key())
-        .with_send_rpc(sends);
+    let mut client = with(DeriverseExecutionClient::new(core, config).expect("client"));
     client.start().expect("start");
     client.connect().await.expect("connect");
     drain(&mut rx);
@@ -3180,6 +3259,257 @@ async fn a_definitive_error_of_the_send_endpoint_rejects_the_order() {
     let read = reads.calls();
     assert!(!read.iter().any(|m| SENDS.contains(m)), "{read:?}");
     assert!(!read.contains(&Method::GetSignatureStatus), "{read:?}");
+}
+
+/// [`settled`], with or without a blockhash refresh, for an outage: a read of
+/// a silent endpoint outlasts the 2 s of `eventually`.
+async fn settled_in_outage(
+    client: &DeriverseExecutionClient,
+    rx: &mut UnboundedReceiver<ExecutionEvent>,
+    idle: usize,
+) -> Vec<OrderEventAny> {
+    let asked = tokio::time::Instant::now();
+    while client.task_count() != idle {
+        assert!(
+            asked.elapsed() < Duration::from_secs(300),
+            "{} tasks, {idle} idle; {:?}",
+            client.task_count(),
+            drained_orders(rx)
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    drained_orders(rx)
+}
+
+/// A connected client at `config` that reads and sends through `main`, with
+/// `spare` its fallback endpoint, and one resting BUY as
+/// [`with_resting_order`] leaves it; `scripts` answer the sends after its.
+async fn resting_with_fallback(
+    config: DeriverseExecClientConfig,
+    scripts: Vec<SendScript>,
+) -> (
+    DeriverseExecutionClient,
+    UnboundedReceiver<ExecutionEvent>,
+    Rc<RefCell<Cache>>,
+    Arc<Endpoint>,
+    Arc<Endpoint>,
+) {
+    let spot = spot_id().await;
+    let chain = Arc::new(ScriptedRpc::mainnet());
+    let mut all = vec![SendScript::confirmed(TX_SLOT, resting_logs(VID, 0, PX_RAW))];
+    all.extend(scripts);
+    chain.set_send_scripts(all);
+    let (main, spare) = (Endpoint::of(&chain), Endpoint::of(&chain));
+    let idle = IDLE_TASKS + usize::from(config.blockhash_refresh_ms > 0);
+    let (client, mut rx, cache) = connected_by(config, |client| {
+        client
+            .with_rpc(main.clone(), signing_key())
+            .with_fallback_rpc(spare.clone())
+    })
+    .await;
+    let order = gtc("O-REST", spot, OrderSide::Buy);
+    submit(&client, &cache, &order);
+    let events = settled_in_outage(&client, &mut rx, idle).await;
+    for e in &events {
+        cache.borrow_mut().update_order(e).expect("cache event");
+    }
+    assert_eq!(
+        shape(&events),
+        [("Submitted", None), ("Accepted", vid(VID))]
+    );
+    assert!(spare.calls().is_empty(), "{:?}", spare.calls());
+    (client, rx, cache, main, spare)
+}
+
+/// Spec §1.6 Fallback: while the main endpoint fails, a cancel and a mass
+/// cancel are signed, sent and followed through the fallback endpoint: at
+/// once when the main one returns errors, after `fallback_after_ms` when it
+/// is silent. One transaction is sent.
+#[tokio::test(start_paused = true)]
+async fn a_cancel_leaves_through_the_fallback_endpoint_while_the_main_one_fails() {
+    let spot = spot_id().await;
+    let single = program_data_lines(&[bytemuck::bytes_of(&cancel_report(VID, QTY_RAW))]);
+    let mass = mass_cancel_logs(&[(VID, QTY_RAW)]);
+    for (fault, after_ms, sent_ms) in [
+        (ERRORS, 2_000, 0),
+        (SILENT, 2_000, 2_000),
+        (SILENT, 700, 700),
+    ] {
+        for (all, logs) in [(false, single.clone()), (true, mass.clone())] {
+            let case = format!("{fault:?} after {after_ms}, all {all}");
+            let config = DeriverseExecClientConfig {
+                fallback_after_ms: after_ms,
+                ..Default::default()
+            };
+            let landed = SendScript::confirmed(TX_SLOT + 1, logs);
+            let (client, mut rx, _cache, main, spare) =
+                resting_with_fallback(config, vec![landed]).await;
+            main.set_fault(Some(fault));
+            let before = main.calls().len();
+            let asked = tokio::time::Instant::now();
+            if all {
+                client.cancel_all_orders(cancel_all(spot, None)).unwrap();
+            } else {
+                client
+                    .cancel_order(cancel(spot, "O-REST", vid(VID)))
+                    .unwrap();
+            }
+            while !spare.calls().contains(&Method::SendTransaction) {
+                assert!(
+                    asked.elapsed() < Duration::from_secs(60),
+                    "{case}: not sent"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let took = asked.elapsed().as_millis();
+            assert!((sent_ms..sent_ms + 50).contains(&took), "{case}: {took} ms");
+            assert_eq!(
+                shape(&settled_in_outage(&client, &mut rx, IDLE_TASKS).await),
+                [("Canceled", vid(VID))],
+                "{case}"
+            );
+            assert!(main.calls_of(before, &SENDS).is_empty(), "{case}");
+            assert_eq!(
+                spare.calls_of(0, &SENDS),
+                [Method::SendTransaction],
+                "{case}"
+            );
+            assert_eq!(client.in_flight(), 0, "{case}: terminal");
+        }
+    }
+}
+
+/// Spec §1.6 Fallback: a main endpoint slower than `fallback_after_ms`
+/// still signs the cancel when the fallback endpoint fails.
+#[tokio::test(start_paused = true)]
+async fn a_slow_main_endpoint_serves_a_cancel_the_fallback_endpoint_cannot() {
+    let spot = spot_id().await;
+    let report = program_data_lines(&[bytemuck::bytes_of(&cancel_report(VID, QTY_RAW))]);
+    let landed = SendScript::confirmed(TX_SLOT + 1, report);
+    let (client, mut rx, _cache, main, spare) =
+        resting_with_fallback(DeriverseExecClientConfig::default(), vec![landed]).await;
+    main.set_fault(Some(Fault {
+        after: Duration::from_secs(3),
+        fails: false,
+    }));
+    spare.set_fault(Some(ERRORS));
+    client
+        .cancel_order(cancel(spot, "O-REST", vid(VID)))
+        .unwrap();
+    assert_eq!(
+        shape(&settled_in_outage(&client, &mut rx, IDLE_TASKS).await),
+        [("Canceled", vid(VID))]
+    );
+}
+
+/// Spec §1.9 Cancel, the pre-send row, with both endpoints down: the reason
+/// holds the failure of each, and nothing is sent.
+#[tokio::test(start_paused = true)]
+async fn a_cancel_neither_endpoint_can_sign_is_rejected_with_both_reasons() {
+    let spot = spot_id().await;
+    for fault in [ERRORS, SILENT] {
+        let (client, mut rx, _cache, main, spare) =
+            resting_with_fallback(DeriverseExecClientConfig::default(), vec![]).await;
+        let before = main.calls().len();
+        main.set_fault(Some(fault));
+        spare.set_fault(Some(fault));
+        client
+            .cancel_order(cancel(spot, "O-REST", vid(VID)))
+            .unwrap();
+        let events = settled_in_outage(&client, &mut rx, IDLE_TASKS).await;
+        let (reason, _) = cancel_rejected(&events, "O-REST", VID);
+        assert!(
+            reason.starts_with(&format!("{DERIVERSE_SUBMIT_ERROR}: rpc_url: ")),
+            "{reason}"
+        );
+        assert!(reason.contains(": fallback_rpc_url: "), "{reason}");
+        let failures = reason.matches("endpoint down (GetLatestBlockhash)").count();
+        assert_eq!(failures, 2, "{reason}");
+        assert!(main.calls_of(before, &SENDS).is_empty());
+        assert!(spare.calls_of(0, &SENDS).is_empty());
+        assert_eq!(client.table().entries, the_resting_entry());
+    }
+}
+
+/// Spec §1.6 Fallback: an order is not signed against the fallback
+/// endpoint's blockhash nor sent there, though a cancel just was: the
+/// fallback's read never becomes the client's cached one.
+#[tokio::test(start_paused = true)]
+async fn an_order_is_refused_while_the_main_endpoint_fails() {
+    let spot = spot_id().await;
+    let report = program_data_lines(&[bytemuck::bytes_of(&cancel_report(VID, QTY_RAW))]);
+    let landed = SendScript::confirmed(TX_SLOT + 1, report);
+    let config = DeriverseExecClientConfig {
+        blockhash_refresh_ms: 1_000,
+        ..Default::default()
+    };
+    let (client, mut rx, cache, main, spare) = resting_with_fallback(config, vec![landed]).await;
+    main.set_fault(Some(ERRORS));
+    // Past the age at which the client's cached read still signs.
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    client
+        .cancel_order(cancel(spot, "O-REST", vid(VID)))
+        .unwrap();
+    assert_eq!(
+        shape(&settled_in_outage(&client, &mut rx, IDLE_TASKS_REFRESHING).await),
+        [("Canceled", vid(VID))]
+    );
+    let (before, spare_before) = (main.calls().len(), spare.calls().len());
+    // Distinct quantity: identical orders sign identical transactions.
+    let order = limit(
+        "O-NEW",
+        spot,
+        OrderSide::Buy,
+        Quantity::from("0.200000000"),
+        TimeInForce::Gtc,
+        NO_FLAGS,
+    );
+    submit(&client, &cache, &order);
+    let reason = rejected_reason(&order_events(&mut rx, 2).await, order.client_order_id());
+    assert!(
+        reason.starts_with(&format!("{DERIVERSE_SUBMIT_ERROR}: "))
+            && reason.contains("endpoint down (GetLatestBlockhash)"),
+        "{reason}"
+    );
+    assert!(main.calls_of(before, &SENDS).is_empty(), "nothing is sent");
+    assert_eq!(
+        spare.calls().len(),
+        spare_before,
+        "the fallback is not asked"
+    );
+}
+
+/// Spec §1.6 Fallback: once a poll failed the fallback endpoint is polled
+/// too, for an order as for a cancel, so a transaction sent just before an
+/// outage still gets its outcome.
+#[tokio::test(start_paused = true)]
+async fn an_order_sent_before_the_outage_is_accepted_through_the_fallback_endpoint() {
+    let spot = spot_id().await;
+    let logs = resting_logs(VID + 1, 0, PX_RAW - 10_000_000);
+    let mut script = SendScript::confirmed(TX_SLOT + 1, logs);
+    script.status = Seq::of([None, Some(confirmed_status(TX_SLOT + 1, None))]);
+    let (client, mut rx, cache, main, spare) =
+        resting_with_fallback(DeriverseExecClientConfig::default(), vec![script]).await;
+    // Distinct price: identical orders sign identical transactions.
+    let order = limit_at(
+        "O-LAST",
+        spot,
+        OrderSide::Buy,
+        qty(),
+        Price::from("76.710000000"),
+        TimeInForce::Gtc,
+        NO_FLAGS,
+    );
+    submit(&client, &cache, &order);
+    // Past its send and its first poll, which does not see it.
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    main.set_fault(Some(ERRORS));
+    assert_eq!(
+        shape(&settled_in_outage(&client, &mut rx, IDLE_TASKS).await),
+        [("Submitted", None), ("Accepted", vid(VID + 1))]
+    );
+    assert!(spare.calls().contains(&Method::GetTransaction));
+    assert!(spare.calls_of(0, &SENDS).is_empty());
 }
 
 /// Spec §1.6: a `BlockhashNotFound` reply of the send endpoint leaves the

@@ -254,7 +254,6 @@ your first deposit. From a clone of this repository:
 
 ```sh
 # Create a hot wallet. Prints the public key only.
-mkdir -p ~/.config/deriverse
 cargo run --bin drv-setup -- keygen --keypair ~/.config/deriverse/hot.json
 
 # Send it USDC and at least 0.02 SOL (account rent and fees), then check it.

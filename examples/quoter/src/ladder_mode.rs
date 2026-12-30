@@ -18,6 +18,7 @@ use crate::config::{Numbers, MIN_QTY_SOL};
 use crate::fair::only_own;
 use crate::gate::Admit;
 use crate::inventory::Band;
+use crate::keep::Counts;
 use crate::ladder::{self, DrawError, Drawn, Quote, Side, Venue, ASK, BID};
 use crate::ladder_list::Trigger;
 use crate::price::from_raw;
@@ -34,8 +35,8 @@ pub struct Balances {
 
 /// What a decision draws from: the fair price (the centre), the venue's
 /// touch as last seen and the size at each side of it (nano-SOL), each
-/// side's nearest resting quote of the strategy (price, remaining quantity
-/// in nano-SOL; none in dry-run), the inventory and its band (nano-SOL), the
+/// side's nearest resting price of the strategy and what its orders there
+/// have left (nano-SOL; none in dry-run), the inventory and its band (nano-SOL), the
 /// balances (none: no balance cap), what each side, bid then ask, may still
 /// trade (10⁻⁶ USDC, nano-SOL; none: no limit), and the numbers in force.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -256,14 +257,14 @@ pub fn quoted(d: &Drawing) -> [bool; 2] {
 pub const WHOLE_ORDER: u32 = 10_000;
 
 /// Each side's mark (nano-SOL, the bids' then the asks') for `taken`, a number
-/// of orders in 1/[`WHOLE_ORDER`]: the sizes of that many of the side's quotes
-/// in `d`, nearest first, the last one in part (rounded down); all of them when
+/// of orders in 1/[`WHOLE_ORDER`]: the sizes of that many of the side's
+/// `quotes`, nearest first, the last one in part (rounded down); all of them when
 /// it has no more. 0 for `taken` = 0.
 #[must_use]
-pub fn marks(d: &Drawing, taken: u32) -> [i64; 2] {
+pub fn marks(quotes: &[Quote], taken: u32) -> [i64; 2] {
     [BID, ASK].map(|side| {
         let (mut left, mut mark) = (taken, 0_i128);
-        for q in d.quotes.iter().filter(|q| q.side == side) {
+        for q in quotes.iter().filter(|q| q.side == side) {
             let part = left.min(WHOLE_ORDER);
             mark += i128::from(q.size) * i128::from(part) / i128::from(WHOLE_ORDER);
             left -= part;
@@ -309,7 +310,9 @@ pub fn grid_index(centre: i64, step: i64) -> i64 {
 /// step (USD), the capped budgets (the bid's USDC, the ask's SOL), and each
 /// quote of `quotes`, `dropped`, `crossing` and `withheld` as its side, its
 /// level ([`level_of`], its side at the count `d` draws it at), its price
-/// (USD) and its size (SOL).
+/// (USD) and its size (SOL); `orders`, what it does to each side's orders
+/// ([`Counts`]), the bids' then the asks'.
+#[allow(clippy::too_many_arguments)]
 #[must_use]
 pub fn ladder_line(
     ts: u64,
@@ -319,7 +322,14 @@ pub fn ladder_line(
     seq: Option<u64>,
     since: Option<(i64, [i64; 2])>,
     mark: Option<[i64; 2]>,
+    orders: [Counts; 2],
 ) -> Value {
+    let of = |c: Counts| {
+        json!({
+            "stayed": c.stayed, "filled_up": c.filled_up, "new": c.new,
+            "canceled": c.canceled,
+        })
+    };
     let sides = |[bid, ask]: [i64; 2]| {
         let sol = |raw: i64| raw as f64 / 10_f64.powi(ASSET_DECS as i32);
         json!({"bid": sol(bid), "ask": sol(ask)})
@@ -352,6 +362,7 @@ pub fn ladder_line(
         "moved": since.map(|(steps, _)| steps),
         "taken": since.map(|(_, taken)| sides(taken)),
         "mark": mark.map(sides),
+        "orders": {"bid": of(orders[0]), "ask": of(orders[1])},
         "budget": {
             "bid": display(d.budgets[0], CRNCY_DECS),
             "ask": display(d.budgets[1], ASSET_DECS),
@@ -370,6 +381,13 @@ mod tests {
     use super::*;
     use crate::cli::{self, Command};
     use crate::price::to_raw;
+
+    const NO_ORDERS: [Counts; 2] = [Counts {
+        stayed: 0,
+        filled_up: 0,
+        new: 0,
+        canceled: 0,
+    }; 2];
 
     #[test]
     fn a_side_is_past_the_band_when_filled_whole_it_would_leave_it() {
@@ -636,7 +654,16 @@ mod tests {
 
     /// The levels the `ladder` event of `d` names for its quotes.
     fn line_levels(d: &Drawing, numbers: &Numbers) -> Value {
-        let line = ladder_line(0, d, numbers, Trigger::NothingRests, None, None, None);
+        let line = ladder_line(
+            0,
+            d,
+            numbers,
+            Trigger::NothingRests,
+            None,
+            None,
+            None,
+            NO_ORDERS,
+        );
         let quotes = line["quotes"].as_array().expect("quotes");
         Value::Array(quotes.iter().map(|q| q["level"].clone()).collect())
     }
@@ -770,7 +797,16 @@ mod tests {
             assert_eq!(d.budgets[1], ask.budget);
             assert!(d.quotes.is_empty(), "{d:?}");
             assert_eq!(d.dropped, drawn.dropped);
-            let line = ladder_line(0, &d, &i.numbers, Trigger::NothingRests, None, None, None);
+            let line = ladder_line(
+                0,
+                &d,
+                &i.numbers,
+                Trigger::NothingRests,
+                None,
+                None,
+                None,
+                NO_ORDERS,
+            );
             let levels: Vec<Value> = line["dropped"]
                 .as_array()
                 .expect("dropped")
@@ -1074,9 +1110,9 @@ mod tests {
             // More orders than there are: all of them.
             (320_000, 5, 90_000_001),
         ] {
-            assert_eq!(marks(&d, taken), [bid, ask], "{taken}");
+            assert_eq!(marks(&d.quotes, taken), [bid, ask], "{taken}");
         }
-        assert_eq!(marks(&Drawing::default(), 10_000), [0, 0]);
+        assert_eq!(marks(&[], 10_000), [0, 0]);
     }
 
     #[test]
@@ -1108,7 +1144,16 @@ mod tests {
             numbers,
             ..inputs("55.002", bid, ask)
         });
-        let line = ladder_line(5, &d, &numbers, Trigger::Centre, None, None, None);
+        let line = ladder_line(
+            5,
+            &d,
+            &numbers,
+            Trigger::Centre,
+            None,
+            None,
+            None,
+            NO_ORDERS,
+        );
         for key in ["moved", "taken", "mark"] {
             assert_eq!(line.get(key), Some(&Value::Null), "{key}");
         }
@@ -1135,7 +1180,16 @@ mod tests {
         assert_eq!(line["budget"], json!({"bid": 1.1, "ask": 0.06}));
         let since = Some((-2, [0, sol("0.015")]));
         let mark = Some([sol("0.020001"), sol("0.03")]);
-        let line = ladder_line(5, &d, &numbers, Trigger::Numbers, Some(7), since, mark);
+        let line = ladder_line(
+            5,
+            &d,
+            &numbers,
+            Trigger::Numbers,
+            Some(7),
+            since,
+            mark,
+            NO_ORDERS,
+        );
         assert_eq!(line["moved"], -2);
         assert_eq!(line["taken"], json!({"bid": 0.0, "ask": 0.015}));
         assert_eq!(line["mark"], json!({"bid": 0.020001, "ask": 0.03}));

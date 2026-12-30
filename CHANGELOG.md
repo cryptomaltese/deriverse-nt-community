@@ -20,8 +20,15 @@
   `min_action_gap_ms` holds only the redraws that follow the price; the one after a fill waits
   the config's, or the steer file's when that is shorter. Without it, any fill places the ladder
   again after `min_action_gap_ms`, as before.
-- **`examples/quoter`: a `ladder` line in `events.jsonl` has `moved`, `taken` and `mark`**, and a
-  fill under `requote_taken` writes a `taken` line.
+- **`examples/quoter`: under `requote_taken`, an order already at the right price stays** and keeps
+  its place in the queue. A redraw takes off the orders that are wrong and adds what is missing, in
+  one transaction. A shortfall under the venue's minimum order is left as it is, and a redraw with
+  nothing to place sends nothing. It still replaces the whole ladder
+  when no order can stay, when a side would take off more orders than it places, and after a refused
+  list.
+- **`examples/quoter`: a `ladder` line in `events.jsonl` has `moved`, `taken`, `mark` and `orders`**
+  (what stayed, was filled up, is new and was canceled, per side), and a fill under `requote_taken`
+  writes a `taken` line.
 
 ### Fixed
 

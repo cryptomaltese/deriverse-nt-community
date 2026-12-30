@@ -9,6 +9,7 @@ use std::collections::{HashMap, HashSet};
 use nautilus_model::identifiers::ClientOrderId;
 
 use crate::gate::Admit;
+use crate::keep::Rests;
 use crate::ladder::{Quote, ASK, BID};
 use crate::ladder_mode::{grid_index, quoted, Drawing};
 
@@ -159,8 +160,8 @@ struct Since {
 }
 
 /// The list in flight: when it was sent and from what, its orders, the
-/// resting orders it replaces (until it lands), and what happened since it was
-/// sent.
+/// resting orders it takes off (until it lands), and what happened since it was
+/// sent. A resting order it does not take off stays: it is the list's too.
 #[derive(Debug)]
 struct InFlight {
     sent_ns: u64,
@@ -188,6 +189,8 @@ pub struct ListState {
     /// The last mass cancel was not sent (its transaction was identical to
     /// one already signed), and no list landed since.
     mass_cancel_unsent: bool,
+    /// The last list resolved with no order landed.
+    refused_last: bool,
 }
 
 impl ListState {
@@ -271,8 +274,15 @@ impl ListState {
     }
 
     /// The list of `orders` sent at `now_ns` from `sent`: in flight, each
-    /// order unanswered, replacing the resting ladder.
-    pub fn sent(&mut self, now_ns: u64, orders: &[(ClientOrderId, Quote)], sent: Sent) {
+    /// order unanswered, taking off the resting ladder: all of it, or, of
+    /// `take_off`, those orders alone, every other one staying.
+    pub fn sent(
+        &mut self,
+        now_ns: u64,
+        orders: &[(ClientOrderId, Quote)],
+        sent: Sent,
+        take_off: Option<&[ClientOrderId]>,
+    ) {
         self.in_flight = Some(InFlight {
             sent_ns: now_ns,
             sent,
@@ -287,33 +297,82 @@ impl ListState {
                     (*id, member)
                 })
                 .collect(),
-            replaced: self.resting.keys().copied().collect(),
+            replaced: match take_off {
+                Some(ids) => ids.iter().copied().collect(),
+                None => self.resting.keys().copied().collect(),
+            },
             since: Since::default(),
         });
         self.last_action_ns = Some(now_ns);
+    }
+
+    /// The resting ladder is already the one drawn from `sent`: it counts as
+    /// that list's, landed, with nothing sent.
+    pub fn stands(&mut self, sent: Sent) {
+        self.ladder_of = Some(sent);
+        self.since = Since::default();
+    }
+
+    /// The resting orders, bids then asks, nearest first, `left` each one's
+    /// quantity left (nano-SOL).
+    #[must_use]
+    pub fn orders(&self, left: impl Fn(&ClientOrderId) -> i64) -> Vec<Rests> {
+        let mut orders: Vec<Rests> = self
+            .resting
+            .iter()
+            .map(|(id, (side, price))| Rests {
+                id: *id,
+                side: *side,
+                price: *price,
+                left: left(id),
+            })
+            .collect();
+        let away = |r: &Rests| if r.side == BID { -r.price } else { r.price };
+        orders.sort_by_key(|r| (r.side, away(r), r.id));
+        orders
+    }
+
+    /// A list may leave orders of the resting ladder on the book: those
+    /// orders are `open`, the ones the node holds open on the instrument, no
+    /// mass cancel covers one or was left unsent, and the last list landed.
+    #[must_use]
+    pub fn may_keep(&self, open: &HashSet<ClientOrderId>) -> bool {
+        !self.refused_last
+            && !self.mass_cancel_unsent
+            && self.covered.is_empty()
+            && self.resting.len() == open.len()
+            && self.resting.keys().all(|id| open.contains(id))
     }
 
     /// A fill of `qty` (nano-SOL) was booked, of the order `id`, partial or
     /// whole. It counts as a close, for the list in flight when there is one,
     /// whoever owns `id`; and as taken from the list `id` is an order of, the
     /// one in flight or the resting ladder's, from none when it is of neither.
-    /// `Some` when that list has a mark: the side, what is taken from it so
-    /// far, its mark.
+    /// An order that stays under the list in flight is of both: the list in
+    /// flight's count is in force once it lands, else the resting ladder's.
+    /// `Some` when that list (of both, the one in flight) has a mark: the
+    /// side, what is taken from it so far, its mark.
     pub fn fill_booked(&mut self, id: &ClientOrderId, qty: i64) -> Option<(u8, i64, i64)> {
         match self.in_flight.as_mut() {
             Some(f) => f.since.closed = true,
             None => self.since.closed = true,
         }
+        let rests = self.resting.get(id).map(|(side, _)| *side);
         let new = self.in_flight.as_mut().and_then(|f| {
-            let side = f.orders.get(id)?.side;
+            let side = match (f.orders.get(id), rests) {
+                (Some(m), _) => m.side,
+                (None, Some(side)) if !f.replaced.contains(id) => {
+                    let taken = &mut self.since.taken[usize::from(side)];
+                    *taken = taken.saturating_add(qty);
+                    side
+                }
+                _ => return None,
+            };
             Some((side, f.sent.mark, &mut f.since))
         });
         let (side, mark, since) = match new {
             Some(new) => new,
-            None => {
-                let (side, _) = *self.resting.get(id)?;
-                (side, self.ladder_of?.mark, &mut self.since)
-            }
+            None => (rests?, self.ladder_of?.mark, &mut self.since),
         };
         let k = usize::from(side);
         since.taken[k] = since.taken[k].saturating_add(qty);
@@ -442,8 +501,8 @@ impl ListState {
     }
 
     /// `id` accepted at `price` (none: its sent price). An order of the list
-    /// in flight rests, and at the list's first acceptance the ladder it
-    /// replaces leaves the resting ladder; a resting order's price is
+    /// in flight rests, and at the list's first acceptance the orders it
+    /// takes off leave the resting ladder; a resting order's price is
     /// updated. `Some` when this answer resolves the list.
     pub fn accepted(&mut self, id: &ClientOrderId, price: Option<i64>) -> Option<Resolved> {
         if let Some(m) = self.unanswered(id) {
@@ -492,7 +551,7 @@ impl ListState {
             self.since.closed = true;
             self.since.canceled |= canceled;
             if let Some(f) = self.in_flight.as_mut() {
-                if f.orders.contains_key(id) {
+                if !f.replaced.contains(id) {
                     f.since.closed = true;
                     f.since.canceled |= canceled;
                 }
@@ -531,17 +590,21 @@ impl ListState {
         (landed && answered < f.orders.len()).then_some((f.orders.len(), answered))
     }
 
-    /// The nearest resting order of `side` and its price: the highest bid,
-    /// the lowest ask.
+    /// The nearest price of `side` at which an order rests, the highest bid
+    /// or the lowest ask, and what every order resting at it has left in all,
+    /// `left` each one's quantity left (nano-SOL).
     #[must_use]
-    pub fn nearest(&self, side: u8) -> Option<(ClientOrderId, i64)> {
-        let of = self.resting.iter().filter(|(_, (s, _))| *s == side);
-        let nearest = if side == BID {
-            of.max_by_key(|(_, (_, p))| *p)
+    pub fn nearest(&self, side: u8, left: impl Fn(&ClientOrderId) -> i64) -> Option<(i64, i64)> {
+        let of = || self.resting.iter().filter(|(_, (s, _))| *s == side);
+        let prices = of().map(|(_, (_, p))| *p);
+        let price = if side == BID {
+            prices.max()
         } else {
-            of.min_by_key(|(_, (_, p))| *p)
-        };
-        nearest.map(|(id, (_, p))| (*id, *p))
+            prices.min()
+        }?;
+        let at = of().filter(|(_, (_, p))| *p == price);
+        let total = at.fold(0_i64, |sum, (id, _)| sum.saturating_add(left(id)));
+        Some((price, total))
     }
 
     /// A resting order that no mass cancel since its acceptance covers, or
@@ -590,8 +653,8 @@ impl ListState {
             .filter(|m| m.got.is_none())
     }
 
-    /// The list in flight landed: the ladder it replaces leaves the resting
-    /// ladder (the venue took it off), once.
+    /// The list in flight landed: the orders it takes off leave the resting
+    /// ladder (the venue took them off), once.
     fn landed(&mut self) {
         self.mass_cancel_unsent = false;
         if let Some(f) = self.in_flight.as_mut() {
@@ -624,6 +687,7 @@ impl ListState {
             rejected: count(Got::Rejected),
             denied: count(Got::Denied),
         };
+        self.refused_last = !r.landed_any();
         if r.landed_any() {
             self.ladder_of = Some(f.sent);
             self.since = f.since;
@@ -725,7 +789,7 @@ mod tests {
     /// A state resting list 1, sent at `T0` from `S0`.
     fn resting_list_1() -> ListState {
         let mut s = ListState::default();
-        s.sent(T0, &list(1), S0);
+        s.sent(T0, &list(1), S0, None);
         assert!(land(&mut s, 1).is_some_and(|r| r.landed_any()));
         s
     }
@@ -739,7 +803,7 @@ mod tests {
     #[test]
     fn nothing_is_sent_while_a_list_is_in_flight_or_inside_the_gap() {
         let mut s = ListState::default();
-        s.sent(T0, &list(1), S0);
+        s.sent(T0, &list(1), S0, None);
         let far = S0.centre + 3 * STEP;
         assert_eq!(act_at(&s, T0 + 10 * S, far), Act::None);
         assert_eq!(
@@ -814,7 +878,7 @@ mod tests {
             )
         })
         .collect();
-        s.sent(T0, &orders, S0);
+        s.sent(T0, &orders, S0, None);
         for (id, _) in &orders {
             s.accepted(id, None);
         }
@@ -851,7 +915,7 @@ mod tests {
         s.mass_cancel_sent(T0 + 10 * S);
         assert_eq!(at(&s, T0 + 20 * S), Act::None);
         // A later list landed: its orders are not covered.
-        s.sent(T0 + 30 * S, &list(2), S0);
+        s.sent(T0 + 30 * S, &list(2), S0, None);
         assert!(land(&mut s, 2).is_some_and(|r| r.landed_any()));
         assert_eq!(at(&s, T0 + 40 * S), Act::MassCancel);
         // Nothing rests: nothing to cancel.
@@ -939,7 +1003,7 @@ mod tests {
             quoted: [false, true],
             ..S0
         };
-        s.sent(T0, &asks(1), from);
+        s.sent(T0, &asks(1), from, None);
         for (id, _) in asks(1) {
             s.accepted(&id, None);
         }
@@ -961,7 +1025,7 @@ mod tests {
             admit: only_ask,
             ..from
         };
-        s.sent(T0, &asks(2), from);
+        s.sent(T0, &asks(2), from, None);
         for (id, _) in asks(2) {
             s.accepted(&id, None);
         }
@@ -984,7 +1048,7 @@ mod tests {
         };
         let at = |s: &ListState, n: usize| s.act(now, &crossing(n), 0, BOTH, 2, HOLD);
         let mut s = ListState::default();
-        s.sent(T0, &list(1), Sent { crossing: 2, ..S0 });
+        s.sent(T0, &list(1), Sent { crossing: 2, ..S0 }, None);
         assert!(land(&mut s, 1).is_some_and(|r| r.landed_any()));
         assert_eq!(at(&s, 2), Act::None);
         assert_eq!(at(&s, 3), Act::None);
@@ -1005,7 +1069,7 @@ mod tests {
         let resting_from = |centre: i64, step: i64| {
             let mut s = ListState::default();
             let sent = Sent { centre, step, ..S0 };
-            s.sent(T0, &list(1), sent);
+            s.sent(T0, &list(1), sent, None);
             assert!(land(&mut s, 1).is_some());
             s
         };
@@ -1025,7 +1089,7 @@ mod tests {
     fn a_refused_list_is_one_refusal_and_a_denied_one_gives_its_transaction_back() {
         let answers = |how: Answer| {
             let mut s = ListState::default();
-            s.sent(T0, &list(1), S0);
+            s.sent(T0, &list(1), S0, None);
             ids(1)
                 .iter()
                 .map(|i| s.closed(i, how))
@@ -1050,7 +1114,7 @@ mod tests {
         assert!(r.refusal() && r.all_denied() && !r.landed_any());
         // One order accepted.
         let mut s = ListState::default();
-        s.sent(T0, &list(1), S0);
+        s.sent(T0, &list(1), S0, None);
         let all = ids(1);
         assert_eq!(s.accepted(&all[0], None), None);
         for i in &all[1..5] {
@@ -1076,6 +1140,7 @@ mod tests {
                 centre: moved,
                 ..S0
             },
+            None,
         );
         let last = ids(2)
             .iter()
@@ -1098,7 +1163,7 @@ mod tests {
         };
         // The old ladder's cancels before the new list's acceptances.
         let mut s = resting_list_1();
-        s.sent(T0 + 10 * S, &list(2), b);
+        s.sent(T0 + 10 * S, &list(2), b, None);
         for i in &ids(1) {
             assert!(s.owns(i));
             assert_eq!(s.closed(i, Answer::Canceled), None);
@@ -1115,7 +1180,7 @@ mod tests {
         // The old ladder taken off at the new list's first acceptance, its
         // cancels after.
         let mut s = resting_list_1();
-        s.sent(T0 + 10 * S, &list(2), b);
+        s.sent(T0 + 10 * S, &list(2), b, None);
         assert_eq!(s.accepted(&id("L2-1"), None), None);
         assert_eq!(s.resting(), 1);
         assert!(ids(1).iter().all(|i| !s.owns(i)));
@@ -1131,7 +1196,7 @@ mod tests {
     /// `T0 + 10 s`, and `before_landing` runs before it lands whole.
     fn list_2_lands_after(before_landing: impl FnOnce(&mut ListState)) -> ListState {
         let mut s = resting_list_1();
-        s.sent(T0 + 10 * S, &list(2), S0);
+        s.sent(T0 + 10 * S, &list(2), S0, None);
         before_landing(&mut s);
         assert!(land(&mut s, 2).is_some_and(|r| r.landed_any()));
         assert_eq!(s.resting(), 6);
@@ -1189,7 +1254,7 @@ mod tests {
             ..S0
         };
         let mut s = ListState::default();
-        s.sent(T0, &list(1), from);
+        s.sent(T0, &list(1), from, None);
         assert!(land(&mut s, 1).is_some_and(|r| r.landed_any()));
         s
     }
@@ -1250,7 +1315,7 @@ mod tests {
             ..S0
         };
         let asks = list(1)[3..].to_vec();
-        s.sent(T0, &asks, from);
+        s.sent(T0, &asks, from, None);
         for (i, _) in &asks {
             s.accepted(i, None);
         }
@@ -1276,7 +1341,7 @@ mod tests {
         // List 2 in flight: a fill of list 1's order, then one of its own,
         // booked before its order is accepted.
         let mut s = marked_list_1(MARK);
-        s.sent(T0 + 10 * S, &list(2), marked);
+        s.sent(T0 + 10 * S, &list(2), marked, None);
         assert_eq!(
             take(&mut s, "L1-4", 20_000_000, true),
             Some((ASK, 20_000_000, 30_000_000))
@@ -1301,7 +1366,7 @@ mod tests {
         // List 2 refused whole: what was taken from list 1 stays counted.
         let mut s = marked_list_1(MARK);
         take(&mut s, "L1-4", 15_000_000, false);
-        s.sent(T0 + 10 * S, &list(2), marked);
+        s.sent(T0 + 10 * S, &list(2), marked, None);
         take(&mut s, "L1-4", 5_000_000, true);
         for i in &ids(2) {
             s.closed(i, Answer::Rejected);
@@ -1362,7 +1427,7 @@ mod tests {
     #[test]
     fn a_list_that_lands_after_a_mass_cancel_rests_uncovered() {
         let mut s = ListState::default();
-        s.sent(T0, &list(1), S0);
+        s.sent(T0, &list(1), S0, None);
         s.mass_cancel_sent(T0 + S);
         assert!(!s.uncovered());
         assert!(land(&mut s, 1).is_some());
@@ -1425,7 +1490,7 @@ mod tests {
         assert!(!s.stray_mass_cancel_due(T0 + 10 * S + GAP - 1, GAP, true));
         assert!(s.stray_mass_cancel_due(T0 + 10 * S + GAP, GAP, true));
         // A list in flight: none.
-        s.sent(T0 + 30 * S, &list(2), S0);
+        s.sent(T0 + 30 * S, &list(2), S0, None);
         assert!(!s.stray_mass_cancel_due(T0 + 40 * S, GAP, false));
         assert!(!s.stray_mass_cancel_due(T0 + 40 * S, GAP, true));
     }
@@ -1434,7 +1499,7 @@ mod tests {
     fn a_list_waits_from_its_send_until_every_order_has_an_answer() {
         let mut s = ListState::default();
         assert_eq!(s.waiting(), None);
-        s.sent(T0, &list(1), S0);
+        s.sent(T0, &list(1), S0, None);
         assert_eq!(s.waiting(), Some((T0, 6, 0)));
         let all = ids(1);
         assert_eq!(s.accepted(&all[0], None), None);
@@ -1449,7 +1514,7 @@ mod tests {
         }
         assert_eq!(s.waiting(), None);
         // A failed call: no list in flight.
-        s.sent(T0 + 10 * S, &list(2), S0);
+        s.sent(T0 + 10 * S, &list(2), S0, None);
         s.unsent();
         assert_eq!(s.waiting(), None);
         assert!(ids(2).iter().all(|i| !s.owns(i)));
@@ -1459,7 +1524,7 @@ mod tests {
     fn a_list_landed_in_part_has_an_order_landed_and_an_order_unanswered() {
         let mut s = ListState::default();
         assert_eq!(s.part_landed(), None);
-        s.sent(T0, &list(1), S0);
+        s.sent(T0, &list(1), S0, None);
         assert_eq!(s.part_landed(), None);
         let all = ids(1);
         // Answers but no landing: not in part.
@@ -1469,7 +1534,7 @@ mod tests {
         assert_eq!(s.part_landed(), Some((6, 2)));
         // Filled whole is a landing too.
         let mut f = ListState::default();
-        f.sent(T0, &list(1), S0);
+        f.sent(T0, &list(1), S0, None);
         assert_eq!(f.closed(&all[2], Answer::Filled), None);
         assert_eq!(f.part_landed(), Some((6, 1)));
         // Every order answered: resolved, nothing in flight.
@@ -1483,23 +1548,33 @@ mod tests {
 
     #[test]
     fn the_nearest_resting_quote_of_each_side() {
+        let left = |i: &ClientOrderId| match i.as_str() {
+            "L1-1" => 5,
+            "L1-5" => i64::MAX,
+            _ => 7,
+        };
         let mut s = ListState::default();
-        assert_eq!((s.nearest(BID), s.nearest(ASK)), (None, None));
-        s.sent(T0, &list(1), S0);
+        assert_eq!((s.nearest(BID, left), s.nearest(ASK, left)), (None, None));
+        s.sent(T0, &list(1), S0, None);
         // In flight: nothing rests.
-        assert_eq!(s.nearest(BID), None);
+        assert_eq!(s.nearest(BID, left), None);
         let all = ids(1);
         // An order accepted at another price than sent.
         s.accepted(&all[0], Some(59_320_000_000));
         for i in &all[1..] {
             s.accepted(i, None);
         }
-        assert_eq!(s.nearest(BID), Some((all[1], 59_330_000_000)));
-        assert_eq!(s.nearest(ASK), Some((all[3], 59_345_000_000)));
+        assert_eq!(s.nearest(BID, left), Some((59_330_000_000, 7)));
+        assert_eq!(s.nearest(ASK, left), Some((59_345_000_000, 7)));
         s.updated(&all[2], 59_336_000_000);
         s.updated(&all[3], 59_360_000_000);
-        assert_eq!(s.nearest(BID), Some((all[2], 59_336_000_000)));
-        assert_eq!(s.nearest(ASK), Some((all[4], 59_350_000_000)));
+        assert_eq!(s.nearest(BID, left), Some((59_336_000_000, 7)));
+        assert_eq!(s.nearest(ASK, left), Some((59_350_000_000, i64::MAX)));
+        // Two orders at one price: both are the ladder's quote there.
+        s.updated(&all[0], 59_336_000_000);
+        s.updated(&all[5], 59_350_000_000);
+        assert_eq!(s.nearest(BID, left), Some((59_336_000_000, 12)));
+        assert_eq!(s.nearest(ASK, left), Some((59_350_000_000, i64::MAX)));
     }
 
     #[test]
@@ -1524,7 +1599,7 @@ mod tests {
     fn a_list_that_lands_after_a_mass_cancel_not_sent_is_due_one_at_once() {
         let mut s = resting_list_1();
         let at = T0 + 10 * S;
-        s.sent(at, &list(2), S0);
+        s.sent(at, &list(2), S0, None);
         s.mass_cancel_sent(at + 1);
         s.cancel_unsent(&ids(1)[0]);
         assert!(land(&mut s, 2).is_some_and(|r| r.landed_any()));
@@ -1543,6 +1618,142 @@ mod tests {
         let counted = ids(1).iter().filter(|i| s.cancel_refused(i)).count();
         assert_eq!(counted, 1);
         assert!(s.uncovered());
+    }
+
+    /// List 1 rests under a mark of 0.03 SOL a side; list 2 is sent at
+    /// `T0 + 10 s`: it takes off the two far bids and places its own.
+    fn part_of_list_1_under_list_2() -> ListState {
+        let mut s = marked_list_1([30_000_000; 2]);
+        let sent = Sent {
+            mark: Some([40_000_000; 2]),
+            ..S0
+        };
+        let off = [id("L1-2"), id("L1-3")];
+        s.sent(T0 + 10 * S, &list(2)[1..3], sent, Some(&off));
+        s
+    }
+
+    #[test]
+    fn an_order_a_list_does_not_take_off_stays_and_is_the_list_s() {
+        let mut s = part_of_list_1_under_list_2();
+        assert_eq!(s.accepted(&id("L2-2"), None), None);
+        assert!(s
+            .accepted(&id("L2-3"), None)
+            .is_some_and(|r| r.landed_any()));
+        assert_eq!(s.resting(), 6);
+        for stays in ["L1-1", "L1-4", "L1-5", "L1-6", "L2-2", "L2-3"] {
+            assert!(s.owns(&id(stays)), "{stays}");
+        }
+        // The cancels of those taken off change nothing.
+        for off in ["L1-2", "L1-3"] {
+            assert!(!s.owns(&id(off)), "{off}");
+            assert_eq!(s.closed(&id(off), Answer::Canceled), None);
+        }
+        assert_eq!(act_at(&s, T0 + 20 * S, S0.centre), Act::None);
+        // One that stays closed by no fill: a list.
+        s.closed(&id("L1-5"), Answer::Canceled);
+        assert_eq!(
+            act_at(&s, T0 + 20 * S, S0.centre),
+            Act::Send(Trigger::Closed)
+        );
+    }
+
+    #[test]
+    fn a_fill_of_an_order_that_stays_counts_for_the_ladder_that_rests_in_the_end() {
+        const HALF: i64 = 10_000_000;
+        let taken = |s: &ListState| s.since_last(S0.centre).map(|(_, taken)| taken);
+        // Before the send: list 1's alone.
+        let mut before = marked_list_1([30_000_000; 2]);
+        assert_eq!(
+            before.fill_booked(&id("L1-4"), HALF),
+            Some((ASK, HALF, 30_000_000))
+        );
+        // In flight: of both, the line list 2's.
+        let mut s = part_of_list_1_under_list_2();
+        assert_eq!(
+            s.fill_booked(&id("L1-4"), HALF),
+            Some((ASK, HALF, 40_000_000))
+        );
+        // One it takes off: list 1's alone.
+        assert_eq!(
+            s.fill_booked(&id("L1-2"), HALF),
+            Some((BID, HALF, 30_000_000))
+        );
+        assert_eq!(taken(&s), Some([HALF, HALF]));
+        // List 2 lands: what was taken from the order that stays is its own.
+        s.accepted(&id("L2-2"), None);
+        s.accepted(&id("L2-3"), None);
+        assert_eq!(taken(&s), Some([0, HALF]));
+        // Refused whole: list 1's count holds both.
+        let mut s = part_of_list_1_under_list_2();
+        s.fill_booked(&id("L1-4"), HALF);
+        s.fill_booked(&id("L1-2"), HALF);
+        s.closed(&id("L2-2"), Answer::Rejected);
+        s.closed(&id("L2-3"), Answer::Rejected);
+        assert_eq!(s.resting(), 6);
+        assert_eq!(taken(&s), Some([HALF, HALF]));
+    }
+
+    #[test]
+    fn a_list_may_keep_orders_unless_what_rests_is_in_doubt() {
+        let open: HashSet<ClientOrderId> = ids(1).into_iter().collect();
+        assert!(resting_list_1().may_keep(&open));
+        // The node holds one more open, or another one.
+        let mut more = open.clone();
+        more.insert(id("STRAY"));
+        assert!(!resting_list_1().may_keep(&more));
+        more.remove(&id("L1-1"));
+        assert!(!resting_list_1().may_keep(&more));
+        // A mass cancel covers what rests, or was not sent.
+        let mut s = resting_list_1();
+        s.mass_cancel_sent(T0 + 10 * S);
+        assert!(!s.may_keep(&open));
+        s.cancel_unsent(&id("L1-1"));
+        s.cancel_refused(&id("L1-1"));
+        assert!(s.mass_cancel_unsent() && !s.may_keep(&open));
+        // The last list was refused, until one lands.
+        let mut s = resting_list_1();
+        s.sent(T0 + 10 * S, &list(2), S0, None);
+        for i in &ids(2) {
+            s.closed(i, Answer::Rejected);
+        }
+        assert!(!s.may_keep(&open));
+        s.sent(T0 + 20 * S, &list(3), S0, None);
+        assert!(land(&mut s, 3).is_some_and(|r| r.landed_any()));
+        assert!(s.may_keep(&ids(3).into_iter().collect()));
+    }
+
+    #[test]
+    fn a_ladder_that_stands_is_the_new_list_s_with_nothing_counted() {
+        let mut s = marked_list_1([30_000_000; 2]);
+        s.fill_booked(&id("L1-4"), 10_000_000);
+        let moved = S0.centre + 2 * STEP;
+        assert_eq!(act_at(&s, T0 + 10 * S, moved), Act::Send(Trigger::Centre));
+        s.stands(Sent {
+            centre: moved,
+            mark: Some([20_000_000; 2]),
+            ..S0
+        });
+        assert_eq!(act_at(&s, T0 + 10 * S, moved), Act::None);
+        assert_eq!(s.since_last(moved), Some((0, [0, 0])));
+        assert_eq!((s.resting(), s.waiting()), (6, None));
+    }
+
+    #[test]
+    fn the_resting_orders_are_bids_then_asks_nearest_first_with_what_each_has_left() {
+        let mut s = resting_list_1();
+        s.closed(&id("L1-2"), Answer::Filled);
+        let left = |i: &ClientOrderId| if *i == id("L1-4") { 5 } else { 7 };
+        let shown: Vec<_> = s
+            .orders(left)
+            .iter()
+            .map(|r| (r.id.to_string(), r.side, r.price, r.left))
+            .collect();
+        let of = |n: usize, left: i64| {
+            let q = quotes()[n - 1];
+            (format!("L1-{n}"), q.side, q.price, left)
+        };
+        assert_eq!(shown, [of(1, 7), of(3, 7), of(4, 5), of(5, 7), of(6, 7)]);
     }
 
     #[test]

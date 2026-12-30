@@ -300,10 +300,11 @@ config's.
 **Mark.** The version in force's `requote_taken`, a number of orders
 (absent: none; the table has none), taken to the nearest 1/10 000 and at most
 32. Refused: not finite, < 0. A list decided under one has a mark per side:
-the sizes of that many of the side's quotes, nearest first, the last one in
-part, rounded down to the nano-SOL; all of them when it has no more. What is
-taken from a side of a list: the quantity of the fills booked of its orders,
-partial or whole. The side has reached its mark when something was taken from
+what rests at that many of the side's prices once the list has landed, nearest
+first, the last one in part, rounded down to the nano-SOL; all of it when it
+has no more. What is taken from a side of a list: the quantity of the fills
+booked since its send of its orders, those that stay under it included, partial
+or whole. The side has reached its mark when something was taken from
 it, and that is the mark or more or none of its orders rests.
 
 **Price range.** The version in force's `range`: `min` and `max` in USD, each
@@ -407,20 +408,45 @@ those in force, of one version, which is the one Price range read:
      of the resting ladder closed by no fill since L was sent (`closed`); a
      side of L has reached its mark (`taken`).
 
-**A list**: its quotes, bids then asks, nearest first, each a LIMIT GTC
-post-only order of its size at its price, in one `submit_order_list` with
-`params = {"deriverse_mass_replace": true}` (the root README, "Replacing a
-ladder"). A `ladder` event is written per list decided, before its send.
+**Orders that stay.** In `run`, a list decided under a `requote_taken` in
+force leaves on the book what is already right. By side, at the price of each
+quote left, q its size and r what the resting ladder's orders at that price
+have left, together:
+
+- no order there, or r > q: the quote is placed, and those orders come off;
+- else those orders stay, and q − r floored to a multiple of z is placed
+  behind them when it is at least max(z_min, m) at that price, else nothing.
+
+An order of the resting ladder at no quote's price comes off. The list places
+the first and names the orders that come off. It keeps no order (the resting
+ladder comes off whole and every quote is placed) without a `requote_taken` in
+force, and when: no order would stay; a side would take off more orders than
+it places; more than 32 orders would rest; the last list resolved with no
+order landed; a mass cancel covers an order of the resting ladder, or the last
+one was not sent; the orders the node holds open on the instrument, whoever
+placed them, are not the resting ladder's. A list that would place nothing is
+not sent: L is that list from its decision on, with nothing closed or taken
+since, and the gap still runs from the last one sent.
+
+**A list**: the quotes it places, bids then asks, nearest first, each a LIMIT
+GTC post-only order of its size at its price, in one `submit_order_list` with
+`params = {"deriverse_mass_replace": true}`, and, when it keeps an order,
+`"deriverse_take_off"`: the client order ids of the orders that come off (the
+root README, "Replacing a ladder"). A `ladder` event is written per list
+decided, before its send.
 
 **List state.** A list is in flight from its send until each of its orders
 has an answer: `OrderAccepted`, `OrderRejected`, `OrderDenied`,
 `OrderCanceled`, `OrderExpired`, or a fill that closes it. An order of the
 list in flight that is accepted, or filled whole, lands; at the list's first
-landing, the orders resting at its send leave the resting ladder. The
+landing, the orders it takes off leave the resting ladder, and those that stay
+are its orders too. The
 resting ladder: the orders landed and not closed (filled whole, canceled,
 rejected, expired), each at its accepted price, moved by `OrderUpdated`.
 Every fill booked (Inventory), partial or whole, of any order, counts as a
-close: toward the list in flight when there is one, else at once. A list
+close: toward the list in flight when there is one, else at once. What is
+taken from an order that stays under the list in flight counts for that list
+once it lands, else for L. A list
 resolved with an order landed is the one the resting ladder comes from, and
 the closes counted are its own orders' and the fills booked since its send;
 a list resolved with none leaves the resting ladder and L as they were and
@@ -465,7 +491,8 @@ order of a list that lands after the stop's mass cancel is open and uncovered,
 and the exit sends another.
 
 **Basis observation.** In `run`, the strategy's live order of a side (Basis
-and fair value) is the side's nearest order of the resting ladder.
+and fair value) is every order of the resting ladder at the side's nearest
+price, taken as one: its leaves quantity is their sum.
 
 **Dry-run.** I = T and no balance cap; each list is taken as resting whole at
 once and each mass cancel as answered at once; nothing is sent; a `ladder`
@@ -548,7 +575,9 @@ working directory, holding:
   `ask` in SOL, capped), and `quotes`, `dropped`, `crossing` and `withheld`,
   each a list of `{side, level, price, size}`, `level` the first level of its
   side at the count drawn (Ladder mode, a decision, step 2) whose grid price
-  is the quote's), per fill booked of an order of a list with a mark (`taken`:
+  is the quote's; `orders`: `bid` and `ask`, each the orders that `stayed`, the
+  quotes `filled_up` (placed behind one that stays) and `new` (placed where none
+  stays), and the orders `canceled`), per fill booked of an order of a list with a mark (`taken`:
   `side`, `taken` from it so far and its `mark`, SOL), per change of the ladder's refusal
   (`no_ladder`: `reason`), per steer version (`steer`: `seq`, `bid`, `ask`,
   each side's five numbers, budgets in USDC and SOL, the `requote_steps` and
@@ -731,8 +760,8 @@ venue's; `DrawError` `TooManyQuotes(sum)`, `Tilt(t)`, `Levels { near, far }`,
 `shares(budget, n, tilt)`, its formulas; `check_numbers(bid, ask)`, its
 refusals that precede the levels.
 
-**Ladder mode** (the library's modules `ladder_mode`, `ladder_list`, `range`,
-`stop_after` and `steer`; Ladder mode, above): `ladder_mode::draw_ladder(&Inputs) -> Drawing`
+**Ladder mode** (the library's modules `ladder_mode`, `ladder_list`, `keep`,
+`range`, `stop_after` and `steer`; Ladder mode, above): `ladder_mode::draw_ladder(&Inputs) -> Drawing`
 (a decision's steps 1 to 3; `Inputs { centre, venue_bid, venue_ask,
 venue_bid_size, venue_ask_size, own_bid, own_ask, inventory, band, balances,
 left, numbers }`, `left` what each side may rest, `Drawing { centre, step, budgets, counts,
@@ -740,7 +769,8 @@ quotes, dropped, crossing, withheld, error }`), `caps`, `funds_one` (whether a
 budget funds one quote of a side), `nearest`, `withhold`,
 `level_of`, `grid_index` and `ladder_line` (the `ladder` event);
 `ladder_list::ListState` (List state; `act` gives step 5's `Act`: `None`,
-`MassCancel` or `Send(Trigger)`); `range::Range`, `range::Lines` (near and
+`MassCancel` or `Send(Trigger)`); `keep::partial` and `keep::whole` (Orders
+that stay, and a list that keeps none); `range::Range`, `range::Lines` (near and
 resume) and `range::RangePause` (`judge`: Price range); `stop_after::StopAfter`
 (the amounts and their id), `stop_after::Tally` (the count: `take`, `fill`,
 `left`, `judge`, `line`), `stop_after::count_file` and `stop_after::saved` (its
@@ -775,7 +805,8 @@ and `config::LadderConfig` (the table, validated).
 
 With a `[ladder]` table (Ladder mode):
 
-10. A list holds 1 to 32 quotes; at most one list is in flight; no list is
+10. A list places 1 to 32 orders and leaves at most 32 on the book; at most
+    one list is in flight; no list is
     sent while a suspension holds, during the exit, or within its gap (A
     decision, step 5) of the last list or mass cancel. No mass cancel waits
     longer than the config's `min_action_gap_ms`, but the exit's over an
@@ -785,7 +816,8 @@ With a `[ladder]` table (Ladder mode):
     fill booked after a list is sent makes the next decision outside the
     action gap send a list drawn on I after the fill; when the resting
     ladder's list has a mark, only a fill that brings a side to its mark, or
-    leaves one resting more than it may or able to take I outside, does.
+    leaves one resting more than it may or able to take I outside, does, and
+    no list is sent that would place nothing (Orders that stay).
     While a side that rests, filled whole, would take I outside, that gap is
     at most the config's.
 12. In `run`, at the decision that sends a list, each of its sides is at

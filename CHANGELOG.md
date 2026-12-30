@@ -50,6 +50,7 @@
   instrument that listing no longer held was still answered.
 - **An order whose cancel or replace this process saw refused is not warned of at `connect`** as in
   flight with no ledger entry.
+- **`drv-setup keygen` creates the key file's folder** when it does not exist.
 - **Line separators and bidirectional format characters in the endpoint's text are escaped**, as
   control characters are, in errors, reject reasons and log lines.
 

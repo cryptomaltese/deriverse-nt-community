@@ -54,6 +54,25 @@ async fn ata_balance(rpc: &DeriverseRpcClient, ata: &Pubkey) -> anyhow::Result<O
     }
 }
 
+/// Writes `text` to a new file at `path` that its owner alone can read,
+/// and first makes the directories of `path` that do not exist, their
+/// owner's alone too. `Err` when the file exists.
+fn write_key_file(path: &Path, text: &str) -> std::io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
+    if let Some(dir) = path.parent() {
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)?;
+    }
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?
+        .write_all(text.as_bytes())
+}
+
 /// The slot a first deposit derives its lookup table from: the one before
 /// `slot`. `Err` for slot 0, and for a slot the instruction's `u32` does not
 /// hold.
@@ -93,15 +112,8 @@ async fn main() -> anyhow::Result<()> {
             file_bytes.extend_from_slice(&seed);
             file_bytes.extend_from_slice(&key.verifying_key().to_bytes());
             let json = serde_json::to_string(&file_bytes)?;
-            {
-                use std::os::unix::fs::OpenOptionsExt as _;
-                let mut f = std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .mode(0o600)
-                    .open(keypair_path)?;
-                f.write_all(json.as_bytes())?;
-            }
+            write_key_file(Path::new(keypair_path), &json)
+                .map_err(|e| anyhow::anyhow!("{keypair_path}: {e}"))?;
             println!("pubkey: {}", signer_pubkey(&key));
         }
         "check" => {
@@ -228,7 +240,27 @@ async fn main() -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::lut_slot;
+    use super::{lut_slot, write_key_file};
+
+    /// `keygen` makes the missing directories of its path, keeps an
+    /// existing file, and leaves the key to its owner alone.
+    #[test]
+    fn a_key_file_is_written_into_directories_it_makes_and_never_over_another() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = std::env::temp_dir().join(format!("drv-setup-keygen-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let path = root.join("config/deriverse/hot.json");
+        write_key_file(&path, "[1]").expect("written");
+        assert_eq!(std::fs::read_to_string(&path).expect("read"), "[1]");
+        let mode = |p: &std::path::Path| {
+            std::fs::metadata(p).expect("metadata").permissions().mode() & 0o777
+        };
+        assert_eq!(mode(&path), 0o600);
+        assert_eq!(mode(path.parent().expect("directory")), 0o700);
+        assert!(write_key_file(&path, "[2]").is_err());
+        assert_eq!(std::fs::read_to_string(&path).expect("read"), "[1]");
+        std::fs::remove_dir_all(&root).expect("removed");
+    }
 
     /// Slot 0 has none before it, and the instruction holds a `u32`: the
     /// subtraction overflowed on the first and the cast wrapped past the

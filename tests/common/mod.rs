@@ -54,8 +54,8 @@ use bytemuck::Zeroable;
 use drv_models::constants::nulls::NULL_ORDER;
 use drv_models::instruction_data::NewSpotOrderData;
 use drv_models::log::{
-    log_type, SpotMassCancelReport, SpotNewOrderReport, SpotPlaceMassCancelReport,
-    SpotPlaceOrderReport,
+    log_type, SpotMassCancelReport, SpotNewOrderReport, SpotOrderCancelReport,
+    SpotPlaceMassCancelReport, SpotPlaceOrderReport,
 };
 use drv_models::new_types::client::ClientId;
 use drv_models::new_types::instrument::InstrId;
@@ -1150,6 +1150,51 @@ pub fn mass_replace_lines(
         };
         reports.push(bytemuck::bytes_of(&line).to_vec());
     }
+    reports.extend(placed_reports(client_id, instr_id, placed, &mut next));
+    let reports: Vec<&[u8]> = reports.iter().map(Vec::as_slice).collect();
+    program_data_lines(&reports)
+}
+
+/// The lines of a landed `SpotQuotesReplaceV2` without `MassCancel`, which
+/// names orders: one tag-13 line per `removed` `(order_id, side, qty)`, then
+/// `placed` as [`mass_replace_lines`] has them.
+#[must_use]
+pub fn partial_replace_lines(
+    client_id: u32,
+    instr_id: u32,
+    removed: &[(i64, u8, i64)],
+    placed: &[(i64, u8, i64, i64)],
+    seq_no: i64,
+) -> Vec<String> {
+    let mut seq = seq_no..;
+    let mut next = || seq.next().expect("seq_no");
+    let mut reports = Vec::new();
+    for &(order_id, side, qty) in removed {
+        let line = SpotOrderCancelReport {
+            tag: log_type::SPOT_ORDER_CANCEL,
+            side,
+            client_id: ClientId(client_id),
+            order_id,
+            qty,
+            seq_no: next(),
+            instr_id: InstrId(instr_id),
+            ..Default::default()
+        };
+        reports.push(bytemuck::bytes_of(&line).to_vec());
+    }
+    reports.extend(placed_reports(client_id, instr_id, placed, &mut next));
+    let reports: Vec<&[u8]> = reports.iter().map(Vec::as_slice).collect();
+    program_data_lines(&reports)
+}
+
+/// A tag-10 and a tag-12 report per `placed`, [`mass_replace_lines`]'s.
+fn placed_reports(
+    client_id: u32,
+    instr_id: u32,
+    placed: &[(i64, u8, i64, i64)],
+    next: &mut impl FnMut() -> i64,
+) -> Vec<Vec<u8>> {
+    let mut reports = Vec::new();
     for &(order_id, side, qty, price) in placed {
         let place = SpotPlaceOrderReport {
             tag: log_type::SPOT_PLACE_ORDER,
@@ -1174,8 +1219,7 @@ pub fn mass_replace_lines(
         reports.push(bytemuck::bytes_of(&place).to_vec());
         reports.push(bytemuck::bytes_of(&new).to_vec());
     }
-    let reports: Vec<&[u8]> = reports.iter().map(Vec::as_slice).collect();
-    program_data_lines(&reports)
+    reports
 }
 
 /// A `ClientPrimary` account (`PROGRAM_VERSION`) with header id 65, the

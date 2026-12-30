@@ -525,6 +525,50 @@ fn spot_mass_replace_takes_1_to_32_quotes_of_side_0_or_1() {
     assert_eq!(thirty_two.data.len(), 32 + 8 * 32);
 }
 
+/// A partial replace is the mass replace's instruction without its
+/// `MassCancel` flag, then one little-endian `i64` per quote: the venue order
+/// id it takes off, 0 for none.
+#[test]
+fn spot_partial_replace_is_the_mass_replace_unflagged_with_the_old_ids_after_the_quotes() {
+    use drv_models::instruction_data::SpotQuotesReplaceDataV2;
+    use drv_models::state::types::quote_status_v2::QuotesFlag;
+    let g = goldens();
+    let ctx = fixture_ctx(&g);
+    let b = builder(&ctx);
+    let mass = b.spot_mass_replace_ix(0, &four_quotes()).unwrap();
+    let old_ids = [700_i64, 0, 701, 0];
+    let partial = b
+        .spot_partial_replace_ix(0, &four_quotes(), &old_ids)
+        .unwrap();
+    assert_eq!(partial.program_id, mass.program_id);
+    assert_eq!(partial.accounts, mass.accounts);
+    assert_eq!(partial.data.len(), 64 + 4 * 8);
+    let head: SpotQuotesReplaceDataV2 = bytemuck::pod_read_unaligned(&partial.data[..32]);
+    assert!(!head.config.get_flag(QuotesFlag::MassCancel));
+    assert!(!head.config.get_flag(QuotesFlag::BailOnOrderNotFound));
+    // Byte 3 is the flags'; every other byte up to the ids is the same.
+    let mut unflagged = mass.data.clone();
+    unflagged[3] = 0;
+    assert_eq!(partial.data[..64], unflagged[..]);
+    let (ids, rest) = partial.data[64..].as_chunks::<8>();
+    let ids: Vec<i64> = ids.iter().map(|id| i64::from_le_bytes(*id)).collect();
+    assert_eq!((ids.as_slice(), rest), (&old_ids[..], &[][..]));
+}
+
+#[test]
+fn spot_partial_replace_takes_one_old_id_per_quote() {
+    let g = goldens();
+    let ctx = fixture_ctx(&g);
+    let b = builder(&ctx);
+    assert!(b
+        .spot_partial_replace_ix(0, &four_quotes(), &[700, 0, 701])
+        .is_err());
+    assert!(b
+        .spot_partial_replace_ix(0, &four_quotes(), &[700, 0, 701, 0, 0])
+        .is_err());
+    assert!(b.spot_partial_replace_ix(0, &[], &[]).is_err());
+}
+
 #[test]
 fn spot_mass_replace_accounts_are_new_spot_order_s() {
     let g = goldens();

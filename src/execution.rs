@@ -84,7 +84,8 @@
 //! than 12, two naming one entry; a trigger price; no entry, or its order
 //! absent from the cache or closed (`DERIVERSE_NOT_RESTING`); an entry
 //! whose instrument is outside the directory; a member of an
-//! open replace or of a reservation ([`DERIVERSE_MODIFY_IN_FLIGHT`]); a new quantity at or below
+//! open replace or of a reservation, or an entry of an instrument with an open
+//! or reserved mass replace ([`DERIVERSE_MODIFY_IN_FLIGHT`]); a new quantity at or below
 //! the filled one; post-only and plain members together, read only when no
 //! member is denied before it. A member a
 //! per-member row denies denies the batch, the others `DERIVERSE_NO_MODIFY:
@@ -1102,7 +1103,8 @@ pub fn apply(
 
     out.effects.extend(own_key.map(Effect::Accepted));
     out.placed = place.map(|p| ((p.instr_id.0, p.order_id), p.qty));
-    // A mass replace's tag-17 lines are a mass cancel's of the ledger.
+    // A mass replace's tag-13 and tag-17 lines are a cancel's and a mass
+    // cancel's of the ledger.
     let of_ledger = matches!(role, Role::Cancel | Role::MassReplace(_));
     // A replace's members, and whether its lines are its first row's.
     let mut quotes = match &role {
@@ -2135,8 +2137,9 @@ pub const DERIVERSE_EXPIRED: &str = "DERIVERSE_EXPIRED";
 /// `DERIVERSE_NO_MODIFY: <detail>`: a modify the venue's quote replace
 /// cannot carry (spec §1.9 Replace, the deny rows).
 pub const DERIVERSE_NO_MODIFY: &str = "DERIVERSE_NO_MODIFY";
-/// A modify of an order that is a member of an open replace (spec §1.9
-/// Replace): retry after that replace's outcome.
+/// A modify of an order that is a member of an open replace, or whose
+/// instrument has a mass replace unanswered (spec §1.9 Replace): retry after
+/// that outcome.
 pub const DERIVERSE_MODIFY_IN_FLIGHT: &str = "DERIVERSE_MODIFY_IN_FLIGHT";
 
 /// `err`, a transaction error (compact JSON), is venue error `code` raised
@@ -2644,6 +2647,30 @@ fn is_mass_replace(params: Option<&Params>) -> bool {
     params.is_some_and(|p| p.get_bool(MASS_REPLACE_PARAM) == Some(true))
 }
 
+/// The `submit_order_list` parameter that names, by `ClientOrderId`, the
+/// orders a mass replace takes off, every other order staying (spec §1.9
+/// Mass replace).
+const TAKE_OFF_PARAM: &str = "deriverse_take_off";
+
+/// The orders `params` name under [`TAKE_OFF_PARAM`]: `Ok(None)` without
+/// it; `Err` when it holds anything but an array of distinct ids.
+fn take_off_ids(params: Option<&Params>) -> Result<Option<Vec<ClientOrderId>>, ()> {
+    let Some(value) = params.and_then(|p| p.get(TAKE_OFF_PARAM)) else {
+        return Ok(None);
+    };
+    let ids: Option<Vec<ClientOrderId>> = value.as_array().and_then(|ids| {
+        ids.iter()
+            .map(|id| ClientOrderId::new_checked(id.as_str()?).ok())
+            .collect()
+    });
+    let ids = ids.ok_or(())?;
+    let distinct: HashSet<&ClientOrderId> = ids.iter().collect();
+    if distinct.len() < ids.len() {
+        return Err(());
+    }
+    Ok(Some(ids))
+}
+
 /// One order of a mass replace and its quote.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct Listed {
@@ -2659,6 +2686,9 @@ struct MassReplace {
     instr_id: u32,
     /// In quote order.
     orders: Vec<Listed>,
+    /// The venue order id each quote takes off, in quote order, 0 for none;
+    /// `None`: every order of the client on the instrument goes.
+    take_off: Option<Vec<i64>>,
 }
 
 impl fmt::Display for MassReplace {
@@ -2859,14 +2889,15 @@ struct Resting {
     marked: BTreeSet<u32>,
     /// The entries a replace's command reserved and whose ledger entry is
     /// not inserted yet (spec §1.9 Replace, the reservation): a modify of
-    /// one is denied in flight. The check and the reservation are one step
+    /// one is denied in flight, a list on its instrument is denied. The check
+    /// and the reservation are one step
     /// under this lock; the ledger entry cannot exist before the
     /// transaction's signature does.
     reserved: BTreeSet<OrderKey>,
     /// The instruments a mass replace reserved and whose ledger entry is not
     /// inserted yet (spec §1.9 Mass replace, the reservation): a list on one
-    /// is denied. The check and the reservation are one step under this
-    /// lock.
+    /// is denied, and a modify of an entry of one. The check and the
+    /// reservation are one step under this lock.
     reserved_instruments: BTreeSet<u32>,
 }
 
@@ -3423,10 +3454,16 @@ impl Runner {
     /// that.
     async fn run_mass_replace(self, replace: MassReplace, reservation: Reservation) {
         let quotes: Vec<PackedQuote> = replace.orders.iter().map(|o| o.quote).collect();
-        let sent = match self
-            .builder()
-            .spot_mass_replace_ix(replace.instr_id, &quotes)
-        {
+        let ix = match &replace.take_off {
+            None => self
+                .builder()
+                .spot_mass_replace_ix(replace.instr_id, &quotes),
+            Some(old_ids) => {
+                self.builder()
+                    .spot_partial_replace_ix(replace.instr_id, &quotes, old_ids)
+            }
+        };
+        let sent = match ix {
             Ok(ix) => {
                 let op = Operation::MassReplace(replace.clone());
                 self.send(&op, ix, replace.instr_id, None, Some(reservation))
@@ -4813,7 +4850,8 @@ impl Runner {
         let open = self.open_placement(&resting.submits, instr_id);
         // The old orders of the open replaces: their own take-off lines
         // take them off (spec §1.9 Re-base, the deferral); every entry of an
-        // instrument with an open mass replace, whose tag-17 lines do.
+        // instrument with an open mass replace, whose lines take off those it
+        // does not leave.
         let mut deferred: Vec<OrderKey> = open_replaces(&self.ledger, &self.anomalies)
             .into_iter()
             .flat_map(|r| r.members.into_iter().map(|m| m.old))
@@ -6231,6 +6269,13 @@ impl DeriverseExecutionClient {
             .into_iter()
             .flat_map(|r| r.members.into_iter().map(|m| m.order.client_order_id))
             .collect();
+        // Or any entry of an instrument with a mass replace unanswered: the
+        // replace could land first and leave an order the list names on the
+        // book, under another venue order id.
+        let listed = entry_instruments.iter().any(|instr_id| {
+            resting.reserved_instruments.contains(instr_id)
+                || open_mass_replace(&self.ledger, &self.anomalies, *instr_id)
+        });
         let mut reasons = Vec::new();
         let mut members = Vec::new();
         let mut quotes = Vec::new();
@@ -6244,7 +6289,8 @@ impl DeriverseExecutionClient {
                 _ if m.trigger_price.is_some() => Some(no("trigger price")),
                 (Some(_), None, Some(_)) => Some(no("instrument outside the directory")),
                 (Some((key, _)), Some(_), Some(_))
-                    if in_flight.contains(&m.client_order_id)
+                    if listed
+                        || in_flight.contains(&m.client_order_id)
                         || resting.reserved.contains(&key) =>
                 {
                     Some(DERIVERSE_MODIFY_IN_FLIGHT.to_owned())
@@ -6319,7 +6365,7 @@ impl DeriverseExecutionClient {
     /// `OrderDenied` per order. Else `OrderSubmitted` per order, in list
     /// order, and the task of one mass replace transaction, one quote per
     /// order: side 0 first, each side in list order. Rows 1 to 5 read the
-    /// orders and the directory; rows 6 and 7 and the reservation of the
+    /// orders and the directory; rows 6 to 8 and the reservation of the
     /// instrument are one step under the `resting` lock.
     fn mass_replace(&self, cmd: &SubmitOrderList, orders: Vec<OrderAny>) {
         let deny = |reasons: Vec<String>| {
@@ -6347,6 +6393,17 @@ impl DeriverseExecutionClient {
         if orders.len() > MASS_REPLACE_MAX {
             return deny(every(list(&format!("more than {MASS_REPLACE_MAX} orders"))));
         }
+        let Ok(take_off) = take_off_ids(cmd.params.as_ref()) else {
+            return deny(every(list(&format!(
+                "{TAKE_OFF_PARAM} is not an array of distinct client order ids"
+            ))));
+        };
+        // Each with the venue order id of the cache's order of that id.
+        let take_off: Option<Vec<(ClientOrderId, Option<VenueOrderId>)>> = take_off.map(|ids| {
+            ids.into_iter()
+                .map(|id| (id, self.cached_venue_order_id(Some(id))))
+                .collect()
+        });
         let mut reasons = Vec::new();
         let mut admitted = Vec::new();
         for order in &orders {
@@ -6405,7 +6462,8 @@ impl DeriverseExecutionClient {
         let instr_id = admitted.first().map_or(0, |(_, instr_id, _)| *instr_id);
         let verdict = {
             let mut resting = self.resting.lock().expect("resting lock");
-            self.admit_mass_replace(&mut resting, cmd.command_id, instr_id, quoted)
+            let take_off = take_off.as_deref();
+            self.admit_mass_replace(&mut resting, cmd.command_id, instr_id, quoted, take_off)
         };
         match verdict {
             Ok((replace, reservation, transport)) => {
@@ -6420,17 +6478,21 @@ impl DeriverseExecutionClient {
         }
     }
 
-    /// Rows 6 and 7 of a mass replace's deny rows (spec §1.9 Mass replace)
+    /// Rows 6 to 8 of a mass replace's deny rows (spec §1.9 Mass replace)
     /// on instrument `instr_id`, over `admitted`, its orders and their
-    /// quotes in quote order; read under the `resting` lock the caller
-    /// holds. `Ok`: the mass replace, the reservation of its instrument, made
-    /// here, and the transport. `Err`: the reason of every order.
+    /// quotes in quote order, and `take_off`, the orders the list names to
+    /// take off, each with its cached venue order id; read under the
+    /// `resting` lock the caller holds. A name that is no entry of the
+    /// instrument takes nothing off. `Ok`: the mass replace, the reservation
+    /// of its instrument, made here, and the transport. `Err`: the reason of
+    /// every order.
     fn admit_mass_replace(
         &self,
         resting: &mut Resting,
         command_id: UUID4,
         instr_id: u32,
         admitted: Vec<(OrderAny, PackedQuote)>,
+        take_off: Option<&[(ClientOrderId, Option<VenueOrderId>)]>,
     ) -> Result<(MassReplace, Reservation, Arc<Transport>), String> {
         let list = |detail: &str| {
             OrderDeniedReason::UnsupportedOrderList {
@@ -6451,7 +6513,9 @@ impl DeriverseExecutionClient {
             &resting.submits,
             instr_id,
         );
-        if open || resting.reserved_instruments.contains(&instr_id) {
+        // A replace reserves its entries until its ledger entry is inserted.
+        let replacing = resting.reserved.iter().any(|key| key.0 == instr_id);
+        if open || replacing || resting.reserved_instruments.contains(&instr_id) {
             return Err(list("a placement open on the instrument"));
         }
         let entries = resting
@@ -6460,10 +6524,38 @@ impl DeriverseExecutionClient {
             .keys()
             .filter(|(i, _)| *i == instr_id)
             .count();
-        if entries > MASS_REPLACE_MAX {
+        // The entries named, each with its side.
+        let named: Option<Vec<(OrderKey, u8)>> = take_off.map(|names| {
+            names
+                .iter()
+                .filter_map(|(id, cached)| resting.entry_named(None, *cached, Some(*id)))
+                .filter(|key| key.0 == instr_id)
+                .filter_map(|key| Some((key, resting.table.entries.get(&key)?.side)))
+                .collect()
+        });
+        // What the list takes off when it names none, what rests after it
+        // when it names some: a later mass replace has to take it off.
+        let most = named
+            .as_ref()
+            .map_or(entries, |n| entries - n.len() + admitted.len());
+        if most > MASS_REPLACE_MAX {
             return Err(list(&format!(
                 "more than {MASS_REPLACE_MAX} orders resting"
             )));
+        }
+        // A quote takes off an order of its own side: the first named with
+        // the side's first quote, and so on.
+        let mut old_ids = named.as_ref().map(|_| vec![0_i64; admitted.len()]);
+        if let (Some(named), Some(old_ids)) = (&named, &mut old_ids) {
+            for side in [0, 1] {
+                let mut quotes = (0..admitted.len()).filter(|&i| admitted[i].1.side == side);
+                for (key, _) in named.iter().filter(|(_, s)| *s == side) {
+                    let Some(quote) = quotes.next() else {
+                        return Err(list("more orders to take off than to place on a side"));
+                    };
+                    old_ids[quote] = key.1;
+                }
+            }
         }
         resting.reserved_instruments.insert(instr_id);
         let reservation = Reservation {
@@ -6481,6 +6573,7 @@ impl DeriverseExecutionClient {
                     quote: *quote,
                 })
                 .collect(),
+            take_off: old_ids,
         };
         Ok((replace, reservation, Arc::clone(transport)))
     }

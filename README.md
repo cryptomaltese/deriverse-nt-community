@@ -362,8 +362,16 @@ refuses the list, the new orders get `OrderRejected` and the old ones stay.
 
 - **It takes off everything the wallet has on that instrument**, orders placed by
   another process included.
-- **Send one list at a time.** A list is denied while an order, a replace or
-  another list on the instrument is unanswered.
+- **To keep some orders, name the ones to take off**: add
+  `"deriverse_take_off": ["O-1", "O-2"]`, their client order ids, and every other
+  order stays on the book with its place in the queue. The list must place at
+  least as many orders on a side as it takes off there. A named order that has
+  just filled is skipped, and the rest of the list goes through.
+- **Send one list at a time.** A list is denied while another list, a replace or
+  an order already sent on the instrument is unanswered, and a replace is denied
+  `DERIVERSE_MODIFY_IN_FLIGHT` while a list is.
+- **Do not send a list right after a new order**, in the same callback: the order
+  can land after the list and rest beside it. Wait for the order's answer.
 - **The node's risk engine can deny a list the venue would accept**: it does not
   count the balance that the old orders free. Size each list to at most half of
   each balance, or set `bypass` in `LiveRiskEngineConfig`, which turns off all

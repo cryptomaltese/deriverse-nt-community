@@ -10,6 +10,10 @@
   public mainnet endpoint; `None` turns it off, and `fallback_api_key_path` names the key of one of
   your own. New orders and replacements never go there. Once a read of `rpc_url` failed or stayed
   silent as long, the status of any transaction is read at both.
+- **A ladder can be replaced in part.** `submit_order_list` with `deriverse_mass_replace` takes a second
+  parameter, `deriverse_take_off`: the client order ids of the orders to take off. Every other order
+  stays and keeps its place in the queue. It is one transaction, as without it.
+  `TxBuilder::spot_partial_replace_ix` is its instruction.
 - **`examples/quoter`: the steer file takes `requote_taken`**, how much of a side must be taken
   before the ladder is placed again, counted in orders from the nearest: 0 is any fill, 0.5 half
   of the nearest order, 2 the two nearest. Partial fills add up. Under it the steer file's
@@ -33,6 +37,11 @@
   deposit), and a signature status answered without its row that the node does not know the
   transaction. A subscribe reply with neither an id nor an error is logged as a refused
   subscription; it was sent again every 5 s with nothing logged.
+- **A replace and a list on one instrument are not sent together.** A list was admitted while a
+  `modify_order` waited for its blockhash, and a `modify_order` while a list was unanswered. When the
+  replace landed first, an order named in `deriverse_take_off` stayed on the book under its new venue
+  order id. The later command is now denied: a list as with any unanswered replace, a replace
+  `DERIVERSE_MODIFY_IN_FLIGHT`.
 - **`examples/quoter`: an exit sends its mass cancel again.** A mass cancel refused, or lost, at a
   stop, at the start of `run --cancel-resting` or under `cancel-all` was not sent again: the
   command waited its time out and ended with the orders on the book. An order still open 5 s after

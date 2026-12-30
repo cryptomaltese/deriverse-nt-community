@@ -108,11 +108,11 @@ use drv_models::state::types::{AssetRecord, AssetType, CappedI64};
 use common::{
     account_id, blockhash, capture_logs, captured_logs, client_primary_bytes, confirmed_status,
     drain, eventually, fixture_logs, instr0_pubkey, instr_snapshot_with_tob, mass_replace_lines,
-    order_account_addresses, program_data_lines, script_order_state, script_order_state_row_kept,
-    sent_blockhash, sent_instructions, sent_new_spot_order, signing_key, spot_client_infos_bytes,
-    test_client, test_client_hinted, test_client_with, token_account, trader_id, tx_signature,
-    venue_invocations, HintFeed, Method, ScriptedRpc, SendScript, Seq, BLOCKHASH_LVBH,
-    BLOCKHASH_SLOT, SLOT_A, TX_SLOT, USDC_TOKEN_ID, WSOL_TOKEN_ID,
+    order_account_addresses, partial_replace_lines, program_data_lines, script_order_state,
+    script_order_state_row_kept, sent_blockhash, sent_instructions, sent_new_spot_order,
+    signing_key, spot_client_infos_bytes, test_client, test_client_hinted, test_client_with,
+    token_account, trader_id, tx_signature, venue_invocations, HintFeed, Method, ScriptedRpc,
+    SendScript, Seq, BLOCKHASH_LVBH, BLOCKHASH_SLOT, SLOT_A, TX_SLOT, USDC_TOKEN_ID, WSOL_TOKEN_ID,
 };
 
 /// The tasks of a connected client with nothing in flight: the account-state
@@ -14208,6 +14208,13 @@ fn mass_params() -> Option<Params> {
     Some(serde_json::from_value(params).expect("params"))
 }
 
+/// The params of a mass replace that takes off `take_off` alone.
+fn take_off_params(take_off: serde_json::Value) -> Option<Params> {
+    let params =
+        serde_json::json!({"deriverse_mass_replace": true, "deriverse_take_off": take_off});
+    Some(serde_json::from_value(params).expect("params"))
+}
+
 /// Cache `orders`, then submit them as one list with `params`.
 fn submit_list(
     client: &DeriverseExecutionClient,
@@ -14305,6 +14312,19 @@ async fn assert_list_denied(
     orders: &[OrderAny],
     reasons: &[&str],
 ) {
+    assert_list_denied_with(mass_params(), client, rx, cache, rpc, orders, reasons).await;
+}
+
+/// [`assert_list_denied`], of a list with `params`.
+async fn assert_list_denied_with(
+    params: Option<Params>,
+    client: &DeriverseExecutionClient,
+    rx: &mut UnboundedReceiver<ExecutionEvent>,
+    cache: &Rc<RefCell<Cache>>,
+    rpc: &ScriptedRpc,
+    orders: &[OrderAny],
+    reasons: &[&str],
+) {
     let calls = |rpc: &ScriptedRpc| {
         (
             rpc.calls(Method::GetLatestBlockhash),
@@ -14313,7 +14333,7 @@ async fn assert_list_denied(
         )
     };
     let (before, in_flight) = (calls(rpc), client.in_flight());
-    submit_list(client, cache, orders, mass_params());
+    submit_list(client, cache, orders, params);
     let events = order_events(rx, orders.len()).await;
     assert_eq!(events.len(), orders.len(), "{events:?}");
     assert_eq!(reasons.len(), orders.len());
@@ -14789,6 +14809,93 @@ async fn a_second_list_before_the_first_is_recorded_is_denied_open() {
     assert_eq!(rpc.calls(Method::GetLatestBlockhash), blockhashes + 1);
 }
 
+/// Spec §1.9 Mass replace, row 6: a replace that waits for its blockhash,
+/// before its ledger entry, is unanswered. A list that names its order is
+/// denied: the replace could land first and leave the order on the book under
+/// another venue order id. The replace is then sent, alone.
+#[tokio::test(start_paused = true)]
+async fn a_list_before_a_replace_on_its_instrument_is_recorded_is_denied_open() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let (client, mut rx, cache) = with_two_resting_orders(&rpc, vec![]).await;
+    rpc.push_send(Err(crossed_refusal()));
+    rpc.delay_blockhash_reads(Duration::from_millis(1_500));
+    let blockhashes = rpc.calls(Method::GetLatestBlockhash);
+    let sent = rpc.sent().len();
+    client
+        .modify_order(modify(spot, "O-BUY", None, None, Some("76.000000000")))
+        .unwrap();
+    eventually(|| rpc.calls(Method::GetLatestBlockhash) == blockhashes + 1).await;
+    assert_eq!(client.in_flight(), 0, "no ledger entry yet");
+    let open = "UNSUPPORTED_ORDER_LIST: a placement open on the instrument";
+    let list = [ladder_order("M-B1", spot, OrderSide::Buy, "54.555")];
+    let names = take_off_params(serde_json::json!(["O-BUY"]));
+    assert_list_denied_with(names, &client, &mut rx, &cache, &rpc, &list, &[open]).await;
+    let outcomes = modify_outcomes(&settled(&client, &mut rx).await);
+    assert_eq!(outcomes.len(), 1, "{outcomes:?}");
+    assert_eq!((outcomes[0].0, outcomes[0].2), ("ModifyRejected", vid(700)));
+    assert_eq!(rpc.sent().len(), sent + 1, "the replace only");
+}
+
+/// Spec §1.9 Replace, row 6, a list on the instrument: a modify is denied
+/// while a list waits for its blockhash, and while it is sent and unanswered,
+/// whether the list names the order or not. The replace could land first and
+/// leave a named order on the book under another venue order id. After the
+/// list's outcome, here refused on chain, a modify is sent.
+#[tokio::test(start_paused = true)]
+async fn a_modify_while_a_list_on_its_instrument_is_unanswered_is_denied() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let err = instruction_error(2, 175);
+    let mut refused = SendScript::confirmed_err(TX_SLOT + 1, vec![], Some(err.clone()));
+    refused.status = Seq::of([None, Some(confirmed_status(TX_SLOT + 1, Some(err)))]);
+    let (client, mut rx, cache) = with_two_resting_orders(&rpc, vec![refused]).await;
+    rpc.delay_blockhash_reads(Duration::from_millis(1_500));
+    let blockhashes = rpc.calls(Method::GetLatestBlockhash);
+    let sent = rpc.sent().len();
+    let denied = |rx: &mut UnboundedReceiver<ExecutionEvent>, when: &str| {
+        for (id, old) in [("O-BUY", 700), ("O-SELL", 701)] {
+            client
+                .modify_order(modify(spot, id, None, None, Some("76.000000000")))
+                .unwrap();
+            let outcomes = modify_outcomes(&drained_orders(rx));
+            assert_eq!(outcomes.len(), 1, "{when}: {id}: {outcomes:?}");
+            let (kind, order, venue, reason, _) = &outcomes[0];
+            assert_eq!((*kind, order.as_str()), ("ModifyDenied", id), "{when}");
+            assert_eq!(*venue, vid(old), "{when}");
+            assert_eq!(reason, DERIVERSE_MODIFY_IN_FLIGHT, "{when}");
+        }
+    };
+    let list = [ladder_order("M-B1", spot, OrderSide::Buy, "54.555")];
+    submit_list(
+        &client,
+        &cache,
+        &list,
+        take_off_params(serde_json::json!(["O-BUY"])),
+    );
+    assert_eq!(
+        named(&drained_orders(&mut rx)),
+        each("Submitted", &["M-B1"])
+    );
+    eventually(|| rpc.calls(Method::GetLatestBlockhash) == blockhashes + 1).await;
+    assert_eq!(client.in_flight(), 0, "no ledger entry yet");
+    denied(&mut rx, "before the list is recorded");
+    eventually(|| client.in_flight() == 1).await;
+    denied(&mut rx, "the list sent");
+    assert_eq!(rpc.calls(Method::GetLatestBlockhash), blockhashes + 1);
+    let events = settled(&client, &mut rx).await;
+    assert_eq!(named(&events), each("Rejected", &["M-B1"]));
+    assert_eq!(rpc.sent().len(), sent + 1, "the list only");
+    rpc.push_send(Err(crossed_refusal()));
+    client
+        .modify_order(modify(spot, "O-BUY", None, None, Some("76.000000000")))
+        .unwrap();
+    let outcomes = modify_outcomes(&settled(&client, &mut rx).await);
+    assert_eq!(outcomes.len(), 1, "{outcomes:?}");
+    assert_eq!((outcomes[0].0, outcomes[0].2), ("ModifyRejected", vid(700)));
+    assert_eq!(rpc.sent().len(), sent + 2, "then the replace");
+}
+
 /// Spec §1.9 Mass replace, the reservation ends when the list's task is
 /// dropped before its ledger entry: a disconnect right after the command
 /// aborts the task before it runs; its orders have their `OrderSubmitted`
@@ -14965,6 +15072,287 @@ async fn a_mass_replace_lands_and_each_order_is_accepted_in_the_venue_s_order() 
     );
     assert_eq!(client.table().entries, ladder_entries());
     assert_eq!(client.in_flight(), 0, "terminal");
+}
+
+/// The `SpotQuotesReplaceV2` of sent transaction `index`, which names orders:
+/// its flags, and per quote its `(side, price)`, raw, and the venue order id
+/// it takes off.
+fn sent_partial_replace(rpc: &ScriptedRpc, index: usize) -> (u8, Vec<(u8, i64, i64)>) {
+    let data = sent_venue_data(rpc, index);
+    let head: SpotQuotesReplaceDataV2 = bytemuck::pod_read_unaligned(&data[..32]);
+    let n = usize::from(head.quotes_amount);
+    assert_eq!(data.len(), 32 + (8 + 8) * n);
+    let (quotes, ids) = data[32..].split_at(8 * n);
+    let quotes = head
+        .quote_sides_iter()
+        .zip(quotes.chunks(8).zip(ids.chunks(8)))
+        .map(|(entry, (q, id))| {
+            let q: QuoteOrderPacked = bytemuck::pod_read_unaligned(q);
+            (
+                u8::from(entry.quote_side == DrvSide::Ask),
+                i64::from(q.price) * head.price_tick,
+                i64::from_le_bytes(id.try_into().expect("8 bytes")),
+            )
+        })
+        .collect();
+    (head.config.0, quotes)
+}
+
+/// Spec §1.9 Mass replace, `deriverse_take_off`: the list goes without
+/// `MassCancel` and names the order it takes off with the first quote of
+/// that order's side; landed, that order is `OrderCanceled` by its tag-13
+/// line, the list's orders are accepted, and the other order stays, its
+/// entry as it was.
+#[tokio::test]
+async fn a_list_that_names_an_order_takes_it_off_and_leaves_the_others() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let landed = partial_replace_lines(65, 0, &[(700, 0, QTY_RAW)], &ladder_placed(), 30);
+    let scripts = vec![SendScript::confirmed(TX_SLOT + 1, landed)];
+    let (client, mut rx, cache) = with_two_resting_orders(&rpc, scripts).await;
+    let kept = client.table().entries[&(0, 701)];
+    submit_list(
+        &client,
+        &cache,
+        &bids_first_ladder("L", spot),
+        take_off_params(serde_json::json!(["O-BUY"])),
+    );
+    let events = settled(&client, &mut rx).await;
+    let shown: Vec<_> = named_at(&events).into_iter().skip(4).collect();
+    let s = |k: &'static str, id: i64, c: &str| (k, vid(id), c.to_string());
+    assert_eq!(
+        shown,
+        [
+            s("Canceled", 700, "O-BUY"),
+            s("Accepted", 801, "L-B1"),
+            s("Accepted", 802, "L-B2"),
+            s("Accepted", 803, "L-A1"),
+            s("Accepted", 804, "L-A2"),
+        ]
+    );
+    assert_eq!(
+        sent_partial_replace(&rpc, 2),
+        (
+            0,
+            vec![
+                (0, 54_555_000_000, 700),
+                (0, 54_445_000_000, 0),
+                (1, 55_665_000_000, 0),
+                (1, 55_775_000_000, 0),
+            ]
+        )
+    );
+    let mut entries = ladder_entries();
+    entries.insert((0, 701), kept);
+    assert_eq!(client.table().entries, entries);
+    assert_eq!(client.in_flight(), 0, "terminal");
+}
+
+/// Spec §1.9 Mass replace, `deriverse_take_off`: a named order goes with a
+/// quote of its own side, whatever the order of the names and of the list;
+/// a name that is no entry of the instrument takes nothing off.
+#[tokio::test]
+async fn each_named_order_goes_with_a_quote_of_its_side_and_an_unknown_name_with_none() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let (client, mut rx, cache) = with_two_resting_orders(&rpc, vec![]).await;
+    for (n, (names, old_ids)) in [
+        (
+            serde_json::json!(["GONE", "O-SELL", "O-BUY"]),
+            [700, 0, 701, 0],
+        ),
+        (serde_json::json!(["GONE"]), [0; 4]),
+        (serde_json::json!([]), [0; 4]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        // The last two lists are the same instruction.
+        let hash = other_blockhash(0x60 + u8::try_from(n).expect("three lists"));
+        rpc.set_blockhashes(Seq::of([(hash, BLOCKHASH_LVBH)]));
+        rpc.push_send(Err(crossed_refusal()));
+        submit_list(
+            &client,
+            &cache,
+            &interleaved_ladder(&format!("L{n}"), spot),
+            take_off_params(names),
+        );
+        let events = settled(&client, &mut rx).await;
+        assert_eq!(rejected_reasons(&events), [CROSSED; 4]);
+        let (flags, quotes) = sent_partial_replace(&rpc, 2 + n);
+        assert_eq!(flags, 0);
+        let sides: Vec<u8> = quotes.iter().map(|q| q.0).collect();
+        assert_eq!(sides, [0, 0, 1, 1]);
+        let ids: Vec<i64> = quotes.iter().map(|q| q.2).collect();
+        assert_eq!(ids, old_ids, "list {n}");
+    }
+    assert_eq!(client.table().entries.len(), 2, "a refused list takes none");
+}
+
+/// Spec §1.9 Mass replace, `deriverse_take_off`: the venue skips a named
+/// order that rests no more. The list lands whole, and the order, of which
+/// no line speaks, keeps its entry until its own close is read.
+#[tokio::test]
+async fn a_named_order_the_venue_skipped_is_not_canceled_by_the_list() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let landed = partial_replace_lines(65, 0, &[], &ladder_placed(), 30);
+    let scripts = vec![SendScript::confirmed(TX_SLOT + 1, landed)];
+    let (client, mut rx, cache) = with_two_resting_orders(&rpc, scripts).await;
+    submit_list(
+        &client,
+        &cache,
+        &bids_first_ladder("L", spot),
+        take_off_params(serde_json::json!(["O-BUY"])),
+    );
+    let events = settled(&client, &mut rx).await;
+    assert_eq!(
+        named(&events[4..]),
+        each("Accepted", &["L-B1", "L-B2", "L-A1", "L-A2"])
+    );
+    let entries = client.table().entries;
+    assert_eq!(entries.len(), 6);
+    assert!(entries.contains_key(&(0, 700)));
+}
+
+/// Spec §1.9 Mass replace, `deriverse_take_off`: a value that is no array of
+/// distinct client order ids, and more orders named on a side than the list
+/// places on it, deny the whole list.
+#[tokio::test]
+async fn a_list_whose_names_cannot_be_taken_off_is_denied() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let (client, mut rx, cache) = with_two_resting_orders(&rpc, vec![]).await;
+    let names = "UNSUPPORTED_ORDER_LIST: deriverse_take_off is not an array of distinct \
+                 client order ids";
+    let more = "UNSUPPORTED_ORDER_LIST: more orders to take off than to place on a side";
+    for (n, (take_off, reason)) in [
+        (serde_json::json!("O-BUY"), names),
+        (serde_json::json!(null), names),
+        (serde_json::json!(["O-BUY", 7]), names),
+        (serde_json::json!([""]), names),
+        (serde_json::json!(["O-BUY", "O-BUY"]), names),
+        (serde_json::json!(["O-SELL", "O-BUY"]), more),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let asks = [
+            ladder_order(&format!("D{n}-A1"), spot, OrderSide::Sell, "55.665"),
+            ladder_order(&format!("D{n}-A2"), spot, OrderSide::Sell, "55.775"),
+        ];
+        assert_list_denied_with(
+            take_off_params(take_off),
+            &client,
+            &mut rx,
+            &cache,
+            &rpc,
+            &asks,
+            &[reason; 2],
+        )
+        .await;
+    }
+    assert_eq!(client.table().entries.len(), 2);
+}
+
+/// `n` orders of client 65 on instrument 0, venue order ids from 800, bids
+/// at the even ones, each at its own price.
+fn resting_ladder(n: i64) -> Vec<(i64, u8, i64, i64)> {
+    (0..n)
+        .map(|i| {
+            let side = u8::from(i % 2 == 1);
+            let price = [54_000_000_000, 56_000_000_000][usize::from(side)];
+            (800 + i, side, LADDER_QTY_RAW, price - i * 5_000_000)
+        })
+        .collect()
+}
+
+/// Spec §1.9 Mass replace, `deriverse_take_off`: the orders that stay and
+/// the list's are 32 at most, so that a later mass replace can take them
+/// all off.
+#[tokio::test]
+async fn a_list_that_would_leave_more_than_32_orders_resting_is_denied() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    script_order_state(
+        &rpc,
+        &primary_address().await,
+        900,
+        5_000,
+        &resting_ladder(31),
+    );
+    let (client, mut rx, cache) = connected(rpc.clone()).await;
+    let two = |p: &str| {
+        [
+            ladder_order(&format!("{p}-B1"), spot, OrderSide::Buy, "54.555"),
+            ladder_order(&format!("{p}-A1"), spot, OrderSide::Sell, "55.665"),
+        ]
+    };
+    assert_list_denied_with(
+        take_off_params(serde_json::json!([])),
+        &client,
+        &mut rx,
+        &cache,
+        &rpc,
+        &two("M"),
+        &["UNSUPPORTED_ORDER_LIST: more than 32 orders resting"; 2],
+    )
+    .await;
+    // 32 with one: admitted.
+    rpc.push_send(Err(crossed_refusal()));
+    submit_list(
+        &client,
+        &cache,
+        &two("N")[..1],
+        take_off_params(serde_json::json!([])),
+    );
+    let events = settled(&client, &mut rx).await;
+    assert_eq!(rejected_reasons(&events), [CROSSED]);
+}
+
+/// The largest list, 32 quotes that each name an order, is one transaction
+/// within the network's 1,232 bytes.
+#[tokio::test]
+async fn thirty_two_quotes_that_each_name_an_order_fit_one_transaction() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let resting = resting_ladder(32);
+    let ladder = |p: &str, down: i64| -> Vec<OrderAny> {
+        let order = |(i, (_, side, _, price)): (usize, &(i64, u8, i64, i64))| {
+            let side = [OrderSide::Buy, OrderSide::Sell][usize::from(*side)];
+            let price = (price - down) as f64 / 1e9;
+            ladder_order(&format!("{p}-{i}"), spot, side, &format!("{price:.3}"))
+        };
+        resting.iter().enumerate().map(order).collect()
+    };
+    let landed = mass_replace_lines(65, 0, &[], &bids_then_asks(&resting), 30);
+    rpc.set_send_scripts(vec![SendScript::confirmed(TX_SLOT, landed)]);
+    let (client, mut rx, cache) = connected(rpc.clone()).await;
+    submit_list(&client, &cache, &ladder("A", 0), mass_params());
+    settled(&client, &mut rx).await;
+    assert_eq!(client.table().entries.len(), 32);
+    rpc.push_send(Err(crossed_refusal()));
+    let names: Vec<String> = (0..32).map(|i| format!("A-{i}")).collect();
+    submit_list(
+        &client,
+        &cache,
+        &ladder("B", 5_000_000),
+        take_off_params(serde_json::json!(names)),
+    );
+    let events = settled(&client, &mut rx).await;
+    assert_eq!(rejected_reasons(&events), [CROSSED; 32]);
+    let (_, quotes) = sent_partial_replace(&rpc, 1);
+    let named: BTreeSet<i64> = quotes.iter().map(|q| q.2).collect();
+    assert_eq!(named, (800..832).collect());
+    let bytes = rpc.sent()[1].trim_end_matches('=').len() * 3 / 4;
+    assert!(bytes <= 1_232, "{bytes} bytes");
+}
+
+/// `orders`, the bids before the asks, each side as it was.
+fn bids_then_asks(orders: &[(i64, u8, i64, i64)]) -> Vec<(i64, u8, i64, i64)> {
+    let mut sorted = orders.to_vec();
+    sorted.sort_by_key(|o| o.1);
+    sorted
 }
 
 /// Spec §1.9 Apply, the mass replace rows: the venue logs the bids' groups

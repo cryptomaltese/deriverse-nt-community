@@ -408,6 +408,38 @@ impl TxBuilder<'_> {
         instr_id: u32,
         quotes: &[PackedQuote],
     ) -> anyhow::Result<Instruction> {
+        self.quotes_replace_v2_ix(instr_id, quotes, None)
+    }
+
+    /// `SpotQuotesReplaceV2` (88) with no flag: the order each quote names
+    /// goes, then each quote is placed; every other order stays. `old_ids`:
+    /// one venue order id per quote, in the given order, 0 for none, sent
+    /// after the `QuoteOrderPacked`s. The venue skips a named order that
+    /// rests no more, and refuses a quote that names an order of the other
+    /// side. Else as [`Self::spot_mass_replace_ix`].
+    pub fn spot_partial_replace_ix(
+        &self,
+        instr_id: u32,
+        quotes: &[PackedQuote],
+        old_ids: &[i64],
+    ) -> anyhow::Result<Instruction> {
+        anyhow::ensure!(
+            old_ids.len() == quotes.len(),
+            "{} old ids for {} quotes",
+            old_ids.len(),
+            quotes.len()
+        );
+        self.quotes_replace_v2_ix(instr_id, quotes, Some(old_ids))
+    }
+
+    /// `SpotQuotesReplaceV2` (88): with `MassCancel` when `old_ids` is
+    /// `None`; else with no flag, and `old_ids` after the quotes.
+    fn quotes_replace_v2_ix(
+        &self,
+        instr_id: u32,
+        quotes: &[PackedQuote],
+        old_ids: Option<&[i64]>,
+    ) -> anyhow::Result<Instruction> {
         anyhow::ensure!(
             (1..=MASS_REPLACE_MAX).contains(&quotes.len()),
             "a mass replace of {} quotes: it takes 1 to {MASS_REPLACE_MAX}",
@@ -422,7 +454,9 @@ impl TxBuilder<'_> {
         let (price_tick, qty_tick) = quote_ticks(quotes)
             .context("no tick carries each quote's price and quantity in a u32")?;
         let mut config = QuotesConfig::default();
-        config.set_flag(QuotesFlag::MassCancel);
+        if old_ids.is_none() {
+            config.set_flag(QuotesFlag::MassCancel);
+        }
         let head = SpotQuotesReplaceDataV2 {
             tag: 88,
             bump: 0,
@@ -442,6 +476,9 @@ impl TxBuilder<'_> {
                 price: u32::try_from(q.price_raw / price_tick)?,
                 qty: u32::try_from(q.qty_raw / qty_tick)?,
             }));
+        }
+        for id in old_ids.unwrap_or_default() {
+            data.extend_from_slice(&id.to_le_bytes());
         }
         Ok(Instruction {
             program_id: self.ctx.dir.program_id,

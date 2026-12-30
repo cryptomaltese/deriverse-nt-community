@@ -40,9 +40,10 @@ use crate::exit::{exit_step, ids, outstanding, ExitStep};
 use crate::fair::{basis_observation, fair_gap_bps, Basis, Observed};
 use crate::gate::{admitted, Admit, Proposal, QuoteGate};
 use crate::inventory::Band;
+use crate::keep;
 use crate::ladder::{self, DrawError, Quote};
 use crate::ladder_list::{Act, Answer, ListState, Resolved, Sent};
-use crate::ladder_mode::{self, Balances, Drawing, Inputs};
+use crate::ladder_mode::{self, Balances, Inputs};
 use crate::ledger::{fill_entry, Entry, Ledger, Side};
 use crate::markout::{FillMark, Markouts, HORIZONS_S};
 use crate::pause::{self, suspension, Edge, Hold, Kinds, Latch, Pause, Suspension};
@@ -646,8 +647,9 @@ impl Quoter {
     /// The side's live order: its live price, raw, and the node's leaves
     /// quantity of it, nano-SOL (`i64::MAX` when the cache holds no such
     /// order: any level at its price is taken as the order's alone).
-    /// In ladder mode, the side's nearest resting quote in `run` (dry-run's
-    /// lists rest nowhere: none).
+    /// In ladder mode, the side's nearest resting price in `run` and what
+    /// every order of the ladder at it has left (dry-run's lists rest
+    /// nowhere: none).
     fn own_order(&self, side: usize) -> Option<(i64, i64)> {
         if let Some(l) = &self.ladder {
             let of = if side == BID {
@@ -655,12 +657,12 @@ impl Quoter {
             } else {
                 ladder::ASK
             };
-            let (id, price) = l.list.nearest(of).filter(|_| self.live())?;
-            let left = self
-                .cache()
-                .order(&id)
-                .map_or(i64::MAX, |o| nano(o.leaves_qty().as_f64()));
-            return Some((price, left));
+            let cache = self.cache();
+            let left = |id: &ClientOrderId| {
+                let order = cache.order(id);
+                order.map_or(i64::MAX, |o| nano(o.leaves_qty().as_f64()))
+            };
+            return l.list.nearest(of, left).filter(|_| self.live());
         }
         let price = self.sides[side].live_price()?;
         let left = self.sides[side]
@@ -1289,6 +1291,23 @@ impl Quoter {
                 Ok(())
             }
             Act::Send(trigger) => {
+                let orders = self
+                    .ladder
+                    .as_ref()
+                    .map_or_else(Vec::new, |l| l.list.orders(leaves));
+                let partial = requote_taken.filter(|_| live).and_then(|_| {
+                    let open = self.open_orders();
+                    let open = open.iter().map(Order::client_order_id).collect();
+                    let list = &self.ladder.as_ref()?.list;
+                    let venue = ladder_mode::ladder_venue(d.centre);
+                    let partial = keep::partial(&d.quotes, &orders, &venue);
+                    partial.filter(|_| list.may_keep(&open))
+                });
+                let after = partial.as_ref().map_or(&d.quotes, |p| &p.after);
+                let counts = match &partial {
+                    Some(p) => p.counts,
+                    None => keep::whole(&d.quotes, &orders),
+                };
                 let sent = Sent {
                     centre: d.centre,
                     step: d.step,
@@ -1296,17 +1315,17 @@ impl Quoter {
                     admit,
                     quoted: ladder_mode::quoted(&d),
                     crossing: d.crossing.len(),
-                    mark: requote_taken.map(|t| ladder_mode::marks(&d, t)),
+                    mark: requote_taken.map(|t| ladder_mode::marks(after, t)),
                 };
                 let since = self
                     .ladder
                     .as_ref()
                     .and_then(|l| l.list.since_last(d.centre));
                 self.event(ladder_mode::ladder_line(
-                    now, &d, &numbers, trigger, seq, since, sent.mark,
+                    now, &d, &numbers, trigger, seq, since, sent.mark, counts,
                 ));
                 if live {
-                    return self.send_list(now, &d, sent);
+                    return self.send_list(now, &d.quotes, partial.as_ref(), sent);
                 }
                 if let Some(l) = self.ladder.as_mut() {
                     l.list.assume_rested(now, &d.quotes, sent);
@@ -1316,15 +1335,30 @@ impl Quoter {
         }
     }
 
-    /// `d`'s quotes, each a LIMIT GTC post-only order, in one
-    /// `submit_order_list` with `deriverse_mass_replace`: one transaction.
-    fn send_list(&mut self, now: u64, d: &Drawing, sent: Sent) -> anyhow::Result<()> {
+    /// The quotes `partial` places, or, of a list that keeps no order, the
+    /// drawing's `quotes`: each a LIMIT GTC post-only order, in one
+    /// `submit_order_list` with `deriverse_mass_replace`, one transaction.
+    /// Nothing is sent when `partial` places none: the ladder stands.
+    fn send_list(
+        &mut self,
+        now: u64,
+        quotes: &[Quote],
+        partial: Option<&keep::Partial>,
+        sent: Sent,
+    ) -> anyhow::Result<()> {
+        let quotes = partial.map_or(quotes, |p| &p.place);
+        if quotes.is_empty() {
+            if let Some(l) = self.ladder.as_mut() {
+                l.list.stands(sent);
+            }
+            return Ok(());
+        }
         let specs = self
             .specs()
             .ok_or_else(|| anyhow::anyhow!("no instrument specs"))?;
-        let mut orders = Vec::with_capacity(d.quotes.len());
-        let mut members = Vec::with_capacity(d.quotes.len());
-        for q in &d.quotes {
+        let mut orders = Vec::with_capacity(quotes.len());
+        let mut members = Vec::with_capacity(quotes.len());
+        for q in quotes {
             let price = Price::from_mantissa_exponent_checked(
                 q.price,
                 PRICE_EXPONENT,
@@ -1363,11 +1397,17 @@ impl Quoter {
             members.push((order.client_order_id(), *q));
             orders.push(order);
         }
-        let params = serde_json::from_value::<Params>(json!({"deriverse_mass_replace": true}))?;
+        let take_off = partial.map(|p| p.take_off.as_slice());
+        let mut params = json!({"deriverse_mass_replace": true});
+        if let Some(ids) = take_off {
+            let ids: Vec<&str> = ids.iter().map(ClientOrderId::as_str).collect();
+            params["deriverse_take_off"] = json!(ids);
+        }
+        let params = serde_json::from_value::<Params>(params)?;
         // Set before the call, as in `submit`: a denial the call dispatches
         // at once finds the list.
         if let Some(l) = self.ladder.as_mut() {
-            l.list.sent(now, &members, sent);
+            l.list.sent(now, &members, sent, take_off);
             l.lists += 1;
             l.quotes += members.len() as u64;
         }

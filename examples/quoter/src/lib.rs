@@ -23,6 +23,7 @@ pub mod fair;
 pub mod gate;
 pub mod harness;
 pub mod inventory;
+pub mod keep;
 pub mod ladder;
 pub mod ladder_list;
 pub mod ladder_mode;

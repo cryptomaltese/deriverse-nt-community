@@ -77,9 +77,9 @@ use deriverse_quoter::steer::parse_steer;
 use deriverse_quoter::stop_after::{count_file, saved, Tally};
 
 use common::{
-    account_id, confirmed_status, mass_replace_lines, program_data_lines,
-    script_order_state_holding, signing_key, trader_id, HintFeed, Resting, ScriptedRpc, SendScript,
-    Seq, BLOCKHASH_LVBH,
+    account_id, confirmed_status, mass_replace_lines, partial_replace_lines, program_data_lines,
+    script_order_state_holding, sent_instructions, signing_key, trader_id, HintFeed, Resting,
+    ScriptedRpc, SendScript, Seq, BLOCKHASH_LVBH,
 };
 
 use common::node::{
@@ -2250,7 +2250,10 @@ async fn ladder_a_steered_min_action_gap_ms_holds_a_redraw_until_a_document_with
 /// `requote_taken` 1 and a gap of a day: list B, of its numbers, at once. R
 /// moves two steps: no list, within the day. Another trader's swap takes half
 /// of B's nearest ask: no list. A second one takes the other half: list C
-/// (`taken`), within the day, at R and the inventory after both.
+/// (`taken`), within the day, at R and the inventory after both. B's nearest
+/// bid and its other ask are at a price and of a size of C's: they stay, with
+/// their order ids, and C takes off the two other bids and places three
+/// orders.
 #[tokio::test(start_paused = true)]
 async fn ladder_under_requote_taken_a_fill_redraws_at_the_mark_and_the_gap_holds_the_price_alone() {
     let _one_node = ONE_NODE.lock().await;
@@ -2268,14 +2271,24 @@ async fn ladder_under_requote_taken_a_fill_redraws_at_the_mark_and_the_gap_holds
     let (sol1, sol2) = (SOL0 - half, SOL0 - hit.2);
     let c = placed(&drawn(&steered, R0 + 0.01, sol2, Some(WALLET)), 821);
     assert_eq!(c.len(), 5);
+    // Two steps up: C's farthest bid is B's nearest, C's nearest ask B's other.
+    let same = |x: Resting, y: Resting| (x.1, x.2, x.3) == (y.1, y.2, y.3);
+    assert!(same(b[0], c[2]) && same(b[4], c[3]), "{b:?} {c:?}");
+    let new: Vec<Resting> = [c[0], c[1], c[4]]
+        .into_iter()
+        .zip(821..)
+        .map(|((_, side, qty, price), id)| (id, side, qty, price))
+        .collect();
+    let mut c_rests = vec![b[0], b[4]];
+    c_rests.extend(&new);
     let sends = vec![
         SendScript::confirmed(905, mass_replace_lines(65, 0, &[], &a, 5_001)),
         SendScript::confirmed(915, mass_replace_lines(65, 0, &taken_off(&a), &b, 5_020)),
         SendScript::confirmed(
             925,
-            mass_replace_lines(65, 0, &taken_off(&b_left), &c, 5_050),
+            partial_replace_lines(65, 0, &taken_off(&b[1..3]), &new, 5_050),
         ),
-        SendScript::confirmed(935, ladder_cancel_logs(&c, 5_070)),
+        SendScript::confirmed(935, ladder_cancel_logs(&c_rests, 5_070)),
     ];
     let (mut node, mut run) = stage(test, cfg, sends).await;
     let ts0 = realtime_ns();
@@ -2315,10 +2328,20 @@ async fn ladder_under_requote_taken_a_fill_redraws_at_the_mark_and_the_gap_holds
         run.venue.hints("SWAP-2", 921, &swap);
         assert!(until(|| fills(2)).await, "the ask filled");
         assert!(
-            decide_until_real(|| each_had(&run.seen, 11, 5, "Accepted")).await,
+            decide_until_real(|| each_had(&run.seen, 11, 3, "Accepted")).await,
             "list C rests"
         );
-        rests(&run.venue, 926, 5_065, &c, sol2);
+        rests(&run.venue, 926, 5_058, &c_rests, sol2);
+        decide_twenty_real().await;
+        let all = all_orders(&run.seen);
+        assert_eq!(all.len(), 14, "{all:?}");
+        let sent = run.venue.rpc.sent();
+        let off: Vec<Option<Vec<i64>>> = sent[..3].iter().map(|tx| named_off(tx)).collect();
+        assert_eq!(off, [None, None, Some(vec![b[1].0, b[2].0])]);
+        // B's bids, then its asks; the first ask is the one filled.
+        for (id, off) in all[6..11].iter().zip([false, true, true, false, false]) {
+            assert_eq!(kinds(&run.seen, id).contains(&"Canceled"), off, "{id}");
+        }
         interrupt_and_exit(&run).await;
         rests(&run.venue, 936, 5_076, &[], sol2);
     })
@@ -2348,9 +2371,136 @@ async fn ladder_under_requote_taken_a_fill_redraws_at_the_mark_and_the_gap_holds
         json!({"bid": 0.0, "ask": display(hit.2)})
     );
     assert_eq!(line_quotes(&ladders[2]), quotes_of(&c));
+    // A's asks are at three prices, B's at two, each of more: B keeps none.
+    assert_eq!(
+        ladders[1]["orders"],
+        orders_line([0, 0, 3, 3], [0, 0, 2, 3])
+    );
+    assert_eq!(
+        ladders[2]["orders"],
+        orders_line([1, 0, 2, 2], [1, 0, 1, 0])
+    );
     assert_eq!(summary["reason"], "interrupted");
     assert_eq!(summary["sell"]["fills"], 2);
     assert_eq!(summary["ladder"]["lists"], 3);
+}
+
+/// The venue order ids the list of a sent transaction names to come off, or
+/// `None` when it takes every order off: the instruction's flags at byte 3
+/// (bit 0: every order), its number of quotes at byte 12, then from byte 32
+/// 8 B a quote and, of a list that names orders, 8 B an id (0: none).
+fn named_off(tx: &str) -> Option<Vec<i64>> {
+    let ixs = sent_instructions(tx);
+    let mut lists = ixs.iter().map(|(_, _, data)| data).filter(|d| d[0] == 88);
+    let (Some(data), None) = (lists.next(), lists.next()) else {
+        panic!("one instruction 88: {ixs:?}");
+    };
+    let (ids, rest) = data[32 + 8 * usize::from(data[12])..].as_chunks::<8>();
+    assert_eq!(rest, [0; 0], "whole ids");
+    let ids = ids.iter().map(|id| i64::from_le_bytes(*id));
+    let mut ids: Vec<i64> = ids.filter(|id| *id != 0).collect();
+    ids.sort_unstable();
+    if data[3] & 1 == 1 {
+        assert_eq!(ids, [0; 0], "a list that takes every order off names none");
+        return None;
+    }
+    Some(ids)
+}
+
+/// The `orders` of a `ladder` event: each side's `[stayed, filled_up, new,
+/// canceled]`.
+fn orders_line(bid: [usize; 4], ask: [usize; 4]) -> Value {
+    let side = |[stayed, filled_up, new, canceled]: [usize; 4]| json!({"stayed": stayed, "filled_up": filled_up, "new": new, "canceled": canceled});
+    json!({"bid": side(bid), "ask": side(ask)})
+}
+
+/// List A rests. A steer document of A's own numbers with `requote_taken` 1,
+/// then 2: a `ladder` event each, its marks the version's, and nothing sent,
+/// every order being right. R moves two steps: list B, which keeps an order a
+/// side, is refused at its send. The next list, C, keeps none.
+#[tokio::test(start_paused = true)]
+async fn ladder_already_right_sends_nothing_and_a_refused_list_that_kept_orders_is_followed_by_a_whole_one(
+) {
+    let _one_node = ONE_NODE.lock().await;
+    let test = "ladder-steer-stands";
+    let (cfg, steer_file, _) = steered_by(test, ladder_config(""));
+    let a = placed(&drawn(&cfg, R0, SOL0, Some(WALLET)), 801);
+    let c = placed(&drawn(&cfg, R0 + 0.01, SOL0, Some(WALLET)), 821);
+    let sends = vec![
+        SendScript::confirmed(905, mass_replace_lines(65, 0, &[], &a, 5_001)),
+        // B: refused at its send (`push_send` below), never confirmed.
+        SendScript::default(),
+        SendScript::confirmed(925, mass_replace_lines(65, 0, &taken_off(&a), &c, 5_020)),
+        SendScript::confirmed(935, ladder_cancel_logs(&c, 5_100)),
+    ];
+    let (mut node, mut run) = stage(test, cfg, sends).await;
+    run.venue.rpc.push_send(Ok(()));
+    run.venue.rpc.push_send(Err(SendError::Definitive {
+        reason: "custom program error: 0x82".to_owned(),
+        err: Some(json!({"InstructionError": [2, {"Custom": 130}]})),
+    }));
+    let ts0 = realtime_ns();
+
+    let ran = play(&mut node, async {
+        first_list_rests(&run, ts0, 6).await;
+        rests(&run.venue, 906, 5_014, &a, SOL0);
+        for taken in [1, 2] {
+            let doc = String::from_utf8(steer_7_with(&format!("\"requote_taken\": {taken}")))
+                .expect("utf-8")
+                .replace("\"count\": 2", "\"count\": 3");
+            put(&steer_file, doc.as_bytes());
+            decide_twenty_real().await;
+        }
+        assert_eq!(all_orders(&run.seen).len(), 6, "every order is right");
+        assert_eq!(run.venue.rpc.sent().len(), 1);
+
+        reference_tick(R0 + 0.01, ts0 + 500_000_000);
+        assert!(decide_until_real(|| each_had(&run.seen, 6, 4, "Rejected")).await);
+        assert!(decide_until_real(|| each_had(&run.seen, 10, 6, "Accepted")).await);
+        rests(&run.venue, 926, 5_039, &c, SOL0);
+        interrupt_and_exit(&run).await;
+        rests(&run.venue, 936, 5_107, &[], SOL0);
+    })
+    .await;
+    ran.expect("node run");
+    let summary = ended(node, &mut run);
+    let run_dir = &run.run_dir;
+
+    assert_eq!(
+        triggers(run_dir),
+        ["nothing_rests", "numbers", "numbers", "centre", "centre"]
+    );
+    let ladders = events_of(run_dir, "ladder");
+    let orders: Vec<Value> = ladders.iter().map(|l| l["orders"].clone()).collect();
+    let both = |of: [usize; 4]| orders_line(of, of);
+    assert_eq!(
+        orders,
+        [
+            both([0, 0, 3, 0]),
+            both([3, 0, 0, 0]),
+            both([3, 0, 0, 0]),
+            both([1, 0, 2, 2]),
+            both([0, 0, 3, 3]),
+        ]
+    );
+    let display = |raw: i64| raw as f64 / 1e9;
+    let nearest = |n: usize| {
+        let sum = |from: usize| a[from..from + n].iter().map(|o| o.2).sum();
+        json!({"bid": display(sum(0)), "ask": display(sum(3))})
+    };
+    assert_eq!(ladders[1]["mark"], nearest(1));
+    assert_eq!(ladders[2]["mark"], nearest(2));
+    for id in &all_orders(&run.seen)[..6] {
+        assert_eq!(
+            shown(&run.seen, id),
+            ["Initialized", "Submitted", "Accepted", "Canceled"],
+            "{id}"
+        );
+    }
+    assert_eq!(summary["reason"], "interrupted");
+    assert_eq!(summary["ladder"]["lists"], 3);
+    assert_eq!(summary["ladder"]["lists_refused"], 1);
+    assert_eq!(summary["transactions"], 4);
 }
 
 /// The config's `min_action_gap_ms` is 0. List A rests; a steer document of

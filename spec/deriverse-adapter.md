@@ -575,16 +575,19 @@ lookup): the one its venue order id names; else the one the venue order id
 of the cached order of its client order id names; else the one whose order
 is its client order id; else none.
 
+**Unsent.** A submit, a replace, a mass replace, a cancel or a mass cancel
+the deny rows admit is unsent until its ledger insert takes its entry, or
+until its pre-send failure row. The session's end (Invariant 17) gives every
+unsent command its pre-send failure row, in the order admitted, `<e>` = `the
+session ended before the send`: its task inserts, sends and emits nothing
+after that.
+
 **Submit.** Each submit transaction carries exactly one `NewSpotOrder`. A
 `SubmitOrder` whose order is absent from the cache or closed is logged and
 emits nothing; every other submit emits a §1.4 DENIED row's `OrderDenied`
 and nothing else, or `OrderSubmitted` and then one row below, but for a
-submit whose task is aborted before its ledger entry (below), or whose
-retained entry a `connect` leaves unpolled (Invariant 17); `OrderRejected`
-per Invariant 6. A submit whose task the session's end (Invariant 17) aborts
-before its ledger entry is inserted, which follows the MARKET book read and
-the blockhash read, has emitted `OrderSubmitted`, has sent nothing and emits
-nothing after it, at the next `connect` neither: its order stays in flight.
+submit whose retained entry a `connect` leaves unpolled (Invariant 17);
+`OrderRejected` per Invariant 6.
 
 | Outcome | NT events | Ledger (Inv 11) |
 |---|---|---|
@@ -643,21 +646,16 @@ Row 8, met, denies every member with its reason:
 | 3 | `trigger_price` | member | `DERIVERSE_NO_MODIFY: trigger price` |
 | 4 | no entry, or its order absent from the cache or closed | member | `DERIVERSE_NOT_RESTING` |
 | 5 | its entry's instrument outside the directory | member | `DERIVERSE_NO_MODIFY: instrument outside the directory` |
-| 6 | the order has an open replace (Table), or its entry is reserved, or the entry's instrument has an open placement that is a mass replace (Table), or is reserved (Mass replace) | member | `DERIVERSE_MODIFY_IN_FLIGHT` |
+| 6 | the order has an open replace (Table) or is a member's of an unsent one, or the entry's instrument has an open placement that is a mass replace (Table), or an unsent mass replace | member | `DERIVERSE_MODIFY_IN_FLIGHT` |
 | 7 | `new_qty ≤ 0` | member | `DERIVERSE_NO_MODIFY: quantity at or below the filled quantity` |
 | 8 | post-only and not post-only members | batch | `DERIVERSE_NO_MODIFY: one order type per replace` |
 
-A command the deny rows admit reserves its members' entries. The entry
-lookup, the deny rows and the reservation are one step over one state of
-the table, the ledger, the reserved entries and the reserved instruments. A
-reservation ends at the
-replace's ledger insert, whether the ledger takes the entry or refuses it,
-and when the replace's task ends before that insert.
+The entry lookup, the deny rows and the admission (Unsent) are one step over
+one state of the table, the ledger and the unsent commands.
 
 | Outcome | NT events, per member | Ledger |
 |---|---|---|
 | pre-send failure: a price that is no multiple of `1/DF` or is past `i64` in raw units, a blockhash or build error, a signature equal to another entry's or a `last_valid_block_height` below the ledger's block height (Inv 11) | `OrderModifyRejected(DERIVERSE_SUBMIT_ERROR: <e>)`; nothing sent | none |
-| task aborted by the session's end (Invariant 17) before its ledger entry | none | none |
 | `Confirmed{err: None}` | the transaction is applied (below), after its take-off wait | terminal; retained on the anomaly row |
 | `Rejected` or `Confirmed` whose `err` equals `{"InstructionError":[2,{"Custom":175}]}` or the same with 212 | `OrderModifyRejected(DERIVERSE_NOT_RESTING)` | terminal |
 | any other `Rejected{reason}` | `OrderModifyRejected(reason)` | terminal |
@@ -691,7 +689,7 @@ not read:
 | 3 | a §1.4 DENIED row but the order-list row, the first in row order | order | that row's |
 | 4 | not `LIMIT` + `GTC` + post-only; a `contingency_type`, or a parent order | order | `UNSUPPORTED_ORDER_LIST: not a post-only GTC limit order`, `…: contingent order` |
 | 5 | a price with no wire value (§1.4), or quotes `quote_ticks` (§2.3) does not carry | list | `UNSUPPORTED_ORDER_LIST: a price or a quantity the ticks cannot carry` |
-| 6 | an open placement on the instrument (Table), or the instrument or an entry of it reserved | list | `UNSUPPORTED_ORDER_LIST: a placement open on the instrument` |
+| 6 | an open placement on the instrument (Table), or an unsent submit, replace or mass replace on it | list | `UNSUPPORTED_ORDER_LIST: a placement open on the instrument` |
 | 7 | more than `MASS_REPLACE_MAX` entries on the instrument; with `deriverse_take_off`, more than that once the entries it names are gone and the list's orders rest | list | `UNSUPPORTED_ORDER_LIST: more than 32 orders resting` |
 | 8 | `deriverse_take_off` names more entries of a side than the list has orders of it | list | `UNSUPPORTED_ORDER_LIST: more orders to take off than to place on a side` |
 
@@ -701,10 +699,9 @@ order stays. A name that is no entry of the instrument takes nothing off. On
 each side, the `k`-th entry named goes with the side's `k`-th quote: its
 venue order id is that quote's `old_id`; every other `old_id` is 0.
 
-A list the deny rows admit reserves its instrument and emits `OrderSubmitted`
-per order, in list order; the deny rows and the reservation are one step over
-one state of the table, the ledger, the reserved entries and the reserved
-instruments, and the reservation ends as a replace's (Replace). Its outcomes are the Submit rows,
+A list the deny rows admit emits `OrderSubmitted` per order, in list order;
+the deny rows and the admission (Unsent) are one step over one state of the
+table, the ledger and the unsent commands. Its outcomes are the Submit rows,
 each row's events emitted per order, in quote order; at `Confirmed{err:
 None}` the transaction is applied (Apply) after its take-off wait. The node's
 risk engine checks the list against the account's free balance (NT
@@ -1482,7 +1479,8 @@ the adapter authenticates the venue, not the Strategy.
     and hand-over;
     the account-state and order-state intervals; the blockhash refresh) is tracked; `stop`, `disconnect` and `dispose` abort and drain them
     idempotently, and a task spawned after that, before the next `connect`,
-    does not run. An aborted poll's ledger entry is retained (Invariant 11).
+    does not run. An aborted poll's ledger entry is retained (Invariant 11);
+    an unsent command is rejected (§1.9 Unsent).
     The next `connect` restarts the §1.6 step-7 poll of every retained entry
     but three kinds, which stay as they are: one that a §1.9 retained row
     left on a `Confirmed` transaction; a submit entry whose order is not in

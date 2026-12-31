@@ -75,17 +75,14 @@
 //! one `SpotQuotesReplace` per command, one quote per member in member
 //! order, logged as `deriverse tx: replace of <venue order id>[,…]
 //! signature=… lvbh=… blockhash=… context_slot=…`. A member's entry is the
-//! one its command names, as a cancel's. A command the deny rows admit
-//! reserves its members' entries in the same step under the `resting` lock;
-//! the reservation ends at its ledger insert, or when its task ends before
-//! it. The deny rows, in this order,
+//! one its command names, as a cancel's. The deny rows, in this order,
 //! synchronous, nothing built or sent, one `OrderModifyDenied` per member
 //! under its own command: not connected; members on two instruments, more
 //! than 12, two naming one entry; a trigger price; no entry, or its order
 //! absent from the cache or closed (`DERIVERSE_NOT_RESTING`); an entry
 //! whose instrument is outside the directory; a member of an
-//! open replace or of a reservation, or an entry of an instrument with an open
-//! or reserved mass replace ([`DERIVERSE_MODIFY_IN_FLIGHT`]); a new quantity at or below
+//! open or unsent replace, or an entry of an instrument with an open or
+//! unsent mass replace ([`DERIVERSE_MODIFY_IN_FLIGHT`]); a new quantity at or below
 //! the filled one; post-only and plain members together, read only when no
 //! member is denied before it. A member a
 //! per-member row denies denies the batch, the others `DERIVERSE_NO_MODIFY:
@@ -104,6 +101,13 @@
 //! | any other `Confirmed{err: Some(e)}` | `OrderModifyRejected(DERIVERSE_PROGRAM_ERROR: <e>)` | terminal |
 //! | `Expired` | `OrderModifyRejected(DERIVERSE_EXPIRED)` | pruned |
 //! | transport failure | none until a row above | retained |
+//!
+//! # Unsent (spec §1.9)
+//!
+//! Every command admitted is recorded as unsent, a replace and a list in the
+//! step of their deny rows, until its ledger entry is inserted. Its pre-send
+//! failure events go with that record, once: from its task, or from
+//! `teardown`, which ends every command it finds unsent.
 //!
 //! # Ledger and table (spec Invariants 11, 20)
 //!
@@ -2887,69 +2891,26 @@ struct Resting {
     /// was dropped for an entry the re-base would take off (spec §1.9
     /// Settle).
     marked: BTreeSet<u32>,
-    /// The entries a replace's command reserved and whose ledger entry is
-    /// not inserted yet (spec §1.9 Replace, the reservation): a modify of
-    /// one is denied in flight, a list on its instrument is denied. The check
-    /// and the reservation are one step
-    /// under this lock; the ledger entry cannot exist before the
-    /// transaction's signature does.
-    reserved: BTreeSet<OrderKey>,
-    /// The instruments a mass replace reserved and whose ledger entry is not
-    /// inserted yet (spec §1.9 Mass replace, the reservation): a list on one
-    /// is denied, and a modify of an entry of one. The check and the
-    /// reservation are one step under this lock.
-    reserved_instruments: BTreeSet<u32>,
+    /// The commands admitted whose ledger entry is not inserted yet, in the
+    /// order admitted (spec §1.9 Unsent). The deny rows of a replace and of a
+    /// list are one step with the record under this lock; the ledger entry
+    /// cannot exist before the transaction's signature does.
+    unsent: Vec<Unsent>,
 }
 
 /// A replace the deny rows admit (spec §1.9 Replace): the replace, its
 /// order type, its quotes (`Err`: a price that is no `i64` count of
-/// `1/DF`), the reservation of its members' entries, and the transport.
-type Admitted = (
-    Replace,
-    u8,
-    anyhow::Result<Vec<QuoteArgs>>,
-    Reservation,
-    Arc<Transport>,
-);
+/// `1/DF`), and the transport.
+type Admitted = (Replace, u8, anyhow::Result<Vec<QuoteArgs>>, Arc<Transport>);
 
-/// A replace's reservation of its members' entries (spec §1.9 Replace), or
-/// a mass replace's of its instrument (spec §1.9 Mass replace), held by its
-/// task: released under the lock that inserts its ledger entry
-/// ([`Self::release`]), else when it is dropped, on every other way the
-/// task ends before that insert (a pre-send failure, an abort).
-struct Reservation {
-    resting: Arc<Mutex<Resting>>,
-    keys: Vec<OrderKey>,
-    instrument: Option<u32>,
-}
-
-impl Reservation {
-    /// Release the entries and the instrument under the `resting` lock the
-    /// caller holds.
-    fn release(mut self, resting: &mut Resting) {
-        for key in self.keys.drain(..) {
-            resting.reserved.remove(&key);
-        }
-        if let Some(instr_id) = self.instrument.take() {
-            resting.reserved_instruments.remove(&instr_id);
-        }
-    }
-}
-
-impl Drop for Reservation {
-    fn drop(&mut self) {
-        if self.keys.is_empty() && self.instrument.is_none() {
-            return;
-        }
-        if let Ok(mut resting) = self.resting.lock() {
-            for key in &self.keys {
-                resting.reserved.remove(key);
-            }
-            if let Some(instr_id) = self.instrument {
-                resting.reserved_instruments.remove(&instr_id);
-            }
-        }
-    }
+/// A command admitted whose ledger entry is not inserted yet (spec §1.9
+/// Unsent). Whoever takes the record under the `resting` lock answers for the
+/// command: its task at the insert, or before its rejects when the send fails
+/// earlier, or the session's end.
+struct Unsent {
+    op: Operation,
+    /// A submit's instrument and order.
+    submit: Option<(u32, OrderAny)>,
 }
 
 /// A transaction the hint keeps (spec §1.9 Hint): as `getTransaction`
@@ -2963,6 +2924,22 @@ struct Kept {
 }
 
 impl Resting {
+    /// Take `op`'s unsent record; `None` when it is taken already.
+    fn take_unsent(&mut self, op: &Operation) -> Option<Unsent> {
+        let at = self.unsent.iter().position(|u| u.op == *op)?;
+        Some(self.unsent.remove(at))
+    }
+
+    /// Instrument `instr_id` has an unsent submit, replace or mass replace.
+    fn unsent_placement(&self, instr_id: u32) -> bool {
+        self.unsent.iter().any(|u| match &u.op {
+            Operation::Submit(_) => u.submit.as_ref().is_some_and(|s| s.0 == instr_id),
+            Operation::Replace(replace) => replace.instr_id == instr_id,
+            Operation::MassReplace(replace) => replace.instr_id == instr_id,
+            Operation::Cancel(_) => false,
+        })
+    }
+
     /// An entry's order (spec §1.9 Table): the first of the order of the
     /// submit whose `P` carried its order id, the order the node registered
     /// under its venue order id, and the cache's order under that id at the
@@ -3248,6 +3225,12 @@ struct Runner {
     market_slippage_bps: u32,
 }
 
+/// The reject reason of a command the session's end finds unsent (spec §1.9
+/// Unsent).
+fn session_ended() -> String {
+    format!("{DERIVERSE_SUBMIT_ERROR}: the session ended before the send")
+}
+
 /// The spec §1.9 pre-send reason of a read, blockhash or build error.
 fn submit_error(e: &anyhow::Error) -> String {
     format!("{DERIVERSE_SUBMIT_ERROR}: {e:#}")
@@ -3293,30 +3276,53 @@ impl Runner {
     async fn run_submit(self, order: OrderAny, meta: InstrMeta, wire_qty_raw: i64) {
         let op = Operation::Submit(order.client_order_id());
         let sent = match self.order_ix(&order, &meta, wire_qty_raw).await {
-            Ok(ix) => self.send(&op, ix, meta.instr_id, Some(&order), None).await,
+            Ok(ix) => self.send(&op, ix, meta.instr_id).await,
             Err(reason) => Err(reason),
         };
         let ts = self.clock.get_time_ns();
         match sent {
             Ok((signature, outcome)) => self.resolve_submit(&order, &signature, outcome, ts).await,
-            Err(reason) => self.emitter.emit_order_rejected(&order, &reason, ts, false),
+            Err(reason) => self.reject_unsent(&op, &reason, ts),
+        }
+    }
+
+    /// The pre-send failure row of `op` (spec §1.9): its rejects, for
+    /// `reason`. Its record taken already: none, the session's end gave them.
+    fn reject_unsent(&self, op: &Operation, reason: &str, ts: UnixNanos) {
+        let mut resting = self.reader.resting.lock().expect("resting lock");
+        let unsent = resting.take_unsent(op);
+        drop(resting);
+        if let Some(unsent) = unsent {
+            self.reject_taken(&unsent, reason, ts);
+        }
+    }
+
+    /// The rejects of a command whose unsent record the caller took.
+    fn reject_taken(&self, unsent: &Unsent, reason: &str, ts: UnixNanos) {
+        match &unsent.op {
+            Operation::Submit(_) => {
+                if let Some((_, order)) = &unsent.submit {
+                    self.emitter.emit_order_rejected(order, reason, ts, false);
+                }
+            }
+            Operation::Cancel(cancel) => self.reject_cancel(cancel, cancel.targets(), reason, ts),
+            Operation::Replace(replace) => self.reject_replace(replace, reason, ts),
+            Operation::MassReplace(replace) => self.reject_listed(replace, reason, ts),
         }
     }
 
     /// A cancel's or a mass cancel's send path (spec §1.9 Cancel): sign,
     /// record, send, confirm, then the outcome's events.
     async fn run_cancel(self, cancel: Cancel) {
+        let op = Operation::Cancel(cancel.clone());
         let sent = match self.cancel_ix(&cancel) {
-            Ok((ix, instr_id)) => {
-                let op = Operation::Cancel(cancel.clone());
-                self.send(&op, ix, instr_id, None, None).await
-            }
+            Ok((ix, instr_id)) => self.send(&op, ix, instr_id).await,
             Err(e) => Err(submit_error(&e)),
         };
         let ts = self.clock.get_time_ns();
         match sent {
             Ok((signature, outcome)) => self.resolve_cancel(&cancel, &signature, outcome, ts).await,
-            Err(reason) => self.reject_cancel(&cancel, cancel.targets(), &reason, ts),
+            Err(reason) => self.reject_unsent(&op, &reason, ts),
         }
     }
 
@@ -3340,29 +3346,21 @@ impl Runner {
     /// A replace's send path (spec §1.9 Replace): build its
     /// `SpotQuotesReplace` of `quotes` (one per member, in member order;
     /// `Err`: a price that is no `i64` count of `1/DF`), sign, record, send,
-    /// confirm, then the outcome's events. `reservation` ends at its ledger
-    /// insert, or before its events when the send fails before that.
+    /// confirm, then the outcome's events.
     async fn run_replace(
         self,
         replace: Replace,
         order_type: u8,
         quotes: anyhow::Result<Vec<QuoteArgs>>,
-        reservation: Reservation,
     ) {
+        let op = Operation::Replace(replace.clone());
         let ix = quotes.and_then(|quotes| {
             self.builder()
                 .spot_quotes_replace_ix(replace.instr_id, order_type, &quotes)
         });
         let sent = match ix {
-            Ok(ix) => {
-                let op = Operation::Replace(replace.clone());
-                self.send(&op, ix, replace.instr_id, None, Some(reservation))
-                    .await
-            }
-            Err(e) => {
-                drop(reservation);
-                Err(submit_error(&e))
-            }
+            Ok(ix) => self.send(&op, ix, replace.instr_id).await,
+            Err(e) => Err(submit_error(&e)),
         };
         let ts = self.clock.get_time_ns();
         match sent {
@@ -3370,7 +3368,7 @@ impl Runner {
                 self.resolve_replace(&replace, &signature, outcome, ts)
                     .await;
             }
-            Err(reason) => self.reject_replace(&replace, &reason, ts),
+            Err(reason) => self.reject_unsent(&op, &reason, ts),
         }
     }
 
@@ -3449,10 +3447,9 @@ impl Runner {
 
     /// A mass replace's send path (spec §1.9 Mass replace): build its
     /// `SpotQuotesReplaceV2` of its orders' quotes, in quote order, sign,
-    /// record, send, confirm, then the outcome's events. `reservation` ends
-    /// at its ledger insert, or before its events when the send fails before
-    /// that.
-    async fn run_mass_replace(self, replace: MassReplace, reservation: Reservation) {
+    /// record, send, confirm, then the outcome's events.
+    async fn run_mass_replace(self, replace: MassReplace) {
+        let op = Operation::MassReplace(replace.clone());
         let quotes: Vec<PackedQuote> = replace.orders.iter().map(|o| o.quote).collect();
         let ix = match &replace.take_off {
             None => self
@@ -3464,15 +3461,8 @@ impl Runner {
             }
         };
         let sent = match ix {
-            Ok(ix) => {
-                let op = Operation::MassReplace(replace.clone());
-                self.send(&op, ix, replace.instr_id, None, Some(reservation))
-                    .await
-            }
-            Err(e) => {
-                drop(reservation);
-                Err(submit_error(&e))
-            }
+            Ok(ix) => self.send(&op, ix, replace.instr_id).await,
+            Err(e) => Err(submit_error(&e)),
         };
         let ts = self.clock.get_time_ns();
         match sent {
@@ -3480,7 +3470,7 @@ impl Runner {
                 self.resolve_mass_replace(&replace, &signature, outcome, ts)
                     .await;
             }
-            Err(reason) => self.reject_listed(&replace, &reason, ts),
+            Err(reason) => self.reject_unsent(&op, &reason, ts),
         }
     }
 
@@ -3657,10 +3647,9 @@ impl Runner {
     /// log `deriverse tx: … signature=… lvbh=… blockhash=… context_slot=…`
     /// (a submit as `client_order_id=…`; `context_slot` the blockhash read's),
     /// then send and confirm it (spec §1.6): its
-    /// signature and its outcome. `own`: a submit's order. `reservation`: a
-    /// replace's, released under the lock of the insert, whether the ledger
-    /// takes the entry or refuses it, and dropped when the send fails before
-    /// the insert. `Err`: the spec
+    /// signature and its outcome. The insert takes `op`'s unsent record, in
+    /// one step under the `resting` lock; `Err` leaves the record to the
+    /// caller. `Err`: the record taken by the session's end; the spec
     /// §1.9 pre-send reason of a blockhash or build error (a reply that is no
     /// blockhash read, [`check_blockhash_read`], included), of a signature
     /// another entry holds, or of a `last_valid_block_height` below the
@@ -3671,8 +3660,6 @@ impl Runner {
         op: &Operation,
         ix: Instruction,
         instr_id: u32,
-        own: Option<&OrderAny>,
-        reservation: Option<Reservation>,
     ) -> Result<(String, SubmitOutcome), String> {
         let t = &self.transport;
         let signed = async {
@@ -3704,19 +3691,17 @@ impl Runner {
             // The entry and the submit's order go in under one lock: a
             // transaction the ledger holds as a submit has its order.
             let mut resting = self.reader.resting.lock().expect("resting lock");
-            let inserted = self.ledger.insert_before_send(op.clone(), record);
-            // From here the ledger answers for a replace's members.
-            if let Some(reservation) = reservation {
-                reservation.release(&mut resting);
+            if !resting.unsent.iter().any(|u| u.op == *op) {
+                return Err(session_ended());
             }
-            if let Err(refusal) = inserted {
+            if let Err(refusal) = self.ledger.insert_before_send(op.clone(), record) {
                 let e = anyhow::anyhow!("{refusal} ({signature})");
                 return Err(submit_error(&e));
             }
-            if let (Operation::Submit(client_order_id), Some(order)) = (op, own) {
-                resting
-                    .submits
-                    .insert(*client_order_id, (instr_id, order.clone()));
+            // From here the ledger answers for the command.
+            let submit = resting.take_unsent(op).and_then(|u| u.submit);
+            if let (Operation::Submit(client_order_id), Some(submit)) = (op, submit) {
+                resting.submits.insert(*client_order_id, submit);
             }
         }
         let what = match op {
@@ -6067,6 +6052,12 @@ impl DeriverseExecutionClient {
         });
     }
 
+    /// Record an admitted command as unsent (spec §1.9 Unsent).
+    fn unsent(&self, op: Operation, submit: Option<(u32, OrderAny)>) {
+        let mut resting = self.resting.lock().expect("resting lock");
+        resting.unsent.push(Unsent { op, submit });
+    }
+
     /// The task of one cancel transaction. Not connected: nothing is sent,
     /// and each target gets one `OrderCancelDenied(DERIVERSE_SUBMIT_ERROR:
     /// not connected)`.
@@ -6095,6 +6086,7 @@ impl DeriverseExecutionClient {
             return;
         };
         let runner = self.runner(Arc::clone(transport));
+        self.unsent(Operation::Cancel(cancel.clone()), None);
         self.tasks.spawn(runner.run_cancel(cancel));
     }
 
@@ -6170,8 +6162,8 @@ impl DeriverseExecutionClient {
     /// `new_qty` the command's quantity less what the order filled, else
     /// the entry's `remaining`; `old_id` the entry's; `order_type` 3 when
     /// the members are post-only. The entry lookup, the deny rows that read
-    /// the table and the ledger, and the reservation of the members'
-    /// entries are one step under the `resting` lock.
+    /// the table and the ledger, and the replace's unsent record are one step
+    /// under the `resting` lock.
     fn replace(&self, command_id: UUID4, modifies: &[ModifyOrder]) {
         if modifies.is_empty() {
             return;
@@ -6206,10 +6198,10 @@ impl DeriverseExecutionClient {
             (keys, verdict)
         };
         let reasons = match verdict {
-            Ok((replace, order_type, quotes, reservation, transport)) => {
+            Ok((replace, order_type, quotes, transport)) => {
                 let runner = self.runner(transport);
                 self.tasks
-                    .spawn(runner.run_replace(replace, order_type, quotes, reservation));
+                    .spawn(runner.run_replace(replace, order_type, quotes));
                 return;
             }
             Err(reasons) => reasons,
@@ -6230,10 +6222,9 @@ impl DeriverseExecutionClient {
     /// The deny rows of a replace (spec §1.9 Replace) over `keys`, the
     /// entries the members name, and `cached`, each member's cached venue
     /// order id and, for an open order, whether it is post-only; read under
-    /// the `resting` lock the caller holds. `Ok`: the replace, its order
-    /// type, its quotes (`Err`: a price that is no `i64` count of `1/DF`),
-    /// the reservation of its members' entries, made here, and the
-    /// transport. `Err`: one reason per member.
+    /// the `resting` lock the caller holds. `Ok`: the replace, recorded here
+    /// as unsent, its order type, its quotes (`Err`: a price that is no `i64`
+    /// count of `1/DF`), and the transport. `Err`: one reason per member.
     fn admit_replace(
         &self,
         resting: &mut Resting,
@@ -6263,8 +6254,8 @@ impl DeriverseExecutionClient {
         if let Some(which) = batch {
             return Err(every(no(which)));
         }
-        // In flight: a member of an open replace of the ledger, or an entry
-        // a replace reserved before its ledger entry.
+        // In flight: a member of an open replace of the ledger, or of an
+        // unsent one.
         let in_flight: Vec<ClientOrderId> = open_replaces(&self.ledger, &self.anomalies)
             .into_iter()
             .flat_map(|r| r.members.into_iter().map(|m| m.order.client_order_id))
@@ -6273,9 +6264,21 @@ impl DeriverseExecutionClient {
         // replace could land first and leave an order the list names on the
         // book, under another venue order id.
         let listed = entry_instruments.iter().any(|instr_id| {
-            resting.reserved_instruments.contains(instr_id)
+            resting
+                .unsent
+                .iter()
+                .any(|u| matches!(&u.op, Operation::MassReplace(r) if r.instr_id == *instr_id))
                 || open_mass_replace(&self.ledger, &self.anomalies, *instr_id)
         });
+        let replacing: HashSet<OrderKey> = resting
+            .unsent
+            .iter()
+            .filter_map(|u| match &u.op {
+                Operation::Replace(replace) => Some(replace),
+                _ => None,
+            })
+            .flat_map(|replace| replace.members.iter().map(|m| m.old))
+            .collect();
         let mut reasons = Vec::new();
         let mut members = Vec::new();
         let mut quotes = Vec::new();
@@ -6291,7 +6294,7 @@ impl DeriverseExecutionClient {
                 (Some((key, _)), Some(_), Some(_))
                     if listed
                         || in_flight.contains(&m.client_order_id)
-                        || resting.reserved.contains(&key) =>
+                        || replacing.contains(&key) =>
                 {
                     Some(DERIVERSE_MODIFY_IN_FLIGHT.to_owned())
                 }
@@ -6337,13 +6340,6 @@ impl DeriverseExecutionClient {
         if post_only.len() > 1 {
             return Err(every(no("one order type per replace")));
         }
-        let reserved: Vec<OrderKey> = members.iter().map(|m| m.old).collect();
-        resting.reserved.extend(reserved.iter().copied());
-        let reservation = Reservation {
-            resting: Arc::clone(&self.resting),
-            keys: reserved,
-            instrument: None,
-        };
         let replace = Replace {
             command_id,
             instr_id: members.first().map_or(0, |m| m.old.0),
@@ -6351,13 +6347,11 @@ impl DeriverseExecutionClient {
         };
         let order_type = if post_only.contains(&true) { 3 } else { 0 };
         let quotes = quotes.into_iter().collect();
-        Ok((
-            replace,
-            order_type,
-            quotes,
-            reservation,
-            Arc::clone(transport),
-        ))
+        resting.unsent.push(Unsent {
+            op: Operation::Replace(replace.clone()),
+            submit: None,
+        });
+        Ok((replace, order_type, quotes, Arc::clone(transport)))
     }
 
     /// A list as one mass replace (spec §1.9 Mass replace), of `orders` under
@@ -6365,8 +6359,8 @@ impl DeriverseExecutionClient {
     /// `OrderDenied` per order. Else `OrderSubmitted` per order, in list
     /// order, and the task of one mass replace transaction, one quote per
     /// order: side 0 first, each side in list order. Rows 1 to 5 read the
-    /// orders and the directory; rows 6 to 8 and the reservation of the
-    /// instrument are one step under the `resting` lock.
+    /// orders and the directory; rows 6 to 8 and its unsent record are one
+    /// step under the `resting` lock.
     fn mass_replace(&self, cmd: &SubmitOrderList, orders: Vec<OrderAny>) {
         let deny = |reasons: Vec<String>| {
             for (order, reason) in orders.iter().zip(reasons) {
@@ -6466,13 +6460,12 @@ impl DeriverseExecutionClient {
             self.admit_mass_replace(&mut resting, cmd.command_id, instr_id, quoted, take_off)
         };
         match verdict {
-            Ok((replace, reservation, transport)) => {
+            Ok((replace, transport)) => {
                 for order in &orders {
                     self.emitter.emit_order_submitted(order);
                 }
                 let runner = self.runner(transport);
-                self.tasks
-                    .spawn(runner.run_mass_replace(replace, reservation));
+                self.tasks.spawn(runner.run_mass_replace(replace));
             }
             Err(reason) => deny(every(reason)),
         }
@@ -6483,9 +6476,8 @@ impl DeriverseExecutionClient {
     /// quotes in quote order, and `take_off`, the orders the list names to
     /// take off, each with its cached venue order id; read under the
     /// `resting` lock the caller holds. A name that is no entry of the
-    /// instrument takes nothing off. `Ok`: the mass replace, the reservation
-    /// of its instrument, made here, and the transport. `Err`: the reason of
-    /// every order.
+    /// instrument takes nothing off. `Ok`: the mass replace, recorded here as
+    /// unsent, and the transport. `Err`: the reason of every order.
     fn admit_mass_replace(
         &self,
         resting: &mut Resting,
@@ -6493,7 +6485,7 @@ impl DeriverseExecutionClient {
         instr_id: u32,
         admitted: Vec<(OrderAny, PackedQuote)>,
         take_off: Option<&[(ClientOrderId, Option<VenueOrderId>)]>,
-    ) -> Result<(MassReplace, Reservation, Arc<Transport>), String> {
+    ) -> Result<(MassReplace, Arc<Transport>), String> {
         let list = |detail: &str| {
             OrderDeniedReason::UnsupportedOrderList {
                 detail: detail.to_owned(),
@@ -6513,9 +6505,7 @@ impl DeriverseExecutionClient {
             &resting.submits,
             instr_id,
         );
-        // A replace reserves its entries until its ledger entry is inserted.
-        let replacing = resting.reserved.iter().any(|key| key.0 == instr_id);
-        if open || replacing || resting.reserved_instruments.contains(&instr_id) {
+        if open || resting.unsent_placement(instr_id) {
             return Err(list("a placement open on the instrument"));
         }
         let entries = resting
@@ -6557,12 +6547,6 @@ impl DeriverseExecutionClient {
                 }
             }
         }
-        resting.reserved_instruments.insert(instr_id);
-        let reservation = Reservation {
-            resting: Arc::clone(&self.resting),
-            keys: Vec::new(),
-            instrument: Some(instr_id),
-        };
         let replace = MassReplace {
             command_id,
             instr_id,
@@ -6575,24 +6559,36 @@ impl DeriverseExecutionClient {
                 .collect(),
             take_off: old_ids,
         };
-        Ok((replace, reservation, Arc::clone(transport)))
+        resting.unsent.push(Unsent {
+            op: Operation::MassReplace(replace.clone()),
+            submit: None,
+        });
+        Ok((replace, Arc::clone(transport)))
     }
 
     /// Abort and drain the task registry, end the websocket client, empty
     /// the kept transactions (spec §1.9 Hint), unmark every instrument
-    /// (spec §1.9 Settle), drop the transport (spec Invariant 17).
+    /// (spec §1.9 Settle), reject every unsent command (spec §1.9 Unsent),
+    /// drop the transport (spec Invariant 17).
     /// Idempotent.
     fn teardown(&mut self) {
         self.tasks.abort_all();
         if let Some(ws) = self.ws.take() {
             ws.disconnect();
         }
-        {
+        let unsent = {
             let mut resting = self.resting.lock().expect("resting lock");
             resting.kept.clear();
             resting.marked.clear();
+            std::mem::take(&mut resting.unsent)
+        };
+        if let Some(transport) = self.transport.take() {
+            let runner = self.runner(transport);
+            let ts = self.clock.get_time_ns();
+            for command in &unsent {
+                runner.reject_taken(command, &session_ended(), ts);
+            }
         }
-        self.transport = None;
         self.core.set_disconnected();
     }
 }
@@ -6796,6 +6792,10 @@ impl ExecutionClient for DeriverseExecutionClient {
         }
         match self.admit(&order) {
             Ok((transport, meta, wire_qty_raw)) => {
+                self.unsent(
+                    Operation::Submit(order.client_order_id()),
+                    Some((meta.instr_id, order.clone())),
+                );
                 self.emitter.emit_order_submitted(&order);
                 let runner = self.runner(transport);
                 self.tasks

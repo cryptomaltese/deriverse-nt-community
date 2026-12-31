@@ -13771,10 +13771,10 @@ async fn reconnect_warns_of_no_order_a_terminal_cancel_of_the_ledger_names() {
     assert_eq!(warned, 0);
 }
 
-// ── Client: a replace's reservation of its orders (spec §1.9 Replace) ──
+// ── Client: an unsent replace and its orders (spec §1.9 Unsent, Replace) ──
 
-/// Spec §1.9 Replace, the reservation: a command that passes the deny rows
-/// reserves its members' entries in the step that checks them. A second
+/// Spec §1.9 Replace, row 6: a command that passes the deny rows is unsent
+/// from the step that checks them. A second
 /// modify of the same order, issued before the first replace's task has
 /// run (no await between the two), is denied `DERIVERSE_MODIFY_IN_FLIGHT`,
 /// and the other member of its batch `another member was denied`: one
@@ -13821,7 +13821,7 @@ async fn a_second_modify_before_the_first_replace_is_recorded_is_denied_in_fligh
     assert_eq!(rpc.sent().len(), 3, "one replace sent");
 }
 
-/// Spec §1.9 Replace, the reservation ends when the replace fails before
+/// Spec §1.9 Unsent: a replace is unsent no more once it fails before
 /// its ledger entry: refused at the ledger (a transaction identical to one
 /// it holds) and at the blockhash read. The next modify of the order is
 /// sent each time, never denied in flight.
@@ -13881,12 +13881,11 @@ async fn a_replace_that_fails_before_its_ledger_entry_releases_its_order() {
     );
 }
 
-/// Spec §1.9 Replace, the reservation ends when the replace's task is
-/// dropped before its ledger entry: a disconnect right after the command
-/// aborts the task before it runs. After the next `connect` a modify of the
-/// order is sent.
+/// Spec §1.9 Unsent: a disconnect right after the command aborts the
+/// replace's task before it runs, and rejects the replace. After the next
+/// `connect` a modify of the order is sent.
 #[tokio::test]
-async fn a_replace_task_aborted_before_its_ledger_entry_releases_its_order() {
+async fn a_replace_unsent_at_the_session_s_end_is_rejected_and_releases_its_order() {
     let spot = spot_id().await;
     let rpc = Arc::new(ScriptedRpc::mainnet());
     let landed = replace_logs(VID, QTY_RAW, 800, QTY_RAW, 76_500_000_000, 20);
@@ -13904,7 +13903,11 @@ async fn a_replace_task_aborted_before_its_ledger_entry_releases_its_order() {
         blockhashes,
         "never ran"
     );
-    assert!(drained_orders(&mut rx).is_empty());
+    let outcomes = modify_outcomes(&drained_orders(&mut rx));
+    assert_eq!(outcomes.len(), 1, "{outcomes:?}");
+    let (kind, order, venue, reason, _) = &outcomes[0];
+    assert_eq!((*kind, order.as_str()), ("ModifyRejected", "O-REST"));
+    assert_eq!((*venue, reason.as_str()), (vid(VID), SESSION_ENDED));
     assert_eq!(client.in_flight(), 0);
 
     client.connect().await.expect("reconnect");
@@ -14729,7 +14732,7 @@ async fn an_expired_mass_replace_cancels_every_order_without_venue_id_and_is_pru
 
 /// Spec §1.9 Mass replace, the pre-send row: a blockhash error rejects each
 /// order with `DERIVERSE_SUBMIT_ERROR: <e>`, nothing is sent, and the
-/// instrument's reservation ends: the next list is sent.
+/// list is unsent no more: the next list is sent.
 #[tokio::test]
 async fn a_mass_replace_that_cannot_be_signed_rejects_every_order_and_releases_its_instrument() {
     let spot = spot_id().await;
@@ -14768,8 +14771,8 @@ async fn a_mass_replace_that_cannot_be_signed_rejects_every_order_and_releases_i
     assert_eq!(rpc.sent().len(), 1);
 }
 
-/// Spec §1.9 Mass replace, the reservation: an admitted list reserves its
-/// instrument in the step that checks it. A second list, while the first
+/// Spec §1.9 Mass replace, row 6: an admitted list is unsent from the step
+/// that checks it. A second list, while the first
 /// waits for its blockhash before its ledger entry, is denied whole; the
 /// first is then sent, alone.
 #[tokio::test(start_paused = true)]
@@ -14807,6 +14810,159 @@ async fn a_second_list_before_the_first_is_recorded_is_denied_open() {
     );
     assert_eq!(rpc.sent().len(), 1, "the first list only");
     assert_eq!(rpc.calls(Method::GetLatestBlockhash), blockhashes + 1);
+}
+
+/// Spec §1.9 Mass replace, row 6: an order is unanswered from its command
+/// on. A list on its instrument is denied, right after it and while it waits
+/// for its blockhash, before its ledger entry: the order could land after the
+/// list and rest beside it. After the order's outcome a list is sent.
+#[tokio::test(start_paused = true)]
+async fn a_list_before_an_order_on_its_instrument_is_recorded_is_denied_open() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let (client, mut rx, cache) = connected(rpc.clone()).await;
+    rpc.push_send(Err(crossed_refusal()));
+    rpc.push_send(Err(crossed_refusal()));
+    rpc.delay_blockhash_reads(Duration::from_millis(1_500));
+    let blockhashes = rpc.calls(Method::GetLatestBlockhash);
+    let open = ["UNSUPPORTED_ORDER_LIST: a placement open on the instrument"; 4];
+    submit(&client, &cache, &gtc("O-1", spot, OrderSide::Buy));
+    assert_eq!(named(&drained_orders(&mut rx)), each("Submitted", &["O-1"]));
+    let list = interleaved_ladder("L", spot);
+    assert_list_denied(&client, &mut rx, &cache, &rpc, &list, &open).await;
+    eventually(|| rpc.calls(Method::GetLatestBlockhash) == blockhashes + 1).await;
+    assert_eq!(client.in_flight(), 0, "no ledger entry yet");
+    let list = interleaved_ladder("M", spot);
+    assert_list_denied(&client, &mut rx, &cache, &rpc, &list, &open).await;
+    let events = settled(&client, &mut rx).await;
+    assert_eq!(named(&events), each("Rejected", &["O-1"]));
+    assert_eq!(rpc.sent().len(), 1, "the order only");
+
+    let list = interleaved_ladder("N", spot);
+    submit_list(&client, &cache, &list, mass_params());
+    let events = settled(&client, &mut rx).await;
+    assert_eq!(rejected_reasons(&events), [CROSSED; 4]);
+    assert_eq!(rpc.sent().len(), 2, "then the list");
+}
+
+/// The reason of a command the session's end finds unsent (spec §1.9
+/// Unsent).
+const SESSION_ENDED: &str = "DERIVERSE_SUBMIT_ERROR: the session ended before the send";
+
+/// Spec §1.9 Unsent: an order the session's end finds unsent, its task not
+/// run yet or waiting for its blockhash, is rejected at the disconnect.
+/// Nothing is sent, then or after the next `connect`, which emits nothing
+/// more for it and warns of no order in flight.
+#[tokio::test(start_paused = true)]
+async fn an_order_unsent_at_the_session_s_end_is_rejected_once() {
+    let spot = spot_id().await;
+    for waits in [false, true] {
+        let rpc = Arc::new(ScriptedRpc::mainnet());
+        let (mut client, mut rx, cache) = connected(rpc.clone()).await;
+        rpc.delay_blockhash_reads(Duration::from_millis(1_500));
+        let blockhashes = rpc.calls(Method::GetLatestBlockhash);
+        submit(&client, &cache, &gtc("O-1", spot, OrderSide::Buy));
+        if waits {
+            eventually(|| rpc.calls(Method::GetLatestBlockhash) == blockhashes + 1).await;
+        }
+        client.disconnect().await.unwrap();
+        let events = drained_orders(&mut rx);
+        assert_eq!(
+            named(&events),
+            [("Submitted", "O-1".into()), ("Rejected", "O-1".into())],
+            "waits: {waits}"
+        );
+        assert_eq!(rejected_reasons(&events), [SESSION_ENDED]);
+        for e in &events {
+            cache.borrow_mut().update_order(e).expect("cache event");
+        }
+
+        rpc.delay_blockhash_reads(Duration::ZERO);
+        capture_logs();
+        client.connect().await.expect("reconnect");
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let warned = captured_logs()
+            .into_iter()
+            .any(|(_, msg)| msg.contains("[log:in-flight-no-ledger-entry]"));
+        assert!(!warned, "waits: {waits}");
+        assert!(drained_orders(&mut rx).is_empty(), "waits: {waits}");
+        assert!(rpc.sent().is_empty(), "waits: {waits}");
+        assert_eq!(client.in_flight(), 0);
+    }
+}
+
+/// Spec §1.9 Unsent: the session can end while the order's task runs on
+/// another thread, where its abort does not stop it. The disconnect rejects
+/// the order; the task then finds its record gone, sends nothing and emits
+/// nothing more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_order_whose_task_outruns_the_session_s_end_is_rejected_once() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let (mut client, mut rx, cache) = test_client(rpc.clone());
+    let idle = Arc::strong_count(&rpc);
+    client.connect().await.expect("connect");
+    drain(&mut rx);
+    let blockhashes = rpc.calls(Method::GetLatestBlockhash);
+    let release = rpc.block_next_blockhash_read();
+    submit(&client, &cache, &gtc("O-1", spot, OrderSide::Buy));
+    eventually(|| rpc.calls(Method::GetLatestBlockhash) == blockhashes + 1).await;
+    client.disconnect().await.unwrap();
+    let events = drained_orders(&mut rx);
+    assert_eq!(
+        named(&events),
+        [("Submitted", "O-1".into()), ("Rejected", "O-1".into())]
+    );
+    assert_eq!(rejected_reasons(&events), [SESSION_ENDED]);
+
+    release.send(()).expect("the task waits for its blockhash");
+    // No task holds the endpoint any more: the order's has ended.
+    eventually(|| Arc::strong_count(&rpc) == idle).await;
+    assert!(rpc.sent().is_empty(), "nothing sent");
+    assert!(drained_orders(&mut rx).is_empty(), "no second event");
+    assert_eq!(client.in_flight(), 0);
+}
+
+/// Spec §1.9 Unsent: a cancel and a mass cancel the session's end finds
+/// unsent are rejected at the disconnect, one event per target under the
+/// command's id. The orders stay in the table, and the next session's cancel
+/// is sent.
+#[tokio::test(start_paused = true)]
+async fn a_cancel_unsent_at_the_session_s_end_is_rejected_once() {
+    let spot = spot_id().await;
+    let rpc = Arc::new(ScriptedRpc::mainnet());
+    let (mut client, mut rx, _cache) = with_two_resting_orders(&rpc, vec![]).await;
+    let sent = rpc.sent().len();
+    let one = cancel(spot, "O-BUY", vid(700));
+    let id = one.command_id;
+    client.cancel_order(one).unwrap();
+    client.disconnect().await.unwrap();
+    let events = drained_orders(&mut rx);
+    assert_eq!(
+        cancel_rejected(&events, "O-BUY", 700),
+        (SESSION_ENDED.to_string(), Some(id))
+    );
+
+    client.connect().await.expect("reconnect");
+    drain(&mut rx);
+    client.cancel_all_orders(cancel_all(spot, None)).unwrap();
+    client.disconnect().await.unwrap();
+    let events = drained_orders(&mut rx);
+    assert_eq!(events.len(), 2, "{events:?}");
+    let mut events = events;
+    events.sort_by_key(|e| e.venue_order_id().map(|v| v.to_string()));
+    for (one, (order, old)) in events.chunks(1).zip([("O-BUY", 700), ("O-SELL", 701)]) {
+        assert_eq!(cancel_rejected(one, order, old).0, SESSION_ENDED);
+    }
+    assert_eq!(rpc.sent().len(), sent, "nothing sent");
+    assert_eq!(client.in_flight(), 0);
+    assert_eq!(client.table().entries.len(), 2, "the orders stay");
+
+    client.connect().await.expect("reconnect");
+    client
+        .cancel_order(cancel(spot, "O-BUY", vid(700)))
+        .unwrap();
+    eventually(|| rpc.sent().len() == sent + 1).await;
 }
 
 /// Spec §1.9 Mass replace, row 6: a replace that waits for its blockhash,
@@ -14896,13 +15052,11 @@ async fn a_modify_while_a_list_on_its_instrument_is_unanswered_is_denied() {
     assert_eq!(rpc.sent().len(), sent + 2, "then the replace");
 }
 
-/// Spec §1.9 Mass replace, the reservation ends when the list's task is
-/// dropped before its ledger entry: a disconnect right after the command
-/// aborts the task before it runs; its orders have their `OrderSubmitted`
-/// and nothing after. After the next `connect` a list on the instrument is
-/// sent.
+/// Spec §1.9 Unsent: a disconnect right after the command aborts the list's
+/// task before it runs, and rejects each of its orders. After the next
+/// `connect` a list on the instrument is sent.
 #[tokio::test]
-async fn a_mass_replace_task_aborted_before_its_ledger_entry_releases_its_instrument() {
+async fn a_list_unsent_at_the_session_s_end_is_rejected_and_releases_its_instrument() {
     let spot = spot_id().await;
     let rpc = Arc::new(ScriptedRpc::mainnet());
     let (mut client, mut rx, cache) = connected(rpc.clone()).await;
@@ -14921,10 +15075,11 @@ async fn a_mass_replace_task_aborted_before_its_ledger_entry_releases_its_instru
         blockhashes,
         "never ran"
     );
-    assert_eq!(
-        named(&drained_orders(&mut rx)),
-        each("Submitted", &["L-A1", "L-B1", "L-A2", "L-B2"])
-    );
+    let events = drained_orders(&mut rx);
+    let mut want = each("Submitted", &["L-A1", "L-B1", "L-A2", "L-B2"]);
+    want.extend(each("Rejected", &["L-B1", "L-B2", "L-A1", "L-A2"]));
+    assert_eq!(named(&events), want);
+    assert_eq!(rejected_reasons(&events), [SESSION_ENDED; 4]);
     assert_eq!(client.in_flight(), 0);
 
     client.connect().await.expect("reconnect");

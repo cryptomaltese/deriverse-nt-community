@@ -32,6 +32,15 @@
 
 ### Fixed
 
+- **A list sent right after an order on the same instrument is denied.** An order that was still
+  waiting for its blockhash did not count as unanswered, so it could land after the list and rest
+  beside it.
+- **A command the session's end finds unsent is rejected.** `disconnect`, `stop` or `dispose` between
+  a command and its send left the order in flight for good, with no event after `OrderSubmitted`, or
+  pending its update or cancel. Each now gets its reject event, with `DERIVERSE_SUBMIT_ERROR: the
+  session ended before the send`. A node that stops while an order or a list is unsent still returns
+  an error that names the order, because NautilusTrader looks for unanswered orders before it
+  disconnects its clients.
 - **A reply that carries `"error": null` beside its `result` is a success.** It was read as an
   error: a send so answered was rejected (`OrderRejected`, `OrderCancelRejected` or
   `OrderModifyRejected`) although its transaction could land, a read failed, and a subscription

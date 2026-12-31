@@ -46,7 +46,7 @@ use std::collections::{HashMap, VecDeque};
 use std::mem::offset_of;
 use std::rc::Rc;
 use std::str::FromStr;
-use std::sync::{Arc, Mutex, Once};
+use std::sync::{mpsc, Arc, Mutex, Once};
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -253,6 +253,9 @@ struct State {
     blockhashes: Option<Seq<(String, u64, u64)>>,
     /// How long `get_latest_blockhash` takes to answer.
     blockhash_delay: Duration,
+    /// What the next `get_latest_blockhash` holds its thread for
+    /// (`block_next_blockhash_read`).
+    blockhash_gate: Option<mpsc::Receiver<()>>,
     send_results: VecDeque<Result<(), SendError>>,
     /// How long `send_transaction` takes to answer.
     send_delay: Duration,
@@ -489,6 +492,16 @@ impl ScriptedRpc {
         self.st().blockhash_delay = delay;
     }
 
+    /// The next `get_latest_blockhash` is counted (`calls`) when it is sent,
+    /// then holds its thread until the sender returned here is used or
+    /// dropped: its task is running, so an abort does not stop it there.
+    /// On a multi-threaded runtime only.
+    pub fn block_next_blockhash_read(&self) -> mpsc::Sender<()> {
+        let (release, gate) = mpsc::channel();
+        self.st().blockhash_gate = Some(gate);
+        release
+    }
+
     /// Each `send_transaction` is recorded in `sent` when it is called and
     /// answered `delay` later.
     pub fn delay_sends(&self, delay: Duration) {
@@ -715,11 +728,15 @@ impl SolanaRpc for ScriptedRpc {
     }
 
     async fn get_latest_blockhash(&self) -> anyhow::Result<(String, u64, u64)> {
-        let delay = {
+        let (delay, gate) = {
             let mut st = self.st();
             st.answered(Method::GetLatestBlockhash);
-            st.blockhash_delay
+            (st.blockhash_delay, st.blockhash_gate.take())
         };
+        if let Some(gate) = gate {
+            // Released or dropped alike.
+            let _ = gate.recv();
+        }
         if !delay.is_zero() {
             tokio::time::sleep(delay).await;
         }

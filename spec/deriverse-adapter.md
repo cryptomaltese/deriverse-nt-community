@@ -888,8 +888,7 @@ poll of each ledger entry; the hint; the scan.
     instrument with an open mass replace, stays as it is. With `n ≥
     1` entries that go, none that so stays, and `ahead = n`, each that goes
     was filled in full: one `OrderStatusReport` of it (below) with
-    `remaining = 0`, `FILLED`, which the node books as one fill of what it
-    had not, at the order's price, with no commission. Else each goes with
+    `remaining = 0`, `FILLED`, which the node books likewise. Else each goes with
     no event and one `error` that names it (the node's order: open, §7).
     `ahead` = `R.filled − c − e` mod 2³²: `c` the count kept at `base`, and
     `e` the entries of the instrument the journal holds gone beside a fill
@@ -928,8 +927,7 @@ resting no more at the reads after it and no such line applied, as the fill
 above. With the hint,
 and every order the client's lines of it name an entry when it is handed
 over, it is one notification after that slot, full, or not full and followed
-by a notified read and up to `HINT_ATTEMPTS − 1` `getTransaction` reads,
-`signature_poll_interval_ms` apart, one of which returns the transaction;
+by the reads of Hint, one of which returns the transaction;
 then `(HINT_ATTEMPTS − 1) · signature_poll_interval_ms` more
 in a take-off wait (Apply); kept instead (Hint), it is the first submit, replace or
 mass replace outcome after which every such order is an entry, while it stays kept.
@@ -1426,9 +1424,7 @@ the adapter authenticates the venue, not the Strategy.
    `DERIVERSE_SUBMIT_ERROR`, `DERIVERSE_PROGRAM_ERROR`) meets the consuming
    strategy's reject-reason contract (§6). A cancel or a modify refused
    synchronously, with no RPC call, is an `OrderCancelDenied` or
-   `OrderModifyDenied`
-   (`DERIVERSE_NOT_RESTING`, `DERIVERSE_SUBMIT_ERROR: not connected`,
-   `DERIVERSE_NO_MODIFY: <detail>`, `DERIVERSE_MODIFY_IN_FLIGHT`).
+   `OrderModifyDenied` (reasons: §1.9 Cancel, Replace).
 7. Decode is offset-exact against the pinned `drv-models` commit; account
    discriminator (tag + version) is verified before any field read;
    mismatch fails loud, never a partial parse.
@@ -1510,9 +1506,8 @@ the adapter authenticates the venue, not the Strategy.
     apply. `stop`, `disconnect` and `dispose` keep both; a later `connect`
     keeps the held orders, and settles a table that holds an entry like any
     read (an empty table: §1.9 Read).
-21. No `Program data: ` line emitted outside an invocation of the venue
-    program is read as a report, in a `getTransaction` reply or in a
-    `logsSubscribe` notification.
+21. The lines of a `getTransaction` reply and of a `logsSubscribe`
+    notification are read as reports by §1.5 alone.
 
 ## 4. Constants
 

@@ -15,21 +15,48 @@ use crate::ladder_mode::{out_of_reach_whole, quoted, Drawing};
 use crate::stand::Stand;
 
 /// What a list was sent from: where each side stood, the numbers' version,
-/// the gate's admission, whether it has a bid and an ask, how many quotes its
-/// drawing took out as crossing the touch and as out of reach, and, under a
-/// `requote_taken`, each side's mark (nano-SOL, the bids' then the asks').
+/// the gate's admission, whether it has a bid and an ask, how many quotes of
+/// each side its drawing took out as crossing the touch and as out of reach,
+/// each side's capped budget, whether the balances that capped them were
+/// behind a fill, and, under a `requote_taken`, each side's mark (nano-SOL).
+/// Each pair is the bids' then the asks'.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Sent {
     pub stands: [Option<Stand>; 2],
     pub version: u64,
     pub admit: Admit,
     pub quoted: [bool; 2],
-    pub crossing: usize,
-    pub too_far: usize,
+    pub crossing: [usize; 2],
+    pub too_far: [usize; 2],
+    pub budgets: [i64; 2],
+    pub behind: bool,
     pub mark: Option<[i64; 2]>,
 }
 
+/// How many of `quotes` are bids, and asks.
+#[must_use]
+pub fn by_side(quotes: &[Quote]) -> [usize; 2] {
+    [BID, ASK].map(|side| quotes.iter().filter(|q| q.side == side).count())
+}
+
 impl Sent {
+    /// The list of the drawing `d` of the numbers' `version` under the gate's
+    /// `admit`, with no mark.
+    #[must_use]
+    pub fn of(d: &Drawing, version: u64, admit: Admit) -> Self {
+        Self {
+            stands: d.stands,
+            version,
+            admit,
+            quoted: quoted(d),
+            crossing: by_side(&d.crossing),
+            too_far: by_side(&d.too_far),
+            budgets: d.budgets,
+            behind: d.behind,
+            mark: None,
+        }
+    }
+
     /// The grid steps each side moved from this list to `stands`, up > 0
     /// ([`Stand::steps_to`]); 0 for a side that stood, or stands, nowhere.
     fn moved(&self, stands: &[Option<Stand>; 2]) -> [i64; 2] {
@@ -38,6 +65,28 @@ impl Sent {
             let moved = |(from, to): (Stand, Stand)| from.steps_to(side, &to);
             self.stands[k].zip(stands[k]).map_or(0, moved)
         })
+    }
+
+    /// A side that has a quote in this list or in the drawing `d` moved `n`
+    /// grid steps or more.
+    fn moves(&self, d: &Drawing, n: u32) -> bool {
+        let (quoted, moved) = (quoted(d), self.moved(&d.stands));
+        (0..2).any(|k| (self.quoted[k] || quoted[k]) && moved[k].unsigned_abs() >= u64::from(n))
+    }
+
+    /// A side with a quote in `d` has fewer taken out, `now`, than the `then`
+    /// of this list's drawing.
+    fn lets_back(d: &Drawing, now: &[Quote], then: [usize; 2]) -> bool {
+        let (quoted, now) = (quoted(d), by_side(now));
+        (0..2).any(|k| quoted[k] && now[k] < then[k])
+    }
+
+    /// This list was drawn on balances behind a fill, and on `d`'s, which are
+    /// not, a side at its limit has another budget: no move of the market
+    /// would draw it again.
+    fn balance_moves(&self, d: &Drawing) -> bool {
+        let held = |k: usize| d.stands[k].is_some_and(|s| s.at_limit);
+        self.behind && !d.behind && (0..2).any(|k| held(k) && d.budgets[k] != self.budgets[k])
     }
 
     /// The gate's `admit` takes a side out of this list, or lets one back:
@@ -62,6 +111,7 @@ pub enum Trigger {
     Taken,
     Touch,
     Reach,
+    Balance,
 }
 
 impl Trigger {
@@ -77,6 +127,7 @@ impl Trigger {
             Self::Taken => "taken",
             Self::Touch => "touch",
             Self::Reach => "reach",
+            Self::Balance => "balance",
         }
     }
 }
@@ -207,12 +258,14 @@ impl ListState {
     /// `hold` of the last list or mass cancel; for an empty drawing, one
     /// mass cancel when a resting order is uncovered, unless it only waits
     /// ([`ListState::waits`]); else a list when nothing rests, when the version
-    /// differs from the resting ladder's list's, when a side stands
-    /// `requote_steps` or more grid steps (at that list's step) from where it
-    /// stood in it, when the admission takes a side out of it or lets one back
+    /// differs from the resting ladder's list's, when a side with a quote
+    /// stands `requote_steps` or more grid steps (at that list's step) from
+    /// where it stood in it, when the admission takes a side out of it or lets one back
     /// ([`Sent::gate_moves`]), when an order of the resting ladder closed or a
-    /// fill was booked since that list was sent, or when the drawing takes out
-    /// fewer quotes as crossing, or as out of reach, than that list's did, in
+    /// fill was booked since that list was sent, when the drawing takes out
+    /// fewer quotes of a side it quotes as crossing, or as out of reach, than
+    /// that list's did, or when the balances have caught up with a fill that
+    /// list was drawn behind and a side at its limit has another budget, in
     /// that order. When that list has a mark, the closes and fills are read
     /// otherwise: a list when a side rests more than it may,
     /// when an order closed by no fill, or when a side's mark is reached
@@ -245,10 +298,9 @@ impl ListState {
             Some(_) => self.since.canceled,
             None => self.since.closed,
         };
-        let steps = l.moved(&d.stands).map(i64::unsigned_abs);
         if version != l.version {
             Act::Send(Trigger::Numbers)
-        } else if price && steps.into_iter().any(|n| n >= u64::from(requote_steps)) {
+        } else if price && l.moves(d, requote_steps) {
             Act::Send(Trigger::Centre)
         } else if l.gate_moves(d, admit) {
             Act::Send(Trigger::Gate)
@@ -258,10 +310,12 @@ impl ListState {
             Act::Send(Trigger::Closed)
         } else if l.mark.is_some_and(|mark| self.mark_reached(mark)) {
             Act::Send(Trigger::Taken)
-        } else if price && d.crossing.len() < l.crossing {
+        } else if price && Sent::lets_back(d, &d.crossing, l.crossing) {
             Act::Send(Trigger::Touch)
-        } else if price && d.too_far.len() < l.too_far {
+        } else if price && Sent::lets_back(d, &d.too_far, l.too_far) {
             Act::Send(Trigger::Reach)
+        } else if l.balance_moves(d) {
+            Act::Send(Trigger::Balance)
         } else {
             Act::None
         }
@@ -755,8 +809,10 @@ mod tests {
         version: 0,
         admit: BOTH,
         quoted: [true, true],
-        crossing: 0,
-        too_far: 0,
+        crossing: [0; 2],
+        too_far: [0; 2],
+        budgets: [0; 2],
+        behind: false,
         mark: None,
     };
 
@@ -765,6 +821,7 @@ mod tests {
         let stand = Stand {
             centre,
             step,
+            nearest: 0,
             at_limit: false,
         };
         [Some(stand); 2]
@@ -1092,7 +1149,15 @@ mod tests {
         };
         let at = |s: &ListState, n: usize| s.act(now, &crossing(n), 0, BOTH, 2, HOLD);
         let mut s = ListState::default();
-        s.sent(T0, &list(1), Sent { crossing: 2, ..S0 }, None);
+        s.sent(
+            T0,
+            &list(1),
+            Sent {
+                crossing: [2, 0],
+                ..S0
+            },
+            None,
+        );
         assert!(land(&mut s, 1).is_some_and(|r| r.landed_any()));
         assert_eq!(at(&s, 2), Act::None);
         assert_eq!(at(&s, 3), Act::None);
@@ -1103,7 +1168,14 @@ mod tests {
         assert_eq!(at(&s, 0), Act::Send(Trigger::Closed));
         // Dry-run's list carries it too.
         let mut dry = ListState::default();
-        dry.assume_rested(T0, &quotes(), Sent { crossing: 1, ..S0 });
+        dry.assume_rested(
+            T0,
+            &quotes(),
+            Sent {
+                crossing: [1, 0],
+                ..S0
+            },
+        );
         assert_eq!(at(&dry, 1), Act::None);
         assert_eq!(at(&dry, 0), Act::Send(Trigger::Touch));
     }
@@ -1132,13 +1204,7 @@ mod tests {
             .into_iter()
             .filter(|(_, q)| d.quotes.contains(q))
             .collect();
-        let sent = Sent {
-            stands: d.stands,
-            quoted: quoted(d),
-            too_far: d.too_far.len(),
-            ..S0
-        };
-        s.sent(T0, &orders, sent, None);
+        s.sent(T0, &orders, Sent::of(d, 0, BOTH), None);
         for (id, _) in &orders {
             s.accepted(id, None);
         }
@@ -1191,6 +1257,104 @@ mod tests {
             };
             assert_eq!(at(now, 1, long), Act::None, "{side}");
             assert_eq!(at(T0 + 20 * S, 1, long), Act::Send(Trigger::Reach));
+        }
+    }
+
+    /// [`one_side`] of the bids and of the asks together.
+    fn two_sides(out: [usize; 2]) -> Drawing {
+        let [b, a] = [BID, ASK].map(|side| one_side(side, C0, out[usize::from(side)]));
+        Drawing {
+            stands: [b.stands[0], a.stands[1]],
+            quotes: [b.quotes, a.quotes].concat(),
+            too_far: [b.too_far, a.too_far].concat(),
+            ..b
+        }
+    }
+
+    #[test]
+    fn what_one_side_takes_out_hides_nothing_the_other_lets_back() {
+        let now = T0 + 10 * S;
+        let none = Admit {
+            bid: false,
+            ask: false,
+        };
+        for (l, d) in [([0, 3], [3, 0]), ([3, 0], [0, 3]), ([1, 2], [3, 1])] {
+            let s = resting_side(&two_sides(l));
+            let out = two_sides(d);
+            let act = |d: &Drawing| s.act(now, d, 0, BOTH, 2, HOLD);
+            assert_eq!(act(&out), Act::Send(Trigger::Reach), "{l:?} {d:?}");
+            // The same quotes, taken out as crossing the touch.
+            let crossing = |d: Drawing| Drawing {
+                crossing: d.too_far,
+                too_far: Vec::new(),
+                ..d
+            };
+            let s = resting_side(&crossing(two_sides(l)));
+            let act = s.act(now, &crossing(out), 0, BOTH, 2, HOLD);
+            assert_eq!(act, Act::Send(Trigger::Touch), "{l:?} {d:?}");
+        }
+        // A side with nothing to send lets nothing back: the bids, all out of
+        // reach, then withheld.
+        let s = resting_side(&two_sides([3, 0]));
+        let only_ask = Admit { ask: true, ..none };
+        let d = left(&two_sides([3, 0]), only_ask);
+        assert_eq!(s.act(now, &d, 0, only_ask, 2, HOLD), Act::None);
+    }
+
+    #[test]
+    fn a_side_with_no_quote_in_the_list_nor_in_the_drawing_moves_no_ladder() {
+        let now = T0 + 10 * S;
+        for side in [BID, ASK] {
+            let (k, other) = (usize::from(side), usize::from(1 - side));
+            // Both sides stand; the other has no quote, its budget 0.
+            let alone = |moved: i64| {
+                let mut d = one_side(side, C0, 0);
+                d.stands[other] = stood(C0 + moved * STEP, STEP)[0];
+                d
+            };
+            let s = resting_side(&alone(0));
+            let act = |d: &Drawing| s.act(now, d, 0, BOTH, 2, HOLD);
+            for moved in [-9, 9] {
+                assert_eq!(act(&alone(moved)), Act::None, "{side} {moved}");
+                // It has a quote now: it moves the ladder.
+                let mut back = alone(moved);
+                back.quotes = quotes();
+                assert_eq!(act(&back), Act::Send(Trigger::Centre), "{side} {moved}");
+                // Its own side's quotes gone, the side still moves it: what
+                // rests is to come off.
+                let mut gone = alone(0);
+                gone.stands[k] = stood(C0 + moved * STEP, STEP)[0];
+                gone.quotes = one_side(1 - side, C0, 0).quotes;
+                assert_eq!(act(&gone), Act::Send(Trigger::Centre), "{side} {moved}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_side_at_its_limit_is_drawn_again_once_the_balance_has_its_fill() {
+        let now = T0 + 10 * S;
+        for side in [BID, ASK] {
+            let k = usize::from(side);
+            let at = |budget: i64, behind: bool, at_limit: bool| {
+                let mut d = one_side(side, C0, 0);
+                d.stands[k] = d.stands[k].map(|s| Stand { at_limit, ..s });
+                d.budgets[k] = budget;
+                Drawing { behind, ..d }
+            };
+            let s = resting_side(&at(5, true, true));
+            let act = |d: &Drawing| s.act(now, d, 0, BOTH, 2, HOLD);
+            assert_eq!(act(&at(7, false, true)), Act::Send(Trigger::Balance));
+            assert_eq!(act(&at(3, false, true)), Act::Send(Trigger::Balance));
+            // Still behind; the same budget; a side the market's next move
+            // draws again.
+            assert_eq!(act(&at(7, true, true)), Act::None, "{side}");
+            assert_eq!(act(&at(5, false, true)), Act::None, "{side}");
+            assert_eq!(act(&at(7, false, false)), Act::None, "{side}");
+            // The list was not behind: what changed the balance since is a fill
+            // the mark counts, or no fill.
+            let s = resting_side(&at(5, false, true));
+            let act = s.act(now, &at(7, false, true), 0, BOTH, 2, HOLD);
+            assert_eq!(act, Act::None, "{side}");
         }
     }
 
@@ -1547,7 +1711,10 @@ mod tests {
         );
         // The price moved, or the touch gave quotes back: after the day.
         let mut crossed = marked_list_1(MARK);
-        crossed.ladder_of = crossed.ladder_of.map(|l| Sent { crossing: 1, ..l });
+        crossed.ladder_of = crossed.ladder_of.map(|l| Sent {
+            crossing: [1, 0],
+            ..l
+        });
         assert_eq!(act(&s, late - 1, &drawing(far), 0, false), Act::None);
         assert_eq!(act(&crossed, late - 1, &full, 0, false), Act::None);
         assert_eq!(

@@ -12,7 +12,7 @@ use deriverse_quoter::inventory::Band;
 use deriverse_quoter::keep;
 use deriverse_quoter::ladder::{Quote, Side, ASK, BID};
 use deriverse_quoter::ladder_list::{Act, Answer, Hold, ListState, Sent, Trigger};
-use deriverse_quoter::ladder_mode::{self, Inputs};
+use deriverse_quoter::ladder_mode::{self, Drawing, Inputs};
 use nautilus_model::identifiers::ClientOrderId;
 
 /// 58 USDC: both markets lie between 50 and 66, on one price step and one
@@ -98,6 +98,16 @@ struct Quoter {
 }
 
 impl Quoter {
+    /// After a decision under no gap, a side with a quote to send has an order
+    /// on the book.
+    fn rests_what_it_may(&self, d: &Drawing) {
+        let quoted = ladder_mode::quoted(d);
+        for side in [BID, ASK] {
+            let rests = self.list.rests_on(side);
+            assert!(rests || !quoted[usize::from(side)], "{side} {d:?}");
+        }
+    }
+
     fn decide(&mut self, now: u64, m: Moment, n: &Numbers, steps: u32, version: u64) -> Did {
         let admit = Admit {
             bid: true,
@@ -140,7 +150,10 @@ impl Quoter {
         };
         let mut off: Vec<ClientOrderId> = orders.iter().map(|r| r.id).collect();
         match act {
-            Act::None => return did,
+            Act::None => {
+                self.rests_what_it_may(&d);
+                return did;
+            }
             Act::MassCancel => {
                 self.list.mass_cancel_sent(now);
                 for id in &off {
@@ -159,13 +172,8 @@ impl Quoter {
                     None => d.quotes.clone(),
                 };
                 let sent = Sent {
-                    stands: d.stands,
-                    version,
-                    admit,
-                    quoted: ladder_mode::quoted(&d),
-                    crossing: d.crossing.len(),
-                    too_far: d.too_far.len(),
                     mark: Some(ladder_mode::marks(&d.quotes, 10_000)),
+                    ..Sent::of(&d, version, admit)
                 };
                 let mut members = Vec::new();
                 for q in &place {
@@ -189,6 +197,7 @@ impl Quoter {
         for r in orders.iter().filter(|r| off.contains(&r.id)) {
             did.off[usize::from(r.side)].push(r.price);
         }
+        self.rests_what_it_may(&d);
         did
     }
 }

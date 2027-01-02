@@ -272,8 +272,9 @@ refusals that precede its levels (the counts' sum, a tilt, a side's levels),
 as `ladder::check_numbers` gives them. A count of 0: no quote on that side.
 
 **Limit.** Optionally per side, `limit`: the nearest price at which it quotes, in
-USD, made raw to the nearest unit (absent: none). Refused: not finite, or ≤ 0
-once raw. Farther is lower for a bid and higher for an ask; the rule is one for
+USD, made raw to the nearest unit (absent: none). Refused: not finite, ≤ 0
+once raw, or, on a side of a count > 0, a price at which the side held there has
+no grid price in 1..2⁶³ − 2 at its level `far`. Farther is lower for a bid and higher for an ask; the rule is one for
 both sides. At a fair price c with σ = step(c), a side of a count > 0 stands at a
 centre c_k on a step σ_k:
 
@@ -283,9 +284,9 @@ centre c_k on a step σ_k:
   step (Constants), σ_k = step(p), c_k = p + `near` · σ_k for a bid and p −
   `near` · σ_k for an ask, so that its level `near` is p.
 
-A side moves from one stand to another by the change of ⌈c_k / σ_k⌉ for a bid and
-of ⌊c_k / σ_k⌋ for an ask, σ_k the first stand's: the steps its nearest quote
-moves. The two limits are independent; a bid's above an ask's is no refusal.
+A side moves from one stand to another, σ_k the first's, by the change of
+⌈c_k / σ_k⌉ for a bid and of ⌊c_k / σ_k⌋ for an ask when it is held at neither;
+else by the change of its level `near`'s grid price over σ_k, toward 0. The two limits are independent; a bid's above an ask's is no refusal.
 
 **Numbers in force.** The steer file's version in force once it has one, else
 the table's (version 0). The steer file (`steer_file`), a JSON document of
@@ -327,7 +328,7 @@ it, and that is the mark or more or none of its orders rests.
 optional (absent: no limit; the table has none), made raw to the nearest unit.
 Refused: a price not finite or ≤ 0, min ≥ max. It moves no quote and takes
 none out: it holds a suspension, `range`. At each decision while trading with F
-defined, c and σ as in A decision, step 1: r = min(c − min, max − c), a limit
+defined, c = F raw and σ = step(c): r = min(c − min, max − c), a limit
 absent left out; near = the least `near` and far = the greatest `far` of the
 sides with a count > 0; resume = far, or near + `requote_steps` when far =
 near. It holds when r < near · σ; when near · σ ≤ r < resume · σ, if it held at
@@ -383,7 +384,8 @@ those in force, of one version, which is the one Price range read:
    USDC (0 when the bid's count is 0 or g_far ≤ 0). In `run`, each is at most
    ⌊B / 2⌋, B the account's total balance of its currency (free plus
    locked), raw; 0 when the node holds no such balance. Each is at most what
-   its side may rest (Total amounts).
+   its side may rest (Total amounts). The balances are behind a fill from its
+   booking to the next account state the node receives.
 2. The ladder: Ladder of each side of the capped numbers at its c_k, with s =
    σ_k, z = 0.000001 SOL, z_min = 0.02 SOL, d_a = 9, d_c = 6, σ the venue's step
    and m its minimum order (Constants), as `draw` draws it; a side whose capped budget
@@ -418,13 +420,16 @@ those in force, of one version, which is the one Price range read:
      outside [T − W, T + W], and each side an order rests on has a quote too far.
    - Else a list, by the first of these triggers that holds, else none:
      nothing rests or there is no L (`nothing_rests`); the version in force is
-     not L's (`numbers`); a side has moved `requote_steps` or more, up or down,
-     from where it stood at L (Limit; `centre`); on a side, the gate's answer is
+     not L's (`numbers`); a side that had a quote in L or has one left has moved
+     `requote_steps` or more, up or down, from where it stood at L (Limit;
+     `centre`); on a side, the gate's answer is
      not L's, and a quote is left where L had none or none where L had one
      (`gate`); an order of the resting ladder closed, or a fill was booked,
-     since L was sent, as List state counts the closes (`closed`); fewer
-     quotes taken out as crossing than at L's decision (`touch`); fewer taken out
-     as too far (`reach`). When L has a
+     since L was sent, as List state counts the closes (`closed`); on a side
+     with a quote left, fewer taken out as crossing than at L's decision
+     (`touch`), or as too far (`reach`); the balances were behind a fill at L's
+     decision and are not now, and a side held at its limit has another capped
+     budget than at L's (`balance`). When L has a
      mark, three stand in the place of `closed`: a side rests more than it may
      or, filled whole, would take I outside [T − W, T + W] (`over`); an order
      of the resting ladder closed by no fill since L was sent (`closed`); a

@@ -11,9 +11,10 @@ use deriverse_nt::tx::build::qty_to_raw;
 use serde::Deserialize;
 
 use crate::cli::{ASSET_DECS, CRNCY_DECS};
-use crate::ladder;
+use crate::ladder::{self, ASK, BID};
 use crate::price::to_raw;
 use crate::requote::RequoteBy;
+use crate::stand::{on_step, Stand};
 
 /// nano-SOL in a SOL.
 pub const NANO_PER_SOL: f64 = 1e9;
@@ -98,8 +99,8 @@ pub struct LadderConfig {
 
 /// The numbers of `bid` and `ask`: each budget finite and ≥ 0, the bid's at
 /// most [`MAX_USDC`] and the ask's at most [`MAX_SOL`], made raw at the
-/// decimals of its currency; each limit a finite price above 0, made raw;
-/// refused as [`ladder::check_numbers`] refuses them. The error quotes no
+/// decimals of its currency; each limit a finite price above 0, made raw, at
+/// which the side's farthest level has a price; refused as [`ladder::check_numbers`] refuses them. The error quotes no
 /// budget and no limit.
 pub fn numbers(bid: &RawSide, ask: &RawSide) -> anyhow::Result<Numbers> {
     let side = |key: &str, s: &RawSide, max: f64, decs: u32| -> anyhow::Result<ladder::Side> {
@@ -134,6 +135,20 @@ pub fn numbers(bid: &RawSide, ask: &RawSide) -> anyhow::Result<Numbers> {
     };
     ladder::check_numbers(n.bid, n.ask)
         .map_err(|e| anyhow::anyhow!("ladder numbers refused: {e:?}"))?;
+    for (side, key, s) in [(BID, "bid", n.bid), (ASK, "ask", n.ask)] {
+        let Some(limit) = n.limits[usize::from(side)].filter(|_| s.count > 0) else {
+            continue;
+        };
+        let held = Stand::held(side, s.near, limit);
+        let far = on_step(
+            side,
+            ladder::level_price(held.centre, side, s.far, held.step),
+        );
+        anyhow::ensure!(
+            far > 0 && far < i64::MAX,
+            "ladder.{key}.limit leaves the farthest level no price"
+        );
+    }
     Ok(n)
 }
 
@@ -1081,6 +1096,17 @@ mod tests {
         assert_eq!(limits("", ask).expect("parses"), [None, both[1]]);
         // Two limits that cross: between them both sides follow the market.
         assert!(limits("limit = 61\n", "limit = 54.5\n").is_ok());
+        // No price left for the farthest level, level 8 here: under the bid's
+        // limit, or over the ask's.
+        for (key, got) in [
+            ("ladder.bid.limit", limits("limit = 7e-9\n", "")),
+            ("ladder.ask.limit", limits("", "limit = 1e10\n")),
+            ("ladder.ask.limit", limits("", "limit = 1e300\n")),
+        ] {
+            let e = got.expect_err(key).to_string();
+            assert_eq!(e, format!("{key} leaves the farthest level no price"));
+        }
+        assert!(limits("limit = 1e9\n", "limit = 1e9\n").is_ok());
         for limit in ["0", "-61.25", "1e-10", "nan", "inf"] {
             let line = format!("limit = {limit}\n");
             for (key, refused) in [
@@ -1171,6 +1197,7 @@ mod tests {
             balances: Some(Balances {
                 sol: 661_000_000,
                 usdc: 113_250_000,
+                behind: false,
             }),
             left: [None; 2],
             numbers,

@@ -1395,6 +1395,7 @@ async fn a_panic_in_the_reference_stops_the_run_with_one_mass_cancel() {
 const WALLET: Balances = Balances {
     sol: SOL0,
     usdc: 12_340_000,
+    behind: false,
 };
 
 /// The raw price of the venue's `p`.
@@ -3336,6 +3337,87 @@ async fn ladder_a_fill_of_the_replaced_ladder_before_the_list_lands_redraws_on_t
     );
     assert_eq!(summary["reason"], "interrupted");
     assert_eq!(summary["sell"]["fills"], 1);
+    assert_eq!(summary["ladder"]["lists"], 3);
+}
+
+/// Both sides wait at their limits, the asks at half the SOL balance. Another
+/// trader's swap fills the nearest bid whole; before the account is read again a
+/// decision sends list B (`closed`), its asks at half the balance before the
+/// fill. Once the account is read, list C (`balance`): its asks at half the
+/// balance after it, with the market still. Then no more.
+#[tokio::test(start_paused = true)]
+async fn ladder_a_side_at_its_limit_is_sized_on_the_balance_after_a_fill() {
+    let _one_node = ONE_NODE.lock().await;
+    let mut cfg = ladder_config("");
+    cfg.band = 900_000_000;
+    if let Some(l) = cfg.ladder.as_mut() {
+        l.numbers.ask.budget = 800_000_000;
+        l.numbers.limits = [Some(to_raw(76.5)), Some(to_raw(77.0))];
+    }
+    let asks = |qs: &[Resting]| -> i64 { qs.iter().filter(|q| q.1 == 1).map(|q| q.2).sum() };
+    let a = placed(&drawn(&cfg, R0, SOL0, Some(WALLET)), 801);
+    let hit = a[0];
+    assert_eq!((hit.1, hit.3), (0, to_raw(76.5)));
+    let a_left = a[1..].to_vec();
+    let sol1 = SOL0 + hit.2;
+    let b = placed(&drawn(&cfg, R0, sol1, Some(WALLET)), 811);
+    let after = Balances {
+        sol: sol1,
+        ..WALLET
+    };
+    let c = placed(&drawn(&cfg, R0, sol1, Some(after)), 821);
+    assert!(asks(&b) <= SOL0 / 2 && asks(&c) > asks(&b) && asks(&c) <= sol1 / 2);
+    let sends = vec![
+        SendScript::confirmed(905, mass_replace_lines(65, 0, &[], &a, 5_001)),
+        SendScript::confirmed(
+            915,
+            mass_replace_lines(65, 0, &taken_off(&a_left), &b, 5_020),
+        ),
+        SendScript::confirmed(925, mass_replace_lines(65, 0, &taken_off(&b), &c, 5_040)),
+        SendScript::confirmed(935, ladder_cancel_logs(&c, 5_100)),
+    ];
+    let (mut node, mut run) = stage("ladder-limit-balance", cfg, sends).await;
+    let ts0 = realtime_ns();
+
+    let ran = play(&mut node, async {
+        first_list_rests(&run, ts0, 6).await;
+        rests(&run.venue, 906, 5_014, &a, SOL0);
+        let bid = all_orders(&run.seen)[0].clone();
+        let swap = swap_logs_on(0, hit.0, hit.3, hit.2, 5_015);
+        run.venue.lands("SWAP-BID", 908, &swap);
+        run.venue.hints("SWAP-BID", 908, &swap);
+        assert!(
+            until(|| kinds(&run.seen, &bid).contains(&"Filled")).await,
+            "the bid filled"
+        );
+        // The account still reads as at slot 906.
+        assert!(
+            decide_until(|| each_had(&run.seen, 6, 6, "Accepted")).await,
+            "list B rests"
+        );
+        rests(&run.venue, 916, 5_038, &b, sol1);
+        assert!(
+            decide_until(|| each_had(&run.seen, 12, 6, "Accepted")).await,
+            "list C rests"
+        );
+        rests(&run.venue, 926, 5_059, &c, sol1);
+        decide_twenty_real().await;
+        assert_eq!(all_orders(&run.seen).len(), 18, "no list after C");
+        interrupt_and_exit(&run).await;
+        rests(&run.venue, 936, 5_107, &[], sol1);
+    })
+    .await;
+    ran.expect("node run");
+    let summary = ended(node, &mut run);
+    let run_dir = &run.run_dir;
+
+    assert_eq!(triggers(run_dir), ["nothing_rests", "closed", "balance"]);
+    let quotes: Vec<Vec<Quote>> = events_of(run_dir, "ladder")
+        .iter()
+        .map(line_quotes)
+        .collect();
+    assert_eq!(quotes, [quotes_of(&a), quotes_of(&b), quotes_of(&c)]);
+    assert_eq!(summary["reason"], "interrupted");
     assert_eq!(summary["ladder"]["lists"], 3);
 }
 

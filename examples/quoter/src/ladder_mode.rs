@@ -25,11 +25,13 @@ use crate::stand::{on_step, out_of_reach, stands, Stand};
 /// 10⁻¹⁸ USD (nano-SOL × a raw price) in 10⁻⁶ USDC.
 const NOTIONAL_PER_USDC_RAW: i128 = 1_000_000_000_000;
 
-/// The account's balances, free plus locked: nano-SOL and 10⁻⁶ USDC.
+/// The account's balances, free plus locked: nano-SOL and 10⁻⁶ USDC; and
+/// whether they are `behind`: a fill was booked since the account was read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Balances {
     pub sol: i64,
     pub usdc: i64,
+    pub behind: bool,
 }
 
 /// What a decision draws from: the fair price (the centre), the venue's
@@ -56,7 +58,8 @@ pub struct Inputs {
 
 /// One decision's ladder: the centre and its step, where each side stands
 /// (none: a side of no quote), each side's capped budget (the bid's 10⁻⁶
-/// USDC, the ask's nano-SOL) and the count it is drawn at, the quotes to send,
+/// USDC, the ask's nano-SOL), whether the balances that cap them are behind a
+/// fill, and the count it is drawn at, the quotes to send,
 /// the quotes under their minimum, those taken out as crossing the touch, as
 /// out of reach or as of a side the gate withholds, each bids then asks,
 /// nearest first; and `draw`'s refusal, with no quote.
@@ -66,6 +69,7 @@ pub struct Drawing {
     pub step: i64,
     pub stands: [Option<Stand>; 2],
     pub budgets: [i64; 2],
+    pub behind: bool,
     pub counts: [u32; 2],
     pub quotes: Vec<Quote>,
     pub dropped: Vec<Quote>,
@@ -237,6 +241,7 @@ pub fn draw_ladder(i: &Inputs) -> Drawing {
         step: spot_price_step_raw(i.centre),
         stands,
         budgets,
+        behind: i.balances.is_some_and(|b| b.behind),
         counts,
         ..Drawing::default()
     };
@@ -619,6 +624,7 @@ mod tests {
             balances: Some(Balances {
                 sol: sol("0.661"),
                 usdc: usdc("113.25"),
+                behind: false,
             }),
             ..inputs(
                 "59.34",
@@ -959,6 +965,7 @@ mod tests {
         let balances = Balances {
             sol: sol("0.661"),
             usdc: usdc("113.25"),
+            behind: false,
         };
         let wide = Band {
             target: sol("500"),

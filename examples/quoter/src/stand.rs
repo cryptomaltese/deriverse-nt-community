@@ -35,46 +35,61 @@ fn farther(side: u8, price: i64, from: i64) -> i128 {
 }
 
 /// The centre a side's levels are counted from, the step they are counted
-/// on, and whether its limit holds it there.
+/// on, the grid price of its nearest level, and whether its limit holds it
+/// there.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Stand {
     pub centre: i64,
     pub step: i64,
+    pub nearest: i64,
     pub at_limit: bool,
 }
 
 impl Stand {
     /// `side` with its nearest level `near` and its `limit`, the fair price
     /// at `centre`: at it, on the venue's step there, when that puts the
-    /// nearest level at the limit or farther, or there is none; else, on the
-    /// step at the limit's grid price, at the centre whose level `near` is
-    /// that price.
+    /// nearest level at the limit or farther, or there is none; else
+    /// [`Stand::held`] there.
     #[must_use]
     pub fn new(side: u8, centre: i64, near: u32, limit: Option<i64>) -> Self {
         let step = spot_price_step_raw(centre);
         let nearest = on_step(side, level_price(centre, side, near, step));
-        let Some(limit) = limit.filter(|limit| farther(side, nearest, *limit) < 0) else {
-            return Self {
+        match limit.filter(|limit| farther(side, nearest, *limit) < 0) {
+            Some(limit) => Self::held(side, near, limit),
+            None => Self {
                 centre,
                 step,
+                nearest,
                 at_limit: false,
-            };
-        };
-        let held = on_step(side, limit);
-        let step = spot_price_step_raw(held);
+            },
+        }
+    }
+
+    /// `side` with its nearest level `near` at its `limit`: on the step at the
+    /// limit's grid price, at the centre whose level `near` is that price.
+    #[must_use]
+    pub fn held(side: u8, near: u32, limit: i64) -> Self {
+        let nearest = on_step(side, limit);
+        let step = spot_price_step_raw(nearest);
         // The other side's level of the same number, from the held price.
         let back = if side == BID { ASK } else { BID };
         Self {
-            centre: level_price(held, back, near, step),
+            centre: level_price(nearest, back, near, step),
             step,
+            nearest,
             at_limit: true,
         }
     }
 
-    /// The grid steps, at `self`'s step, from `self` to `to`, up > 0: what
-    /// `side`'s nearest level moves by.
+    /// The grid steps, at `self`'s step, from `self` to `to`, up > 0: its
+    /// centre's between two stands at the fair price, and into, out of or at a
+    /// limit its nearest level's, whole ones, for there the two centres may be
+    /// counted on two steps.
     #[must_use]
     pub fn steps_to(&self, side: u8, to: &Self) -> i64 {
+        if self.at_limit || to.at_limit {
+            return to.nearest.saturating_sub(self.nearest) / self.step;
+        }
         let index = |centre: i64| level_price(centre, side, 0, self.step) / self.step;
         index(to.centre) - index(self.centre)
     }
@@ -154,6 +169,7 @@ mod tests {
         let at = |centre: i64, step: i64| Stand {
             centre,
             step,
+            nearest: 0,
             at_limit: false,
         };
         // From a centre on a step: the ask's nearest quote moves with the
@@ -166,6 +182,52 @@ mod tests {
         let fine = at(49_999_000_000, 2_000_000);
         assert_eq!(fine.steps_to(ASK, &at(50_003_000_000, 5_000_000)), 2);
         assert_eq!(fine.steps_to(BID, &at(50_003_000_000, 5_000_000)), 2);
+    }
+
+    /// Across 50 and 100 USDC, where the step changes: into, out of and at a
+    /// limit a side moves by the whole steps its nearest drawn quote moves, and
+    /// at the fair price by its centre's.
+    #[test]
+    fn a_limited_side_moves_as_its_nearest_quote_across_a_change_of_the_step() {
+        // (the walk's first price, each limit, raw)
+        let walks: [(i64, [i64; 3]); 2] = [
+            (
+                49_900_000_000,
+                [49_998_000_000, 50_000_000_000, 50_005_000_000],
+            ),
+            (
+                99_800_000_000,
+                [99_995_000_000, 100_000_000_000, 100_050_000_000],
+            ),
+        ];
+        let (mut held, mut still) = (0, 0);
+        for (side, near, (first, limits)) in SIDES
+            .into_iter()
+            .flat_map(|side| [1_u32, 5, 10].map(|near| (side, near)))
+            .flat_map(|(side, near)| walks.map(|w| (side, near, w)))
+        {
+            for limit in limits {
+                let stands: Vec<Stand> = (0..400)
+                    .map(|k| Stand::new(side, first + k * 1_001_000, near, Some(limit)))
+                    .collect();
+                let quote = |s: &Stand| on_step(side, level_price(s.centre, side, near, s.step));
+                for (a, b) in (0..400).flat_map(|k| [1, 7, 40].map(|j| (k, (k + j) % 400))) {
+                    let (a, b) = (&stands[a], &stands[b]);
+                    if !(a.at_limit || b.at_limit) {
+                        continue;
+                    }
+                    held += 1;
+                    let moved = (quote(b) - quote(a)) / a.step;
+                    still += usize::from(quote(a) == quote(b));
+                    assert_eq!(
+                        a.steps_to(side, b),
+                        moved,
+                        "{side} {near} {limit} {a:?} {b:?}"
+                    );
+                }
+            }
+        }
+        assert!(held > 1_000 && still > 1_000, "{held} {still}");
     }
 
     #[test]

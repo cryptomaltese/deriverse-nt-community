@@ -30,7 +30,8 @@
   in the steer file or the `[ladder]` table: the asks never below theirs, the bids never above. While
   the market has not reached it, the side rests at its limit and nothing is sent as the market moves;
   past it, the side follows the market. An order more than 8% from the venue's mid is not placed
-  until the market is nearer, and the run goes on.
+  until the market is nearer, and the run goes on. A list sent after a fill and before the account
+  was read again is followed by one on the new balance (trigger `balance`).
 - **`examples/quoter`: a `ladder` line in `events.jsonl` has `moved`, `taken`, `mark`, `orders`** (what
   stayed, was filled up, is new and was canceled), **`at_limit`**, each per side, and `too_far`. A fill
   under `requote_taken` writes a `taken` line, and a side that starts or stops waiting for a limit
@@ -40,6 +41,8 @@
 
 - **`examples/quoter`: a redraw under new numbers has the trigger `numbers`** also when the market
   moved as far as `requote_steps` since the last one; it had `centre`.
+- **`examples/quoter`: what a ladder takes out as crossing the touch is counted by side.** Bids that
+  no longer crossed were not placed while as many asks began to.
 
 ### Fixed
 

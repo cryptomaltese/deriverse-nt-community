@@ -315,6 +315,9 @@ struct Ladder {
     /// The last decision's refusal by `draw`, for the `no_ladder` event when
     /// it changes.
     draw_error_last: Option<DrawError>,
+    /// The sides that waited for a limit out of reach at the last decision,
+    /// for the `waiting` event when they change.
+    waiting_last: [bool; 2],
     /// Lists sent, the quotes they held, and lists refused whole.
     lists: u64,
     quotes: u64,
@@ -342,6 +345,7 @@ impl Ladder {
             list: ListState::default(),
             steer: None,
             draw_error_last: None,
+            waiting_last: [false; 2],
             lists: 0,
             quotes: 0,
             refused: 0,
@@ -1260,6 +1264,16 @@ impl Quoter {
             self.event(json!({"ts": now, "kind": "gate", "bid": admit.bid, "ask": admit.ask}));
         }
         ladder_mode::withhold(&mut d, admit);
+        let out = ladder_mode::out_of_reach_whole(&d);
+        if let Some(l) = self.ladder.as_mut() {
+            let waiting = [ladder::BID, ladder::ASK]
+                .map(|side| out[usize::from(side)] && !l.list.rests_on(side));
+            if l.waiting_last != waiting {
+                l.waiting_last = waiting;
+                let [bid, ask] = waiting;
+                self.event(json!({"ts": now, "kind": "waiting", "bid": bid, "ask": ask}));
+            }
+        }
         let config_ns = self.cfg.min_action_gap_ms * 1_000_000;
         // An order of dry-run's ladder is not in the cache: nothing left.
         let leaves = |id: &ClientOrderId| {
@@ -1309,18 +1323,18 @@ impl Quoter {
                     None => keep::whole(&d.quotes, &orders),
                 };
                 let sent = Sent {
-                    centre: d.centre,
-                    step: d.step,
+                    stands: d.stands,
                     version,
                     admit,
                     quoted: ladder_mode::quoted(&d),
                     crossing: d.crossing.len(),
+                    too_far: d.too_far.len(),
                     mark: requote_taken.map(|t| ladder_mode::marks(after, t)),
                 };
                 let since = self
                     .ladder
                     .as_ref()
-                    .and_then(|l| l.list.since_last(d.centre));
+                    .and_then(|l| l.list.since_last(&d.stands));
                 self.event(ladder_mode::ladder_line(
                     now, &d, &numbers, trigger, seq, since, sent.mark, counts,
                 ));

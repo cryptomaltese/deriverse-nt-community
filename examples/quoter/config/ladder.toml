@@ -53,6 +53,7 @@ near = 1                   # the nearest level, in price steps below fair value 
 far = 2                    # the farthest level, in price steps below fair value (at least near)
 tilt = 10000               # sizes from the nearest level to the farthest: 10000 flat, below it smaller near, above it larger near (0 to 20000)
 count = 2                  # quotes on this side; 0, none (both sides together at most 32)
+# limit = 54.5             # the highest price this side bids at, USD: under it the bids follow the market, over it they wait there; absent, no limit
 budget = 2.5               # USDC across this side's quotes; capped at the band's room above the inventory at the far level's price, and at half the account's USDC
 
 [ladder.ask]
@@ -60,4 +61,5 @@ near = 1                   # the nearest level, in price steps above fair value 
 far = 2                    # the farthest level, in price steps above fair value (at least near)
 tilt = 10000               # sizes from the nearest level to the farthest: 10000 flat, below it smaller near, above it larger near (0 to 20000)
 count = 2                  # quotes on this side; 0, none (both sides together at most 32)
+# limit = 61.0             # the lowest price this side asks, USD: over it the asks follow the market, under it they wait there; absent, no limit
 budget = 0.05              # SOL across this side's quotes; capped at the band's room below the inventory, and at half the account's SOL

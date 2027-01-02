@@ -40,6 +40,7 @@ pub mod requote;
 pub mod run;
 pub mod runlog;
 pub mod side;
+pub mod stand;
 pub mod start;
 pub mod steer;
 pub mod stop_after;

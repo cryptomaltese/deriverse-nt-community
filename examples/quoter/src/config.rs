@@ -12,6 +12,7 @@ use serde::Deserialize;
 
 use crate::cli::{ASSET_DECS, CRNCY_DECS};
 use crate::ladder;
+use crate::price::to_raw;
 use crate::requote::RequoteBy;
 
 /// nano-SOL in a SOL.
@@ -51,16 +52,19 @@ pub const NOT_READ_IN_LADDER_MODE: [&str; 4] =
     ["quantity_sol", "half_spread_bps", "skew_bps", "requote_by"];
 
 /// The numbers of a ladder: one [`ladder::Side`] a side, budgets raw (the
-/// bid's in 10⁻⁶ USDC, the ask's in nano-SOL).
+/// bid's in 10⁻⁶ USDC, the ask's in nano-SOL), and the bid's then the ask's
+/// limit, the nearest price it may quote at (raw; none: no limit).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Numbers {
     pub bid: ladder::Side,
     pub ask: ladder::Side,
+    pub limits: [Option<i64>; 2],
 }
 
 /// One side of a ladder as written: levels, tilt and count as
 /// [`ladder::Side`]'s, the budget in display units (the bid's USDC, the
-/// ask's SOL). Every field required, an unknown one refused.
+/// ask's SOL), the limit in USD. Every field but the limit required, an
+/// unknown one refused.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RawSide {
@@ -69,6 +73,7 @@ pub struct RawSide {
     pub tilt: u32,
     pub count: u32,
     pub budget: f64,
+    pub limit: Option<f64>,
 }
 
 /// The `[ladder]` table as read.
@@ -93,8 +98,9 @@ pub struct LadderConfig {
 
 /// The numbers of `bid` and `ask`: each budget finite and ≥ 0, the bid's at
 /// most [`MAX_USDC`] and the ask's at most [`MAX_SOL`], made raw at the
-/// decimals of its currency; refused as [`ladder::check_numbers`] refuses
-/// them. The error quotes no budget.
+/// decimals of its currency; each limit a finite price above 0, made raw;
+/// refused as [`ladder::check_numbers`] refuses them. The error quotes no
+/// budget and no limit.
 pub fn numbers(bid: &RawSide, ask: &RawSide) -> anyhow::Result<Numbers> {
     let side = |key: &str, s: &RawSide, max: f64, decs: u32| -> anyhow::Result<ladder::Side> {
         anyhow::ensure!(
@@ -110,9 +116,21 @@ pub fn numbers(bid: &RawSide, ask: &RawSide) -> anyhow::Result<Numbers> {
             count: s.count,
         })
     };
+    let limit = |key: &str, s: &RawSide| -> anyhow::Result<Option<i64>> {
+        let raw = s.limit.map(to_raw);
+        anyhow::ensure!(
+            s.limit.is_none_or(f64::is_finite) && raw.is_none_or(|p| p > 0),
+            "{key} is not a price above 0"
+        );
+        Ok(raw)
+    };
     let n = Numbers {
         bid: side("ladder.bid.budget", bid, MAX_USDC, CRNCY_DECS)?,
         ask: side("ladder.ask.budget", ask, MAX_SOL, ASSET_DECS)?,
+        limits: [
+            limit("ladder.bid.limit", bid)?,
+            limit("ladder.ask.limit", ask)?,
+        ],
     };
     ladder::check_numbers(n.bid, n.ask)
         .map_err(|e| anyhow::anyhow!("ladder numbers refused: {e:?}"))?;
@@ -930,6 +948,7 @@ mod tests {
                         budget: 640_000_000,
                         count: 8,
                     },
+                    limits: [None; 2],
                 },
                 steer_file: Some("s.json".into()),
                 steer_poll_ms: defaults::STEER_POLL_MS,
@@ -1044,6 +1063,37 @@ mod tests {
     }
 
     #[test]
+    fn each_side_may_have_a_limit_a_price_above_0() {
+        let limits = |bid: &str, ask: &str| {
+            let with = |side: &str, limit: &str| format!("{side}{limit}");
+            parse(&ladder_text(
+                "",
+                &with(LADDER_BID, bid),
+                &with(LADDER_ASK, ask),
+            ))
+            .map(|c| c.ladder.expect("a ladder table").numbers.limits)
+        };
+        assert_eq!(limits("", "").expect("parses"), [None, None]);
+        let (bid, ask) = ("limit = 54.5\n", "limit = 61\n");
+        let both = [Some(54_500_000_000), Some(61_000_000_000)];
+        assert_eq!(limits(bid, ask).expect("parses"), both);
+        assert_eq!(limits(bid, "").expect("parses"), [both[0], None]);
+        assert_eq!(limits("", ask).expect("parses"), [None, both[1]]);
+        // Two limits that cross: between them both sides follow the market.
+        assert!(limits("limit = 61\n", "limit = 54.5\n").is_ok());
+        for limit in ["0", "-61.25", "1e-10", "nan", "inf"] {
+            let line = format!("limit = {limit}\n");
+            for (key, refused) in [
+                ("ladder.bid.limit", limits(&line, "")),
+                ("ladder.ask.limit", limits("", &line)),
+            ] {
+                let e = format!("{:#}", refused.expect_err(key));
+                assert_eq!(e, format!("{key} is not a price above 0"), "{limit}");
+            }
+        }
+    }
+
+    #[test]
     fn the_ladder_example_holds_every_ladder_key_and_parses() {
         let c = parse(LADDER_EXAMPLE).expect("the ladder example parses");
         let l = c.ladder.as_ref().expect("a ladder table");
@@ -1062,6 +1112,7 @@ mod tests {
             Numbers {
                 bid: side(2_500_000),
                 ask: side(50_000_000),
+                limits: [None; 2],
             }
         );
         let example = top_level_keys(EXAMPLE);

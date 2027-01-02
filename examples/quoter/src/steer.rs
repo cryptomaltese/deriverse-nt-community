@@ -279,22 +279,25 @@ fn lock(shared: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
 }
 
 /// The `steer` event of `p`: its `seq`, its numbers, budgets in display
-/// units (the bid's USDC, the ask's SOL), its [`Published::settings`] over
+/// units (the bid's USDC, the ask's SOL) and limits in USD (null: none), its
+/// [`Published::settings`] over
 /// `cfg`, its `requote_taken` in orders (null: none), its range in USD (null:
 /// no limit), and its total amounts in USDC and SOL (null: none).
 #[must_use]
 pub fn steer_line(ts: u64, p: &Published, cfg: &Config) -> Value {
     let (requote_steps, min_action_gap_ms) = p.settings(cfg);
-    let side = |s: &Side, decs: u32| {
+    let side = |s: &Side, decs: u32, limit: Option<i64>| {
         json!({
             "near": s.near, "far": s.far, "tilt": s.tilt, "count": s.count,
             "budget": s.budget as f64 / 10_f64.powi(decs as i32),
+            "limit": limit.map(from_raw),
         })
     };
+    let [bid_limit, ask_limit] = p.numbers.limits;
     json!({
         "ts": ts, "kind": "steer", "seq": p.seq,
-        "bid": side(&p.numbers.bid, CRNCY_DECS),
-        "ask": side(&p.numbers.ask, ASSET_DECS),
+        "bid": side(&p.numbers.bid, CRNCY_DECS, bid_limit),
+        "ask": side(&p.numbers.ask, ASSET_DECS, ask_limit),
         "requote_steps": requote_steps, "min_action_gap_ms": min_action_gap_ms,
         "requote_taken": p.requote_taken.map(|t| f64::from(t) / f64::from(WHOLE_ORDER)),
         "range": range_usd(&p.range),
@@ -334,6 +337,7 @@ mod tests {
         Numbers {
             bid: side(2_500_000),
             ask: side(80_000_000),
+            limits: [None; 2],
         }
     }
 
@@ -385,6 +389,35 @@ mod tests {
                 version: 0,
                 ..first_doc()
             })
+        );
+    }
+
+    #[test]
+    fn a_steer_document_s_limits_are_its_sides_own_and_a_new_one_is_a_new_version() {
+        let limited = |bid: &str, ask: &str| {
+            let doc = edited(&[
+                ("\"budget\":2.5", &format!("\"budget\":2.5{bid}")),
+                ("\"budget\":0.08", &format!("\"budget\":0.08{ask}")),
+            ]);
+            String::from_utf8(doc).expect("text")
+        };
+        let limits = |text: &str| parse_steer(text.as_bytes()).map(|p| p.numbers.limits);
+        let ask = limited("", ",\"limit\":56.0");
+        assert_eq!(limits(&ask), Ok([None, Some(56_000_000_000)]));
+        let bid = limited(",\"limit\":54.25", ",\"limit\":null");
+        assert_eq!(limits(&bid), Ok([Some(54_250_000_000), None]));
+        let refused = limits(&limited("", ",\"limit\":-61.25")).expect_err("refused");
+        assert_eq!(refused, "ladder.ask.limit is not a price above 0");
+        let mut w = watching_doc();
+        let Some(Note::Accepted(p)) = w.step(bytes(&ask)) else {
+            panic!("a new limit is a new version");
+        };
+        assert_eq!((p.version, p.numbers.limits[1]), (2, Some(56_000_000_000)));
+        let cfg = config::parse(include_str!("../config/ladder.toml")).expect("the ladder example");
+        let line = steer_line(5, &p, &cfg);
+        assert_eq!(
+            (&line["bid"]["limit"], &line["ask"]["limit"]),
+            (&Value::Null, &json!(56.0))
         );
     }
 
@@ -766,8 +799,8 @@ mod tests {
         let line = |requote_steps: u32, min_action_gap_ms: u64, range: Value| {
             json!({
                 "ts": 5, "kind": "steer", "seq": 7,
-                "bid": {"near": 1, "far": 8, "tilt": 10000, "count": 4, "budget": 2.5},
-                "ask": {"near": 1, "far": 8, "tilt": 10000, "count": 4, "budget": 0.08},
+                "bid": {"near": 1, "far": 8, "tilt": 10000, "count": 4, "budget": 2.5, "limit": null},
+                "ask": {"near": 1, "far": 8, "tilt": 10000, "count": 4, "budget": 0.08, "limit": null},
                 "requote_steps": requote_steps, "min_action_gap_ms": min_action_gap_ms,
                 "requote_taken": null, "range": range, "stop_after": null,
             })

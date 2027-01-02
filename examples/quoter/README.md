@@ -271,9 +271,26 @@ or < 0, a bid's above 10⁹ USDC, an ask's above 10⁹ SOL; then Ladder's
 refusals that precede its levels (the counts' sum, a tilt, a side's levels),
 as `ladder::check_numbers` gives them. A count of 0: no quote on that side.
 
+**Limit.** Optionally per side, `limit`: the nearest price at which it quotes, in
+USD, made raw to the nearest unit (absent: none). Refused: not finite, ≤ 0
+once raw, or, on a side of a count > 0, a price at which the side held there has
+no grid price in 1..2⁶³ − 2 at its level `far`. Farther is lower for a bid and higher for an ask; the rule is one for
+both sides. At a fair price c with σ = step(c), a side of a count > 0 stands at a
+centre c_k on a step σ_k:
+
+- without a limit, or when the grid price of its level `near` around c on σ is
+  the limit or farther: c_k = c, σ_k = σ;
+- else it is held at its limit: p = the limit moved farther onto the venue's
+  step (Constants), σ_k = step(p), c_k = p + `near` · σ_k for a bid and p −
+  `near` · σ_k for an ask, so that its level `near` is p.
+
+A side moves from one stand to another, σ_k the first's, by the change of
+⌈c_k / σ_k⌉ for a bid and of ⌊c_k / σ_k⌋ for an ask when it is held at neither;
+else by the change of its level `near`'s grid price over σ_k, toward 0. The two limits are independent; a bid's above an ask's is no refusal.
+
 **Numbers in force.** The steer file's version in force once it has one, else
 the table's (version 0). The steer file (`steer_file`), a JSON document of
-`seq` (u64), `bid` and `ask`, each of the five fields above, and optionally
+`seq` (u64), `bid` and `ask`, each of the fields above, and optionally
 `requote_steps`, `min_action_gap_ms`, `requote_taken`, `range` and `stop_after`
 (Interfaces), is read by a thread of the quoter at the strategy's start and every
 `steer_poll_ms`. Per read, in this order: equal to the previous read, or no file → nothing; a read that
@@ -293,8 +310,8 @@ The `min_action_gap_ms` in force holds only a list that redraws a resting
 ladder of the same version, the gate taking no side out of it and letting none
 back (Decision, step 5), no side of which rests
 more than it may (Total amounts) or, filled whole, would take I outside
-[T − W, T + W], and, when that ladder's list has a mark, only by `centre` or
-`touch`; every other action of a decision takes the lesser of it and the
+[T − W, T + W], and, when that ladder's list has a mark, only by `centre`,
+`touch` or `reach`; every other action of a decision takes the lesser of it and the
 config's.
 
 **Mark.** The version in force's `requote_taken`, a number of orders
@@ -311,7 +328,7 @@ it, and that is the mark or more or none of its orders rests.
 optional (absent: no limit; the table has none), made raw to the nearest unit.
 Refused: a price not finite or ≤ 0, min ≥ max. It moves no quote and takes
 none out: it holds a suspension, `range`. At each decision while trading with F
-defined, c and σ as in A decision, step 1: r = min(c − min, max − c), a limit
+defined, c = F raw and σ = step(c): r = min(c − min, max − c), a limit
 absent left out; near = the least `near` and far = the greatest `far` of the
 sides with a count > 0; resume = far, or near + `requote_steps` when far =
 near. It holds when r < near · σ; when near · σ ≤ r < resume · σ, if it held at
@@ -336,10 +353,9 @@ and of the sells, each fill's to the nearest raw USDC), bought and sold
   max(0, sold − bought)) for the asks; no limit without the amount. So what
   comes back is left again, and never more than the amount.
 - At A decision's step 1, a side with a count > 0 and an amount is used up
-  when what is left funds none of its quotes: Ladder at c of that side alone,
-  its count 1 and its budget what is left, gives no quote and is not refused.
-  While it has both
-  and the run goes on, it stays used up until more is left than when it was
+  when what is left funds none of its quotes: Ladder of that side alone where
+  it stands (Limit), its count 1 and its budget what is left, gives no quote and
+  is not refused. While it has both and the run goes on, it stays used up until more is left than when it was
   found so. A side used up may rest 0, any other what is left. A side rests
   what its resting orders trade when filled whole: the bids' Σ price ·
   quantity left, rounded down to the raw USDC, the asks' Σ quantity left; in
@@ -362,16 +378,17 @@ and of the sells, each fill's to the nearest raw USDC), bought and sold
 **A decision**, while trading with no suspension, its numbers and settings
 those in force, of one version, which is the one Price range read:
 
-1. Caps. c = F raw, to the nearest unit; σ = step(c); g_far = the grid price
-   of the bid level `far` on σ (Ladder). The ask's budget is at most max(0, I
-   − (T − W)); the bid's at most ⌊max(0, T + W − I) · g_far / 10¹²⌋ in raw
+1. Caps. c = F raw, to the nearest unit; each side stands as Limit says; g_far
+   = the grid price of the bid level `far` where the bids stand (Ladder). The
+   ask's budget is at most max(0, I − (T − W)); the bid's at most ⌊max(0, T + W − I) · g_far / 10¹²⌋ in raw
    USDC (0 when the bid's count is 0 or g_far ≤ 0). In `run`, each is at most
    ⌊B / 2⌋, B the account's total balance of its currency (free plus
    locked), raw; 0 when the node holds no such balance. Each is at most what
-   its side may rest (Total amounts).
-2. The ladder: Ladder at c of the capped numbers, with s = σ, z = 0.000001
-   SOL, z_min = 0.02 SOL, d_a = 9, d_c = 6, σ the venue's step and m its
-   minimum order (Constants), as `draw` draws it; a side whose capped budget
+   its side may rest (Total amounts). The balances are behind a fill from its
+   booking to the next account state the node receives.
+2. The ladder: Ladder of each side of the capped numbers at its c_k, with s =
+   σ_k, z = 0.000001 SOL, z_min = 0.02 SOL, d_a = 9, d_c = 6, σ the venue's step
+   and m its minimum order (Constants), as `draw` draws it; a side whose capped budget
    is under its budget in force and of which a quote is dropped is drawn at
    the largest count below its own at which Ladder of that side alone drops
    none of its quotes, else at count 1, where its one quote is dropped. A
@@ -381,28 +398,38 @@ those in force, of one version, which is the one Price range read:
 3. Crossing: each bid ≥ a_v and each ask ≤ b_v (the touch as last seen) is
    taken out; at a side of the touch that is the strategy's alone (as Basis
    and fair value says, its live order as Basis observation below says),
-   which the list takes off first, only a bid > a_v, or an ask < b_v.
+   which the list takes off first, only a bid > a_v, or an ask < b_v. Reach: of
+   a side with a limit, each quote left that is farther than m_v by more than 8%
+   of m_v (`REACH_BPS`) is taken out, too far.
 4. The gate sees the proposal of Gate with each side's nearest quote (its
-   highest bid, its lowest ask); each quote of a side it withholds is taken
-   out. A `gate` event as in Gate.
+   highest bid, its lowest ask); each quote of a side it withholds, those too far
+   included, is taken out. A `gate` event as in Gate. A side waits when it then
+   has a quote too far, none left and no order of the resting ladder; a `waiting`
+   event is written when that changes for a side, from neither at the start.
 5. Action. L = the list the resting ladder came from; gap, from the last list
    or mass cancel sent = the `min_action_gap_ms` in force when a quote is
    left, an order of the resting ladder rests, no side rests more than it may
    (Total amounts) or, filled whole, would take I outside [T − W, T + W], and
    the version in force is L's and `gate` below does not hold; else the lesser of it
-   and the config's. When L has a mark, that gap holds `centre` and `touch`
-   alone, and the lesser of it and the config's every other action.
+   and the config's. When L has a mark, that gap holds `centre`, `touch`
+   and `reach` alone, and the lesser of it and the config's every other action.
    - A list in flight, or within the gap: none.
    - No quote left: one mass cancel when an order of the resting ladder is
-     uncovered, else none.
+     uncovered, else none. None either when what rests only waits: the version in
+     force is L's, no side rests more than it may or, filled whole, would take I
+     outside [T − W, T + W], and each side an order rests on has a quote too far.
    - Else a list, by the first of these triggers that holds, else none:
-     nothing rests or there is no L (`nothing_rests`); |⌊c / σ_L⌋ − ⌊c_L /
-     σ_L⌋| ≥ `requote_steps`, c_L and σ_L L's centre and step (`centre`); the
-     version in force is not L's (`numbers`); on a side, the gate's answer is
+     nothing rests or there is no L (`nothing_rests`); the version in force is
+     not L's (`numbers`); a side that had a quote in L or has one left has moved
+     `requote_steps` or more, up or down, from where it stood at L (Limit;
+     `centre`); on a side, the gate's answer is
      not L's, and a quote is left where L had none or none where L had one
      (`gate`); an order of the resting ladder closed, or a fill was booked,
-     since L was sent, as List state counts the closes (`closed`); fewer
-     quotes taken out as crossing than at L's decision (`touch`). When L has a
+     since L was sent, as List state counts the closes (`closed`); on a side
+     with a quote left, fewer taken out as crossing than at L's decision
+     (`touch`), or as too far (`reach`); the balances were behind a fill at L's
+     decision and are not now, and a side held at its limit has another capped
+     budget than at L's (`balance`). When L has a
      mark, three stand in the place of `closed`: a side rests more than it may
      or, filled whole, would take I outside [T − W, T + W] (`over`); an order
      of the resting ladder closed by no fill since L was sent (`closed`); a
@@ -568,19 +595,21 @@ working directory, holding:
   `requote_by`; in Ladder mode `requote_by` null and `ladder` true), trading,
   pause, resume, fair-value gap pause and resume, stale, fresh, stop and exit;
   in Ladder mode also per list decided (`ladder`: `trigger`, `seq` (null for the
-  table's numbers), `centre` and `step` (USD), `moved` (the grid steps from L's
-  centre to it, at L's step) and `taken` (from each side of L, `bid` and `ask`,
+  table's numbers), `centre` and `step` (c and σ, USD), `at_limit` (whether its
+  limit holds each side, `bid` and `ask`), `moved` (the steps each side moved from
+  L, `bid` and `ask`, up > 0; Limit) and `taken` (from each side of L, `bid` and `ask`,
   SOL), both null without an L, `mark` (this list's, `bid` and `ask`, SOL, null
   for none), `budget` (`bid` in USDC and
-  `ask` in SOL, capped), and `quotes`, `dropped`, `crossing` and `withheld`,
-  each a list of `{side, level, price, size}`, `level` the first level of its
+  `ask` in SOL, capped), and `quotes`, `dropped`, `crossing`, `too_far` and
+  `withheld`, each a list of `{side, level, price, size}`, `level` the first level of its
   side at the count drawn (Ladder mode, a decision, step 2) whose grid price
   is the quote's; `orders`: `bid` and `ask`, each the orders that `stayed`, the
   quotes `filled_up` (placed behind one that stays) and `new` (placed where none
   stays), and the orders `canceled`), per fill booked of an order of a list with a mark (`taken`:
   `side`, `taken` from it so far and its `mark`, SOL), per change of the ladder's refusal
-  (`no_ladder`: `reason`), per steer version (`steer`: `seq`, `bid`, `ask`,
-  each side's five numbers, budgets in USDC and SOL, the `requote_steps` and
+  (`no_ladder`: `reason`), per change of the sides that wait (`waiting`: `bid`,
+  `ask`; A decision, step 4), per steer version (`steer`: `seq`, `bid`, `ask`,
+  each side's numbers, budgets in USDC and SOL, `limit` in USD, null for none, the `requote_steps` and
   `min_action_gap_ms` in force under it, `requote_taken` (null for none), `range`: `min` and `max` in USD, null
   for no limit, and `stop_after`: `id`, `usdc` and `sol`, null for none), per
   steer refusal (`steer_refused`: `reason`), per change of the count
@@ -760,14 +789,16 @@ venue's; `DrawError` `TooManyQuotes(sum)`, `Tilt(t)`, `Levels { near, far }`,
 `shares(budget, n, tilt)`, its formulas; `check_numbers(bid, ask)`, its
 refusals that precede the levels.
 
-**Ladder mode** (the library's modules `ladder_mode`, `ladder_list`, `keep`,
-`range`, `stop_after` and `steer`; Ladder mode, above): `ladder_mode::draw_ladder(&Inputs) -> Drawing`
+**Ladder mode** (the library's modules `ladder_mode`, `ladder_list`, `stand`,
+`keep`, `range`, `stop_after` and `steer`; Ladder mode, above): `ladder_mode::draw_ladder(&Inputs) -> Drawing`
 (a decision's steps 1 to 3; `Inputs { centre, venue_bid, venue_ask,
 venue_bid_size, venue_ask_size, own_bid, own_ask, inventory, band, balances,
-left, numbers }`, `left` what each side may rest, `Drawing { centre, step, budgets, counts,
-quotes, dropped, crossing, withheld, error }`), `caps`, `funds_one` (whether a
+left, numbers }`, `left` what each side may rest, `Drawing { centre, step,
+stands, budgets, counts, quotes, dropped, crossing, too_far, withheld, error }`), `caps`, `funds_one` (whether a
 budget funds one quote of a side), `nearest`, `withhold`,
-`level_of`, `grid_index` and `ladder_line` (the `ladder` event);
+`out_of_reach_whole` (a side's quotes all too far), `level_of` and `ladder_line`
+(the `ladder` event); `stand::Stand` (Limit: `new`, and `steps_to`, the steps a
+side moves) and `stand::stands`, both sides';
 `ladder_list::ListState` (List state; `act` gives step 5's `Act`: `None`,
 `MassCancel` or `Send(Trigger)`); `keep::partial` and `keep::whole` (Orders
 that stay, and a list that keeps none); `range::Range`, `range::Lines` (near and
@@ -855,6 +886,7 @@ With a `[ladder]` table (Ladder mode):
 | `rebalance` order wait, `cancel-all` wait, their start wait | 480 s, 120 s, 120 s |
 | ladder: `MAX_QUOTES`, `TILT_FLAT`, `draw`'s size step | 32, 10 000, 0.000001 SOL |
 | Ladder mode: size step, minimum size | 0.000001 SOL, 0.02 SOL |
+| Ladder mode: a limited side's reach (`stand::REACH_BPS`) | 800 bps of m_v |
 | Ladder mode: part-landed wait (`PART_LANDED_WAIT_MS`) | 1 000 ms |
 | `steer_poll_ms`: default, bounds | 100 ms, 10 to 60 000 ms |
 | steer file's most bytes (`steer::MAX_STEER_BYTES`) | 65 536 |
@@ -863,8 +895,9 @@ With a `[ladder]` table (Ladder mode):
 ## Acceptance
 
 `cargo test --locked -p deriverse-quoter`: the unit tests beside each module
-of `src/`, `tests/node.rs` (the quoter in a `LiveNode` over the adapter's
-scripted RPC) and `tests/cli.rs` (the binary as a process). Live behaviour:
+of `src/`, `tests/mirror.rs` (Ladder mode on a market and on its reflection),
+`tests/node.rs` (the quoter in a `LiveNode` over the adapter's scripted RPC) and
+`tests/cli.rs` (the binary as a process). Live behaviour:
 mainnet runs with [`tools/soak`](../../tools/soak/README.md).
 
 ## Delegated

@@ -68,9 +68,11 @@ project. There is no hosted API reference. Also worth a look: the
 
 ### Worth knowing
 
-- **Price band.** Limit orders must be priced within roughly ±9.375% of a
-  reference price close to the mid. Outside that, the venue rejects with
-  `InvalidPrice` (131).
+- **Price band.** Limit orders must be priced within about 9.375% of the last
+  trade price. Outside that, the venue rejects with `InvalidPrice` (131), and
+  one such order refuses a whole list. An order that rests and ends up outside
+  the band after a trade is taken off by the next new order on its side, from
+  anyone: you receive an `OrderCanceled`.
 - **Minimum order.** On WSOL/USDC, 0.05 SOL at a price of 50 USDC or less and
   0.02 SOL above it. A smaller order is rejected with `InvalidQuantity` (130).
 - **Price steps.** On WSOL/USDC, 0.002 USDC from 20 to 50 and 0.005 from 50 to

@@ -12,9 +12,8 @@ pub const REST_BELOW_BPS: u32 = 500;
 /// bid a few bps under the touch is a step or two from a taker.
 pub const REST_BELOW_BPS_MIN: u32 = 200;
 /// The most it takes: the venue refuses a limit price outside its band of
-/// 9.375 % of a reference that is the mid or an average (spec §1.4, error
-/// 131; which, §7), so one that can sit above the best bid. 800 leaves it
-/// 1.375 % of room.
+/// 9.375 % of the last trade's price (spec §1.4, error 131), which can sit
+/// above the best bid. 800 leaves it 1.375 % of room.
 pub const REST_BELOW_BPS_MAX: u32 = 800;
 /// `rest-touch`: seconds a maker fill is waited for when `--wait-secs` is
 /// not given, and the most it takes.

@@ -18,7 +18,7 @@ use deriverse_nt::tx::build::qty_to_raw;
 use deriverse_nt::tx::send::IDENTICAL;
 use nautilus_common::actor::DataActor;
 use nautilus_common::timer::TimeEvent;
-use nautilus_core::{Params, UnixNanos};
+use nautilus_core::{Params, UnixNanos, UUID4};
 use nautilus_model::data::QuoteTick;
 use nautilus_model::enums::{OrderSide, TimeInForce};
 use nautilus_model::events::{
@@ -315,6 +315,9 @@ struct Ladder {
     /// The last decision's refusal by `draw`, for the `no_ladder` event when
     /// it changes.
     draw_error_last: Option<DrawError>,
+    /// The sides that waited for a limit out of reach at the last decision,
+    /// for the `waiting` event when they change.
+    waiting_last: [bool; 2],
     /// Lists sent, the quotes they held, and lists refused whole.
     lists: u64,
     quotes: u64,
@@ -333,6 +336,9 @@ struct Ladder {
     /// The decision that first saw the list in flight landed in part, while
     /// it is.
     part_since: Option<u64>,
+    /// The account's last read when the last fill was booked: while it is
+    /// still the last, the balances are behind that fill.
+    read_at_fill: Option<UUID4>,
 }
 
 impl Ladder {
@@ -342,6 +348,7 @@ impl Ladder {
             list: ListState::default(),
             steer: None,
             draw_error_last: None,
+            waiting_last: [false; 2],
             lists: 0,
             quotes: 0,
             refused: 0,
@@ -352,6 +359,7 @@ impl Ladder {
             tally,
             cancel_refused_in_row: 0,
             part_since: None,
+            read_at_fill: None,
         }
     }
 
@@ -594,6 +602,12 @@ impl Quoter {
             .base_currency()?;
         let account = self.cache().account(&self.account_id)?;
         account.balance(Some(base)).map(|b| nano(b.total.as_f64()))
+    }
+
+    /// The account's last read: the id of its event.
+    fn account_read(&self) -> Option<UUID4> {
+        let account = self.cache().account(&self.account_id)?;
+        Some(account.last_event()?.event_id)
     }
 
     fn account_usdc(&self) -> Option<f64> {
@@ -1210,6 +1224,8 @@ impl Quoter {
         let balances = self.live().then(|| Balances {
             sol: self.account_sol().unwrap_or(0),
             usdc: self.account_usdc_raw().unwrap_or(0),
+            behind: self.account_read().is_some()
+                && self.account_read() == self.ladder.as_ref().and_then(|l| l.read_at_fill),
         });
         let centre = to_raw(f);
         let counts = [numbers.bid.count, numbers.ask.count];
@@ -1260,6 +1276,16 @@ impl Quoter {
             self.event(json!({"ts": now, "kind": "gate", "bid": admit.bid, "ask": admit.ask}));
         }
         ladder_mode::withhold(&mut d, admit);
+        let out = ladder_mode::out_of_reach_whole(&d);
+        if let Some(l) = self.ladder.as_mut() {
+            let waiting = [ladder::BID, ladder::ASK]
+                .map(|side| out[usize::from(side)] && !l.list.rests_on(side));
+            if l.waiting_last != waiting {
+                l.waiting_last = waiting;
+                let [bid, ask] = waiting;
+                self.event(json!({"ts": now, "kind": "waiting", "bid": bid, "ask": ask}));
+            }
+        }
         let config_ns = self.cfg.min_action_gap_ms * 1_000_000;
         // An order of dry-run's ladder is not in the cache: nothing left.
         let leaves = |id: &ClientOrderId| {
@@ -1309,18 +1335,13 @@ impl Quoter {
                     None => keep::whole(&d.quotes, &orders),
                 };
                 let sent = Sent {
-                    centre: d.centre,
-                    step: d.step,
-                    version,
-                    admit,
-                    quoted: ladder_mode::quoted(&d),
-                    crossing: d.crossing.len(),
                     mark: requote_taken.map(|t| ladder_mode::marks(after, t)),
+                    ..Sent::of(&d, version, admit)
                 };
                 let since = self
                     .ladder
                     .as_ref()
-                    .and_then(|l| l.list.since_last(d.centre));
+                    .and_then(|l| l.list.since_last(&d.stands));
                 self.event(ladder_mode::ladder_line(
                     now, &d, &numbers, trigger, seq, since, sent.mark, counts,
                 ));
@@ -2370,6 +2391,10 @@ impl Quoter {
         self.event(line);
         let Entry { side, qty, px, .. } = entry;
         let f_fill = self.fair(now).or(self.last_f);
+        let read = self.account_read();
+        if let Some(l) = self.ladder.as_mut() {
+            l.read_at_fill = read;
+        }
         if let Some(l) = self.ledger.as_mut() {
             l.fill(side, qty, px, commission_usd, f_fill.unwrap_or(px));
             // Ladder mode: every fill booked, of any order, redraws, but under

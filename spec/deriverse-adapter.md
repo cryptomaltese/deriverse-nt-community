@@ -137,7 +137,8 @@ simulated carried it (a step-6 send with `skip_preflight` true, a resend;
 
 | Rule | Outcome |
 |---|---|
-| limit price inside the band, ±9.375% (`trading_limitations::MAX_DEVIATION = 10_000`) of the band reference (mid or EMA, open: §7) | else `InvalidPrice` (131) |
+| limit price p of an order with \|p − last\| ≤ 3 · ⌊last / 32⌋ (9.375%), `last` the instrument's last trade price, raw (spot) | else `InvalidPrice` (131); in a replace, the instruction fails whole |
+| a resting order whose price a trade has since left outside that band | stays, until a new order is placed on its side, whoever places it: that instruction revokes it (tag 14, §1.5). One kept by a partial `SpotQuotesReplaceV2` that places an order on its side is revoked by it |
 | sell quantity ≤ holdings; never clamped | else `InsufficientFunds` (132) |
 | instr 0 quantity ≥ `50_000_000` raw (0.05 WSOL) at a `price` ≤ `50_000_000_000` raw (50 USDC), ≥ `20_000_000` raw (0.02 WSOL) at a `price` above it; not stepped | else `InvalidQuantity` (130, `errors.rs:193–201`) |
 | limit price quantized to the step (kit `utils.ts:27` `getSpotPriceStep`): bids floor, asks ceil | placed at the quantized price (instr 0: bid 100.123456789 → 100.12, ask 106.9999 → 107.00) |
@@ -234,7 +235,7 @@ Tags the adapter decodes (`log.rs` tag module):
 | 11 `SPOT_FILL_ORDER` | `SpotFillOrderReport { tag, side, client_id, order_id, qty, crncy, price, rebates, seq_no }`; `side`, `client_id`, `order_id` are the matched resting order's; a spot-pool line has `client_id = 0`, `order_id = 0`, `rebates = 0` and a price off the step | `F`, §1.9 |
 | 12 `SPOT_NEW_ORDER` | `SpotNewOrderReport { tag, side, qty, crncy, seq_no }`: a remainder rests; no `order_id` | `N`, §1.9 |
 | 13 `SPOT_ORDER_CANCEL` | `SpotOrderCancelReport { tag, side, client_id, instr_id, time, order_id, qty, crncy, seq_no }` | `C`, §1.9: a cancel's and a replace's take-off; `drv-spot-order cancel`: the cancel's proof |
-| 14 `SPOT_ORDER_REVOKE` | `SpotOrderRevokeReport { tag, side, client_id, order_id, qty, crncy, seq_no }`: the program took a resting order off the book inside another order's matching | `C`, §1.9 |
+| 14 `SPOT_ORDER_REVOKE` | `SpotOrderRevokeReport { tag, side, client_id, order_id, qty, crncy, seq_no }`: the program took a resting order off the book inside another order's instruction: one a partial fill left under the minimum quantity, or one outside the price band (§1.4) | `C`, §1.9 |
 | 15 `SPOT_FEES` | `SpotFeesReport { tag, ref_client_id, fees, ref_payment, seq_no }`, `fees` in crncy raw | commission, §1.9 |
 | 16 `SPOT_PLACE_MASS_CANCEL` | `SpotPlaceMassCancelReport { tag, client_id, instr_id, time, seq_no }` | heads a mass cancel's tag-17 lines |
 | 17 `SPOT_MASS_CANCEL` | `SpotMassCancelReport { tag, side, order_id, qty, crncy, seq_no }`: one per order a mass cancel took off | `C`, §1.9 |
@@ -1596,10 +1597,9 @@ Out:
 
 - A perp execution client and perp account state; funding (Invariant 9);
   Python bindings; a taxonomy of reject reasons; a `flatten` binary.
-- Venue questions carried open: `MakerOnly` via `NewPerpOrder`; the band
-  reference (mid vs EMA) and its perp applicability; the price a spot
-  `MakerOnly` order is placed at when its own would trade; when the program
-  revokes a resting order (tag 14); the use of `SpotQuotesReplace`'s `bump`;
+- Venue questions carried open: `MakerOnly` via `NewPerpOrder`; the price
+  band's reference for a perp; the price a spot `MakerOnly` order is placed at
+  when its own would trade; the use of `SpotQuotesReplace`'s `bump`;
   its behaviour with `bail_on_order_not_found = 0`; the order of its place
   groups beyond two quotes of mixed sides.
 - Adapter questions carried open, each with the node's outcome

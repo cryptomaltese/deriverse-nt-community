@@ -1395,6 +1395,7 @@ async fn a_panic_in_the_reference_stops_the_run_with_one_mass_cancel() {
 const WALLET: Balances = Balances {
     sol: SOL0,
     usdc: 12_340_000,
+    behind: false,
 };
 
 /// The raw price of the venue's `p`.
@@ -2133,7 +2134,7 @@ fn steered_settings(run_dir: &Path) -> Vec<(Value, Value)> {
 
 /// The config's `requote_steps` is 1. List A rests; a steer document with
 /// `requote_steps` 3: list B, of its numbers. R moves two steps: no list.
-/// The same document without the field: list C, for the centre.
+/// The same document without the field: list C, at R.
 #[tokio::test(start_paused = true)]
 async fn ladder_a_steered_requote_steps_is_in_force_until_a_document_without_it() {
     let _one_node = ONE_NODE.lock().await;
@@ -2178,7 +2179,7 @@ async fn ladder_a_steered_requote_steps_is_in_force_until_a_document_without_it(
     let summary = ended(node, &mut run);
     let run_dir = &run.run_dir;
 
-    assert_eq!(triggers(run_dir), ["nothing_rests", "numbers", "centre"]);
+    assert_eq!(triggers(run_dir), ["nothing_rests", "numbers", "numbers"]);
     assert_eq!(
         steered_settings(run_dir),
         [(json!(3), json!(0)), (json!(1), json!(0))]
@@ -2186,6 +2187,99 @@ async fn ladder_a_steered_requote_steps_is_in_force_until_a_document_without_it(
     assert_eq!(summary["reason"], "interrupted");
     assert_eq!(summary["ladder"]["lists"], 3);
     assert_eq!(summary["ladder"]["steer_versions"], 2);
+}
+
+/// List A rests; a steer document of `side` alone, two orders, its limit 1%
+/// farther than R: list B, at the limit. R moves four steps, two toward the
+/// limit and two away: no list. The limit 20% away: the mass cancel takes B
+/// off, one `waiting` event, nothing is placed and the run goes on. Ctrl-C:
+/// nothing rests, nothing is sent.
+async fn a_side_waits_at_its_limit(test: &str, side: u8) {
+    let _one_node = ONE_NODE.lock().await;
+    let (cfg, steer_file, mut steered) = steered_by(test, ladder_config(""));
+    let bid = side == 0;
+    let doc = |seq: u64, limit: f64| {
+        let side = |count: u32, budget: f64, limit: Value| {
+            json!({"near": 1, "far": 3, "tilt": 10000, "count": count,
+                   "budget": budget, "limit": limit})
+        };
+        let (bids, asks) = if bid {
+            (side(2, 4.8, json!(limit)), side(0, 0.0, Value::Null))
+        } else {
+            (side(0, 0.0, Value::Null), side(2, 0.06, json!(limit)))
+        };
+        json!({"seq": seq, "bid": bids, "ask": asks}).to_string()
+    };
+    let (near, far) = if bid { (76.0, 61.4) } else { (77.5, 92.1) };
+    let parsed = parse_steer(doc(8, near).as_bytes()).expect("the steer document");
+    steered.ladder.as_mut().expect("a ladder config").numbers = parsed.numbers;
+    let a = placed(&drawn(&cfg, R0, SOL0, Some(WALLET)), 801);
+    let b = placed(&drawn(&steered, R0, SOL0, Some(WALLET)), 811);
+    let away = if bid { -2 } else { 2 } * 5_000_000;
+    let at: Vec<(u8, i64)> = b.iter().map(|o| (o.1, o.3)).collect();
+    assert_eq!(at, [(side, to_raw(near)), (side, to_raw(near) + away)]);
+    let sends = vec![
+        SendScript::confirmed(905, mass_replace_lines(65, 0, &[], &a, 5_001)),
+        SendScript::confirmed(915, mass_replace_lines(65, 0, &taken_off(&a), &b, 5_020)),
+        SendScript::confirmed(925, ladder_cancel_logs(&b, 5_040)),
+    ];
+    let (mut node, mut run) = stage(test, cfg, sends).await;
+    let ts0 = realtime_ns();
+
+    let ran = play(&mut node, async {
+        first_list_rests(&run, ts0, 6).await;
+        rests(&run.venue, 906, 5_014, &a, SOL0);
+        put(&steer_file, doc(8, near).as_bytes());
+        assert!(
+            decide_until_real(|| each_had(&run.seen, 6, 2, "Accepted")).await,
+            "list B rests"
+        );
+        rests(&run.venue, 916, 5_037, &b, SOL0);
+        for (k, r) in [R0 + 0.01, R0 - 0.01].into_iter().enumerate() {
+            reference_tick(r, ts0 + (k as u64 + 1) * 500_000_000);
+            decide_twenty_real().await;
+            assert_eq!(all_orders(&run.seen).len(), 8, "no list at {r}");
+        }
+        put(&steer_file, doc(9, far).as_bytes());
+        assert!(
+            decide_until_real(|| each_had(&run.seen, 6, 2, "Canceled")).await,
+            "B is taken off"
+        );
+        rests(&run.venue, 926, 5_050, &[], SOL0);
+        decide_twenty_real().await;
+        assert_eq!(all_orders(&run.seen).len(), 8, "nothing out of reach");
+        assert!(run.outcome.borrow().reason.is_none(), "the run goes on");
+        interrupt_and_exit(&run).await;
+    })
+    .await;
+    ran.expect("node run");
+    let summary = ended(node, &mut run);
+    let run_dir = &run.run_dir;
+
+    assert_eq!(triggers(run_dir), ["nothing_rests", "numbers"]);
+    let ladders = events_of(run_dir, "ladder");
+    let none = json!({"bid": false, "ask": false});
+    let this = json!({"bid": bid, "ask": !bid});
+    assert_eq!(ladders[0]["at_limit"], none);
+    assert_eq!(ladders[1]["at_limit"], this);
+    let waiting = events_of(run_dir, "waiting");
+    assert_eq!(waiting.len(), 1, "{waiting:?}");
+    assert_eq!(
+        (&waiting[0]["bid"], &waiting[0]["ask"]),
+        (&this["bid"], &this["ask"])
+    );
+    assert_eq!(summary["reason"], "interrupted");
+    assert_eq!(summary["ladder"]["lists"], 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn ladder_the_asks_wait_at_their_limit_and_off_the_book_when_it_is_too_far() {
+    a_side_waits_at_its_limit("ladder-limit-ask", 1).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn ladder_the_bids_wait_at_their_limit_and_off_the_book_when_it_is_too_far() {
+    a_side_waits_at_its_limit("ladder-limit-bid", 0).await;
 }
 
 /// The config's `min_action_gap_ms` is 0. List A rests; a steer document
@@ -2237,7 +2331,7 @@ async fn ladder_a_steered_min_action_gap_ms_holds_a_redraw_until_a_document_with
     let summary = ended(node, &mut run);
     let run_dir = &run.run_dir;
 
-    assert_eq!(triggers(run_dir), ["nothing_rests", "numbers", "centre"]);
+    assert_eq!(triggers(run_dir), ["nothing_rests", "numbers", "numbers"]);
     assert_eq!(
         steered_settings(run_dir),
         [(json!(1), json!(86_400_000)), (json!(1), json!(0))]
@@ -2365,7 +2459,7 @@ async fn ladder_under_requote_taken_a_fill_redraws_at_the_mark_and_the_gap_holds
     assert_eq!(ladders[0]["mark"], Value::Null);
     assert_eq!(ladders[1]["mark"], nearest(&b));
     assert_eq!(ladders[2]["mark"], nearest(&c));
-    assert_eq!(ladders[2]["moved"], 2);
+    assert_eq!(ladders[2]["moved"], json!({"bid": 2, "ask": 2}));
     assert_eq!(
         ladders[2]["taken"],
         json!({"bid": 0.0, "ask": display(hit.2)})
@@ -3243,6 +3337,87 @@ async fn ladder_a_fill_of_the_replaced_ladder_before_the_list_lands_redraws_on_t
     );
     assert_eq!(summary["reason"], "interrupted");
     assert_eq!(summary["sell"]["fills"], 1);
+    assert_eq!(summary["ladder"]["lists"], 3);
+}
+
+/// Both sides wait at their limits, the asks at half the SOL balance. Another
+/// trader's swap fills the nearest bid whole; before the account is read again a
+/// decision sends list B (`closed`), its asks at half the balance before the
+/// fill. Once the account is read, list C (`balance`): its asks at half the
+/// balance after it, with the market still. Then no more.
+#[tokio::test(start_paused = true)]
+async fn ladder_a_side_at_its_limit_is_sized_on_the_balance_after_a_fill() {
+    let _one_node = ONE_NODE.lock().await;
+    let mut cfg = ladder_config("");
+    cfg.band = 900_000_000;
+    if let Some(l) = cfg.ladder.as_mut() {
+        l.numbers.ask.budget = 800_000_000;
+        l.numbers.limits = [Some(to_raw(76.5)), Some(to_raw(77.0))];
+    }
+    let asks = |qs: &[Resting]| -> i64 { qs.iter().filter(|q| q.1 == 1).map(|q| q.2).sum() };
+    let a = placed(&drawn(&cfg, R0, SOL0, Some(WALLET)), 801);
+    let hit = a[0];
+    assert_eq!((hit.1, hit.3), (0, to_raw(76.5)));
+    let a_left = a[1..].to_vec();
+    let sol1 = SOL0 + hit.2;
+    let b = placed(&drawn(&cfg, R0, sol1, Some(WALLET)), 811);
+    let after = Balances {
+        sol: sol1,
+        ..WALLET
+    };
+    let c = placed(&drawn(&cfg, R0, sol1, Some(after)), 821);
+    assert!(asks(&b) <= SOL0 / 2 && asks(&c) > asks(&b) && asks(&c) <= sol1 / 2);
+    let sends = vec![
+        SendScript::confirmed(905, mass_replace_lines(65, 0, &[], &a, 5_001)),
+        SendScript::confirmed(
+            915,
+            mass_replace_lines(65, 0, &taken_off(&a_left), &b, 5_020),
+        ),
+        SendScript::confirmed(925, mass_replace_lines(65, 0, &taken_off(&b), &c, 5_040)),
+        SendScript::confirmed(935, ladder_cancel_logs(&c, 5_100)),
+    ];
+    let (mut node, mut run) = stage("ladder-limit-balance", cfg, sends).await;
+    let ts0 = realtime_ns();
+
+    let ran = play(&mut node, async {
+        first_list_rests(&run, ts0, 6).await;
+        rests(&run.venue, 906, 5_014, &a, SOL0);
+        let bid = all_orders(&run.seen)[0].clone();
+        let swap = swap_logs_on(0, hit.0, hit.3, hit.2, 5_015);
+        run.venue.lands("SWAP-BID", 908, &swap);
+        run.venue.hints("SWAP-BID", 908, &swap);
+        assert!(
+            until(|| kinds(&run.seen, &bid).contains(&"Filled")).await,
+            "the bid filled"
+        );
+        // The account still reads as at slot 906.
+        assert!(
+            decide_until(|| each_had(&run.seen, 6, 6, "Accepted")).await,
+            "list B rests"
+        );
+        rests(&run.venue, 916, 5_038, &b, sol1);
+        assert!(
+            decide_until(|| each_had(&run.seen, 12, 6, "Accepted")).await,
+            "list C rests"
+        );
+        rests(&run.venue, 926, 5_059, &c, sol1);
+        decide_twenty_real().await;
+        assert_eq!(all_orders(&run.seen).len(), 18, "no list after C");
+        interrupt_and_exit(&run).await;
+        rests(&run.venue, 936, 5_107, &[], sol1);
+    })
+    .await;
+    ran.expect("node run");
+    let summary = ended(node, &mut run);
+    let run_dir = &run.run_dir;
+
+    assert_eq!(triggers(run_dir), ["nothing_rests", "closed", "balance"]);
+    let quotes: Vec<Vec<Quote>> = events_of(run_dir, "ladder")
+        .iter()
+        .map(line_quotes)
+        .collect();
+    assert_eq!(quotes, [quotes_of(&a), quotes_of(&b), quotes_of(&c)]);
+    assert_eq!(summary["reason"], "interrupted");
     assert_eq!(summary["ladder"]["lists"], 3);
 }
 

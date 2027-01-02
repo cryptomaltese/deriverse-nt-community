@@ -127,6 +127,7 @@ mod tests {
         Numbers {
             bid: side(3, 8, bids),
             ask: side(4, 10, asks),
+            limits: [None; 2],
         }
     }
 
